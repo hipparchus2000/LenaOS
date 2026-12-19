@@ -2912,9 +2912,14 @@ impl JsContext {
             (String::from("appVersion"), Value::String(String::from("5.0 (LenaOS)"))),
             (String::from("platform"), Value::String(String::from("LenaOS"))),
             (String::from("vendor"), Value::String(String::new())),
-            (String::from("language"), Value::String(String::from("en-GB"))),
+            // OS locale (onboarding / Settings language picker),
+            // so HTML apps/games start in the chosen language.
+            (String::from("language"), Value::String(String::from(
+                crate::platform::locale().name()))),
             (String::from("languages"), make_array(vec![
-                Value::String(String::from("en-GB")), Value::String(String::from("en"))])),
+                Value::String(String::from(crate::platform::locale().name())),
+                Value::String(String::from(
+                    &crate::platform::locale().name()[..2]))])),
             (String::from("hardwareConcurrency"), Value::Number(4.0)),
             (String::from("maxTouchPoints"), Value::Number(0.0)),
             (String::from("onLine"), Value::Boolean(true)),
