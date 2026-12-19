@@ -751,6 +751,19 @@ improvement and dock text are next-release items.
   `dock_labels` in /settings.cfg); off = icons only with
   a full-label hover tooltip above the dock (tooltip also
   shows on hover with labels on, for truncated labels).
+- [x] **FAT LFN order + agent tools (Beta 1.01 slice 5a,
+  19 Dec 2026)** — LFN segments assembled name1+name2+name3
+  within each entry (was reversed per segment: hello.html
+  read as .htmlhello; found by the Rattle translation).
+  Agent tool registry (TOOLS table) with get_time,
+  list_files/read_file confined to /HOME and capped,
+  search_knowledge, system_info, and write_note behind a
+  consent gate: interactive `ai ask` prompts y/N on the
+  console, callers with no user to ask (scheduled jobs)
+  deny new mutations while legacy todo mutations proceed.
+  Online Wikipedia fallback now defaults OFF (airgap);
+  `ai entropy online on/off` persists as `ai_online` in
+  /settings.cfg. QEMU: tests/beta101_lfn_agent_tools.py.
 - [ ] **Incremental layout** — full relayout/re-render per
   key press remains (OOM slice 2 limit); typing slows as
   documents grow.

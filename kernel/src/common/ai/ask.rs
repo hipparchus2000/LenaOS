@@ -98,17 +98,92 @@ where
     run_tool_loop_with(prompt, generate, |q| knowledge::lookup_chain(q))
 }
 
+/// Consent policy for callers with no user to ask (scheduled
+/// jobs, programmatic ask_once): legacy todo mutations proceed
+/// as before, new mutations (write_note) are denied.
+fn default_consent(name: &str, _args: &str) -> bool {
+    matches!(name, "add_todo" | "remove_todo")
+}
+
+/// Interactive consent for user-initiated `ai ask`: legacy todo
+/// mutations proceed; anything else prompts on the console and
+/// only an explicit y/yes within 60 s allows it. Timeout, EOF
+/// keys and every other answer deny.
+fn console_consent(name: &str, args: &str) -> bool {
+    if default_consent(name, args) {
+        return true;
+    }
+    crate::println!(
+        "[ai] consent: the model wants to run {} {}. Allow? [y/N]",
+        name,
+        args.trim()
+    );
+    let deadline = crate::drivers::timer::elapsed_ms() + 60_000;
+    let mut line = String::new();
+    loop {
+        crate::drivers::timer::watchdog_kick();
+        if crate::drivers::timer::elapsed_ms() >= deadline {
+            crate::println!("[ai] consent: timed out, denied {}", name);
+            return false;
+        }
+        match crate::console::getchar() {
+            None => core::hint::spin_loop(),
+            Some(b'\n') | Some(b'\r') => {
+                crate::println!();
+                let yes = matches!(line.trim().to_lowercase().as_str(), "y" | "yes");
+                crate::println!(
+                    "[ai] consent: {} {}",
+                    if yes { "allowed" } else { "denied" },
+                    name
+                );
+                return yes;
+            }
+            Some(3) | Some(4) => {
+                crate::println!("[ai] consent: denied {}", name);
+                return false;
+            }
+            Some(8) | Some(127) => {
+                line.pop();
+            }
+            Some(c) if c.is_ascii_graphic() || c == b' ' => {
+                if line.len() < 16 {
+                    line.push(c as char);
+                    crate::print!("{}", c as char);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+}
+
 /// Tool loop with an injectable lookup (scripted legs exercise
 /// the local / online / don't-know branches deterministically;
 /// production passes `knowledge::lookup_chain`).
 pub fn run_tool_loop_with<F, L>(
     prompt: &str,
-    mut generate: F,
-    mut lookup: L,
+    generate: F,
+    lookup: L,
 ) -> Result<LoopOutcome, String>
 where
     F: FnMut(Option<&str>) -> Result<GenOutput, String>,
     L: FnMut(&str) -> Option<(knowledge::Passage, knowledge::LookupSource)>,
+{
+    run_tool_loop_with_consent(prompt, generate, lookup, default_consent)
+}
+
+/// Tool loop with an injectable lookup and consent policy.
+/// Interactive `ai ask` passes console_consent; scripted legs
+/// pass grant/deny closures to prove the gate.
+pub fn run_tool_loop_with_consent<F, L, C>(
+    prompt: &str,
+    mut generate: F,
+    mut lookup: L,
+    mut consent: C,
+) -> Result<LoopOutcome, String>
+where
+    F: FnMut(Option<&str>) -> Result<GenOutput, String>,
+    L: FnMut(&str) -> Option<(knowledge::Passage, knowledge::LookupSource)>,
+    C: FnMut(&str, &str) -> bool,
 {
     let mut outcome = LoopOutcome {
         answer: String::new(),
@@ -194,7 +269,7 @@ where
         let mut all_mutations_ok = true;
         for call in &calls {
             outcome.tool_calls += 1;
-            let result = tools::dispatch(call);
+            let result = tools::dispatch_with_consent(call, &mut consent);
             crate::println!("[ai] ask tool {} -> {}", call.name, result.trim());
             if tools::is_mutation(&call.name) && !result.starts_with("error:") {
                 mutation_confirmations.push(result.clone());
@@ -451,7 +526,11 @@ impl Session {
         ))
     }
 
-    fn ask(&mut self, prompt: &str) -> Result<LoopOutcome, String> {
+    /// One turn. `interactive` (user-initiated `ai ask`) prompts
+    /// on the console before new mutations; programmatic callers
+    /// (scheduled jobs via ask_once) pass false and those
+    /// mutations are denied instead of hanging on a prompt.
+    fn ask(&mut self, prompt: &str, interactive: bool) -> Result<LoopOutcome, String> {
         let snapshot = tools::todo_snapshot_for_prompt();
         let user_body = format!("{}\n{}", snapshot.trim_end(), prompt);
         let mut ids = self.turn_ids("user", &user_body)?;
@@ -482,7 +561,9 @@ impl Session {
             // KV position shared with the generator closure.
             let pos_cell = core::cell::RefCell::new(pos);
             let session = &mut *self;
-            run_tool_loop(prompt, |feedback| {
+            run_tool_loop_with_consent(
+                prompt,
+                |feedback| {
                 if let Some(fb) = feedback {
                     let body = format!("<tool_response>\n{}\n</tool_response>", fb.trim());
                     let mut fids = session.turn_ids("user", &body)?;
@@ -530,7 +611,16 @@ impl Session {
                     text.trim()
                 );
                 Ok(GenOutput { text, entropy })
-            })?
+                },
+                |q| knowledge::lookup_chain(q),
+                |name, args| {
+                    if interactive {
+                        console_consent(name, args)
+                    } else {
+                        default_consent(name, args)
+                    }
+                },
+            )?
         };
         pos = self.prefix_len; // next ask reuses prefix, drops turn
         let _ = pos;
@@ -552,7 +642,7 @@ pub fn ask_once(model_path: &str, table_path: &str, prompt: &str) -> Result<Stri
         *guard = Some(Session::build(model_path, table_path)?);
     }
     let session = guard.as_mut().unwrap();
-    let outcome = session.ask(prompt)?;
+    let outcome = session.ask(prompt, false)?;
     crate::println!(
         "[ai] ask_once done: {} generation(s), {} tool call(s)",
         outcome.generations,
@@ -593,7 +683,7 @@ pub fn cmd_ask(rest: &str) {
         crate::println!("[ai] ask session reused (prefix KV resident)");
     }
     let session = guard.as_mut().unwrap();
-    match session.ask(prompt) {
+    match session.ask(prompt, true) {
         Ok(outcome) => {
             crate::println!("[ai] ask answer: {}", outcome.answer);
             crate::println!(
@@ -895,6 +985,174 @@ pub fn cmd_asktoy() {
             && out.answer.contains("blorple coefficient is 7")
             && out.answer.contains("[Blorple coefficient]"),
         &out.answer,
+    );
+
+    // 15-22. Agent-framework completion (Beta 1.01 slice 5a):
+    // registry tools through the real dispatch. Fixture file
+    // under /HOME for the confined read/list legs.
+    let _ = crate::fs::boot_disk::create_dir("/HOME");
+    let fixture_ok = crate::fs::boot_disk::write_file(
+        "/HOME/README.TXT",
+        b"asktoy readme contents\n",
+    );
+    let call = |name: &str, args: &str| tools::ToolCall {
+        name: String::from(name),
+        arguments: String::from(args),
+    };
+
+    // 15. get_time through the loop: result fed back, answer
+    // uses it.
+    let mut step = 0;
+    let out = run_tool_loop("what time is it?", |fb| {
+        step += 1;
+        if step == 1 {
+            Ok(GenOutput::scripted(
+                String::from("<tool_call>{\"name\": \"get_time\", \"arguments\": {}}</tool_call>"),
+                0.2,
+            ))
+        } else {
+            Ok(GenOutput::scripted(
+                format!("It is {}.", fb.unwrap_or("").trim()),
+                0.2,
+            ))
+        }
+    })
+    .unwrap();
+    leg(
+        "tool-get-time",
+        out.generations == 2
+            && out.answer.contains('-')
+            && out.answer.contains(':')
+            && !out.answer.contains("error"),
+        &out.answer,
+    );
+
+    // 16. list_files confined: /HOME lists the fixture, an
+    // escape attempt errors with no listing.
+    let listed = tools::dispatch(&call("list_files", "{\"path\": \"/HOME\"}"));
+    let escaped = tools::dispatch(&call("list_files", "{\"path\": \"../\"}"));
+    leg(
+        "tool-list-files",
+        fixture_ok
+            && listed.to_lowercase().contains("readme.txt")
+            && escaped.starts_with("error:")
+            && escaped.contains("confined to /HOME"),
+        &listed.replace('\n', "; "),
+    );
+
+    // 17. read_file confined + capped: fixture reads back,
+    // absolute escape and .. escape both error.
+    let read = tools::dispatch(&call(
+        "read_file",
+        "{\"path\": \"/HOME/README.TXT\"}",
+    ));
+    let read_escape = tools::dispatch(&call(
+        "read_file",
+        "{\"path\": \"/etc/passwd\"}",
+    ));
+    let read_dotdot = tools::dispatch(&call(
+        "read_file",
+        "{\"path\": \"../TODO.TXT\"}",
+    ));
+    leg(
+        "tool-read-confined",
+        read.contains("asktoy readme contents")
+            && read_escape.contains("confined to /HOME")
+            && read_dotdot.contains("confined to /HOME"),
+        &read,
+    );
+
+    // 18. search_knowledge hit and miss against the local store.
+    let hit = tools::dispatch(&call(
+        "search_knowledge",
+        "{\"query\": \"Aberystwyth cliff railway\"}",
+    ));
+    let miss = tools::dispatch(&call(
+        "search_knowledge",
+        "{\"query\": \"zqxjkvb blorple\"}",
+    ));
+    leg(
+        "tool-search-knowledge",
+        hit.contains("Cliff") && miss.contains("No local knowledge"),
+        &hit.chars().take(80).collect::<String>(),
+    );
+
+    // 19. system_info.
+    let info = tools::dispatch(&call("system_info", "{}"));
+    leg(
+        "tool-system-info",
+        info.contains("LenaOS") && info.contains("heap pressure"),
+        &info,
+    );
+
+    // 20. write_note consent denied (default loop policy):
+    // error fed back, model answers, and nothing was written.
+    let _ = crate::fs::boot_disk::delete_file("/HOME/NOTES/DENIED.TXT");
+    let mut step = 0;
+    let out = run_tool_loop("save a note", |fb| {
+        step += 1;
+        if step == 1 {
+            Ok(GenOutput::scripted(
+                String::from("<tool_call>{\"name\": \"write_note\", \"arguments\": {\"name\": \"denied\", \"text\": \"must not land\"}}</tool_call>"),
+                0.2,
+            ))
+        } else {
+            Ok(GenOutput::scripted(
+                format!("Tool said: {}", fb.unwrap_or("").trim()),
+                0.2,
+            ))
+        }
+    })
+    .unwrap();
+    leg(
+        "tool-write-note-denied",
+        out.answer.contains("user declined write_note")
+            && crate::fs::boot_disk::read_file("/HOME/NOTES/DENIED.TXT").is_none(),
+        &out.answer,
+    );
+
+    // 21. write_note consent granted: templated confirmation,
+    // note saved with its text.
+    let out = run_tool_loop_with_consent(
+        "save a note",
+        |_| {
+            Ok(GenOutput::scripted(
+                String::from("<tool_call>{\"name\": \"write_note\", \"arguments\": {\"name\": \"asktoy\", \"text\": \"granted note text\"}}</tool_call>"),
+                0.2,
+            ))
+        },
+        |q| knowledge::lookup_chain(q),
+        |_, _| true,
+    )
+    .unwrap();
+    let saved = crate::fs::boot_disk::read_file("/HOME/NOTES/ASKTOY.TXT")
+        .map(|d| String::from(core::str::from_utf8(&d).unwrap_or("")))
+        .unwrap_or_default();
+    leg(
+        "tool-write-note-granted",
+        out.generations == 1
+            && out.answer.contains("Saved note ASKTOY.TXT")
+            && saved.contains("granted note text"),
+        &out.answer,
+    );
+
+    // 22. Registry consistency: every registered tool is
+    // advertised in the terse prompt, mutation flags agree with
+    // is_mutation, and the mutation set is exactly the three
+    // state-changing tools.
+    let registry_ok = tools::TOOLS.len() == 9
+        && tools::TOOLS.iter().all(|t| {
+            tools::TOOLS_SYSTEM_TERSE.contains(t.name)
+                && tools::is_mutation(t.name) == t.mutation
+                && tools::tool_spec(t.name).is_some()
+        })
+        && tools::TOOLS.iter().filter(|t| t.mutation).count() == 3
+        && !tools::is_mutation("get_time")
+        && tools::is_mutation("write_note");
+    leg(
+        "tool-registry",
+        registry_ok,
+        &format!("{} tools registered", tools::TOOLS.len()),
     );
 
     crate::println!("[ai] asktoy done: {}/{} PASS", pass, total);

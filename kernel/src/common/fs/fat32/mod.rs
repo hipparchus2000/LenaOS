@@ -495,21 +495,25 @@ impl Fat32Fs {
                     // entry used to grow it without bound (each entry
                     // adds up to 13 chars).
                     if lfn_buffer.len() < 255 {
-                        for j in (0..5).rev() {
-                            if lfn.name1[j] != 0 && lfn.name1[j] != 0xFFFF {
-                                lfn_buffer.insert(0, lfn.name1[j]);
+                        // Entries arrive last-chunk-first on disk,
+                        // so each entry's 13 chars are prepended
+                        // as a block. Within the entry the segment
+                        // order is name1, name2, name3 — prepending
+                        // segment by segment in that order reversed
+                        // them (hello.html read as .htmlhello;
+                        // found by the Rattle translation, Beta
+                        // 1.01 slice 5a).
+                        let name1 = lfn.name1;
+                        let name2 = lfn.name2;
+                        let name3 = lfn.name3;
+                        let mut chunk: Vec<u16> = Vec::new();
+                        for c in name1.iter().chain(name2.iter()).chain(name3.iter()) {
+                            if *c != 0 && *c != 0xFFFF {
+                                chunk.push(*c);
                             }
                         }
-                        for j in (0..6).rev() {
-                            if lfn.name2[j] != 0 && lfn.name2[j] != 0xFFFF {
-                                lfn_buffer.insert(0, lfn.name2[j]);
-                            }
-                        }
-                        for j in (0..2).rev() {
-                            if lfn.name3[j] != 0 && lfn.name3[j] != 0xFFFF {
-                                lfn_buffer.insert(0, lfn.name3[j]);
-                            }
-                        }
+                        chunk.extend_from_slice(&lfn_buffer);
+                        lfn_buffer = chunk;
                         lfn_buffer.truncate(255);
                     }
 

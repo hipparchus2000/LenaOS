@@ -335,7 +335,7 @@ pub(crate) fn save_settings() {
         return;
     }
     let text = format!(
-        "contrast={}\ntext_scale={}\nlocale={}\nlayout={}\nreader={}\nreader_voice={}\nstore_url={}\nmic_muted={}\nwake_armed={}\ndock_labels={}\n{}",
+        "contrast={}\ntext_scale={}\nlocale={}\nlayout={}\nreader={}\nreader_voice={}\nstore_url={}\nmic_muted={}\nwake_armed={}\ndock_labels={}\nai_online={}\n{}",
         if high_contrast() { "on" } else { "off" },
         text_scale(),
         locale().name(),
@@ -346,6 +346,7 @@ pub(crate) fn save_settings() {
         if bundle1::mic_muted() { "on" } else { "off" },
         if bundle1::wake_armed() { "on" } else { "off" },
         if dock_labels() { "on" } else { "off" },
+        if crate::ai::knowledge::online_enabled() { "on" } else { "off" },
         accessibility::settings_lines()
     );
     let _sys = crate::fs::boot_disk::as_caller(
@@ -382,6 +383,11 @@ pub fn load_settings() {
                 Some(("mic_muted", "on")) => bundle1::load_privacy(true, bundle1::wake_armed()),
                 Some(("wake_armed", "on")) => bundle1::load_privacy(bundle1::mic_muted(), true),
                 Some(("dock_labels", v)) => DOCK_LABELS.store(v != "off", Ordering::Relaxed),
+                // Absent key = default off (airgap); only an
+                // explicit persisted opt-in enables it.
+                Some(("ai_online", v)) => {
+                    crate::ai::knowledge::set_online_enabled(v == "on")
+                }
                 Some((k, v)) => {
                     accessibility::load_setting(k, v);
                 }

@@ -4,8 +4,18 @@
 //! `<tool_call>{"name": "...", "arguments": {...}}</tool_call>`,
 //! we parse it with a lenient targeted extractor (not a general
 //! JSON parser), dispatch against a static allowlist, and return
-//! a result string to feed back as a tool response. File tools
-//! are deliberately unimplemented, not just unadvertised.
+//! a result string to feed back as a tool response.
+//!
+//! Registry (Beta 1.01 slice 5a, agent-framework completion):
+//! the TOOLS table is the single source of truth for
+//! name/description/args/mutation. Read tools (get_time,
+//! list_files, read_file, search_knowledge, system_info) are
+//! confined to /HOME where they touch files, and capped.
+//! Mutations require consent via dispatch_with_consent; the
+//! default dispatch keeps the legacy todo mutations (scheduled
+//! jobs rely on them) and denies new mutations such as
+//! write_note, so a caller with no consent path can never
+//! write. Interactive `ai ask` supplies a console y/N prompt.
 //!
 //! Todo tools mirror the Python Pi pipeline: plain-text
 //! `/TODO.TXT`, one item per line, remove by 1-based number or
@@ -180,9 +190,10 @@ fn format_todos(items: &[String]) -> String {
     out
 }
 
-/// Dispatch one tool call against the static allowlist.
-/// Returns the tool-result text to feed back to the model.
-pub fn dispatch(call: &ToolCall) -> String {
+/// Legacy todo dispatch (list/add/remove). New tools and the
+/// consent gate live in dispatch_with_consent below; this stays
+/// as the todo implementation it routes to.
+pub fn dispatch_legacy(call: &ToolCall) -> String {
     match call.name.as_str() {
         "list_todo" => format_todos(&load_todos()),
         "add_todo" => {
@@ -258,6 +269,12 @@ You may call functions to assist with the user query. Available:
 list_todo() - list todo items
 add_todo(item: string) - add a todo item
 remove_todo(item: string) - remove a todo item by number or text
+get_time() - current date and time
+list_files(path: string) - list a folder under /HOME
+read_file(path: string) - read a text file under /HOME (capped)
+search_knowledge(query: string) - search the local knowledge store
+system_info() - OS version and heap summary
+write_note(name: string, text: string) - save a note under /HOME/NOTES (needs user consent)
 </tools>
 
 To call a function, reply with only a json object within <tool_call></tool_call> tags, for example:
@@ -318,7 +335,7 @@ pub fn has_tool_call_marker(text: &str) -> bool {
 /// templated from the tool result, never model-paraphrased
 /// (design §7b), and ends the turn without a regeneration.
 pub fn is_mutation(name: &str) -> bool {
-    matches!(name, "add_todo" | "remove_todo")
+    TOOLS.iter().any(|t| t.name == name && t.mutation)
 }
 
 /// Sanitised, capped snapshot of the todo list for injection into
@@ -348,4 +365,198 @@ pub fn todo_snapshot_for_prompt() -> String {
         out.push_str(&line);
     }
     out
+}
+
+/// One registered tool. The TOOLS table is the single source of
+/// truth for the allowlist, the mutation flags the consent gate
+/// and the templated-confirmation path consult, and (checked by
+/// the asktoy registry leg) the terse prompt's advertised set.
+pub struct ToolSpec {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub args: &'static str,
+    pub mutation: bool,
+}
+
+pub const TOOLS: &[ToolSpec] = &[
+    ToolSpec { name: "list_todo", description: "List todo items", args: "()", mutation: false },
+    ToolSpec { name: "add_todo", description: "Add a todo item", args: "(item: string)", mutation: true },
+    ToolSpec { name: "remove_todo", description: "Remove todo by number or text", args: "(item: string)", mutation: true },
+    ToolSpec { name: "get_time", description: "Current date and time", args: "()", mutation: false },
+    ToolSpec { name: "list_files", description: "List folder under /HOME", args: "(path: string)", mutation: false },
+    ToolSpec { name: "read_file", description: "Read text file under /HOME, capped", args: "(path: string)", mutation: false },
+    ToolSpec { name: "search_knowledge", description: "Search local knowledge store", args: "(query: string)", mutation: false },
+    ToolSpec { name: "system_info", description: "OS version and heap summary", args: "()", mutation: false },
+    ToolSpec { name: "write_note", description: "Save note under /HOME/NOTES", args: "(name: string, text: string)", mutation: true },
+];
+
+pub fn tool_spec(name: &str) -> Option<&'static ToolSpec> {
+    TOOLS.iter().find(|t| t.name == name)
+}
+
+/// Confine a model-supplied path under /HOME. Relative paths are
+/// taken relative to /HOME; absolute paths must already be under
+/// /HOME (so /etc/passwd is rejected, not silently remapped).
+/// `..`, NUL and control characters are rejected outright. The
+/// result always starts with /HOME.
+fn confine_home(path: &str) -> Option<String> {
+    let p = path.trim().replace('\\', "/");
+    if p.contains('\0') || p.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => return None,
+            _ => parts.push(c),
+        }
+    }
+    let under_home = matches!(parts.first(), Some(h) if h.eq_ignore_ascii_case("HOME"));
+    let rel: &[&str] = if p.starts_with('/') {
+        if under_home {
+            &parts[1..]
+        } else {
+            return None;
+        }
+    } else if under_home {
+        &parts[1..]
+    } else {
+        &parts[..]
+    };
+    if rel.is_empty() {
+        return Some(String::from("/HOME"));
+    }
+    Some(alloc::format!("/HOME/{}", rel.join("/")))
+}
+
+fn cap_result(mut s: String) -> String {
+    if s.len() > MAX_RESULT_CHARS {
+        let mut end = MAX_RESULT_CHARS;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+        s.push_str("\n...[truncated]");
+    }
+    s
+}
+
+/// Dispatch with a consent gate. Mutations call
+/// `consent(name, arguments)` first; denial returns an error
+/// result and nothing executes. Read tools never prompt.
+/// Unknown tools error (the registry is the allowlist).
+pub fn dispatch_with_consent<F: FnMut(&str, &str) -> bool>(
+    call: &ToolCall,
+    mut consent: F,
+) -> String {
+    let Some(spec) = tool_spec(&call.name) else {
+        return alloc::format!("error: unknown tool \"{}\"", call.name);
+    };
+    if spec.mutation && !consent(&call.name, &call.arguments) {
+        return alloc::format!("error: user declined {}", call.name);
+    }
+    cap_result(match call.name.as_str() {
+        "list_todo" | "add_todo" | "remove_todo" => dispatch_legacy(call),
+        "get_time" => match crate::drivers::timer::wall_clock_unix() {
+            Some(t) => crate::scheduler::fmt_time(t),
+            None => String::from("error: clock not set"),
+        },
+        "list_files" => {
+            let raw = json_string_field(&call.arguments, "path").unwrap_or_default();
+            match confine_home(&raw)
+                .and_then(|p| crate::fs::boot_disk::list_dir(&p).map(|n| (p, n)))
+            {
+                Some((p, names)) => {
+                    let total = names.len();
+                    let mut out = alloc::format!(
+                        "{}:\n{}",
+                        p,
+                        names.iter().take(100).cloned().collect::<Vec<_>>().join("\n")
+                    );
+                    if total > 100 {
+                        out.push_str(&alloc::format!("\n...[{} more]", total - 100));
+                    }
+                    out
+                }
+                None => String::from("error: cannot list that path (confined to /HOME)"),
+            }
+        }
+        "read_file" => {
+            let raw = json_string_field(&call.arguments, "path").unwrap_or_default();
+            match confine_home(&raw).and_then(|p| crate::fs::boot_disk::read_file(&p)) {
+                Some(data) => {
+                    let slice = &data[..data.len().min(MAX_RESULT_CHARS)];
+                    if slice.contains(&0) {
+                        String::from("error: not a text file")
+                    } else {
+                        // Trim a UTF-8 sequence split by the cap
+                        // instead of failing the whole read.
+                        let text = match core::str::from_utf8(slice) {
+                            Ok(t) => t,
+                            Err(e) => core::str::from_utf8(&slice[..e.valid_up_to()])
+                                .unwrap_or(""),
+                        };
+                        if text.is_empty() && !data.is_empty() {
+                            String::from("error: not a text file")
+                        } else {
+                            String::from(text)
+                        }
+                    }
+                }
+                None => String::from("error: cannot read that file (confined to /HOME)"),
+            }
+        }
+        "search_knowledge" => {
+            let q = json_string_field(&call.arguments, "query").unwrap_or_default();
+            if q.trim().is_empty() {
+                String::from("error: search_knowledge needs a \"query\" string")
+            } else {
+                match super::knowledge::lookup(&q) {
+                    Some(p) => alloc::format!("[{}] (source: {})\n{}", p.title, p.source, p.text),
+                    None => String::from("No local knowledge passage matched."),
+                }
+            }
+        }
+        "system_info" => alloc::format!(
+            "LenaOS 1.0-beta; heap pressure {:?}; online knowledge fallback {}",
+            crate::mm::heap_pressure(),
+            if super::knowledge::online_enabled() { "on" } else { "off" }
+        ),
+        "write_note" => {
+            let name = json_string_field(&call.arguments, "name").unwrap_or_default();
+            let text = json_string_field(&call.arguments, "text").unwrap_or_default();
+            // FAT 8.3: the note name becomes the file stem, so it
+            // is sanitised and capped at 8 chars.
+            let safe: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(8)
+                .collect::<String>()
+                .to_uppercase();
+            if safe.is_empty() || text.is_empty() {
+                String::from("error: write_note needs name and text")
+            } else {
+                let _ = crate::fs::boot_disk::create_dir("/HOME");
+                let _ = crate::fs::boot_disk::create_dir("/HOME/NOTES");
+                if crate::fs::boot_disk::write_file(
+                    &alloc::format!("/HOME/NOTES/{}.TXT", safe),
+                    text.as_bytes(),
+                ) {
+                    alloc::format!("Saved note {}.TXT in /HOME/NOTES", safe)
+                } else {
+                    String::from("error: could not write note")
+                }
+            }
+        }
+        _ => unreachable!(),
+    })
+}
+
+/// Default dispatch: read tools plus the legacy todo mutations
+/// (scheduled jobs rely on those); new mutations are denied
+/// because this path has no user to ask. Interactive callers
+/// use dispatch_with_consent with a real prompt.
+pub fn dispatch(call: &ToolCall) -> String {
+    dispatch_with_consent(call, |name, _| matches!(name, "add_todo" | "remove_todo"))
 }

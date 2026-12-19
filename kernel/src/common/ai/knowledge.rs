@@ -602,8 +602,13 @@ pub enum LookupSource {
     Online,
 }
 
+/// Online Wikipedia fallback defaults OFF (Beta 1.01 slice 5a):
+/// the appliance is airgapped by default, so a lookup must not
+/// reach the network until the user opts in with
+/// `ai entropy online on`, which persists as `ai_online=on` in
+/// /settings.cfg (loaded by platform::load_settings).
 static ONLINE_ENABLED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(true);
+    core::sync::atomic::AtomicBool::new(false);
 
 pub fn online_enabled() -> bool {
     ONLINE_ENABLED.load(core::sync::atomic::Ordering::Relaxed)
@@ -730,12 +735,14 @@ pub fn cmd_entropy(rest: &str) {
     let arg = rest.trim().strip_prefix("entropy").unwrap_or("").trim();
     if arg == "online on" || arg == "online off" {
         set_online_enabled(arg == "online on");
+        crate::platform::save_settings();
         crate::println!("[ai] entropy online fallback: {}", online_enabled());
     } else if arg.is_empty() {
         crate::println!(
             "[ai] entropy threshold: {:.2} nats (mean over answer; above = local lookup)",
             threshold()
         );
+        crate::println!("[ai] entropy online fallback: {}", online_enabled());
     } else if let Ok(v) = arg.parse::<f32>() {
         set_threshold(v);
         crate::println!("[ai] entropy threshold set to {:.2} nats", threshold());
