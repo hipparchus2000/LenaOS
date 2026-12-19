@@ -75,9 +75,10 @@ def run(cmd):
     subprocess.run(cmd, check=True)
 
 def login(vm, user="jefftest", password="testpass1"):
-    if not vm.wait_for("Hostname [lenaos]:", 240):
+    if not vm.wait_for("Language [", 240):
         return False
     vm.cmd(""); vm.wait_for("Timezone [Europe/London]:", 120); vm.cmd("")
+    vm.wait_for("Hostname [lenaos]:", 120); vm.cmd("")
     vm.wait_for("Admin username:", 120); vm.cmd(user)
     vm.wait_for("Admin password", 120); vm.cmd(password)
     vm.wait_for("Confirm password:", 120)

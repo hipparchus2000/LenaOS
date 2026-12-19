@@ -66,12 +66,15 @@ def login_to_shell(vm, user, password, timeout=180):
 
 
 def run_wizard(vm, hostname, timezone, admin, password, at_prompt=False):
-    if not at_prompt and not vm.wait_for("Hostname [lenaos]:", 180):
+    if not at_prompt and not vm.wait_for("Language [", 180):
         return False
-    vm.cmd(hostname)
+    vm.cmd("")
     if not vm.wait_for("Timezone [Europe/London]:", 30):
         return False
     vm.cmd(timezone)
+    if not vm.wait_for("Hostname [lenaos]:", 30):
+        return False
+    vm.cmd(hostname)
     if not vm.wait_for("Admin username:", 30):
         return False
     vm.cmd(admin)
@@ -152,13 +155,13 @@ def main():
     try:
         # A0: Ctrl-C must not skip setup into a login with the
         # default accounts live; the wizard restarts instead.
-        ok = vm.wait_for("Hostname [lenaos]:", 180)
+        ok = vm.wait_for("Language [", 180)
         m = vm.mark()
         vm.send("\x03")
         ok = ok and vm.wait_for(
             "First-boot setup cannot be skipped while default accounts are live",
             30, since=m)
-        ok = ok and vm.wait_for("Hostname [lenaos]:", 30, since=m)
+        ok = ok and vm.wait_for("Language [", 30, since=m)
         ok = ok and "Showing login screen" not in vm.text()[m:]
         leg("A0 Ctrl-C restarts wizard, no login with defaults live", ok)
         ok = run_wizard(vm, "testbox", "Europe/London", "jefftest",

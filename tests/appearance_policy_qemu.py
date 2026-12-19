@@ -17,8 +17,9 @@ BOOTLOADER = os.path.join(REPO, "target/x86_64-unknown-uefi/debug/bootloader.efi
 KERNEL = os.path.join(REPO, "target/x86_64-unknown-none/debug/kernel-staged.elf")
 
 def login(vm, user="jefftest", password="testpass1"):
-    if not vm.wait_for("Hostname [lenaos]:", 180): return False
+    if not vm.wait_for("Language [", 180): return False
     vm.cmd(""); vm.wait_for("Timezone [Europe/London]:", 30); vm.cmd("")
+    vm.wait_for("Hostname [lenaos]:", 30); vm.cmd("")
     vm.wait_for("Admin username:", 30); vm.cmd(user)
     vm.wait_for("Admin password", 30); vm.cmd(password)
     vm.wait_for("Confirm password:", 30)

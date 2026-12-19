@@ -106,17 +106,21 @@ def main():
             failures.append(name)
 
     try:
-        # --- Onboarding: Tab between fields, Ctrl-A replaces ---
-        check("setup prompt", vm.wait_for("Hostname [lenaos]:", 240))
+        # --- Onboarding: language+location first, Tab between
+        # fields, Ctrl-A replaces ---
+        check("setup prompt", vm.wait_for("Language [", 240))
+        vm.send("\t")            # default language, Tab on
+        check("setup Tab language->timezone",
+              vm.wait_for("Timezone [Europe/London]:", 30))
+        vm.send("\t")            # empty timezone (default), Tab on
+        check("setup Tab timezone->hostname",
+              vm.wait_for("Hostname [lenaos]:", 30))
         vm.send("wronghost")
         vm.pump(1)
         vm.send("\x01")          # Ctrl-A select all
         vm.pump(0.5)
         vm.send("testhost\t")    # typing replaces; Tab -> next field
-        check("setup Tab hostname->timezone",
-              vm.wait_for("Timezone [Europe/London]:", 30))
-        vm.send("\t")            # empty timezone (default), Tab on
-        check("setup Tab timezone->username",
+        check("setup Tab hostname->username",
               vm.wait_for("Admin username:", 30))
         vm.send(USER + "\t")
         check("setup Tab username->password",

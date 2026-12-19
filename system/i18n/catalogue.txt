@@ -88,3 +88,79 @@ easy|Easy|Fácil|Leicht|Facile|Fácil|Facile|Makkelijk|Łatwy|Лёгкий|简�
 medium|Medium|Medio|Mittel|Moyen|Médio|Medio|Gemiddeld|Średni|Средний|中等|普通|متوسط|בינוני
 hard|Hard|Difícil|Schwer|Difficile|Difícil|Difficile|Moeilijk|Trudny|Сложный|困难|難しい|صعب|קשה
 player|Player|Jugador|Spieler|Joueur|Jogador|Giocatore|Speler|Gracz|Игрок|玩家|プレイヤー|اللاعب|שחקן
+files|Files|Archivos|Dateien|Fichiers|Ficheiros|File|Bestanden|Pliki|Файлы|文件|ファイル|الملفات|קבצים
+file_manager|File Manager|Administrador de archivos|Dateimanager|Gestionnaire de fichiers|Gestor de ficheiros|Gestione file|Bestandsbeheer|Menedżer plików|Файловый менеджер|文件管理器|ファイルマネージャー|مدير الملفات|מנהל קבצים
+notepad|Notepad|Bloc de notas|Editor|Bloc-notes|Bloco de notas|Blocco note|Kladblok|Notatnik|Блокнот|记事本|メモ帳|المفكرة|פנקס רשימות
+terminal|Terminal|Terminal|Terminal|Terminal|Terminal|Terminale|Terminal|Terminal|Терминал|终端|ターミナル|الطرفية|מסוף
+tasks|Tasks|Tareas|Aufgaben|Tâches|Tarefas|Attività|Taken|Zadania|Задачи|任务|タスク|المهام|משימות
+task_manager|Task Manager|Administrador de tareas|Task-Manager|Gestionnaire des tâches|Gestor de tarefas|Gestione attività|Taakbeheer|Menedżer zadań|Диспетчер задач|任务管理器|タスクマネージャー|مدير المهام|מנהל משימות
+users|Users|Usuarios|Benutzer|Utilisateurs|Utilizadores|Utenti|Gebruikers|Użytkownicy|Пользователи|用户|ユーザー|المستخدمون|משתמשים
+user_manager|User Manager|Administrador de usuarios|Benutzerverwaltung|Gestion des utilisateurs|Gestor de utilizadores|Gestione utenti|Gebruikersbeheer|Menedżer użytkowników|Управление пользователями|用户管理器|ユーザー管理|إدارة المستخدمين|ניהול משתמשים
+paint|Paint|Pintura|Malen|Peinture|Pintura|Disegno|Tekenen|Malowanie|Рисование|绘图|ペイント|الرسم|ציור
+app_store|App Store|Tienda de aplicaciones|App Store|Boutique d'applications|Loja de aplicações|Negozio app|Appwinkel|Sklep z aplikacjami|Магазин приложений|应用商店|アプリストア|متجر التطبيقات|חנות יישומים
+documents|Documents|Documentos|Dokumente|Documents|Documentos|Documenti|Documenten|Dokumenty|Документы|文档|ドキュメント|المستندات|מסמכים
+downloads|Downloads|Descargas|Downloads|Téléchargements|Transferências|Download|Downloads|Pobrane|Загрузки|下载|ダウンロード|التنزيلات|הורדות
+general|General|General|Allgemein|Général|Geral|Generale|Algemeen|Ogólne|Общие|通用|一般|عام|כללי
+jobs|Jobs|Trabajos|Aufträge|Tâches planifiées|Trabalhos|Attività pianificate|Taken|Zadania|Задания|作业|ジョブ|المهام المجدولة|עבודות
+bluetooth|Bluetooth|Bluetooth|Bluetooth|Bluetooth|Bluetooth|Bluetooth|Bluetooth|Bluetooth|Bluetooth|蓝牙|Bluetooth|البلوتوث|Bluetooth
+backup|Backup|Copia de seguridad|Sicherung|Sauvegarde|Cópia de segurança|Backup|Back-up|Kopia zapasowa|Резервная копия|备份|バックアップ|النسخ الاحتياطي|גיבוי
+high_contrast|High contrast|Contraste alto|Hoher Kontrast|Contraste élevé|Contraste elevado|Contrasto elevato|Hoog contrast|Wysoki kontrast|Высокий контраст|高对比度|ハイコントラスト|التباين العالي|ניגודיות גבוהה
+text_scale|Text scale|Tamaño del texto|Textgröße|Taille du texte|Tamanho do texto|Dimensione testo|Tekstgrootte|Rozmiar tekstu|Размер текста|文字大小|文字サイズ|حجم النص|גודל טקסט
+screen_reader|Screen reader|Lector de pantalla|Bildschirmleser|Lecteur d'écran|Leitor de ecrã|Lettore schermo|Schermlezer|Czytnik ekranu|Экранный диктор|屏幕阅读器|スクリーンリーダー|قارئ الشاشة|קורא מסך
+reader_voice|Reader voice|Voz del lector|Leserstimme|Voix du lecteur|Voz do leitor|Voce lettore|Lezersstem|Głos czytnika|Голос диктора|朗读语音|読み上げ音声|صوت القارئ|קול הקורא
+locale|Locale|Configuración regional|Gebietsschema|Paramètres régionaux|Definições regionais|Impostazioni locali|Landinstelling|Ustawienia regionalne|Локаль|区域设置|ロケール|الإعدادات الإقليمية|הגדרות אזוריות
+keyboard_layout|Keyboard layout|Distribución del teclado|Tastaturbelegung|Disposition du clavier|Esquema do teclado|Layout tastiera|Toetsenbordindeling|Układ klawiatury|Раскладка клавиатуры|键盘布局|キーボードレイアウト|تخطيط لوحة المفاتيح|פריסת מקלדת
+wallpaper|Wallpaper|Fondo de pantalla|Hintergrundbild|Fond d'écran|Papel de parede|Sfondo|Bureaubladachtergrond|Tapeta|Обои|壁纸|壁紙|خلفية الشاشة|רקע
+dock_icons|Dock icons|Iconos del dock|Dock-Symbole|Icônes du dock|Ícones da dock|Icone dock|Dockpictogrammen|Ikony doka|Значки дока|程序坞图标|ドックアイコン|أيقونات الشريط|סמלי מעגן
+drive_mirror|Drive mirror|Espejo de Drive|Drive-Spiegelung|Miroir Drive|Espelho do Drive|Mirror Drive|Drive-spiegel|Kopia Drive|Зеркало Drive|Drive 镜像|Driveミラー|مرآة Drive|שיקוף Drive
+on_screen_keyboard|On-screen keyboard|Teclado en pantalla|Bildschirmtastatur|Clavier à l'écran|Teclado no ecrã|Tastiera su schermo|Schermtoetsenbord|Klawiatura ekranowa|Экранная клавиатура|屏幕键盘|スクリーンキーボード|لوحة مفاتيح على الشاشة|מקלדת על המסך
+microphone|Microphone|Micrófono|Mikrofon|Microphone|Microfone|Microfono|Microfoon|Mikrofon|Микрофон|麦克风|マイク|الميكروفون|מיקרופון
+wake_word|Wake word|Palabra de activación|Aktivierungswort|Mot d'activation|Palavra de ativação|Parola di attivazione|Activeringswoord|Słowo aktywacji|Слово активации|唤醒词|ウェイクワード|كلمة التنبيه|מילת הפעלה
+choose_language|Choose your language|Elige tu idioma|Wähle deine Sprache|Choisissez votre langue|Escolha o seu idioma|Scegli la tua lingua|Kies je taal|Wybierz język|Выберите язык|选择您的语言|言語を選択|اختر لغتك|בחר את השפה שלך
+choose_location|Choose your location|Elige tu ubicación|Wähle deinen Standort|Choisissez votre emplacement|Escolha a sua localização|Scegli la tua posizione|Kies je locatie|Wybierz lokalizację|Выберите местоположение|选择您的位置|場所を選択|اختر موقعك|בחר את המיקום שלך
+location|Location|Ubicación|Standort|Emplacement|Localização|Posizione|Locatie|Lokalizacja|Местоположение|位置|場所|الموقع|מיקום
+continue|Continue|Continuar|Weiter|Continuer|Continuar|Continua|Doorgaan|Kontynuuj|Продолжить|继续|続ける|متابعة|המשך
+hostname|Hostname|Nombre del equipo|Hostname|Nom d'hôte|Nome do anfitrião|Nome host|Hostnaam|Nazwa hosta|Имя компьютера|主机名|ホスト名|اسم المضيف|שם מארח
+timezone|Timezone|Zona horaria|Zeitzone|Fuseau horaire|Fuso horário|Fuso orario|Tijdzone|Strefa czasowa|Часовой пояс|时区|タイムゾーン|المنطقة الزمنية|אזור זמן
+admin_username|Admin username|Usuario administrador|Admin-Benutzername|Nom d'utilisateur admin|Utilizador administrador|Nome utente admin|Beheerdersnaam|Nazwa administratora|Имя администратора|管理员用户名|管理者ユーザー名|اسم مستخدم المسؤول|שם משתמש מנהל
+admin_password|Admin password|Contraseña de administrador|Admin-Passwort|Mot de passe admin|Palavra-passe de administrador|Password admin|Beheerderswachtwoord|Hasło administratora|Пароль администратора|管理员密码|管理者パスワード|كلمة مرور المسؤول|סיסמת מנהל
+confirm_password|Confirm password|Confirmar contraseña|Passwort bestätigen|Confirmer le mot de passe|Confirmar palavra-passe|Conferma password|Wachtwoord bevestigen|Potwierdź hasło|Подтвердите пароль|确认密码|パスワード確認|تأكيد كلمة المرور|אישור סיסמה
+first_boot_setup|LenaOS first-boot setup|Configuración inicial de LenaOS|LenaOS Ersteinrichtung|Configuration initiale de LenaOS|Configuração inicial do LenaOS|Configurazione iniziale di LenaOS|LenaOS eerste installatie|Pierwsza konfiguracja LenaOS|Первоначальная настройка LenaOS|LenaOS 首次设置|LenaOS 初回セットアップ|إعداد LenaOS الأول|הגדרה ראשונית של LenaOS
+setup_subtitle|Creates the admin account; default accounts are removed.|Crea la cuenta de administrador; las cuentas predeterminadas se eliminan.|Erstellt das Admin-Konto; Standardkonten werden entfernt.|Crée le compte admin ; les comptes par défaut sont supprimés.|Cria a conta de administrador; as contas predefinidas são removidas.|Crea l'account admin; gli account predefiniti vengono rimossi.|Maakt het beheerdersaccount aan; standaardaccounts worden verwijderd.|Tworzy konto administratora; konta domyślne są usuwane.|Создаёт учётную запись администратора; стандартные учётные записи удаляются.|创建管理员帐户；默认帐户将被删除。|管理者アカウントを作成します。既定のアカウントは削除されます。|ينشئ حساب المسؤول؛ تتم إزالة الحسابات الافتراضية.|יוצר את חשבון המנהל; חשבונות ברירת המחדל מוסרים.
+save_as|Save As|Guardar como|Speichern unter|Enregistrer sous|Guardar como|Salva con nome|Opslaan als|Zapisz jako|Сохранить как|另存为|名前を付けて保存|حفظ باسم|שמירה בשם
+find|Find|Buscar|Finden|Rechercher|Localizar|Trova|Zoeken|Znajdź|Найти|查找|検索|بحث|חיפוש
+replace|Replace|Reemplazar|Ersetzen|Remplacer|Substituir|Sostituisci|Vervangen|Zamień|Заменить|替换|置換|استبدال|החלפה
+discard|Discard|Descartar|Verwerfen|Ignorer|Descartar|Scarta|Verwerpen|Odrzuć|Отбросить|放弃|破棄|تجاهل|ביטול שינויים
+unsaved_changes|Unsaved changes|Cambios sin guardar|Ungespeicherte Änderungen|Modifications non enregistrées|Alterações não guardadas|Modifiche non salvate|Niet-opgeslagen wijzigingen|Niezapisane zmiany|Несохранённые изменения|未保存的更改|未保存の変更|تغييرات غير محفوظة|שינויים שלא נשמרו
+save_before_closing|Save before closing?|¿Guardar antes de cerrar?|Vor dem Schließen speichern?|Enregistrer avant de fermer ?|Guardar antes de fechar?|Salvare prima di chiudere?|Opslaan voor het sluiten?|Zapisać przed zamknięciem?|Сохранить перед закрытием?|关闭前保存吗？|閉じる前に保存しますか？|الحفظ قبل الإغلاق؟|לשמור לפני הסגירה؟
+clear|Clear|Borrar|Löschen|Effacer|Limpar|Cancella|Wissen|Wyczyść|Очистить|清除|クリア|مسح|ניקוי
+end_task|End Task|Finalizar tarea|Aufgabe beenden|Terminer la tâche|Terminar tarefa|Termina attività|Taak beëindigen|Zakończ zadanie|Завершить задачу|结束任务|タスクの終了|إنهاء المهمة|סיום משימה
+sort|Sort|Ordenar|Sortieren|Trier|Ordenar|Ordina|Sorteren|Sortuj|Сортировка|排序|並べ替え|فرز|מיון
+add_user|Add User|Añadir usuario|Benutzer hinzufügen|Ajouter un utilisateur|Adicionar utilizador|Aggiungi utente|Gebruiker toevoegen|Dodaj użytkownika|Добавить пользователя|添加用户|ユーザーを追加|إضافة مستخدم|הוספת משתמש
+activate|Activate|Activar|Aktivieren|Activer|Ativar|Attiva|Activeren|Aktywuj|Активировать|激活|有効化|تفعيل|הפעלה
+admin|Admin|Administrador|Admin|Admin|Administrador|Admin|Beheerder|Administrator|Администратор|管理员|管理者|المسؤول|מנהל
+canvas|Canvas|Lienzo|Leinwand|Toile|Tela|Tela|Canvas|Płótno|Холст|画布|キャンバス|لوحة|קנבס
+size|Size|Tamaño|Größe|Taille|Tamanho|Dimensione|Grootte|Rozmiar|Размер|大小|サイズ|الحجم|גודל
+brush|Brush|Pincel|Pinsel|Pinceau|Pincel|Pennello|Kwast|Pędzel|Кисть|画笔|ブラシ|فرشاة|מברשת
+eraser|Eraser|Borrador|Radierer|Gomme|Borracha|Gomma|Gum|Gumka|Ластик|橡皮擦|消しゴム|ممحاة|מחק
+fill|Fill|Relleno|Füllen|Remplissage|Preenchimento|Riempimento|Vullen|Wypełnienie|Заливка|填充|塗りつぶし|تعبئة|מילוי
+line|Line|Línea|Linie|Ligne|Linha|Linea|Lijn|Linia|Линия|线条|直線|خط|קו
+rect|Rect|Rectángulo|Rechteck|Rectangle|Retângulo|Rettangolo|Rechthoek|Prostokąt|Прямоугольник|矩形|四角形|مستطيل|מלבן
+ellipse|Ellipse|Elipse|Ellipse|Ellipse|Elipse|Ellisse|Ellips|Elipsa|Эллипс|椭圆|楕円|قطع ناقص|אליפסה
+pick|Pick|Seleccionar|Pipette|Pipette|Selecionar|Campiona|Kiezen|Próbkuj|Пипетка|取色|スポイト|التقاط|דגימה
+text|Text|Texto|Text|Texte|Texto|Testo|Tekst|Tekst|Текст|文本|テキスト|نص|טקסט
+redo|Redo|Rehacer|Wiederholen|Rétablir|Refazer|Ripeti|Opnieuw|Ponów|Повторить|重做|やり直し|إعادة|ביצוע מחדש
+entries|entries|elementos|Einträge|éléments|itens|elementi|items|wpisów|записей|个条目|件|عناصر|פריטים
+empty_or_not_mounted|(empty or not mounted)|(vacío o no montado)|(leer oder nicht eingehängt)|(vide ou non monté)|(vazio ou não montado)|(vuoto o non montato)|(leeg of niet aangekoppeld)|(puste lub niepodłączone)|(пусто или не смонтировано)|（为空或未挂载）|(空または未マウント)|(فارغ أو غير مثبت)|(ריק או לא מחובר)
+lenaos_browser|LenaOS Browser|Navegador LenaOS|LenaOS Browser|Navigateur LenaOS|Navegador LenaOS|Browser LenaOS|LenaOS-browser|Przeglądarka LenaOS|Браузер LenaOS|LenaOS 浏览器|LenaOS ブラウザ|متصفح LenaOS|דפדפן LenaOS
+welcome_browser|Welcome to LenaOS Browser!|¡Bienvenido al navegador LenaOS!|Willkommen im LenaOS Browser!|Bienvenue dans le navigateur LenaOS !|Bem-vindo ao navegador LenaOS!|Benvenuto nel browser LenaOS!|Welkom bij de LenaOS-browser!|Witaj w przeglądarce LenaOS!|Добро пожаловать в браузер LenaOS!|欢迎使用 LenaOS 浏览器！|LenaOS ブラウザへようこそ！|مرحباً بك في متصفح LenaOS!|ברוכים הבאים לדפדפן LenaOS!
+browser_subtitle|A minimal web browser built into the OS|Un navegador web mínimo integrado en el sistema|Ein minimaler Webbrowser im Betriebssystem|Un navigateur web minimal intégré au système|Um navegador web mínimo integrado no sistema|Un browser web minimale integrato nel sistema|Een minimale webbrowser ingebouwd in het systeem|Minimalna przeglądarka wbudowana w system|Минимальный браузер, встроенный в систему|内置于系统的极简网络浏览器|OS内蔵のミニマルなWebブラウザ|متصفح ويب بسيط مدمج في النظام|דפדפן אינטרנט מינימלי המובנה במערכת
+features|Features:|Características:|Funktionen:|Fonctionnalités :|Funcionalidades:|Funzionalità:|Functies:|Funkcje:|Возможности:|功能：|機能：|الميزات:|תכונות:
+words|words|palabras|Wörter|mots|palavras|parole|woorden|słów|слов|词|単語|كلمات|מילים
+chars|chars|caracteres|Zeichen|caractères|caracteres|caratteri|tekens|znaków|символов|字符|文字|أحرف|תווים
+lines|lines|líneas|Zeilen|lignes|linhas|righe|regels|wierszy|строк|行|行|أسطر|שורות
+setting_saved|Setting changed and saved|Ajuste cambiado y guardado|Einstellung geändert und gespeichert|Réglage modifié et enregistré|Definição alterada e guardada|Impostazione modificata e salvata|Instelling gewijzigd en opgeslagen|Ustawienie zmienione i zapisane|Настройка изменена и сохранена|设置已更改并保存|設定を変更して保存しました|تم تغيير الإعداد وحفظه|ההגדרה שונתה ונשמרה
+general_saved|General settings (saved immediately)|Ajustes generales (se guardan al instante)|Allgemeine Einstellungen (sofort gespeichert)|Paramètres généraux (enregistrés immédiatement)|Definições gerais (guardadas de imediato)|Impostazioni generali (salvate subito)|Algemene instellingen (direct opgeslagen)|Ustawienia ogólne (zapisywane od razu)|Общие настройки (сохраняются сразу)|通用设置（立即保存）|一般設定（すぐに保存）|الإعدادات العامة (تُحفظ فوراً)|הגדרות כלליות (נשמרות מיד)
+language_changed|Language changed|Idioma cambiado|Sprache geändert|Langue modifiée|Idioma alterado|Lingua modificata|Taal gewijzigd|Język zmieniony|Язык изменён|语言已更改|言語を変更しました|تم تغيير اللغة|השפה שונתה
+username|Username|Nombre de usuario|Benutzername|Nom d'utilisateur|Nome de utilizador|Nome utente|Gebruikersnaam|Nazwa użytkownika|Имя пользователя|用户名|ユーザー名|اسم المستخدم|שם משתמש
+incorrect_login|Incorrect username or password|Usuario o contraseña incorrectos|Benutzername oder Passwort falsch|Nom d'utilisateur ou mot de passe incorrect|Utilizador ou palavra-passe incorretos|Nome utente o password errati|Onjuiste gebruikersnaam of wachtwoord|Nieprawidłowa nazwa użytkownika lub hasło|Неверное имя пользователя или пароль|用户名或密码不正确|ユーザー名またはパスワードが正しくありません|اسم المستخدم أو كلمة المرور غير صحيحة|שם משתמש או סיסמה שגויים
