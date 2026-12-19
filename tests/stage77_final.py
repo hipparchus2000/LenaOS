@@ -63,10 +63,12 @@ def since(vm, m):
 
 
 def wizard_and_login(vm, user="jefftest", password="testpass123"):
-    if not vm.wait_for("Hostname [lenaos]:", 180):
+    if not vm.wait_for("Language [", 180):
         return False
     vm.cmd("")
     vm.wait_for("Timezone [Europe/London]:", 30)
+    vm.cmd("")
+    vm.wait_for("Hostname [lenaos]:", 30)
     vm.cmd("")
     vm.wait_for("Admin username:", 30)
     vm.cmd(user)

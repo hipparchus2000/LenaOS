@@ -66,12 +66,15 @@ def login_to_shell(vm, user, password, timeout=180):
 
 
 def run_wizard(vm, hostname, timezone, admin, password):
-    if not vm.wait_for("Hostname [lenaos]:", 180):
+    if not vm.wait_for("Language [", 180):
         return False
-    vm.cmd(hostname)
+    vm.cmd("")
     if not vm.wait_for("Timezone [Europe/London]:", 30):
         return False
     vm.cmd(timezone)
+    if not vm.wait_for("Hostname [lenaos]:", 30):
+        return False
+    vm.cmd(hostname)
     if not vm.wait_for("Admin username:", 30):
         return False
     vm.cmd(admin)
@@ -335,15 +338,17 @@ def main():
     try:
         ok = vm.wait_for("Graphical setup form", 180)
         leg("A1 graphical setup form announced", ok)
-        if vm.wait_for("Hostname [lenaos]:", 60):
+        if vm.wait_for("Language [", 60):
             shot = screendump(vm, w("a-setup.ppm"))
             white = count_pixels(shot, lambda r, g, b: r > 240 and g > 240 and b > 240) if shot else 0
             leg("A2 setup form card on screen (white pixels)", white > 20000, f"{white} white px")
         else:
             leg("A2 setup form card on screen (white pixels)", False)
-        # Wizard with defaults for hostname/timezone (empty lines).
+        # Wizard defaults: language, timezone, hostname (empty lines).
         vm.cmd("")
         vm.wait_for("Timezone [Europe/London]:", 30)
+        vm.cmd("")
+        vm.wait_for("Hostname [lenaos]:", 30)
         vm.cmd("")
         vm.wait_for("Admin username:", 30)
         vm.cmd("jefftest")
