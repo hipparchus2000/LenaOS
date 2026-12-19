@@ -5583,8 +5583,20 @@ impl DesktopUI {
     /// Slice C: pointer move. Dispatches hover/mousemove to the
     /// page when the browser is topmost at the point (or a page
     /// press is in progress, for drags). Returns redraw-needed:
-    /// only when a handler ran or the page repainted, so plain
-    /// cursor motion over a static page stays cursor-only.
+    /// only when the page actually repainted, so plain cursor
+    /// motion stays cursor-only (save-under restore + cursor
+    /// draw in update_mouse). Beta 1.01 slice 5b: a handler
+    /// merely running used to count, so any page with a
+    /// mousemove listener (most apps) got a full desktop draw
+    /// per mouse packet — 30 frames for 30 packets in QEMU,
+    /// vs 2 for a static page. The mutation gate is the same
+    /// one the timer path uses: dispatch re-renders (setting
+    /// page_dirty) only when a handler mutated the DOM, and
+    /// selection drags render directly, so dropping `handled`
+    /// loses no repaint — draw() only blits the cached page
+    /// framebuffer, which a non-mutating handler cannot have
+    /// changed (:hover included: it already waited for the
+    /// next render).
     pub fn handle_mouse_move(&mut self, x: i32, y: i32, buttons: u8) -> bool {
         if self.snip_mode || self.launcher.is_some() {
             return false; // selection / panel, not the page
@@ -5610,8 +5622,8 @@ impl DesktopUI {
         });
         let Some((px, py)) = coords else { return false };
         // DOM button bits: left=1, right=2, middle=4 (same as PS/2).
-        let r = crate::browser::pointer_move(px, py, buttons, 0);
-        r.handled || crate::browser::take_page_dirty() || self.sync_browser_viewport()
+        let _r = crate::browser::pointer_move(px, py, buttons, 0);
+        crate::browser::take_page_dirty() || self.sync_browser_viewport()
     }
 
     /// Slice C: pointer release. Left release after a page press
@@ -5895,9 +5907,9 @@ pub fn update_mouse(x: i32, y: i32) {
         desktop.update_snip_border(&mut driver, x, y);
     }
 
-    // Slice C: page hover/mousemove/drag. Only redraws when a
-    // handler ran or the page repainted (games, drags); plain
-    // motion over a static page stays cursor-only above.
+    // Slice C: page hover/mousemove/drag. Only redraws when
+    // the page repainted (mutating handler, games, drags);
+    // plain motion — handler or not — stays cursor-only above.
     let buttons = crate::drivers::input::mouse_buttons();
     if desktop.handle_mouse_move(x, y, buttons) {
         desktop.draw(&mut driver);

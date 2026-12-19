@@ -764,6 +764,27 @@ improvement and dock text are next-release items.
   Online Wikipedia fallback now defaults OFF (airgap);
   `ai entropy online on/off` persists as `ai_online` in
   /settings.cfg. QEMU: tests/beta101_lfn_agent_tools.py.
+- [x] **Soak 9 click leaks + mouse redraw (Beta 1.01
+  slice 5b, 19 Dec 2026)** — session 9 ran on the published
+  beta, before slice 3's leak fix; re-measured on current
+  master (tests/beta101_soak9_clicks.py, heap at apps index
+  per visit): BASE click (218,697) +848 KB/click on beta ->
+  +7.2 KB/cycle over 6 visits (in-page click still builds
+  +2.4 MB / DOM 250->288, released on navigate); SLIDES
+  click-only +58.5 KB/cycle on beta -> -12.6 KB/cycle over
+  10 seeded visits, largest free block flat (index heap
+  sawtooths +-1.9 MB with deck content/sweep timing, no
+  ratchet). Residual ~7 KB/cycle BASE retention remains,
+  same order as slice 3's other residuals, not proven zero.
+  Mouse: cursor save-under redraw already existed, but
+  handle_mouse_move counted a mousemove handler merely
+  running as redraw-needed, so handler pages got a full
+  desktop draw per packet (QEMU [frame] log: 30 frames /
+  30 packets, static page 2). Now gated on the page
+  actually repainting (page_dirty, the timer path's
+  mutation gate): non-mutating handler 30 -> 2 frames,
+  mutating handler still 30. A page-dirty move still does
+  a full desktop draw (no window-rect-only blit/present).
 - [ ] **Incremental layout** — full relayout/re-render per
   key press remains (OOM slice 2 limit); typing slows as
   documents grow.
