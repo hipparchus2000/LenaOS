@@ -1,6 +1,6 @@
 # LenaOS TODO — open work
 
-**Last updated:** 18 Dec 2026
+**Last updated:** 19 Dec 2026 (Beta 1.01 docs slice)
 
 Status, features, standards and test evidence live in
 [The LenaOS Book](docs/book/THE-LENAOS-BOOK.md) (single source
@@ -624,7 +624,11 @@ time.
 - [ ] **Approaching a big partner** — hardware plan drafted
   (ARM board at least Pi 5 8GB class, premium tier above);
   Jeff said talk about it later.
-- [ ] **1.0 beta release** — decided 17 Dec 2026: when
+- [x] **1.0 beta release** — published 19 Dec 2026
+  03:24 GMT as GitHub pre-release `v1.0-beta` (x86_64 and
+  Pi 3/4/5 images, QEMU bundles, SHA256SUMS; Pi 4/5 images
+  not boot-verified, Windows/macOS installers not built).
+  Decided 17 Dec 2026: when
   development concludes at the current level, release
   `v1.0-beta` on GitHub Releases with Windows/macOS/Linux
   installer binaries (Pi image included), Pi SD and x86_64
@@ -670,10 +674,14 @@ improvement and dock text are next-release items.
   heap to return to baseline each cycle, not ratchet:
   open/close writer x1000; type and delete the same text;
   navigate back and forth between the same pages. Pass/fail
-  number attached. Current retained growth after the OOM
-  programme is still linear at ~35 KB/navigation and
-  ~4.5 KB/typed character, so leaks are reduced, not
-  proven zero.
+  number attached. Retained growth after the OOM
+  programme was ~35 KB/navigation and ~4.5 KB/typed
+  character; Beta 1.01 slice 3 cut the soak-measured
+  navigation/click leaks to a few KB per cycle (MATH
+  +201.8 -> +6.0 KB/cycle, BASE click +848 KB/click ->
+  +7.2 KB/cycle, slice 5b), but a residual ~7 KB/cycle
+  BASE retention remains — leaks are reduced, not
+  proven zero, and the long campaign stays open.
   Plus seeded randomised exploratory testing across all
   apps (Jeff, 19 Dec 2026): launch every app, random
   valid/invalid inputs, navigation, file operations in a
@@ -785,6 +793,59 @@ improvement and dock text are next-release items.
   mutation gate): non-mutating handler 30 -> 2 frames,
   mutating handler still 30. A page-dirty move still does
   a full desktop draw (no window-rect-only blit/present).
+- [x] **Accessibility (Beta 1.01, 19 Dec 2026,
+  `288ae9f`)** — wake-word spotter (default "Computer",
+  measured false accepts 0/14, false rejects 1/7 on the
+  synthetic corpus at threshold 0.85; human-speech rate
+  unmeasured), taskbar listen switch, GGUF autoload
+  (default off), reader announcements,
+  sticky/slow/dwell/switch access, magnifier, braille
+  transport. Detail: docs/ACCESSIBILITY.md.
+- [x] **Input/files polish (Beta 1.01 slice 1,
+  19 Dec 2026, `2ba6151`)** — Tab between fields,
+  Ctrl-A/Ctrl-C/Ctrl-X/Ctrl-V (passwords never copied),
+  typable browser address bar, Files folders-first with
+  folder/file icons, arrow-key selection, type-ahead,
+  double-click .htm/.html opens the browser.
+  QEMU tests/beta101_input_files.py ALL PASS.
+- [x] **Language onboarding (Beta 1.01, 19 Dec 2026,
+  `d7170b0`..`c11a8e7`)** — language + location first in
+  setup, flag + native-name picker grid, desktop strings
+  through the catalogue, language snippet in the apps.
+  14 locales (en-US falls back to en in the 13-column
+  catalogue), machine-drafted, native review welcome,
+  Welsh excluded.
+- [x] **UI speedup (Beta 1.01, 19 Dec 2026,
+  `37f818c`)** — timer mutation gate + 100 ms redraw
+  coalescing, CLOCK 1000 ms tick, frame/timer timing log,
+  QEMU bundle 1280x720 + WHPX kernel-irqchip=off with TCG
+  fallback. Mouse-move cursor-only redraw unless the page
+  repaints landed in slice 5b (`264583e`, pushed
+  `e522c1a`): non-mutating handler 30 -> 2 frames.
+- [x] **Window/taskbar/launcher/snipping (Beta 1.01
+  slice 2, 19 Dec 2026, `e4dfe18`)** — close/minimise/
+  maximise, taskbar buttons, dock running dots, Alt-Tab,
+  Apps (14) and Games (15) launcher panels, snipping
+  (dock/F12 -> /PICTURES/SNIPnnn.PNG), arrow cursor,
+  address bar hidden on app pages.
+- [x] **Beta 1.01 docs (slice 6, 19 Dec 2026)** — README
+  1.01 status (in development, not released; displayed
+  version stays 1.0-beta until a release is cut), this
+  TODO reconciliation, Book chapter 11 addendum,
+  docs/URS-1.01.md, docs/FS-1.01.md,
+  docs/RELEASE-PROCESS.md and draft release notes
+  (docs/RELEASE-NOTES-v1.01-beta-DRAFT.md) for Jeff's
+  approval. Fresh 1.01 screenshots captured locally;
+  PNG upload via GitHub web UI still needed.
+- [ ] **Beta 1.01 release gate** — NOT released. Before
+  any `v1.01-beta`: Jeff's manual test on a real Pi
+  (the gate, above), release artefacts (x86/Pi images,
+  QEMU bundles, SHA256SUMS) built and boot-verified as
+  far as emulation allows with the rest labelled,
+  Windows/macOS installers (not built yet), screenshot
+  PNGs uploaded, version strings bumped to 1.01-beta
+  everywhere displayed, and Jeff's approval of the
+  release notes. No announcement before that.
 - [ ] **Incremental layout** — full relayout/re-render per
   key press remains (OOM slice 2 limit); typing slows as
   documents grow.

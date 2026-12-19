@@ -1,11 +1,15 @@
-<!-- Compliance note (updated 16 Dec 2026): original
+<!-- Compliance note (updated 19 Dec 2026): original
 requirements below are Jeff's brief, unchanged. Current state
 against them: UEFI bootloader, minimal x64 OS, browser (WPT
-subsets last measured 16 Dec 2026, CSS sprints 1–15 merged:
-CSS2 394/416 (94.7%), flexbox 972/1013 (96.0%), dom/nodes
-5163/5638 (91.6%)), login/desktop and curated signed
-app store all complete in emulation (x86_64 + Pi 3/4/5);
-real-hardware testing is next. See
+subsets measured 18 Dec 2026: CSS grid 1681/1837 (91.5%),
+CSS2 401/416, flexbox 993/1013, dom/nodes 5158/5626),
+login/desktop and curated signed app store all complete in
+emulation (x86_64 + Pi 3/4/5). LenaOS 1.0 beta published
+19 Dec 2026 (GitHub pre-release v1.0-beta); Beta 1.01
+polish/accessibility/language/soak work is landing on
+master and is NOT released yet (docs/URS-1.01.md,
+docs/FS-1.01.md). Real-hardware testing — Jeff using it on
+his Pi instead of Linux — is the gate. See
 docs/book/THE-LENAOS-BOOK.md. -->
 
 WebbOS  (use the symbol of a horizontal rugby ball as an icon).

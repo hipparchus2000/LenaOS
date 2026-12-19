@@ -64,6 +64,48 @@ Code: https://github.com/hipparchus2000/LenaOS (renamed from webbOS 14 Dec 2026;
 > desktop, browser and local LLM working in QEMU (x86_64;
 > Pi 3/4/5 in emulation, Pi 4/5 images not boot-verified).
 > Real-hardware testing is next.
+>
+> **Beta 1.01 is in development on master (19 Dec 2026) —
+> not released yet.** The download above is still v1.0-beta,
+> and the version shown by the OS itself stays `1.0-beta`
+> until a 1.01 release is actually cut. Landed on master so
+> far, from Jeff's manual test of the beta and the soak
+> campaign: accessibility (wake word, default "Computer",
+> taskbar listen switch, reader announcements,
+> sticky/slow/dwell/switch access, magnifier, braille
+> transport — [docs/ACCESSIBILITY.md](docs/ACCESSIBILITY.md));
+> language-and-location-first onboarding with a flag +
+> native-name picker grid, desktop strings wired through
+> the catalogue and the language snippet in the apps
+> (14 locales, machine-drafted translations, native review
+> welcome, Welsh excluded); Tab / Ctrl-A / Ctrl-C / Ctrl-V
+> everywhere they belong, a typable browser address bar,
+> Files arrow-key navigation with folder icons, and
+> double-click `.htm` opening the browser; window
+> close/minimise/maximise with a taskbar, running dots and
+> Alt-Tab, Apps and Games launcher panels, a snipping tool
+> (dock icon or F12, PNG to `/PICTURES/`), and a proper
+> arrow cursor; Task Manager grown into a resource monitor
+> (heap graph, largest free block, watermark markers,
+> cycle-sweep counters), optional dock labels with hover
+> tooltips, and the last stale "WebbOS" titles renamed;
+> hang instrumentation (`/HANGLOG.TXT`, progress-aware JS
+> watchdog) and UI speedup (timer mutation gate, 100 ms
+> redraw coalescing, mouse moves redraw the cursor only
+> unless the page actually repaints); a FAT long-filename
+> segment-order fix, an agent tool registry behind a
+> consent gate, and the online knowledge fallback now
+> **off by default** (airgapped unless you turn it on).
+> The soak-found click/navigation leaks are measured fixed
+> by the slice-3 scope/cycle-sweep work (for example MATH
+> navigation +201.8 → +6.0 KB/cycle, BASE click
+> +848 KB/click on the published beta → +7.2 KB/cycle);
+> a residual of a few KB per cycle remains and leaks are
+> **not proven zero**. Still ahead before any 1.01
+> release: Jeff's manual test on a real Pi (the gate),
+> release artefacts and checksums, Windows/macOS
+> installers (not built yet), and Jeff's approval.
+> Draft notes: [docs/RELEASE-NOTES-v1.01-beta-DRAFT.md](docs/RELEASE-NOTES-v1.01-beta-DRAFT.md).
 
 **Features, standards and test evidence live in one place:
 [The LenaOS Book](docs/book/THE-LENAOS-BOOK.md).** This
@@ -81,9 +123,16 @@ book wins.
   networking there when wanted, every service off until
   explicitly enabled.
 - **Desktop** — native Rust windows (Browser, Notepad,
-  Paint, File Manager, Task Manager, User Manager,
-  Terminal, Settings with scheduled inference jobs), dock,
-  login, curated app store with signed catalog. HTML apps
+  Paint, File Manager, Task Manager/resource monitor, User
+  Manager, Terminal, Settings with scheduled inference
+  jobs), dock with optional labels and hover tooltips,
+  Apps/Games launchers, taskbar with minimise/Alt-Tab,
+  snipping tool, login, curated app store with signed
+  catalog. Accessibility is built in: wake word (default
+  "Computer") with a taskbar listen switch, reader
+  announcements, sticky/slow/dwell/switch access,
+  magnifier and braille transport
+  ([docs/ACCESSIBILITY.md](docs/ACCESSIBILITY.md)). HTML apps
   run under an Android-like permission sandbox (capability
   broker, private per-app storage, no raw sockets/LAN/silent
   email, first-party apps pre-granted —
@@ -94,13 +143,18 @@ book wins.
   with the full Mozilla root store, localStorage, cookies
   with SameSite, WebM/VP8 video, CFF+glyf vector fonts,
   14 locales with RTL (Welsh excluded), chosen at first-boot
-  setup (language + location first, like a normal OS) or in
-  Settings. WebAssembly execution with
+  setup (language + location first, like a normal OS, flag +
+  native-name picker) or in Settings; translations are
+  machine-drafted and native review is welcome.
+  WebAssembly execution with
   type validation.
 - **Local AI** — Qwen2.5 0.5B/1.5B GGUF on the bare metal,
-  Whisper speech-in, Piper speech-out, allowlisted tools,
-  entropy-triggered knowledge lookup with citations and an
-  honest "I don't know" ([docs/KNOWLEDGE.md](docs/KNOWLEDGE.md),
+  Whisper speech-in, Piper speech-out, an agent tool
+  registry behind a consent gate (mutations need a yes
+  from someone present), entropy-triggered knowledge
+  lookup with citations and an honest "I don't know";
+  the online fallback is off by default
+  ([docs/KNOWLEDGE.md](docs/KNOWLEDGE.md),
   [docs/EVAL.md](docs/EVAL.md)).
 - **Office apps and games** — Jeff's single-file HTML
   office suite (Writer, Calc, Impress, Draw, Math, Base),
@@ -112,7 +166,8 @@ book wins.
   Impress ~85%, Draw ~85%, Math ~75%, Base ~75%. Microsoft
   formats are explicitly not wanted; ODF/CSV/HTML/Markdown
   are the interchange doors.
-- **Files** — FAT32 + exFAT (LBA48 to 2 TiB), ext4 second
+- **Files** — FAT32 (long filenames read in the right
+  order) + exFAT (LBA48 to 2 TiB), ext4 second
   drive at `/linux` (read/write when clean, read-only when
   the journal needs recovery — [docs/EXT4.md](docs/EXT4.md)).
 - **Services (off by default)** — VNC
@@ -139,11 +194,14 @@ from LenaOS's own browser (all 29 navigate with no uncaught
 JS; retaken 15 Dec 2026 — they don't show the dock). Filenames
 keep their original dates so links don't break; captions give
 the retake date.
-Note: the shots below are the 14–16 Dec 2026 set. A newer
-set of 21 shots at 1920x1080 was captured and approved on
-18 Dec 2026 but is **not in this repository yet** — snapshot
+Note: the shots below are the 14–16 Dec 2026 set. Newer
+sets (21 shots captured 18 Dec 2026, and fresh Beta 1.01
+desktop / resource-monitor / launcher shots captured
+19 Dec 2026) are **not in this repository yet** — snapshot
 pushes are text-only, so PNG files need uploading via the
-GitHub web UI; until then the older shots below remain.
+GitHub web UI; until then the older shots below remain,
+and they predate the 1.01 dock, launchers and resource
+monitor.
 
 ### The device (concept)
 
@@ -335,6 +393,11 @@ inference engines that run them are in-tree; the weights are not ours.
   [Fonts & i18n](docs/I18N-FONTS.md) ·
   [Knowledge/RAG](docs/KNOWLEDGE.md) ·
   [AI evaluation](docs/EVAL.md)
+- [Beta 1.01 user requirements](docs/URS-1.01.md) ·
+  [functional specification](docs/FS-1.01.md) ·
+  [release process](docs/RELEASE-PROCESS.md) ·
+  [draft 1.01 release notes](docs/RELEASE-NOTES-v1.01-beta-DRAFT.md)
+  (1.01 in development, not released)
 - [TODO](TODO.md) — programme of work, in order
 - [Agent notes](AGENTS.md) — quick reference for AI agents
   working on this repo
@@ -346,8 +409,10 @@ project: https://github.com/hipparchus2000/BuildingManager
 
 ## Code signing policy
 
-Windows installer binaries in the 1.0 beta are **unsigned**:
-Windows SmartScreen will warn. Verify downloads against
+Windows/macOS installers are **not built yet** — the
+1.0 beta ships images and QEMU bundles. When installer
+binaries do ship they will be **unsigned** until signing
+lands: Windows SmartScreen will warn. Verify downloads against
 `SHA256SUMS` in the release. A SignPath Foundation free
 OSS signing application is in preparation
 ([docs/SIGNPATH-APPLICATION.md](docs/SIGNPATH-APPLICATION.md));

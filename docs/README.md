@@ -54,8 +54,17 @@ a link. Date-stamp every measured number.
   `../tools/lenaos-installer/`, Pi emulator in
   `../tools/pi-emu/`
 - [1.0 beta release plan](RELEASE-1.0-BETA.md) — decided
-  17 Dec 2026: GitHub Release with installer binaries,
-  Pi/x86 images and QEMU bundles once development concludes
+  17 Dec 2026, executed 19 Dec 2026 (pre-release
+  `v1.0-beta`; installers not built)
+- [Beta 1.01 user requirements](URS-1.01.md) ·
+  [functional specification](FS-1.01.md) ·
+  [release process](RELEASE-PROCESS.md) ·
+  [draft 1.01 release notes](RELEASE-NOTES-v1.01-beta-DRAFT.md)
+  — 1.01 in development on master, **not released**;
+  Jeff's real-Pi manual test is the gate
+- [Accessibility](ACCESSIBILITY.md) — wake word (default
+  "Computer"), listen switch, reader, motor access,
+  magnifier, braille (Beta 1.01)
 
 ## Dated records (history, not current status)
 

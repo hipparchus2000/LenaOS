@@ -2,7 +2,7 @@
 # Columns: key|en|es|de|fr|pt|it|nl|pl|ru|zh|ja|ar|he  (en = en-GB; en-US falls back to en)
 # Machine-translated 15 Dec 2026 (ar/he added same day, RTL stage),
 # native review welcome — machine-drafted, never presented as native.
-# Welsh (cy) later per Jeff.
+# Welsh (cy) excluded per Jeff (19 Dec 2026).
 # Regenerate kernel table + HTML snippet: python3 scripts/gen_i18n.py
 welcome|Welcome|Bienvenido|Willkommen|Bienvenue|Bem-vindo|Benvenuto|Welkom|Witaj|Добро пожаловать|欢迎|ようこそ|مرحباً|ברוכים הבאים
 settings|Settings|Ajustes|Einstellungen|Paramètres|Definições|Impostazioni|Instellingen|Ustawienia|Настройки|设置|設定|الإعدادات|הגדרות

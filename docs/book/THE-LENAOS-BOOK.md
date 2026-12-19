@@ -2,7 +2,8 @@
 
 ## Features, Standards and Test Evidence
 
-*Updated 16 December 2026. This markdown is the source of
+*Updated 19 December 2026 (Beta 1.01 addendum, chapter 11;
+chapters 1–10 as at 16–18 December unless dated otherwise). This markdown is the source of
 truth for LenaOS features, standards and test evidence; other
 documents link here rather than restating numbers. Written in
 Jeff's own wordprocessor format (.jdoc) from this markdown
@@ -38,6 +39,7 @@ hardware, it says so in the same sentence as the claim.
 8. QEMU and Raspberry Pi test evidence
 9. Inference and retrieval evaluation
 10. Honest limits
+11. Beta 1.01 addendum — landed on master, not released
 Appendix A. Screenshots — x86_64 in QEMU
 Appendix B. Screenshots — Raspberry Pi in emulation
 Appendix C. Screenshot gallery — office apps and games
@@ -701,6 +703,125 @@ what it can. The tools removed the drudgery; the judgement
 about what to build, what to measure and what to admit
 stayed human — and the next generation of programmers gets
 the same tools, which is exactly as it should be.
+
+## 11. Beta 1.01 addendum — landed on master, not released
+
+*19 December 2026. The 1.0 beta was published that morning
+(03:24 GMT, GitHub pre-release `v1.0-beta`: x86_64 and
+separate Pi 3/4/5 images, QEMU bundles, SHA256SUMS; Pi 4/5
+images not boot-verified, Windows/macOS installers not
+built). Jeff's manual QEMU test verdict was that so much
+works and works well, with a polish list; Beta 1.01 is
+that list plus the soak campaign's findings, landing
+slice by slice on master. **1.01 is not released**: the
+download is still v1.0-beta, the version the OS displays
+stays `1.0-beta`, and Jeff's manual test on a real Pi —
+using it instead of Linux — remains the gate before any
+release or announcement. The .jdoc/PDF of this book lag
+this markdown until regenerated through LenaOS's own
+wordprocessor (the dogfood rule).*
+
+What has landed, with the evidence as measured:
+
+- **Accessibility** (`288ae9f`, docs/ACCESSIBILITY.md):
+  wake-word spotter with default phrase "Computer"
+  (template + dynamic time warping, enrolment from your
+  own voice; measured in QEMU at threshold 0.85: false
+  accepts 0/14, false rejects 1/7 on a synthetic corpus —
+  the human-speech rate is unmeasured until real
+  hardware), taskbar listen switch (mute wins over
+  everything, off by default), GGUF autoload (default
+  off), reader announcements, sticky/slow/dwell/switch
+  access, magnifier, braille transport.
+- **Language onboarding** (`d7170b0`..`c11a8e7`): setup
+  asks language + location first, flag + native-name
+  picker grid, desktop strings wired through the string
+  catalogue, language snippet in the apps as well as the
+  games. Fourteen locales; the catalogue has 13 columns
+  because en-US falls back to en. Translations are
+  machine-drafted, native review welcome; Welsh is
+  excluded by Jeff's decision.
+- **Input and files** (slice 1, `2ba6151`): Tab between
+  fields, Ctrl-A/Ctrl-C/Ctrl-X/Ctrl-V (passwords never
+  copied), typable browser address bar with caret
+  editing, Files folders-first with folder/file icons,
+  arrow-key selection and type-ahead, double-click
+  `.htm`/`.html` opens the browser. QEMU
+  `tests/beta101_input_files.py` ALL PASS.
+- **Hang instrumentation** (`68e9c99`): navigation phase
+  timing, a progress-aware JS watchdog (20 s spin /
+  60 s hard cap), heap/largest-block and app lifecycle
+  persisted to `/HANGLOG.TXT`. The CLOCK→SHEET "hang"
+  reproduced as SHEET's window-load DOM init taking
+  29.2 s of guest time while progressing — slow, not
+  wedged. QEMU test 20/20.
+- **UI speedup** (`37f818c`, plus slice 5b): timer
+  mutation gate, 100 ms redraw coalescing, CLOCK on a
+  1000 ms tick, frame/timer timing log; mouse moves now
+  redraw the cursor only unless the page actually
+  repaints (non-mutating handler page: 30 → 2 frames for
+  30 mouse packets; a page that does repaint still gets
+  a full desktop draw — no window-rectangle blit yet).
+- **Windows, taskbar, launchers, snipping** (slice 2,
+  `e4dfe18`): close/minimise/maximise (double-click title
+  bar toggles), taskbar buttons and dock running dots,
+  Alt-Tab including minimised windows, Apps (14) and
+  Games (15) launcher panels in each app's own colour
+  and glyph, snipping from the dock or F12 (drag a
+  rectangle, click for full screen, PNG to
+  `/PICTURES/SNIPnnn.PNG`), a proper arrow cursor, and
+  the address bar hidden on app pages.
+- **Soak leak fix** (slice 3, `979e3f5`): exact scope
+  graph accounting plus a detached-cycle sweep. Seeded
+  QEMU before/after, heap per cycle: synthetic repeat op
+  +32,513 → +118 B/op; MATH navigation +201.8 →
+  +6.0 KB/cycle; CHESS +80.5 → +4.0; SHEET +21.7 → +1.3;
+  DRAW/CLOCK heap stable, no wedge. Slice 5b
+  (`264583e`, pushed `e522c1a`) re-measured soak session
+  9's click leaks, which had run on the published beta
+  before this fix: BASE click +848 KB/click →
+  +7.2 KB/cycle; SLIDES click-only +58.5 → −12.6 KB/cycle
+  with the largest free block flat. A residual of a few
+  KB per cycle remains (about 7 KB/cycle on BASE);
+  **leaks are greatly reduced, not proven zero**, and
+  the long soak campaign continues.
+- **Resource monitor and dock labels** (slice 4,
+  `8fbf8b1`, pushed `81352da`): Task Manager shows the
+  heap used/free/total bar with warn/refuse watermark
+  markers, a 64 s used-heap history graph, largest free
+  block and fragmentation, sampled peak, pressure and
+  emergency reserve, DOM element count, JS cycle-sweep
+  counters and churn; the rest is honestly labelled
+  unattributed, because a single address space has no
+  tagged allocations. Dock labels are optional
+  (Settings → General, persisted) with a full-label hover
+  tooltip either way. The last user-visible "WebbOS"
+  titles are renamed to LenaOS. QEMU
+  `tests/beta101_resource_monitor.py` 15/15.
+- **FAT names, agent tools, airgap default** (slice 5a,
+  `0d492d7`, pushed `37eb663`): FAT long-filename
+  segments now assemble in name1+name2+name3 order
+  (before, `hello.html` read as `.htmlhello` — found by
+  translating LenaOS into another language, which is a
+  fine way to find bugs); an agent tool registry
+  (`get_time`, `list_files`/`read_file` confined to
+  `/HOME` and capped, `search_knowledge`,
+  `system_info`, `write_note` behind a consent gate —
+  interactive use prompts, callers with nobody to ask
+  are refused new mutations); and the online Wikipedia
+  fallback now defaults **off**, so the airgapped
+  posture is the default rather than an option.
+
+Still open, unchanged by 1.01 so far: real-hardware
+verification (Pi WiFi/Bluetooth/webcam/touch/mic/speaker),
+Pi 4/5 image boot verification, Windows/macOS installers,
+incremental layout (full relayout per key press remains),
+tagged per-subsystem memory accounting, and the residual
+per-cycle retention above. Screenshots in the appendices
+predate 1.01; fresh desktop/resource-monitor/launcher
+shots were captured 19 Dec 2026 and await PNG upload via
+the GitHub web UI (snapshot pushes are text-only).
+
 
 ## Appendix A. Screenshots — x86_64 in QEMU
 
