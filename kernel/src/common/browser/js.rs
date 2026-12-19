@@ -95,6 +95,97 @@ use crate::browser::regex::Regex as JsRegex;
 use crate::browser::BrowserError;
 use crate::println;
 
+/// Monotonic allocation stamp for scopes/objects/functions
+/// (Beta 1.01 slice 3). `release_scope` uses it only to decide
+/// which graph nodes are worth expanding: a node born after the
+/// scope being released can be a temporary of that scope (a
+/// nested closure, a parent/children tree), while a node born
+/// before it is pre-existing shared state (`this`, a parameter,
+/// a global) whose outgoing edges are not traversed. The
+/// clear/keep decision itself is exact Arc accounting, never
+/// the stamp — see `release_scope`.
+static NEXT_BORN: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1);
+
+fn next_born() -> u64 {
+    NEXT_BORN.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Detached-cycle registry (Beta 1.01 slice 3). Every scope,
+/// object, array and function allocation registers a `Weak`
+/// here. A cycle detached before its scope exits — a replaced
+/// render tree, a self-referencing object reassigned away —
+/// is unreachable from every root, so neither `release_scope`
+/// (vars graph only) nor navigate teardown (context roots
+/// only) can clear it, and Arc counting alone never frees it.
+/// The sweep in `JsContext::maybe_sweep_cycles` marks the
+/// graph reachable from the live page context's roots at
+/// quiescent points and clears the contents of every
+/// registered node it could not mark, breaking detached
+/// cycles. Registration is one weak push per allocation;
+/// dead weaks are pruned at each sweep.
+struct CycleRegistry {
+    scopes: Vec<alloc::sync::Weak<Scope>>,
+    objects: Vec<alloc::sync::Weak<Mutex<JsObject>>>,
+    arrays: Vec<alloc::sync::Weak<Mutex<Vec<Value>>>>,
+    functions: Vec<alloc::sync::Weak<Function>>,
+    since_sweep: usize,
+}
+
+static CYCLE_REGISTRY: Mutex<CycleRegistry> = Mutex::new(CycleRegistry {
+    scopes: Vec::new(),
+    objects: Vec::new(),
+    arrays: Vec::new(),
+    functions: Vec::new(),
+    since_sweep: 0,
+});
+
+/// Registrations between sweeps. Bounds detached retention to
+/// roughly this many nodes while keeping mark cost amortised:
+/// a sweep marks the live page graph once per 8k allocations.
+/// (32k left a multi-MB sawtooth between sweeps in the seeded
+/// soak test; 8k sweeps at most app script/handler ends.)
+const SWEEP_EVERY: usize = 8192;
+
+pub static CYCLE_SWEEPS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+pub static CYCLE_SWEEP_CLEARED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// (sweeps, nodes cleared, registered nodes awaiting sweep).
+pub fn cycle_sweep_stats() -> (u64, u64, usize) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (
+        CYCLE_SWEEPS.load(Relaxed),
+        CYCLE_SWEEP_CLEARED.load(Relaxed),
+        CYCLE_REGISTRY.lock().since_sweep,
+    )
+}
+
+fn register_scope(scope: &Arc<Scope>) {
+    let mut reg = CYCLE_REGISTRY.lock();
+    reg.scopes.push(Arc::downgrade(scope));
+    reg.since_sweep += 1;
+}
+
+fn register_object(object: &Arc<Mutex<JsObject>>) {
+    let mut reg = CYCLE_REGISTRY.lock();
+    reg.objects.push(Arc::downgrade(object));
+    reg.since_sweep += 1;
+}
+
+fn register_array(array: &Arc<Mutex<Vec<Value>>>) {
+    let mut reg = CYCLE_REGISTRY.lock();
+    reg.arrays.push(Arc::downgrade(array));
+    reg.since_sweep += 1;
+}
+
+fn register_function(function: &Arc<Function>) {
+    let mut reg = CYCLE_REGISTRY.lock();
+    reg.functions.push(Arc::downgrade(function));
+    reg.since_sweep += 1;
+}
+
 /// JavaScript value types. Objects, arrays and functions are shared
 /// by reference (`Arc<Mutex<..>>` / `Arc<..>`) so mutation through one
 /// alias is visible through the others — the old clone-by-value
@@ -356,11 +447,22 @@ pub struct JsObject {
     /// configurable). Absent = all true (ordinary assignment).
     pub descriptors: BTreeMap<String, (bool, bool, bool)>,
     pub extensible: bool,
+    /// Allocation stamp (see NEXT_BORN).
+    pub born: u64,
 }
 
 impl JsObject {
+    /// Allocate a registered object (see CYCLE_REGISTRY).
+    /// Every JS object allocation goes through here so the
+    /// detached-cycle sweep can find it.
+    pub fn arc() -> Arc<Mutex<JsObject>> {
+        let object = Arc::new(Mutex::new(JsObject::new()));
+        register_object(&object);
+        object
+    }
+
     pub fn new() -> Self {
-        Self { properties: BTreeMap::new(), dom: None, ctor: None, promise: None, proto: None, map: None, set: None, iter: None, generator: None, regex: None, resp_body: None, xhr: None, getters: BTreeMap::new(), setters: BTreeMap::new(), private_fields: BTreeMap::new(), private_methods: BTreeMap::new(), proxy: None, date_ms: None, bytes: None, typed: None, descriptors: BTreeMap::new(), extensible: true }
+        Self { properties: BTreeMap::new(), dom: None, ctor: None, promise: None, proto: None, map: None, set: None, iter: None, generator: None, regex: None, resp_body: None, xhr: None, getters: BTreeMap::new(), setters: BTreeMap::new(), private_fields: BTreeMap::new(), private_methods: BTreeMap::new(), proxy: None, date_ms: None, bytes: None, typed: None, descriptors: BTreeMap::new(), extensible: true, born: next_born() }
     }
 
     pub fn get(&self, key: &str) -> Value {
@@ -409,7 +511,7 @@ pub fn is_private_name(prop: &str) -> bool {
 }
 
 pub fn throw_error_value(name: &str, msg: String) -> JsErr {
-    let obj = Arc::new(Mutex::new(JsObject::new()));
+    let obj = JsObject::arc();
     {
         let mut o = obj.lock();
         o.ctor = Some(String::from(name));
@@ -470,20 +572,31 @@ pub struct Function {
     /// with undefined and class methods using arrows broke.
     pub is_arrow: bool,
     pub is_strict: bool,
+    /// Allocation stamp (see NEXT_BORN).
+    pub born: u64,
 }
 
 impl Function {
+    /// Wrap in a registered Arc (see CYCLE_REGISTRY). Every
+    /// JS function allocation goes through here so the
+    /// detached-cycle sweep can find it.
+    pub fn arc(self) -> Arc<Function> {
+        let function = Arc::new(self);
+        register_function(&function);
+        function
+    }
+
     pub fn user(name: String, params: Arc<Vec<Pattern>>, body: Arc<Vec<Statement>>, captured: Arc<Scope>) -> Self {
-        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: false, prototype: Arc::new(Mutex::new(JsObject::new())), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: false, proxy: None, private_fields: Vec::new(), is_arrow: false, is_strict: false }
+        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: false, prototype: JsObject::arc(), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: false, proxy: None, private_fields: Vec::new(), is_arrow: false, is_strict: false, born: next_born() }
     }
 
     pub fn user_async(name: String, params: Arc<Vec<Pattern>>, body: Arc<Vec<Statement>>, captured: Arc<Scope>) -> Self {
-        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: true, prototype: Arc::new(Mutex::new(JsObject::new())), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: false, proxy: None, private_fields: Vec::new(), is_arrow: false, is_strict: false }
+        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: true, prototype: JsObject::arc(), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: false, proxy: None, private_fields: Vec::new(), is_arrow: false, is_strict: false, born: next_born() }
     }
 
     /// Stage 63 (generators): `function* name(params) { body }`.
     pub fn user_gen(name: String, params: Arc<Vec<Pattern>>, body: Arc<Vec<Statement>>, captured: Arc<Scope>) -> Self {
-        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: false, prototype: Arc::new(Mutex::new(JsObject::new())), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: true, proxy: None, private_fields: Vec::new(), is_arrow: false, is_strict: false }
+        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: false, prototype: JsObject::arc(), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: true, proxy: None, private_fields: Vec::new(), is_arrow: false, is_strict: false, born: next_born() }
     }
 
     pub fn native(name: &str, kind: u32, f: NativeFn) -> Self {
@@ -554,7 +667,7 @@ impl Function {
             native: Some(f),
             kind,
             is_async: false,
-            prototype: Arc::new(Mutex::new(JsObject::new())),
+            prototype: JsObject::arc(),
             props: Mutex::new(BTreeMap::new()),
             parent_ctor: None,
             is_generator: false,
@@ -562,6 +675,7 @@ impl Function {
             private_fields: Vec::new(),
             is_arrow: false,
             is_strict: false,
+            born: next_born(),
         }
     }
 
@@ -585,6 +699,7 @@ impl Function {
             private_fields: self.private_fields.clone(),
             is_arrow: self.is_arrow,
             is_strict: self.is_strict,
+            born: next_born(),
         }
     }
 }
@@ -958,15 +1073,21 @@ pub struct Scope {
     /// classList tests lost `var res` declared in an else
     /// branch to block-scope pop).
     pub is_var_scope: bool,
+    /// Allocation stamp (see NEXT_BORN).
+    pub born: u64,
 }
 
 impl Scope {
     pub fn new(parent: Option<Arc<Scope>>) -> Arc<Scope> {
-        Arc::new(Scope { vars: Mutex::new(BTreeMap::new()), consts: Mutex::new(alloc::collections::BTreeSet::new()), parent, is_var_scope: false })
+        let scope = Arc::new(Scope { vars: Mutex::new(BTreeMap::new()), consts: Mutex::new(alloc::collections::BTreeSet::new()), parent, is_var_scope: false, born: next_born() });
+        register_scope(&scope);
+        scope
     }
 
     pub fn var_scope(parent: Option<Arc<Scope>>) -> Arc<Scope> {
-        Arc::new(Scope { vars: Mutex::new(BTreeMap::new()), consts: Mutex::new(alloc::collections::BTreeSet::new()), parent, is_var_scope: true })
+        let scope = Arc::new(Scope { vars: Mutex::new(BTreeMap::new()), consts: Mutex::new(alloc::collections::BTreeSet::new()), parent, is_var_scope: true, born: next_born() });
+        register_scope(&scope);
+        scope
     }
 
     pub fn get(&self, name: &str) -> Option<Value> {
@@ -1648,7 +1769,7 @@ pub fn loose_eq(a: &Value, b: &Value) -> bool {
 
 /// Make a plain object from (key, value) pairs.
 fn make_object(props: Vec<(String, Value)>) -> Value {
-    let o = Arc::new(Mutex::new(JsObject::new()));
+    let o = JsObject::arc();
     for (k, v) in props {
         o.lock().set(&k, v);
     }
@@ -1657,7 +1778,7 @@ fn make_object(props: Vec<(String, Value)>) -> Value {
 
 /// Make a native function value.
 fn native_fn(name: &str, kind: u32, f: NativeFn) -> Value {
-    Value::Function(Arc::new(Function::native(name, kind, f)))
+    Value::Function(Function::native(name, kind, f).arc())
 }
 
 /// Attach static properties to a native constructor function
@@ -1686,8 +1807,10 @@ fn with_props(value: Value, props: Vec<(String, Value)>) -> Value {
 }
 
 /// Make an array value.
-fn make_array(items: Vec<Value>) -> Value {
-    Value::Array(Arc::new(Mutex::new(items)))
+pub fn make_array(items: Vec<Value>) -> Value {
+    let array = Arc::new(Mutex::new(items));
+    register_array(&array);
+    Value::Array(array)
 }
 
 /// Evaluation context: the scope stack, the DOM, the console output
@@ -1889,6 +2012,11 @@ pub struct JsContext {
     wasm_imports: Vec<Vec<Value>>,
     wasm_modules: Vec<Option<crate::browser::wasm::Module>>,
     wasm_host_error: Option<Value>,
+    /// True only for the live page context (`with_dom`): the
+    /// detached-cycle sweep marks from this context's roots,
+    /// so it must never run for a bare/temporary context while
+    /// a page context is alive elsewhere.
+    page_context: bool,
 }
 
 /// TK2-04: maximum interpreter steps per script block / event
@@ -1921,6 +2049,329 @@ const MAX_JS_SPIN_MS: u64 = 20_000;
 const MAX_JS_SPIN_STEPS: u64 = 2_000_000;
 const MAX_JS_HARD_MS: u64 = 60_000;
 const JS_PROGRESS_MS: u64 = 5_000;
+
+/// One node in the JS reference graph (scope / object / array /
+/// function / auxiliary record), shared by `release_scope`
+/// accounting and the detached-cycle sweep.
+enum GraphNode {
+    Scope(Arc<Scope>),
+    Object(Arc<Mutex<JsObject>>),
+    Array(Arc<Mutex<Vec<Value>>>),
+    Function(Arc<Function>),
+    Promise(Arc<Mutex<PromiseInner>>),
+    Map(Arc<Mutex<MapData>>),
+    Set(Arc<Mutex<SetData>>),
+    Iter(Arc<Mutex<IteratorData>>),
+    Generator(Arc<Mutex<GeneratorData>>),
+    Module(Arc<Mutex<ModuleRecord>>),
+}
+impl GraphNode {
+    fn key(&self) -> (usize, u8) {
+        match self {
+            GraphNode::Scope(a) => (Arc::as_ptr(a) as usize, 0),
+            GraphNode::Object(a) => (Arc::as_ptr(a) as usize, 1),
+            GraphNode::Array(a) => (Arc::as_ptr(a) as usize, 2),
+            GraphNode::Function(a) => (Arc::as_ptr(a) as usize, 3),
+            GraphNode::Promise(a) => (Arc::as_ptr(a) as usize, 4),
+            GraphNode::Map(a) => (Arc::as_ptr(a) as usize, 5),
+            GraphNode::Set(a) => (Arc::as_ptr(a) as usize, 6),
+            GraphNode::Iter(a) => (Arc::as_ptr(a) as usize, 7),
+            GraphNode::Generator(a) => (Arc::as_ptr(a) as usize, 8),
+            GraphNode::Module(a) => (Arc::as_ptr(a) as usize, 9),
+        }
+    }
+    fn strong_count(&self) -> usize {
+        match self {
+            GraphNode::Scope(a) => Arc::strong_count(a),
+            GraphNode::Object(a) => Arc::strong_count(a),
+            GraphNode::Array(a) => Arc::strong_count(a),
+            GraphNode::Function(a) => Arc::strong_count(a),
+            GraphNode::Promise(a) => Arc::strong_count(a),
+            GraphNode::Map(a) => Arc::strong_count(a),
+            GraphNode::Set(a) => Arc::strong_count(a),
+            GraphNode::Iter(a) => Arc::strong_count(a),
+            GraphNode::Generator(a) => Arc::strong_count(a),
+            GraphNode::Module(a) => Arc::strong_count(a),
+        }
+    }
+    /// Worth traversing? Young scopes/objects/functions
+    /// can be temporaries of the releasing scope; older
+    /// ones are shared state and stay leaves. DOM
+    /// wrappers are context-cached live state. Arrays
+    /// and auxiliary records carry no stamp and are
+    /// only reached from an expanded node.
+    fn expandable(&self, root_born: u64) -> bool {
+        match self {
+            GraphNode::Scope(a) => a.born > root_born,
+            GraphNode::Object(a) => {
+                let o = a.lock();
+                o.born > root_born && o.dom.is_none()
+            }
+            GraphNode::Function(a) => a.born > root_born,
+            _ => true,
+        }
+    }
+    fn from_value(v: &Value) -> Option<GraphNode> {
+        match v {
+            Value::Object(a) => Some(GraphNode::Object(a.clone())),
+            Value::Array(a) => Some(GraphNode::Array(a.clone())),
+            Value::Function(a) => Some(GraphNode::Function(a.clone())),
+            _ => None,
+        }
+    }
+    /// Outgoing edges, as cloned child nodes. Locks are
+    /// held only while cloning, never across a child.
+    fn children(&self) -> Vec<GraphNode> {
+        let mut out: Vec<GraphNode> = Vec::new();
+        let push_value = |out: &mut Vec<GraphNode>, v: &Value| {
+            if let Some(n) = GraphNode::from_value(v) {
+                out.push(n);
+            }
+        };
+        match self {
+            GraphNode::Scope(a) => {
+                for v in a.vars.lock().values() {
+                    push_value(&mut out, v);
+                }
+                if let Some(parent) = &a.parent {
+                    out.push(GraphNode::Scope(parent.clone()));
+                }
+            }
+            GraphNode::Object(a) => {
+                let (values, proto, promise, map, set, iter, generator) = {
+                    let o = a.lock();
+                    let mut values: Vec<Value> = Vec::new();
+                    values.extend(o.properties.values().cloned());
+                    values.extend(o.getters.values().cloned());
+                    values.extend(o.setters.values().cloned());
+                    values.extend(o.private_fields.values().cloned());
+                    values.extend(o.private_methods.values().cloned());
+                    if let Some(proxy) = &o.proxy {
+                        values.push(proxy.target.clone());
+                        values.push(proxy.handler.clone());
+                    }
+                    (
+                        values,
+                        o.proto.clone(),
+                        o.promise.clone(),
+                        o.map.clone(),
+                        o.set.clone(),
+                        o.iter.clone(),
+                        o.generator.clone(),
+                    )
+                };
+                for v in &values {
+                    push_value(&mut out, v);
+                }
+                if let Some(proto) = proto {
+                    out.push(GraphNode::Object(proto));
+                }
+                if let Some(p) = promise {
+                    out.push(GraphNode::Promise(p));
+                }
+                if let Some(m) = map {
+                    out.push(GraphNode::Map(m));
+                }
+                if let Some(s) = set {
+                    out.push(GraphNode::Set(s));
+                }
+                if let Some(i) = iter {
+                    out.push(GraphNode::Iter(i));
+                }
+                if let Some(g) = generator {
+                    out.push(GraphNode::Generator(g));
+                }
+            }
+            GraphNode::Array(a) => {
+                for v in a.lock().iter() {
+                    push_value(&mut out, v);
+                }
+            }
+            GraphNode::Function(a) => {
+                for v in a.props.lock().values() {
+                    push_value(&mut out, v);
+                }
+                out.push(GraphNode::Object(a.prototype.clone()));
+                if let Some(captured) = &a.captured {
+                    out.push(GraphNode::Scope(captured.clone()));
+                }
+                if let Some(parent) = &a.parent_ctor {
+                    push_value(&mut out, parent);
+                }
+                if let Some(proxy) = &a.proxy {
+                    push_value(&mut out, &proxy.target);
+                    push_value(&mut out, &proxy.handler);
+                }
+            }
+            GraphNode::Promise(a) => {
+                let (value, handlers, resumes, finallys) = {
+                    let p = a.lock();
+                    (
+                        p.value.clone(),
+                        p.handlers
+                            .iter()
+                            .map(|h| {
+                                (
+                                    h.on_fulfilled.clone(),
+                                    h.on_rejected.clone(),
+                                    h.next.clone(),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                        p.resumes.clone(),
+                        p.finallys.clone(),
+                    )
+                };
+                push_value(&mut out, &value);
+                for (fulfilled, rejected, next) in handlers {
+                    if let Some(v) = &fulfilled {
+                        push_value(&mut out, v);
+                    }
+                    if let Some(v) = &rejected {
+                        push_value(&mut out, v);
+                    }
+                    out.push(GraphNode::Promise(next));
+                }
+                for resume in &resumes {
+                    out.push(GraphNode::Function(resume.func.clone()));
+                    out.push(GraphNode::Scope(resume.scope.clone()));
+                    out.push(GraphNode::Promise(resume.async_promise.clone()));
+                    for slot in resume.slots.values() {
+                        match slot {
+                            AwaitSlot::Fulfilled(v)
+                            | AwaitSlot::Rejected(v) => {
+                                push_value(&mut out, v)
+                            }
+                        }
+                    }
+                    if let Some(m) = &resume.module {
+                        out.push(GraphNode::Module(m.clone()));
+                    }
+                }
+                for (cb, next) in &finallys {
+                    push_value(&mut out, cb);
+                    out.push(GraphNode::Promise(next.clone()));
+                }
+            }
+            GraphNode::Map(a) => {
+                for (k, v) in a.lock().entries.iter() {
+                    push_value(&mut out, k);
+                    push_value(&mut out, v);
+                }
+            }
+            GraphNode::Set(a) => {
+                for v in a.lock().items.iter() {
+                    push_value(&mut out, v);
+                }
+            }
+            GraphNode::Iter(a) => {
+                for v in a.lock().items.iter() {
+                    push_value(&mut out, v);
+                }
+            }
+            GraphNode::Generator(a) => {
+                let (func, this_val, args, slots) = {
+                    let g = a.lock();
+                    (
+                        g.func.clone(),
+                        g.this_val.clone(),
+                        g.args.clone(),
+                        g.slots.clone(),
+                    )
+                };
+                out.push(GraphNode::Function(func));
+                push_value(&mut out, &this_val);
+                for v in &args {
+                    push_value(&mut out, v);
+                }
+                for slot in &slots {
+                    match slot {
+                        GenSlot::Sent(v)
+                        | GenSlot::Thrown(v)
+                        | GenSlot::Return(v) => push_value(&mut out, v),
+                    }
+                }
+            }
+            GraphNode::Module(a) => {
+                let (exports, namespace) = {
+                    let m = a.lock();
+                    (
+                        m.exports.values().cloned().collect::<Vec<_>>(),
+                        m.namespace.clone(),
+                    )
+                };
+                for v in &exports {
+                    push_value(&mut out, v);
+                }
+                out.push(GraphNode::Object(namespace));
+            }
+        }
+        out
+    }
+    /// Empty a proven-dead node's contents, breaking
+    /// every cycle through it. Immutable edges
+    /// (captured scope, prototype, parent ctor) stay,
+    /// but their targets are cleared or live on their
+    /// own accounting.
+    fn clear(&self) {
+        match self {
+            GraphNode::Scope(a) => {
+                a.vars.lock().clear();
+                a.consts.lock().clear();
+            }
+            GraphNode::Object(a) => {
+                let mut o = a.lock();
+                o.properties.clear();
+                o.getters.clear();
+                o.setters.clear();
+                o.private_fields.clear();
+                o.private_methods.clear();
+                o.descriptors.clear();
+                o.dom = None;
+                o.ctor = None;
+                o.resp_body = None;
+                o.date_ms = None;
+                o.proto = None;
+                o.promise = None;
+                o.map = None;
+                o.set = None;
+                o.iter = None;
+                o.generator = None;
+                o.proxy = None;
+                o.regex = None;
+                o.xhr = None;
+                o.bytes = None;
+                o.typed = None;
+            }
+            GraphNode::Array(a) => a.lock().clear(),
+            GraphNode::Function(a) => a.props.lock().clear(),
+            GraphNode::Promise(a) => {
+                let mut p = a.lock();
+                p.value = Value::Undefined;
+                p.handlers.clear();
+                p.resumes.clear();
+                p.finallys.clear();
+            }
+            GraphNode::Map(a) => a.lock().entries.clear(),
+            GraphNode::Set(a) => a.lock().items.clear(),
+            GraphNode::Iter(a) => {
+                let mut i = a.lock();
+                i.items.clear();
+                i.live = None;
+                i.live_class_list = None;
+            }
+            GraphNode::Generator(a) => {
+                let mut g = a.lock();
+                g.this_val = Value::Undefined;
+                g.args.clear();
+                g.slots.clear();
+                g.done = true;
+            }
+            GraphNode::Module(a) => a.lock().exports.clear(),
+        }
+    }
+}
+
 
 impl JsContext {
     pub fn new() -> Self {
@@ -1992,6 +2443,7 @@ impl JsContext {
             wasm_imports: Vec::new(),
             wasm_modules: Vec::new(),
             wasm_host_error: None,
+            page_context: false,
         };
         ctx.install_builtins();
         ctx
@@ -2053,6 +2505,7 @@ impl JsContext {
     /// Context with a live DOM: adds `window` / `document` globals.
     pub fn with_dom(dom: Arc<Mutex<html::Document>>) -> Self {
         let mut ctx = Self::new();
+        ctx.page_context = true;
         ctx.dom = Some(dom);
         let win = ctx.window_wrapper();
         let doc = ctx.document_wrapper();
@@ -2133,7 +2586,7 @@ impl JsContext {
 
 
     pub fn make_error(&self, name: &str, msg: String) -> Value {
-        let obj = Arc::new(Mutex::new(JsObject::new()));
+        let obj = JsObject::arc();
         {
             let mut o = obj.lock();
             o.ctor = Some(String::from(name));
@@ -2160,7 +2613,7 @@ impl JsContext {
     /// constructor/prototype are DOMException, so both
     /// `e.name` and `e instanceof DOMException` hold.
     pub fn dom_exception(&self, name: &str, msg: String) -> JsErr {
-        let obj = Arc::new(Mutex::new(JsObject::new()));
+        let obj = JsObject::arc();
         {
             let mut o = obj.lock();
             o.ctor = Some(String::from("DOMException"));
@@ -3077,8 +3530,19 @@ impl JsContext {
             crate::fs::boot_disk::WriteCaller::App,
         );
         self.steps = 0;
+        // Values the caller still holds across the handler
+        // (the event object and path array in dispatch) must
+        // be sweep roots, or the sweep would clear them.
+        let mut held: Vec<Value> = alloc::vec![func.clone(), this_val.clone()];
+        held.extend(args.iter().cloned());
         let result = self.call_function(&f, this_val, args);
         self.drain_microtasks();
+        match &result {
+            Ok(v) => held.push(v.clone()),
+            Err(JsErr::Throw(v)) => held.push(v.clone()),
+            Err(_) => {}
+        }
+        self.maybe_sweep_cycles(&held);
         crate::platform::permissions::exit_actor();
         match result {
             Ok(v) => Ok(v),
@@ -3116,205 +3580,454 @@ impl JsContext {
         }
     }
 
-    /// OOM slice 3: break the self-reference cycle of a scope
-    /// that is leaving the stack, when nothing outside it can
-    /// still reach it.
+    /// Beta 1.01 slice 3: break every reference cycle in the
+    /// graph a scope leaving the stack still holds, when
+    /// nothing outside that graph can reach the scope.
     ///
-    /// Every function declaration hoisted into a scope, and
-    /// every closure assigned to a local, captures that scope
-    /// while the scope's vars hold the function: scope ->
-    /// function -> captured scope. With Arc reference
-    /// counting and no collector, that cycle leaked every
-    /// call/block scope that contained a nested function —
-    /// measured at ~61.6 KB retained per character typed in
-    /// the writer (the event dispatcher's own call scope,
-    /// with its three nested declarations, leaked five times
-    /// per character before this).
+    /// Root cause of the soak ratchets (MATH +186 KB/nav cycle,
+    /// SHEET ~+65, writer open/close ~+35, writer typing):
+    /// the previous guard walked the scope's vars through
+    /// *cloned* Values and only followed nodes with
+    /// `Arc::strong_count == 1`. The clone in the walk itself
+    /// raised every sole-held node's count to 2, so the walk
+    /// bailed on the first function/object/array, counted zero
+    /// self-references, and kept every scope containing a
+    /// nested function. Scope -> function -> captured scope
+    /// then formed a detached cycle: unreachable from the
+    /// context roots, so navigate teardown never cleared it
+    /// either, and each navigation/typing cycle retained
+    /// another cluster. Child block scopes compounded it:
+    /// child.parent points at the call scope, so a kept child
+    /// kept its parent. Const names in a kept scope (and in
+    /// kept child scopes) were retained with it.
     ///
-    /// The guard is exact, not heuristic: walk the scope's
-    /// vars through sole-held objects/arrays/functions
-    /// (Arc strong_count == 1, so nothing outside the vars
-    /// structure holds them) and count the distinct
-    /// functions capturing this scope. Clear the vars only
-    /// when the scope's strong count is exactly our handle
-    /// plus those self-references. An escaping closure —
-    /// returned, stored in a global/timer/wrapper, or inside
-    /// a shared object — raises the count above that and the
-    /// scope is kept whole, so closure semantics are
-    /// unchanged. After clearing, captured child scopes of
-    /// the dropped functions are released recursively.
+    /// This version does exact graph accounting instead:
+    ///
+    /// 1. Collect the graph reachable from the scope's vars,
+    ///    expanding only nodes born after the scope (nested
+    ///    closures, child scopes, temporary parent/children
+    ///    trees) plus arrays and the auxiliary promise/map/
+    ///    set/iterator/generator/module records hanging off
+    ///    expanded objects. Pre-existing nodes (`this`,
+    ///    parameters, globals, DOM wrappers, prototypes of
+    ///    classes defined earlier) are leaves: their outgoing
+    ///    edges are not traversed, which bounds the walk and
+    ///    keeps it off the live page graph.
+    /// 2. For each collected node, external references =
+    ///    strong_count - edges from expanded nodes - our held
+    ///    clone (and, for the root scope, the caller's
+    ///    handle). Any reference from outside the collected
+    ///    graph — a returned closure, a timer, a DOM listener,
+    ///    a global, a detached cycle, the result/throw value
+    ///    the caller still holds — shows up here exactly,
+    ///    whether or not its holder was traversed.
+    /// 3. Nodes with external references are live, and
+    ///    liveness propagates along collected edges. If the
+    ///    root scope is live, nothing is touched: an escaping
+    ///    closure keeps its scope whole, semantics unchanged.
+    /// 4. Otherwise every non-live expanded node's contents
+    ///    are cleared (scope vars *and* consts, object
+    ///    properties/accessors/private fields/proto/aux
+    ///    records, array items, function props, promise
+    ///    handlers/resumes), breaking scope/function cycles,
+    ///    child-parent cycles and shared/cyclic temporary
+    ///    trees (two locals aliasing one tree, children
+    ///    pointing back at their parent) in one pass. Live
+    ///    shared nodes reachable from the vars are untouched.
+    ///
+    /// A cycle detached *before* the scope exits (reassigned
+    /// away, or a replaced render tree) is not in the vars
+    /// graph; if it captures this scope the accounting in
+    /// step 2 keeps the scope, and the detached cluster is
+    /// left for the detached-cycle sweep
+    /// (`maybe_sweep_cycles`). The walk is budgeted:
+    /// a graph over the node/edge budget keeps the scope
+    /// whole rather than stalling a hot call path.
     fn release_scope(scope: &Arc<Scope>, depth: usize) {
         if depth > 32 || scope.parent.is_none() {
             return; // global scope: teardown's job, not ours
         }
         SCOPE_RELEASE_TRIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        struct Walk {
-            seen: alloc::collections::BTreeSet<usize>,
-            self_refs: usize,
-            captured: Vec<Arc<Scope>>,
-        }
-        fn walk_value(w: &mut Walk, scope: &Arc<Scope>, v: &Value, depth: usize) {
-            if depth > 64 {
+        // Fast path: sole handle and only primitive vars —
+        // nothing can cycle, just drop vars/consts.
+        {
+            let vars = scope.vars.lock();
+            if Arc::strong_count(scope) == 1
+                && vars.values().all(|v| {
+                    !matches!(
+                        v,
+                        Value::Object(_) | Value::Array(_) | Value::Function(_)
+                    )
+                })
+            {
+                drop(vars);
+                scope.vars.lock().clear();
+                scope.consts.lock().clear();
+                SCOPE_RELEASE_CLEARED
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 return;
             }
-            match v {
-                Value::Function(f) => {
-                    if Arc::strong_count(f) != 1 {
-                        return; // shared/escaped: not ours to drop
-                    }
-                    if !w.seen.insert(Arc::as_ptr(f) as usize) {
-                        return;
-                    }
-                    if let Some(captured) = &f.captured {
-                        if Arc::ptr_eq(captured, scope) {
-                            w.self_refs += 1;
-                        } else if !w.captured.iter().any(|c| Arc::ptr_eq(c, captured)) {
-                            w.captured.push(captured.clone());
-                        }
-                    }
-                    let props: Vec<Value> =
-                        f.props.lock().values().cloned().collect();
-                    for prop in &props {
-                        walk_value(w, scope, prop, depth + 1);
-                    }
-                    walk_value(
-                        w,
-                        scope,
-                        &Value::Object(f.prototype.clone()),
-                        depth + 1,
-                    );
-                    if let Some(parent) = &f.parent_ctor {
-                        walk_value(w, scope, parent, depth + 1);
-                    }
-                    if let Some(proxy) = &f.proxy {
-                        walk_value(w, scope, &proxy.target, depth + 1);
-                        walk_value(w, scope, &proxy.handler, depth + 1);
-                    }
+        }
+
+        const MAX_NODES: usize = 16384;
+        const MAX_EDGES: usize = 65536;
+        let root_born = scope.born;
+        let mut nodes: Vec<GraphNode> = alloc::vec![GraphNode::Scope(scope.clone())];
+        let mut index: BTreeMap<(usize, u8), usize> = BTreeMap::new();
+        index.insert(nodes[0].key(), 0);
+        let mut edges: Vec<Vec<usize>> = alloc::vec![Vec::new()];
+        let mut expanded: Vec<bool> = alloc::vec![false];
+        let mut work: Vec<usize> = alloc::vec![0];
+        let mut total_edges = 0usize;
+        while let Some(idx) = work.pop() {
+            if expanded[idx] {
+                continue;
+            }
+            if idx != 0 && !nodes[idx].expandable(root_born) {
+                continue;
+            }
+            expanded[idx] = true;
+            for child in nodes[idx].children() {
+                total_edges += 1;
+                if total_edges > MAX_EDGES || nodes.len() > MAX_NODES {
+                    SCOPE_RELEASE_KEPT
+                        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    return;
                 }
-                Value::Object(o) => {
-                    if Arc::strong_count(o) != 1 {
-                        return;
+                let key = child.key();
+                let child_idx = match index.get(&key) {
+                    Some(&existing) => existing,
+                    None => {
+                        let existing = nodes.len();
+                        index.insert(key, existing);
+                        nodes.push(child);
+                        edges.push(Vec::new());
+                        expanded.push(false);
+                        existing
                     }
-                    if !w.seen.insert(Arc::as_ptr(o) as usize) {
-                        return;
-                    }
-                    let (mut children, promise, map, set, iter, generator, proto) = {
-                        let obj = o.lock();
-                        let mut children: Vec<Value> = Vec::new();
-                        children.extend(obj.properties.values().cloned());
-                        children.extend(obj.getters.values().cloned());
-                        children.extend(obj.setters.values().cloned());
-                        children.extend(obj.private_fields.values().cloned());
-                        children.extend(obj.private_methods.values().cloned());
-                        if let Some(proxy) = &obj.proxy {
-                            children.push(proxy.target.clone());
-                            children.push(proxy.handler.clone());
-                        }
-                        (
-                            children,
-                            obj.promise.clone(),
-                            obj.map.clone(),
-                            obj.set.clone(),
-                            obj.iter.clone(),
-                            obj.generator.clone(),
-                            obj.proto.clone(),
-                        )
-                    };
-                    if let Some(proto) = proto {
-                        children.push(Value::Object(proto));
-                    }
-                    if let Some(map) = map {
-                        for (k, val) in &map.lock().entries {
-                            children.push(k.clone());
-                            children.push(val.clone());
-                        }
-                    }
-                    if let Some(set) = set {
-                        children.extend(set.lock().items.iter().cloned());
-                    }
-                    if let Some(iter) = iter {
-                        children.extend(iter.lock().items.iter().cloned());
-                    }
-                    if let Some(generator) = generator {
-                        let g = generator.lock();
-                        children.push(Value::Function(g.func.clone()));
-                        children.push(g.this_val.clone());
-                        children.extend(g.args.iter().cloned());
-                        for slot in &g.slots {
-                            match slot {
-                                GenSlot::Sent(v)
-                                | GenSlot::Thrown(v)
-                                | GenSlot::Return(v) => children.push(v.clone()),
-                            }
-                        }
-                    }
-                    if let Some(promise) = promise {
-                        let inner = promise.lock();
-                        children.push(inner.value.clone());
-                        for handler in &inner.handlers {
-                            if let Some(v) = &handler.on_fulfilled {
-                                children.push(v.clone());
-                            }
-                            if let Some(v) = &handler.on_rejected {
-                                children.push(v.clone());
-                            }
-                        }
-                        for (cb, _) in &inner.finallys {
-                            children.push(cb.clone());
-                        }
-                        for resume in &inner.resumes {
-                            if Arc::ptr_eq(&resume.scope, scope) {
-                                w.self_refs += 1;
-                            } else if !w
-                                .captured
-                                .iter()
-                                .any(|c| Arc::ptr_eq(c, &resume.scope))
-                            {
-                                w.captured.push(resume.scope.clone());
-                            }
-                        }
-                    }
-                    for child in &children {
-                        walk_value(w, scope, child, depth + 1);
-                    }
+                };
+                edges[idx].push(child_idx);
+                if !expanded[child_idx] {
+                    work.push(child_idx);
                 }
-                Value::Array(a) => {
-                    if Arc::strong_count(a) != 1 {
-                        return;
-                    }
-                    if !w.seen.insert(Arc::as_ptr(a) as usize) {
-                        return;
-                    }
-                    let items: Vec<Value> = a.lock().clone();
-                    for item in &items {
-                        walk_value(w, scope, item, depth + 1);
-                    }
-                }
-                _ => {}
             }
         }
-        let mut walk = Walk {
-            seen: alloc::collections::BTreeSet::new(),
-            self_refs: 0,
-            captured: Vec::new(),
-        };
-        let vars: Vec<Value> = scope.vars.lock().values().cloned().collect();
-        for v in &vars {
-            walk_value(&mut walk, scope, v, 0);
+
+        // Exact external-reference accounting (step 2 above).
+        // Temporary clones from children() are all dropped by
+        // now; each node is held once by `nodes`, and the root
+        // scope once more by the caller's handle.
+        let mut incoming = alloc::vec![0usize; nodes.len()];
+        for (idx, outs) in edges.iter().enumerate() {
+            if expanded[idx] {
+                for &child in outs {
+                    incoming[child] += 1;
+                }
+            }
         }
-        drop(vars);
-        if Arc::strong_count(scope) != 1 + walk.self_refs {
-            SCOPE_RELEASE_KEPT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-            return; // still reachable from outside: keep whole
+        let mut live = alloc::vec![false; nodes.len()];
+        let mut stack: Vec<usize> = Vec::new();
+        for idx in 0..nodes.len() {
+            let allowance = if idx == 0 { 2 } else { 1 };
+            let external = nodes[idx].strong_count() as isize
+                - incoming[idx] as isize
+                - allowance;
+            if external < 0 {
+                // Accounting mismatch: keep whole, never guess.
+                SCOPE_RELEASE_KEPT
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            if external > 0 {
+                live[idx] = true;
+                stack.push(idx);
+            }
         }
-        SCOPE_RELEASE_CLEARED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        scope.vars.lock().clear();
-        scope.consts.lock().clear();
-        for captured in &walk.captured {
-            Self::release_scope(captured, depth + 1);
+        while let Some(idx) = stack.pop() {
+            if expanded[idx] {
+                for &child in &edges[idx] {
+                    if !live[child] {
+                        live[child] = true;
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        if live[0] {
+            SCOPE_RELEASE_KEPT
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        SCOPE_RELEASE_CLEARED
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        for idx in 0..nodes.len() {
+            if expanded[idx] && !live[idx] {
+                nodes[idx].clear();
+            }
         }
     }
 
+
+    /// Roots for the detached-cycle sweep: every JS value the
+    /// context itself owns (the same set `teardown` walks),
+    /// plus `extra` values a caller still holds across the
+    /// sweep point (event object, handler result). Anything
+    /// registered but not reachable from here is detached.
+    fn cycle_roots(&self, extra: &[Value]) -> Vec<GraphNode> {
+        let mut roots: Vec<GraphNode> = Vec::new();
+        let push_value = |roots: &mut Vec<GraphNode>, v: &Value| {
+            if let Some(node) = GraphNode::from_value(v) {
+                roots.push(node);
+            }
+        };
+        for v in extra {
+            push_value(&mut roots, v);
+        }
+        roots.push(GraphNode::Scope(self.global.clone()));
+        for scope in &self.scopes {
+            roots.push(GraphNode::Scope(scope.clone()));
+        }
+        for w in self.wrappers.values() {
+            roots.push(GraphNode::Object(w.clone()));
+        }
+        if let Some(w) = &self.window_obj {
+            roots.push(GraphNode::Object(w.clone()));
+        }
+        if let Some(d) = &self.document_obj {
+            roots.push(GraphNode::Object(d.clone()));
+        }
+        for timer in &self.timers {
+            push_value(&mut roots, &timer.func);
+            for arg in &timer.args {
+                push_value(&mut roots, arg);
+            }
+        }
+        for task in &self.microtasks {
+            match task {
+                Microtask::Then { handler, value, next, .. } => {
+                    if let Some(h) = handler {
+                        push_value(&mut roots, h);
+                    }
+                    push_value(&mut roots, value);
+                    roots.push(GraphNode::Promise(next.clone()));
+                }
+                Microtask::Finally { callback, value, next, .. } => {
+                    push_value(&mut roots, callback);
+                    push_value(&mut roots, value);
+                    roots.push(GraphNode::Promise(next.clone()));
+                }
+                Microtask::Resume { resume, value, .. } => {
+                    roots.push(GraphNode::Scope(resume.scope.clone()));
+                    roots.push(GraphNode::Function(resume.func.clone()));
+                    push_value(&mut roots, value);
+                    roots.push(GraphNode::Promise(resume.async_promise.clone()));
+                    for slot in resume.slots.values() {
+                        match slot {
+                            AwaitSlot::Fulfilled(v) | AwaitSlot::Rejected(v) => {
+                                push_value(&mut roots, v)
+                            }
+                        }
+                    }
+                    if let Some(m) = &resume.module {
+                        roots.push(GraphNode::Module(m.clone()));
+                    }
+                }
+                Microtask::Call { func, args } => {
+                    push_value(&mut roots, func);
+                    for arg in args {
+                        push_value(&mut roots, arg);
+                    }
+                }
+                Microtask::XhrReadyState { obj, .. }
+                | Microtask::XhrEvent { obj, .. } => {
+                    push_value(&mut roots, obj);
+                }
+                Microtask::MutationDelivery { .. } => {}
+            }
+        }
+        for (inner, _) in self.promise_ids.values() {
+            roots.push(GraphNode::Promise(inner.clone()));
+        }
+        for state in self.all_states.values() {
+            let state = state.lock();
+            for v in &state.results {
+                push_value(&mut roots, v);
+            }
+            roots.push(GraphNode::Promise(state.next.clone()));
+        }
+        for state in self.any_states.values() {
+            roots.push(GraphNode::Promise(state.lock().next.clone()));
+        }
+        for module in self.modules.values() {
+            roots.push(GraphNode::Module(module.clone()));
+        }
+        if let Some(m) = &self.current_module {
+            roots.push(GraphNode::Module(m.clone()));
+        }
+        for v in &self.super_stack {
+            push_value(&mut roots, v);
+        }
+        for v in self.symbol_registry.values() {
+            push_value(&mut roots, v);
+        }
+        for v in self.object_urls.values() {
+            push_value(&mut roots, v);
+        }
+        for proto in self.error_protos.values() {
+            roots.push(GraphNode::Object(proto.clone()));
+        }
+        if let Some(v) = &self.eval_fn {
+            push_value(&mut roots, v);
+        }
+        for entry in &self.websockets {
+            push_value(&mut roots, &entry.obj);
+        }
+        for observer in &self.mutation_observers {
+            push_value(&mut roots, &observer.callback);
+            push_value(&mut roots, &observer.observer_obj);
+            for record in &observer.records {
+                push_value(&mut roots, &record.target);
+                for v in record.added.iter().chain(record.removed.iter()) {
+                    push_value(&mut roots, v);
+                }
+                if let Some(v) = &record.previous_sibling {
+                    push_value(&mut roots, v);
+                }
+                if let Some(v) = &record.next_sibling {
+                    push_value(&mut roots, v);
+                }
+            }
+        }
+        for (_, doc, win) in self.iframe_docs.values() {
+            push_value(&mut roots, doc);
+            push_value(&mut roots, win);
+        }
+        for v in &self.live_ranges {
+            push_value(&mut roots, v);
+        }
+        for v in self.owners.values() {
+            push_value(&mut roots, v);
+        }
+        for (ctor, _) in self.custom_elements.values() {
+            push_value(&mut roots, ctor);
+        }
+        for inners in self.custom_when_defined.values() {
+            for inner in inners {
+                roots.push(GraphNode::Promise(inner.clone()));
+            }
+        }
+        if let Some(v) = &self.constructing_element {
+            push_value(&mut roots, v);
+        }
+        for imports in &self.wasm_imports {
+            for v in imports {
+                push_value(&mut roots, v);
+            }
+        }
+        if let Some(v) = &self.wasm_host_error {
+            push_value(&mut roots, v);
+        }
+        for slot in self.await_slots.values() {
+            match slot {
+                AwaitSlot::Fulfilled(v) | AwaitSlot::Rejected(v) => {
+                    push_value(&mut roots, v)
+                }
+            }
+        }
+        for slots in &self.await_slots_stack {
+            for slot in slots.values() {
+                match slot {
+                    AwaitSlot::Fulfilled(v) | AwaitSlot::Rejected(v) => {
+                        push_value(&mut roots, v)
+                    }
+                }
+            }
+        }
+        if let Some(gen) = &self.gen_run {
+            for slot in &gen.slots {
+                match slot {
+                    GenSlot::Sent(v) | GenSlot::Thrown(v) | GenSlot::Return(v) => {
+                        push_value(&mut roots, v)
+                    }
+                }
+            }
+        }
+        roots
+    }
+
+    /// Beta 1.01 slice 3: detached-cycle sweep. Called only
+    /// at quiescent points (script end, event handler end,
+    /// timer pump end) on the live page context, and only
+    /// once `SWEEP_EVERY` nodes have registered since the
+    /// last sweep. Marks everything reachable from the
+    /// context roots plus `extra`, then clears the contents
+    /// of every registered scope/object/array/function it
+    /// could not mark. Those nodes are unreachable by
+    /// construction, so clearing them cannot change JS
+    /// semantics; it breaks the cycles that kept them (and
+    /// everything they retained, including call scopes via
+    /// captured closures and child scopes via parent links)
+    /// alive forever. Live nodes are never touched.
+    pub fn maybe_sweep_cycles(&mut self, extra: &[Value]) {
+        if !self.page_context {
+            return;
+        }
+        let registered: Vec<GraphNode> = {
+            let mut reg = CYCLE_REGISTRY.lock();
+            if reg.since_sweep < SWEEP_EVERY {
+                return;
+            }
+            reg.since_sweep = 0;
+            let mut out: Vec<GraphNode> = Vec::new();
+            reg.scopes.retain(|weak| match weak.upgrade() {
+                Some(node) => {
+                    out.push(GraphNode::Scope(node));
+                    true
+                }
+                None => false,
+            });
+            reg.objects.retain(|weak| match weak.upgrade() {
+                Some(node) => {
+                    out.push(GraphNode::Object(node));
+                    true
+                }
+                None => false,
+            });
+            reg.arrays.retain(|weak| match weak.upgrade() {
+                Some(node) => {
+                    out.push(GraphNode::Array(node));
+                    true
+                }
+                None => false,
+            });
+            reg.functions.retain(|weak| match weak.upgrade() {
+                Some(node) => {
+                    out.push(GraphNode::Function(node));
+                    true
+                }
+                None => false,
+            });
+            out
+        };
+        let mut marked: alloc::collections::BTreeSet<(usize, u8)> =
+            alloc::collections::BTreeSet::new();
+        let mut work = self.cycle_roots(extra);
+        while let Some(node) = work.pop() {
+            if marked.insert(node.key()) {
+                work.extend(node.children());
+            }
+        }
+        let mut cleared = 0u64;
+        for node in &registered {
+            if !marked.contains(&node.key()) {
+                node.clear();
+                cleared += 1;
+            }
+        }
+        CYCLE_SWEEPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        CYCLE_SWEEP_CLEARED
+            .fetch_add(cleared, core::sync::atomic::Ordering::Relaxed);
+    }
 
     /// OOM slice 3: tear down every JS object cycle reachable
     /// from this context, before the Browser drops it on
@@ -3837,6 +4550,7 @@ impl JsContext {
         // in order, before the next script block.
         self.strict = prev_strict;
         self.drain_microtasks();
+        self.maybe_sweep_cycles(&[]);
         outcome
     }
 
@@ -3907,7 +4621,7 @@ impl JsContext {
                                    self.current_scope())
                 };
                 func.is_strict = self.strict || has_use_strict(body);
-                self.define(name, Value::Function(Arc::new(func)));
+                self.define(name, Value::Function(func.arc()));
             }
         }
     }
@@ -3940,7 +4654,7 @@ impl JsContext {
     /// properties, so ordinary member access finds them.
     pub fn new_promise(&mut self) -> (Value, Arc<Mutex<PromiseInner>>) {
         let inner = Arc::new(Mutex::new(PromiseInner::new()));
-        let o = Arc::new(Mutex::new(JsObject::new()));
+        let o = JsObject::arc();
         o.lock().promise = Some(inner.clone());
         o.lock().set("then", native_fn("then", 0, native_promise_method));
         o.lock().set("catch", native_fn("catch", 1, native_promise_method));
@@ -4461,6 +5175,7 @@ impl JsContext {
     pub fn pump_timers(&mut self) -> bool {
         crate::platform::permissions::enter_actor(&self.principal.clone());
         let result = self.pump_timers_inner();
+        self.maybe_sweep_cycles(&[]);
         crate::platform::permissions::exit_actor();
         result
     }
@@ -7466,7 +8181,7 @@ impl JsContext {
                     )
                 };
                 func.is_strict = self.strict || has_use_strict(body);
-                self.define(name, Value::Function(Arc::new(func)));
+                self.define(name, Value::Function(func.arc()));
                 Ok(Flow::Normal(Value::Undefined))
             }
             // Stage 63 (modules): static import — load (or reuse)
@@ -8190,7 +8905,7 @@ impl JsContext {
                 Ok(make_array(values))
             }
             Expr::Object(props) => {
-                let obj = Arc::new(Mutex::new(JsObject::new()));
+                let obj = JsObject::arc();
                 for (key, val_expr) in props {
                     match val_expr {
                         // Stage 63 (spread): `{...src}` copies
@@ -8263,7 +8978,7 @@ impl JsContext {
                     )
                 };
                 f.is_strict = self.strict || has_use_strict(body);
-                Ok(Value::Function(Arc::new(f)))
+                Ok(Value::Function(f.arc()))
             }
             Expr::Arrow { params, body, is_async, is_generator } => {
                 // Arrows close over the defining scope (and inherit
@@ -8290,7 +9005,7 @@ impl JsContext {
                 // Stage 63: arrows are never generators, but keep
                 // the flag honest if one ever is parsed as such.
                 let _ = is_generator;
-                Ok(Value::Function(Arc::new(f)))
+                Ok(Value::Function(f.arc()))
             }
             Expr::Assign { op, target, value } => {
                 match op.as_deref() {
@@ -8938,7 +9653,7 @@ impl JsContext {
                 .map(|(fname, _, _, _)| fname.clone()),
         );
         ctor_fn.private_fields = all_private_fields;
-        let ctor = Arc::new(ctor_fn);
+        let ctor = ctor_fn.arc();
 
         // Prototype: methods + accessors live here; a derived
         // class's prototype chains to the base's prototype.
@@ -8965,7 +9680,7 @@ impl JsContext {
             // Stage 61: `super.m()` inside a method resolves to
             // the class's base constructor.
             f.parent_ctor = base.clone();
-            let fv = Value::Function(Arc::new(f));
+            let fv = Value::Function(f.arc());
             match method.kind {
                 MethodKind::Static => {
                     // Stage 63 (private fields): a static private
@@ -9468,7 +10183,7 @@ impl JsContext {
         if let Some(rec) = self.modules.get(url) {
             return Ok(rec.clone());
         }
-        let ns_obj = Arc::new(Mutex::new(JsObject::new()));
+        let ns_obj = JsObject::arc();
         let rec = Arc::new(Mutex::new(ModuleRecord {
             url: String::from(url),
             exports: BTreeMap::new(),
@@ -9494,12 +10209,13 @@ impl JsContext {
             Ok(stmts) => {
                 self.hoist_vars(&stmts);
                 let (_val, body_promise) = self.new_promise();
-                let dummy = Arc::new(Function::user_async(
+                let dummy = Function::user_async(
                     String::from("<module>"),
                     Arc::new(Vec::new()),
                     Arc::new(stmts.clone()),
                     scope.clone(),
-                ));
+                )
+                .arc();
                 self.run_async_body(
                     &dummy,
                     scope,
@@ -10089,9 +10805,9 @@ impl JsContext {
         }
         let data = ProxyData::new(target.clone(), handler);
         Ok(match target {
-            Value::Function(f) => Value::Function(Arc::new(f.as_proxy(data))),
+            Value::Function(f) => Value::Function(f.as_proxy(data).arc()),
             _ => {
-                let o = Arc::new(Mutex::new(JsObject::new()));
+                let o = JsObject::arc();
                 o.lock().proxy = Some(data);
                 Value::Object(o)
             }
@@ -10169,7 +10885,7 @@ impl JsContext {
                 _ => this_val,
             });
         }
-        let this_obj = Arc::new(Mutex::new(JsObject::new()));
+        let this_obj = JsObject::arc();
         this_obj.lock().ctor = Some(f.name.clone());
         // Stage 61 (classes): instances link to the
         // constructor's prototype object.
@@ -10300,7 +11016,7 @@ impl JsContext {
     /// except the keys in `except`. Used by the object rest
     /// pattern; reads go through the get trap for proxies.
     fn rest_object(&mut self, value: &Value, except: &[String]) -> Result<Value, JsErr> {
-        let obj = Arc::new(Mutex::new(JsObject::new()));
+        let obj = JsObject::arc();
         for k in self.enumerable_keys(value)? {
             if except.iter().any(|e| e == &k) {
                 continue;
@@ -11393,7 +12109,7 @@ impl JsContext {
         if let Some(w) = self.wrappers.get(path) {
             return Value::Object(w.clone());
         }
-        let o = Arc::new(Mutex::new(JsObject::new()));
+        let o = JsObject::arc();
         o.lock().dom = Some(DomRef::Element(String::from(path)));
         self.wrappers.insert(String::from(path), o.clone());
         Value::Object(o)
@@ -11431,7 +12147,7 @@ impl JsContext {
         if let Some(d) = &self.document_obj {
             return d.clone();
         }
-        let o = Arc::new(Mutex::new(JsObject::new()));
+        let o = JsObject::arc();
         o.lock().dom = Some(DomRef::Document);
         self.document_obj = Some(o.clone());
         o
@@ -11441,7 +12157,7 @@ impl JsContext {
         if let Some(w) = &self.window_obj {
             return w.clone();
         }
-        let o = Arc::new(Mutex::new(JsObject::new()));
+        let o = JsObject::arc();
         o.lock().dom = Some(DomRef::Window);
         self.window_obj = Some(o.clone());
         o
@@ -11455,7 +12171,7 @@ impl JsContext {
         if let Some(w) = self.wrappers.get(&key) {
             return Value::Object(w.clone());
         }
-        let o = Arc::new(Mutex::new(JsObject::new()));
+        let o = JsObject::arc();
         o.lock().dom = Some(DomRef::Style(String::from(path)));
         o.lock().ctor = Some(String::from("CSSStyleDeclaration"));
         self.wrappers.insert(key, o.clone());
@@ -11472,7 +12188,7 @@ impl JsContext {
         if let Some(w) = self.wrappers.get(&key) {
             return Value::Object(w.clone());
         }
-        let o = Arc::new(Mutex::new(JsObject::new()));
+        let o = JsObject::arc();
         o.lock().dom = Some(DomRef::ClassList(
             String::from(path), String::from(attr)));
         o.lock().ctor = Some(String::from("DOMTokenList"));
@@ -11486,7 +12202,7 @@ impl JsContext {
         if let Some(w) = self.wrappers.get(&key) {
             return Value::Object(w.clone());
         }
-        let o = Arc::new(Mutex::new(JsObject::new()));
+        let o = JsObject::arc();
         o.lock().dom = Some(DomRef::Dataset(String::from(path)));
         o.lock().ctor = Some(String::from("DOMStringMap"));
         self.set_interface_proto(&o, "DOMStringMap");
@@ -12076,7 +12792,7 @@ impl JsContext {
                 if let Some(w) = self.wrappers.get(&key) {
                     Value::Object(w.clone())
                 } else {
-                    let o = Arc::new(Mutex::new(JsObject::new()));
+                    let o = JsObject::arc();
                     o.lock().dom = Some(DomRef::Element(String::from(path)));
                     o.lock().ctor = Some(String::from("DocumentFragment"));
                     o.lock().set("nodeType", Value::Number(11.0));
@@ -14817,7 +15533,7 @@ fn native_function_ctor(ctx: &mut JsContext, _kind: u32, _this: Value, args: Vec
     if let Some(Statement::Expr(Expr::Function { params, body, .. })) = stmts.into_iter().next() {
         let mut f = Function::user(String::from("anonymous"), params, body.clone(), ctx.global.clone());
         f.is_strict = has_use_strict(&body);
-        Ok(Value::Function(Arc::new(f)))
+        Ok(Value::Function(f.arc()))
     } else {
         Err(ctx.throw_error("SyntaxError", String::from("Invalid Function constructor arguments")))
     }
@@ -15618,7 +16334,7 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
         }
         16 => {
             // create(proto, descriptors?)
-            let out = Arc::new(Mutex::new(JsObject::new()));
+            let out = JsObject::arc();
             if let Some(Value::Object(proto)) = args.first() {
                 out.lock().proto = Some(proto.clone());
             }
@@ -16087,14 +16803,14 @@ fn native_global_fn(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Valu
                     Value::Object(o) => {
                         let borrowed = o.lock();
                         if let Some(ms) = borrowed.date_ms {
-                            let out = Arc::new(Mutex::new(JsObject::new()));
+                            let out = JsObject::arc();
                             out.lock().date_ms = Some(ms);
                             out.lock().ctor = Some(String::from("Date"));
                             return Value::Object(out);
                         }
                         if let Some(t) = &borrowed.typed {
                             let bytes = t.buffer.lock().clone();
-                            let out = Arc::new(Mutex::new(JsObject::new()));
+                            let out = JsObject::arc();
                             out.lock().typed = Some(TypedData {
                                 elem: t.elem,
                                 buffer: Arc::new(Mutex::new(bytes)),
@@ -16422,7 +17138,7 @@ fn native_any_reject(ctx: &mut JsContext, kind: u32, _this: Value, _args: Vec<Va
 impl JsContext {
     pub fn new_map(&mut self) -> (Value, Arc<Mutex<MapData>>) {
         let data = Arc::new(Mutex::new(MapData { entries: Vec::new() }));
-        let o = Arc::new(Mutex::new(JsObject::new()));
+        let o = JsObject::arc();
         o.lock().map = Some(data.clone());
         o.lock().set("get", native_fn("get", 0, native_map_method));
         o.lock().set("set", native_fn("set", 1, native_map_method));
@@ -16438,7 +17154,7 @@ impl JsContext {
 
     pub fn new_set(&mut self) -> (Value, Arc<Mutex<SetData>>) {
         let data = Arc::new(Mutex::new(SetData { items: Vec::new() }));
-        let o = Arc::new(Mutex::new(JsObject::new()));
+        let o = JsObject::arc();
         o.lock().set = Some(data.clone());
         o.lock().set("add", native_fn("add", 0, native_set_method));
         o.lock().set("has", native_fn("has", 1, native_set_method));
@@ -16466,7 +17182,7 @@ impl JsContext {
         match JsRegex::compile(pattern, flags) {
             Ok(compiled) => {
                 let data = Arc::new(Mutex::new(RegExpData { compiled, last_index: 0 }));
-                let o = Arc::new(Mutex::new(JsObject::new()));
+                let o = JsObject::arc();
                 o.lock().regex = Some(data);
                 Ok(Value::Object(o))
             }
@@ -16557,7 +17273,7 @@ impl JsContext {
         group_names: &[Option<String>],
     ) -> Value {
         let chars: Vec<char> = s.chars().collect();
-        let o = Arc::new(Mutex::new(JsObject::new()));
+        let o = JsObject::arc();
         let mut len = 0usize;
         o.lock().set("0", Value::String(chars[m.0..m.1].iter().collect()));
         len += 1;
@@ -16573,7 +17289,7 @@ impl JsContext {
         o.lock().set("index", Value::Number(m.0 as f64));
         o.lock().set("input", Value::String(String::from(s)));
         if group_names.iter().any(|n| n.is_some()) {
-            let go = Arc::new(Mutex::new(JsObject::new()));
+            let go = JsObject::arc();
             for (i, name) in group_names.iter().enumerate() {
                 if let Some(n) = name {
                     // group_names is 0-based; group i + 1 sits
@@ -16698,7 +17414,7 @@ impl JsContext {
         body: Vec<u8>,
         url: String,
     ) -> Value {
-        let o = Arc::new(Mutex::new(JsObject::new()));
+        let o = JsObject::arc();
         let ok = (200..300).contains(&status);
         o.lock().set("ok", Value::Boolean(ok));
         o.lock().set("status", Value::Number(status as f64));
@@ -16721,7 +17437,7 @@ impl JsContext {
     /// Stage 61 (XHR): build a fresh XMLHttpRequest object.
     pub fn new_xhr(&mut self) -> Value {
         let data = Arc::new(Mutex::new(XhrData::new()));
-        let o = Arc::new(Mutex::new(JsObject::new()));
+        let o = JsObject::arc();
         o.lock().xhr = Some(data);
         o.lock().set("open", native_fn("open", 0, native_xhr_method));
         o.lock().set("send", native_fn("send", 1, native_xhr_method));
@@ -16836,14 +17552,14 @@ impl JsContext {
 
 /// Stage 61 — make an iterator object over `items`.
 fn make_iterator(items: Vec<Value>) -> Value {
-    let o = Arc::new(Mutex::new(JsObject::new()));
+    let o = JsObject::arc();
     o.lock().iter = Some(Arc::new(Mutex::new(IteratorData {
         items, pos: 0, live: None, live_class_list: None })));
     Value::Object(o)
 }
 
 fn make_live_iterator(spec: CollectionSpec, kind: u8) -> Value {
-    let o = Arc::new(Mutex::new(JsObject::new()));
+    let o = JsObject::arc();
     o.lock().iter = Some(Arc::new(Mutex::new(IteratorData {
         items: Vec::new(), pos: 0,
         live: Some((spec, kind)), live_class_list: None })));
@@ -16851,7 +17567,7 @@ fn make_live_iterator(spec: CollectionSpec, kind: u8) -> Value {
 }
 
 fn make_live_class_list_iterator(path: String, attr: String, kind: u8) -> Value {
-    let o = Arc::new(Mutex::new(JsObject::new()));
+    let o = JsObject::arc();
     o.lock().iter = Some(Arc::new(Mutex::new(IteratorData {
         items: Vec::new(), pos: 0,
         live: None, live_class_list: Some((path, attr, kind)) })));
@@ -16870,7 +17586,7 @@ fn make_generator(func: Arc<Function>, this_val: Value, args: Vec<Value>) -> Val
         done: false,
         started: false,
     }));
-    let o = Arc::new(Mutex::new(JsObject::new()));
+    let o = JsObject::arc();
     o.lock().generator = Some(data);
     o.lock().set("next", native_fn("next", 0, native_generator_method));
     o.lock().set("return", native_fn("return", 1, native_generator_method));
@@ -17035,7 +17751,7 @@ fn native_regexp_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<V
 /// Stage 61 (fetch): a Headers object — response headers as
 /// lower-cased properties, plus get(name) / has(name).
 fn make_headers_object(headers: BTreeMap<String, String>) -> Value {
-    let o = Arc::new(Mutex::new(JsObject::new()));
+    let o = JsObject::arc();
     for (k, v) in headers {
         o.lock().set(&k.to_lowercase(), Value::String(v));
     }
@@ -17614,13 +18330,14 @@ fn native_function_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec
                 private_fields: f.private_fields.clone(),
                 is_arrow: f.is_arrow,
                 is_strict: f.is_strict,
+                born: next_born(),
             };
             let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
             let bound_args: Vec<Value> = args.get(1..).unwrap_or(&[]).to_vec();
             bound.props.lock().insert(String::from("__bound_this"), this_arg);
             bound.props.lock().insert(String::from("__bound_args"), make_array(bound_args));
             let _ = &mut bound;
-            return Ok(Value::Function(Arc::new(bound)));
+            return Ok(Value::Function(bound.arc()));
         }
         return Err(ctx.throw_error("TypeError", String::from("bind called on a non-function")));
     }
@@ -23871,14 +24588,14 @@ fn typed_values(t: &TypedData) -> Vec<f64> {
 }
 
 fn make_typed(elem: u8, buffer: Arc<Mutex<Vec<u8>>>, byte_offset: usize, length: usize) -> Value {
-    let o = Arc::new(Mutex::new(JsObject::new()));
+    let o = JsObject::arc();
     o.lock().typed = Some(TypedData { elem, buffer, byte_offset, length });
     o.lock().ctor = Some(String::from(typed_elem_name(elem)));
     Value::Object(o)
 }
 
 fn make_array_buffer(bytes: Vec<u8>) -> Value {
-    let o = Arc::new(Mutex::new(JsObject::new()));
+    let o = JsObject::arc();
     o.lock().bytes = Some(Arc::new(Mutex::new(bytes)));
     o.lock().ctor = Some(String::from("ArrayBuffer"));
     Value::Object(o)
@@ -23910,7 +24627,7 @@ fn bytes_of_value(_ctx: &mut JsContext, v: &Value) -> Vec<u8> {
 }
 
 fn make_blob(_ctx: &mut JsContext, bytes: Vec<u8>, mime: &str) -> Value {
-    let o = Arc::new(Mutex::new(JsObject::new()));
+    let o = JsObject::arc();
     let size = bytes.len();
     o.lock().bytes = Some(Arc::new(Mutex::new(bytes)));
     o.lock().ctor = Some(String::from("Blob"));
@@ -23923,7 +24640,7 @@ fn make_blob(_ctx: &mut JsContext, bytes: Vec<u8>, mime: &str) -> Value {
 /// (pipeThrough applies transforms synchronously; readers and
 /// Response.arrayBuffer() resolve immediately).
 fn make_stream(bytes: Vec<u8>) -> Value {
-    let o = Arc::new(Mutex::new(JsObject::new()));
+    let o = JsObject::arc();
     o.lock().bytes = Some(Arc::new(Mutex::new(bytes)));
     o.lock().ctor = Some(String::from("ReadableStream"));
     o.lock().set("pipeThrough", native_fn("pipeThrough", 0, native_stream_method));
@@ -24890,7 +25607,7 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
         match &this {
             Value::Object(_) => this.clone(),
             _ => {
-                let o = Arc::new(Mutex::new(JsObject::new()));
+                let o = JsObject::arc();
                 o.lock().ctor = Some(String::from(name));
                 if let Value::Function(f) = ctx.get(name) {
                     o.lock().proto = Some(f.prototype.clone());
@@ -25582,7 +26299,7 @@ fn native_audio_buffer_data(_ctx: &mut JsContext, _kind: u32, _this: Value, _arg
 }
 
 fn make_audio_context(_ctx: &mut JsContext) -> Value {
-    let o = Arc::new(Mutex::new(JsObject::new()));
+    let o = JsObject::arc();
     o.lock().ctor = Some(String::from("AudioContext"));
     {
         let mut borrowed = o.lock();
@@ -25741,7 +26458,7 @@ impl JsContext {
 }
 
 fn make_array_buffer_shared(buffer: Arc<Mutex<Vec<u8>>>) -> Value {
-    let o = Arc::new(Mutex::new(JsObject::new()));
+    let o = JsObject::arc();
     o.lock().bytes = Some(buffer);
     o.lock().ctor = Some(String::from("ArrayBuffer"));
     Value::Object(o)
@@ -26293,7 +27010,7 @@ impl JsContext {
     }
 
     fn collection_wrapper(&mut self, spec: CollectionSpec) -> Value {
-        let o = Arc::new(Mutex::new(JsObject::new()));
+        let o = JsObject::arc();
         let iface = if spec.is_html_collection() {
             "HTMLCollection"
         } else {
@@ -26479,7 +27196,7 @@ impl JsContext {
             },
             Some(p) => {
                 // Build a throwaway wrapper value for dom_scope_of.
-                let o = Arc::new(Mutex::new(JsObject::new()));
+                let o = JsObject::arc();
                 o.lock().dom = Some(DomRef::Element(String::from(p)));
                 Value::Object(o)
             }
@@ -26910,7 +27627,7 @@ impl JsContext {
     }
 
     fn mutation_record_value(&mut self, rec: &MutationRecordData) -> Value {
-        let o = Arc::new(Mutex::new(JsObject::new()));
+        let o = JsObject::arc();
         {
             let mut b = o.lock();
             b.ctor = Some(String::from("MutationRecord"));
@@ -26969,7 +27686,7 @@ impl JsContext {
         if let Some(w) = self.wrappers.get(&key) {
             return Value::Object(w.clone());
         }
-        let o = Arc::new(Mutex::new(JsObject::new()));
+        let o = JsObject::arc();
         o.lock().dom = Some(DomRef::TextNode(String::from(path)));
         self.wrappers.insert(key, o.clone());
         Value::Object(o)
@@ -28534,7 +29251,7 @@ impl JsContext {
         }
         self.canvas_ops.entry(String::from(path))
             .or_insert_with(|| Arc::new(Mutex::new(Vec::new())));
-        let o = Arc::new(Mutex::new(JsObject::new()));
+        let o = JsObject::arc();
         o.lock().ctor = Some(String::from("CanvasRenderingContext2D"));
         {
             let mut borrowed = o.lock();

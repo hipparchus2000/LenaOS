@@ -3079,6 +3079,12 @@ fn process_command(cmd: &[u8]) {
                 "  JS scope release: {} tries, {} cleared, {} kept (still reachable)",
                 tries, cleared, kept
             );
+            let (sweeps, sweep_cleared, since_sweep) =
+                crate::browser::js::cycle_sweep_stats();
+            println!(
+                "  JS cycle sweep: {} sweeps, {} detached nodes cleared, {} registered since sweep",
+                sweeps, sweep_cleared, since_sweep
+            );
         }
         // OOM slice 5 self-test: hog the heap with retained
         // 4 MiB blocks until the refuse watermark, check a

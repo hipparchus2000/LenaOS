@@ -3410,7 +3410,7 @@ impl Browser {
             let existing = self.wrapper_prop(&path, "__lena_rect");
             let rect = match &existing {
                 js::Value::Object(_) => existing.clone(),
-                _ => js::Value::Object(Arc::new(Mutex::new(js::JsObject::new()))),
+                _ => js::Value::Object(js::JsObject::arc()),
             };
             let mut changed = !matches!(existing, js::Value::Object(_));
             for (k, v) in [
@@ -3605,7 +3605,7 @@ impl Browser {
             Target::Window => nodes.push(self.window_value()),
         }
         let event = existing_event.unwrap_or_else(|| {
-            js::Value::Object(Arc::new(Mutex::new(js::JsObject::new())))
+            js::Value::Object(js::JsObject::arc())
         });
         Self::set_obj_prop(&event, "type", js::Value::String(String::from(type_)));
         Self::set_obj_prop(&event, "target", nodes[0].clone());
@@ -3623,7 +3623,7 @@ impl Browser {
         for (k, v) in props {
             Self::set_obj_prop(&event, k, v);
         }
-        let path_arr = js::Value::Array(Arc::new(Mutex::new(nodes)));
+        let path_arr = js::make_array(nodes);
         // Direct call of the installed dispatcher (OOM slice
         // 2): no per-event tokenise/parse of a call snippet,
         // and no __lena_path/__lena_ev globals for the event
@@ -3696,7 +3696,7 @@ impl Browser {
             js::Value::Object(o) => {
                 let mut o = o.lock();
                 let r = o.get("__lena_req");
-                o.set("__lena_req", js::Value::Array(Arc::new(Mutex::new(Vec::new()))));
+                o.set("__lena_req", js::make_array(Vec::new()));
                 match r {
                     js::Value::Array(a) => a.lock().clone(),
                     _ => Vec::new(),

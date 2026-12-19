@@ -705,6 +705,29 @@ improvement and dock text are next-release items.
   (1,300-cell DOM build) takes 29.2 s guest under QEMU at
   ~10k JS steps/s, progressing; DOM-build speed is the
   remaining root-cause work.
+- [x] **Soak leak fix (Beta 1.01 slice 3, 19 Dec 2026)** —
+  root cause: `release_scope` walked cloned Values and only
+  followed sole-held nodes, but the walk's own clone raised
+  every sole-held count to 2, so it kept every scope with a
+  nested function; scope/function/child-parent cycles then
+  detached and survived navigate teardown. Replaced with
+  exact graph accounting (external refs = strong count -
+  internal edges - held handles; liveness propagates;
+  escaping closures keep their scope whole) clearing
+  non-live scope vars+consts, child scopes and cyclic
+  temporary trees, plus a detached-cycle sweep: every
+  scope/object/array/function registers a Weak, and at
+  script/handler/timer quiescent points (every 8k
+  registrations) the live page graph is marked from context
+  roots and unmarked registered nodes are cleared.
+  Seeded QEMU before/after (tests/beta101_soak_leaks.py,
+  heap on small page after each cycle): synthetic repeat op
+  +32,513 -> +118 B/op; MATH nav +201.8 -> +6.0 KB/cycle;
+  CHESS +80.5 -> +4.0; SHEET +21.7 -> +1.3; DRAW/CLOCK nav
+  heap stable, no wedge. Residual few KB/cycle remains
+  (not proven zero); writer typing batches timed out under
+  host load both before and after, so no writer per-char
+  figure this slice. No release cut.
 - [ ] **Task Manager -> resource monitor (next release)**
   — current Task Manager is process list + total heap
   used/free + End Task. Upgrade: heap used/free/largest
