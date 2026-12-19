@@ -139,13 +139,16 @@ if (-not $qemuPath) {
     exit 1
 }
 
-# Build QEMU arguments
+# Build QEMU arguments. UI-speedup (19 Dec 2026): default display
+# 1280x720 preferred mode, honoured by the bootloader
+# (2.25x fewer pixels than 1920x1080 under emulation).
 $qemuArgs = @(
     "-bios", $OVMF,
     "-drive", "format=raw,file=$ImageFile",
     "-m", "512M",
     "-smp", "2",
-    "-vga", "std"
+    "-vga", "none",
+    "-device", "VGA,xres=1280,yres=720"
 )
 
 if ($NoGraphic) {
@@ -180,8 +183,20 @@ Write-Host ""
 Write-Host "Press Ctrl+C to stop" -ForegroundColor DarkGray
 Write-Host ""
 
-# Run QEMU
-& $qemuPath @qemuArgs
+# Run QEMU. UI-speedup (19 Dec 2026): WHPX hardware acceleration
+# first with kernel-irqchip=off (an earlier WHPX attempt crashed
+# with VP exit code 4 without it); TCG fallback if WHPX is
+# unavailable or fails to start. -Debug stays on TCG (GDB stub).
+if ($Debug) {
+    & $qemuPath @qemuArgs -accel tcg -cpu qemu64
+} else {
+    Write-Host "Trying WHPX acceleration (kernel-irqchip=off)..." -ForegroundColor Gray
+    & $qemuPath @qemuArgs -accel whpx,kernel-irqchip=off -cpu host
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "WHPX unavailable or failed (exit $LASTEXITCODE); retrying with TCG emulation (slower)..." -ForegroundColor Yellow
+        & $qemuPath @qemuArgs -accel tcg -cpu qemu64
+    }
+}
 
 Write-Host ""
 Write-Host "WebbOS stopped." -ForegroundColor Yellow

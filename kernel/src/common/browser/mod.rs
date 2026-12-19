@@ -174,6 +174,13 @@ pub struct Browser {
     fullscreen_path: Option<String>,
     /// Page framebuffer changed since the desktop last drew it.
     page_dirty: bool,
+    /// UI-speedup (19 Dec 2026): timer-driven repaint coalescing.
+    /// A timer/animation/video mutation sets pending; poll_timers
+    /// flushes at most one layout+render+desktop repaint per
+    /// 100 ms, so a fast interval (CLOCK was 5/s, rAF 60/s) cannot
+    /// saturate the single-threaded desktop loop with full draws.
+    timer_repaint_pending: bool,
+    last_timer_repaint_ms: u64,
     undo_stack: Vec<(String, String, String, usize, usize)>,
     redo_stack: Vec<(String, String, String, usize, usize)>,
     drag_path: Option<String>,
@@ -281,6 +288,8 @@ impl Browser {
             fullscreen: false,
             fullscreen_path: None,
             page_dirty: false,
+            timer_repaint_pending: false,
+            last_timer_repaint_ms: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             drag_path: None,
@@ -2366,11 +2375,60 @@ pub fn navigate(url: &str) -> Result<(), BrowserError> {
     }
 }
 
+/// UI-speedup instrumentation (19 Dec 2026): timer-poll counters,
+/// summarised to serial every 5 s of guest time when anything ran.
+/// ran = polls where a timer/websocket callback fired; mutated =
+/// polls where it actually changed the DOM (needs_rerender);
+/// coalesced = mutated polls whose repaint was deferred by the
+/// 100 ms cap; repaints = layout+render flushes actually done.
+static TIMER_RAN: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static TIMER_MUTATED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static TIMER_COALESCED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static TIMER_REPAINTS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static TIMER_LR_MS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static TIMER_LOG_LAST_MS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+fn timer_log_maybe(now_ms: u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let last = TIMER_LOG_LAST_MS.load(Relaxed);
+    if now_ms < last.saturating_add(5000) {
+        return;
+    }
+    let ran = TIMER_RAN.swap(0, Relaxed);
+    let mutated = TIMER_MUTATED.swap(0, Relaxed);
+    let coalesced = TIMER_COALESCED.swap(0, Relaxed);
+    let repaints = TIMER_REPAINTS.swap(0, Relaxed);
+    let lr_ms = TIMER_LR_MS.swap(0, Relaxed);
+    TIMER_LOG_LAST_MS.store(now_ms, Relaxed);
+    if ran == 0 && repaints == 0 {
+        return;
+    }
+    println!(
+        "[timers] ran_polls={} mutated={} coalesced={} repaints={} layout_render_avg_ms={} window_guest_ms={}",
+        ran,
+        mutated,
+        coalesced,
+        repaints,
+        if repaints > 0 { lr_ms / repaints } else { 0 },
+        now_ms.saturating_sub(last)
+    );
+}
+
 /// Stage 61 — fire due JS timers on the current page (setTimeout /
-/// setInterval). Called from the desktop and serial event loops; a
-/// callback that ran re-layouts and re-renders the page. Returns
-/// whether the page changed (desktop should repaint). No-op when
-/// there is no page or no timer is due.
+/// setInterval). Called from the desktop and serial event loops.
+/// UI-speedup (19 Dec 2026): a callback that ran no longer forces
+/// layout+render+full desktop repaint by itself — only an actual
+/// DOM mutation (needs_rerender, the same flag the event-dispatch
+/// path uses) does, and timer-driven repaints are coalesced to at
+/// most one per 100 ms (mutations accumulate in the DOM and flush
+/// on the next due poll). Returns whether the page was re-rendered
+/// now (desktop should repaint). No-op when there is no page.
 pub fn poll_timers() -> bool {
     // OOM slice 5: warn once per crossing even when the
     // user is not navigating, and re-acquire the emergency
@@ -2383,11 +2441,19 @@ pub fn poll_timers() -> bool {
         _ => warn_heap_pressure_once(),
     }
     if let Some(ref mut browser) = *BROWSER.lock() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let now_ms = crate::drivers::timer::elapsed_ms();
         let mut dirty = false;
         if let Some(ctx) = browser.js.as_mut() {
             crate::hanglog::phase("js-timer");
+            // Mutation gate: isolate what THIS pump changed.
+            ctx.needs_rerender = false;
             if ctx.pump_timers() {
-                dirty = true;
+                TIMER_RAN.fetch_add(1, Relaxed);
+                if ctx.needs_rerender {
+                    TIMER_MUTATED.fetch_add(1, Relaxed);
+                    dirty = true;
+                }
             }
             crate::hanglog::phase_done();
         }
@@ -2409,14 +2475,37 @@ pub fn poll_timers() -> bool {
             dirty = true;
         }
         if dirty {
-            // New elements need input hooks; scripts may have
-            // called focus()/requestFullscreen() from a timer.
-            browser.install_hooks();
-            browser.process_js_requests();
-            let _ = browser.layout();
-            let _ = browser.render();
+            browser.timer_repaint_pending = true;
         }
-        dirty
+        // Coalescing cap: flush at most one timer-driven
+        // layout+render (and the caller's full desktop draw) per
+        // 100 ms. Input-driven redraws are unaffected.
+        let mut repainted = false;
+        if browser.timer_repaint_pending {
+            if browser.last_timer_repaint_ms == 0
+                || now_ms >= browser.last_timer_repaint_ms.saturating_add(100)
+            {
+                browser.timer_repaint_pending = false;
+                browser.last_timer_repaint_ms = now_ms;
+                // New elements need input hooks; scripts may have
+                // called focus()/requestFullscreen() from a timer.
+                browser.install_hooks();
+                browser.process_js_requests();
+                let t0 = crate::drivers::timer::elapsed_ms();
+                let _ = browser.layout();
+                let _ = browser.render();
+                TIMER_LR_MS.fetch_add(
+                    crate::drivers::timer::elapsed_ms().saturating_sub(t0),
+                    Relaxed,
+                );
+                TIMER_REPAINTS.fetch_add(1, Relaxed);
+                repainted = true;
+            } else {
+                TIMER_COALESCED.fetch_add(1, Relaxed);
+            }
+        }
+        timer_log_maybe(now_ms);
+        repainted
     } else {
         false
     }

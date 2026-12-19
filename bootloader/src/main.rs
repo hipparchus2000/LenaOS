@@ -852,7 +852,23 @@ fn get_framebuffer_info() -> (FramebufferInfo, [DisplayMode; 32], u32, u32) {
     // HD-first default (Jeff, 15 Dec 2026): with no display.cfg
     // request, prefer 1920x1080, else the largest mode that fits
     // within 1920x1080. display.cfg still wins when present.
-    let display_request = read_display_request().or_else(|| {
+    // UI-speedup exception (19 Dec 2026): the QEMU bundle scripts
+    // request a 1280x720 preferred mode (-device VGA,xres=1280,
+    // yres=720, which OVMF enumerates as GOP mode 0) so full
+    // redraws stay fast under emulation; honour exactly that
+    // preferred mode instead of overriding it to 1920x1080.
+    // Plain QEMU (preferred 1280x800) and real hardware keep the
+    // HD-first behaviour above.
+    let bundle_preferred = if count > 0
+        && modes[0].width == 1280
+        && modes[0].height == 720
+    {
+        boot_println!("bundle preferred mode 1280x720 honoured");
+        Some((1280, 720))
+    } else {
+        None
+    };
+    let display_request = read_display_request().or(bundle_preferred).or_else(|| {
         let mut best: Option<(u32, u32)> = None;
         for m in &modes[..count as usize] {
             if m.width <= 1920 && m.height <= 1080 && m.width >= 640 && m.height >= 480 {

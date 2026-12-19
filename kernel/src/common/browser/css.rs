@@ -2981,7 +2981,16 @@ impl Cascade {
         let mut entries: Vec<Entry> = Vec::new();
         let mut order = 0usize;
         for rule_idx in self.candidate_rules(ctx.element) {
-            let rule = &self.sheet.rules[rule_idx];
+            // UI-speedup guard (19 Dec 2026): a stale candidate
+            // index (observed index 113 into a 51-rule sheet on a
+            // timer-driven relayout of CLOCK) must skip, not panic
+            // the kernel. The index and sheet are built together,
+            // so this only fires if something else corrupted or
+            // replaced state — degrading one element's style is
+            // strictly better than halting the desktop.
+            let Some(rule) = self.sheet.rules.get(rule_idx) else {
+                continue;
+            };
             order = rule_idx * 4096;
             // Best specificity among matching selectors in the list.
             let mut best: Option<(u32, u32, u32)> = None;

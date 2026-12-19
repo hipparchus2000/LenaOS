@@ -37,6 +37,81 @@ mod palette {
 }
 
 
+/// UI-speedup instrumentation (19 Dec 2026): per-frame phase
+/// timing for DesktopUI::draw, summarised to serial every 5 s of
+/// guest time when frames were drawn. Phases: bg (wallpaper +
+/// menu bar + desktop icons), windows (incl. browser page blit),
+/// overlay (dock/magnifier/toasts/prompts/cursor), present (bulk
+/// flip). Guest-ms (PIT ticks), so QEMU/TCG numbers are guest
+/// time, not wall time.
+static FRAME_N: AtomicU64 = AtomicU64::new(0);
+static FRAME_TOTAL_MS: AtomicU64 = AtomicU64::new(0);
+static FRAME_MAX_MS: AtomicU64 = AtomicU64::new(0);
+static FRAME_BG_MS: AtomicU64 = AtomicU64::new(0);
+static FRAME_WIN_MS: AtomicU64 = AtomicU64::new(0);
+static FRAME_OVER_MS: AtomicU64 = AtomicU64::new(0);
+static FRAME_PRESENT_MS: AtomicU64 = AtomicU64::new(0);
+static FRAME_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+fn frame_timing_record(
+    screen_w: u32,
+    screen_h: u32,
+    bg_ms: u64,
+    win_ms: u64,
+    over_ms: u64,
+    present_ms: u64,
+) {
+    let total = bg_ms + win_ms + over_ms + present_ms;
+    FRAME_N.fetch_add(1, Ordering::Relaxed);
+    FRAME_TOTAL_MS.fetch_add(total, Ordering::Relaxed);
+    FRAME_BG_MS.fetch_add(bg_ms, Ordering::Relaxed);
+    FRAME_WIN_MS.fetch_add(win_ms, Ordering::Relaxed);
+    FRAME_OVER_MS.fetch_add(over_ms, Ordering::Relaxed);
+    FRAME_PRESENT_MS.fetch_add(present_ms, Ordering::Relaxed);
+    let mut max = FRAME_MAX_MS.load(Ordering::Relaxed);
+    while total > max {
+        match FRAME_MAX_MS.compare_exchange(
+            max,
+            total,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(m) => max = m,
+        }
+    }
+    let now = crate::drivers::timer::elapsed_ms();
+    let last = FRAME_LOG_LAST_MS.load(Ordering::Relaxed);
+    if now < last.saturating_add(5000) {
+        return;
+    }
+    let n = FRAME_N.swap(0, Ordering::Relaxed);
+    if n == 0 {
+        FRAME_LOG_LAST_MS.store(now, Ordering::Relaxed);
+        return;
+    }
+    let total_ms = FRAME_TOTAL_MS.swap(0, Ordering::Relaxed);
+    let max_ms = FRAME_MAX_MS.swap(0, Ordering::Relaxed);
+    let bg = FRAME_BG_MS.swap(0, Ordering::Relaxed);
+    let win = FRAME_WIN_MS.swap(0, Ordering::Relaxed);
+    let over = FRAME_OVER_MS.swap(0, Ordering::Relaxed);
+    let present = FRAME_PRESENT_MS.swap(0, Ordering::Relaxed);
+    FRAME_LOG_LAST_MS.store(now, Ordering::Relaxed);
+    println!(
+        "[frame] n={} avg_ms={} max_ms={} bg_avg_ms={} windows_avg_ms={} overlay_avg_ms={} present_avg_ms={} res={}x{} window_guest_ms={}",
+        n,
+        total_ms / n,
+        max_ms,
+        bg / n,
+        win / n,
+        over / n,
+        present / n,
+        screen_w,
+        screen_h,
+        now.saturating_sub(last)
+    );
+}
+
 /// Procedural flag for the language picker (24x16): stripes /
 /// disc / cross per locale — flag emoji glyphs are not in the
 /// embedded font, and drawing them is honest pixels anyway.
@@ -723,6 +798,7 @@ impl DesktopUI {
 
     /// Draw the entire desktop
     pub fn draw(&mut self, driver: &mut VesaDriver) {
+        let frame_t0 = crate::drivers::timer::elapsed_ms();
         // TK-02: render the whole frame into the off-screen backbuffer
         // and flip it in one bulk copy, so a screendump (or a user)
         // never sees the half-drawn / black intermediate state. If the
@@ -748,6 +824,7 @@ impl DesktopUI {
         for (idx, icon) in self.desktop_icons.iter().enumerate() {
             self.draw_desktop_icon(driver, icon, self.selected_icon == Some(idx));
         }
+        let frame_t_bg = crate::drivers::timer::elapsed_ms();
 
         // Draw windows in stacking order (TK-10): back to front, so
         // the last entry in z_order is on top. Closed windows are
@@ -772,6 +849,7 @@ impl DesktopUI {
             }
         }
 
+        let frame_t_win = crate::drivers::timer::elapsed_ms();
         // Draw dock
         self.draw_dock(driver, screen_w, screen_h);
         self.draw_magnifier(driver, screen_w, screen_h);
@@ -811,8 +889,18 @@ impl DesktopUI {
         // Draw mouse cursor (always on top)
         self.draw_mouse_cursor(driver);
 
+        let frame_t_over = crate::drivers::timer::elapsed_ms();
         // TK-02: flip the finished frame to the visible framebuffer.
         driver.present();
+        let frame_t_end = crate::drivers::timer::elapsed_ms();
+        frame_timing_record(
+            screen_w,
+            screen_h,
+            frame_t_bg.saturating_sub(frame_t0),
+            frame_t_win.saturating_sub(frame_t_bg),
+            frame_t_over.saturating_sub(frame_t_win),
+            frame_t_end.saturating_sub(frame_t_over),
+        );
     }
 
     /// Draw mouse cursor

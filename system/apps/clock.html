@@ -488,7 +488,19 @@ function tick(){
   updateStatus();
 }
 autosave(); renderAlarms(); renderTimer(); renderStopwatch(); tick();
-setInterval(tick, 200);
+/* UI-speedup (19 Dec 2026): 200ms ticking forced a full desktop
+   redraw 5x/sec and saturated the LenaOS desktop loop under QEMU.
+   The clock face only changes once a second, so tick at 1000ms;
+   keep 200ms only while the stopwatch or countdown is running
+   (sub-second display). Self-rescheduling so the rate follows
+   start/pause without a second timer. */
+function scheduleTick(){
+  var fast = timer.running || sw.startedAt !== null;
+  /* Schedule first: a throw inside tick() must not kill the
+     chain (setInterval, which this replaced, was resilient). */
+  setTimeout(function(){ scheduleTick(); tick(); }, fast ? 200 : 1000);
+}
+scheduleTick();
 try {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('./clock-sw.js');
 } catch (e) {}

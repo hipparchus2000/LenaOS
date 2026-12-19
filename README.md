@@ -9,8 +9,16 @@ Verify your download against `SHA256SUMS` first. Easiest: download `lenaos-qemu-
 Or the raw x86_64 image: decompress `lenaos-x86_64.img.xz` (7-Zip on Windows, `xz -d` on Linux/macOS), then:
 
 ```
-qemu-system-x86_64 -m 1024 -drive file=lenaos-x86_64.img,format=raw,if=ide -serial stdio
+qemu-system-x86_64 -m 1024 -drive file=lenaos-x86_64.img,format=raw,if=ide -serial stdio -vga none -device VGA,xres=1280,yres=720
 ```
+
+The 1280x720 preferred mode keeps full-screen redraws fast under emulation
+(use xres=1920,yres=1080 for full HD). On Windows add
+`-accel whpx,kernel-irqchip=off -cpu host` for hardware
+acceleration (drop it if WHPX is unavailable); on Linux
+`-accel kvm -cpu host`, on macOS `-accel hvf -cpu host`. The
+bundled `run.bat` / `run.sh` scripts do this with automatic
+fallback to emulation.
 
 Raspberry Pi: decompress the `lenaos-pi3/pi4/pi5.img.xz` for your board and write the `.img` to an SD card as a raw image with Raspberry Pi Imager or balenaEtcher ("use custom image"). Broadcom firmware is not redistributed — copy it from a Pi OS boot partition, or replace `kernel8.img` on one.
 
