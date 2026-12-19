@@ -174,6 +174,13 @@ pub struct DesktopUI {
     browser_forward: Vec<String>,
     /// Whether the URL bar has keyboard focus (typing goes to it)
     browser_url_focused: bool,
+    /// Beta 1.01: caret (byte index) in the URL bar, so Left/
+    /// Right/Home/End/Delete and mid-URL typing work.
+    browser_url_caret: usize,
+    /// Beta 1.01: Ctrl-A selected the whole focused text field
+    /// (URL bar / Notepad / Terminal / app prompt fields);
+    /// typing, Backspace and paste replace it. Drawn highlighted.
+    select_all: bool,
     /// Slice C: a pointer press landed in the page area (so the
     /// matching release fires mouseup/click there, not on chrome).
     page_pressed: bool,
@@ -185,7 +192,9 @@ pub struct DesktopUI {
     filemanager_open: bool,
     /// Root-directory names shown in the File Manager window, loaded
     /// when it is opened.
-    filemanager_entries: Vec<String>,
+    /// (name, is_dir) — Beta 1.01: folders must be visibly
+    /// distinct from files, so the kind travels with the name.
+    filemanager_entries: Vec<(String, bool)>,
     /// TK2-29: rows scrolled past the top of the File Manager
     /// listing (0 = top). Clamped to entries - visible rows.
     fm_scroll: usize,
@@ -471,6 +480,8 @@ impl DesktopUI {
             browser_back: Vec::new(),
             browser_forward: Vec::new(),
             browser_url_focused: false,
+            browser_url_caret: 0,
+            select_all: false,
             page_pressed: false,
             pressed_keys: Vec::new(),
             filemanager_open: false,
@@ -512,6 +523,7 @@ impl DesktopUI {
     fn open_app_window(&mut self, name: &str) -> bool {
         match crate::desktop::apps::AppKind::from_name(name) {
             Some(kind) => {
+                self.select_all = false;
                 println!("[desktop] Opening app window: {}", name);
                 crate::platform::accessibility::announce("Window", kind.title());
                 self.app_window = Some(crate::desktop::apps::AppWindow::new(kind));
@@ -1067,7 +1079,12 @@ impl DesktopUI {
             url_y,
             url_w,
             BROWSER_URL_H,
-            0xFFFFFFFF
+            // Beta 1.01: Ctrl-A / click selection is visible.
+            if self.browser_url_focused && self.select_all && !self.browser_url.is_empty() {
+                0xFFCCE5FF
+            } else {
+                0xFFFFFFFF
+            }
         );
         driver.draw_rect(
             url_x,
@@ -1083,15 +1100,20 @@ impl DesktopUI {
             // TK2-28: the bar is ~100 chars wide on screen; a longer
             // URL shows its tail (the part being typed) instead of
             // only the head.
-            let mut shown = self.browser_url.clone();
-            if shown.chars().count() > 100 {
-                let skip = shown.chars().count() - 100;
-                shown = shown.chars().skip(skip).collect();
-            }
-            if self.browser_url_focused {
-                shown.push('_');
-            }
+            let total = self.browser_url.chars().count();
+            let skip = total.saturating_sub(100);
+            let shown: String = self.browser_url.chars().skip(skip).collect();
             driver.draw_text_prop(&shown, bx + 90, by + 48, 0xFF333333, 1);
+            if self.browser_url_focused {
+                // Caret bar at the edit position (Beta 1.01),
+                // not just an underscore glued to the end.
+                let caret_chars = self.browser_url[..self.browser_url_caret.min(self.browser_url.len())]
+                    .chars().count();
+                let in_shown = caret_chars.saturating_sub(skip).min(shown.chars().count());
+                let prefix: String = shown.chars().take(in_shown).collect();
+                let cx = bx + 90 + driver.prop_text_width(&prefix, 1);
+                driver.fill_rect(cx, url_y + 5, 2, 18, 0xFF4488FF);
+            }
         }
 
         // Go button (rounded, like the other buttons)
@@ -1142,7 +1164,7 @@ impl DesktopUI {
 
     /// TK2-29: rows of the File Manager listing visible at once:
     /// entries start at fy+48, 20 px per row, 8 px bottom margin.
-    const FM_VISIBLE_ROWS: usize = (FM_HEIGHT as usize - 48 - 8) / 20;
+    const FM_VISIBLE_ROWS: usize = (FM_HEIGHT as usize - 48 - 28) / 20; // 28: keyboard hint row
 
     /// TK2-30: rows shown in the File Manager listing, including
     /// the ".." row when the path is not "/".
@@ -1157,9 +1179,36 @@ impl DesktopUI {
             if idx == 0 {
                 return Some(String::from(".."));
             }
-            return self.filemanager_entries.get(idx - 1).cloned();
+            return self.filemanager_entries.get(idx - 1).map(|(n, _)| n.clone());
         }
-        self.filemanager_entries.get(idx).cloned()
+        self.filemanager_entries.get(idx).map(|(n, _)| n.clone())
+    }
+
+    /// Beta 1.01: is display row `idx` a folder (".." counts)?
+    fn fm_row_is_dir(&self, idx: usize) -> bool {
+        if self.fm_path != "/" {
+            if idx == 0 {
+                return true;
+            }
+            return self.filemanager_entries.get(idx - 1).map(|(_, d)| *d).unwrap_or(false);
+        }
+        self.filemanager_entries.get(idx).map(|(_, d)| *d).unwrap_or(false)
+    }
+
+    /// Beta 1.01: full path of display row `idx`.
+    fn fm_row_path(&self, idx: usize) -> Option<String> {
+        let name = self.fm_row_name(idx)?;
+        if name == ".." {
+            return Some(match self.fm_path.rfind('/') {
+                Some(0) | None => String::from("/"),
+                Some(i) => self.fm_path[..i].to_string(),
+            });
+        }
+        Some(if self.fm_path == "/" {
+            format!("/{}", name)
+        } else {
+            format!("{}/{}", self.fm_path, name)
+        })
     }
 
     /// TK2-30: display-row index of the point (x, y) in the
@@ -1182,11 +1231,88 @@ impl DesktopUI {
     /// the listing, reset scroll and selection.
     fn fm_navigate(&mut self, path: &str) {
         self.fm_path = String::from(path);
-        self.filemanager_entries =
-            crate::fs::boot_disk::list_dir(path).unwrap_or_default();
+        let names = crate::fs::boot_disk::list_dir(path).unwrap_or_default();
+        self.filemanager_entries = names
+            .into_iter()
+            .map(|name| {
+                let child = if path == "/" {
+                    format!("/{}", name)
+                } else {
+                    format!("{}/{}", path, name)
+                };
+                let is_dir = crate::fs::boot_disk::is_dir(&child);
+                (name, is_dir)
+            })
+            .collect();
+        // Folders first, then files, each A-Z (case-insensitive):
+        // the listing Jeff saw mixed them as bare names.
+        self.filemanager_entries.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+        });
         self.fm_scroll = 0;
-        self.fm_selected = None;
+        // First row selected, so arrow keys have somewhere to
+        // start from (Beta 1.01: arrows move the selection).
+        self.fm_selected = if self.fm_display_count() > 0 { Some(0) } else { None };
+        self.select_all = false;
         println!("[desktop] File Manager navigated to {}", path);
+    }
+
+    /// Beta 1.01: move the File Manager selection to row `idx`
+    /// (clamped), scrolling so it stays visible.
+    fn fm_select(&mut self, idx: usize) {
+        let count = self.fm_display_count();
+        if count == 0 {
+            self.fm_selected = None;
+            return;
+        }
+        let idx = idx.min(count - 1);
+        self.fm_selected = Some(idx);
+        if idx < self.fm_scroll {
+            self.fm_scroll = idx;
+        } else if idx >= self.fm_scroll + Self::FM_VISIBLE_ROWS {
+            self.fm_scroll = idx + 1 - Self::FM_VISIBLE_ROWS;
+        }
+        if let Some(name) = self.fm_row_name(idx) {
+            println!("[desktop] File Manager selected {}", name);
+        }
+    }
+
+    /// Beta 1.01: open display row `idx` — folder navigates,
+    /// .htm/.html opens in the browser (Jeff: double-click did
+    /// nothing), .txt/.md/.log opens in Notepad.
+    fn fm_open_row(&mut self, idx: usize) -> bool {
+        let Some(name) = self.fm_row_name(idx) else { return false };
+        let Some(path) = self.fm_row_path(idx) else { return false };
+        self.fm_selected = Some(idx);
+        if name == ".." || self.fm_row_is_dir(idx) {
+            self.fm_navigate(&path);
+            return true;
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".htm") || lower.ends_with(".html") {
+            println!("[desktop] File Manager opening {} in browser", path);
+            self.browser_open = true;
+            self.raise(WinId::Browser);
+            self.browser_url = format!("file://{}", path);
+            self.browser_url_caret = self.browser_url.len();
+            self.browser_url_focused = false;
+            self.select_all = false;
+            self.sync_browser_viewport();
+            self.browser_navigate();
+            return true;
+        }
+        if lower.ends_with(".txt") || lower.ends_with(".md") || lower.ends_with(".log") {
+            println!("[desktop] File Manager opening {} in Notepad", path);
+            if self.open_app_window("notepad") {
+                if let Some(app) = &mut self.app_window {
+                    app.note_open(&path);
+                }
+            }
+            return true;
+        }
+        println!("[desktop] File Manager selected {} (no viewer for this type yet)", name);
+        true
     }
 
     /// TK2-29: clamp `fm_scroll` to the entries that exist, and
@@ -1247,12 +1373,33 @@ impl DesktopUI {
             if self.fm_selected == Some(idx) {
                 driver.fill_rect(fx + 8, y - 2, FM_WIDTH - 32, 18, 0xFFCCE5FF);
             }
-            driver.draw_text_prop(&name, fx + 20, y, palette::text_black(), 1);
+            // Beta 1.01: folder icon (amber, with tab) vs file
+            // icon (white page, folded corner) — folders were
+            // bare names indistinguishable from files. Folder
+            // names also get a trailing "/" in the listing.
+            if self.fm_row_is_dir(idx) {
+                driver.fill_rect(fx + 14, y + 1, 10, 4, 0xFFD9A441);
+                driver.fill_rect(fx + 14, y + 4, 20, 13, 0xFFF2C14E);
+                driver.draw_rect(fx + 14, y + 4, 20, 13, 0xFFB07F24);
+                let shown = if name == ".." { name.clone() } else { format!("{}/", name) };
+                driver.draw_text_prop(&shown, fx + 42, y, 0xFF1D4E79, 1);
+            } else {
+                driver.fill_rect(fx + 17, y + 1, 14, 16, 0xFFFFFFFF);
+                driver.draw_rect(fx + 17, y + 1, 14, 16, 0xFF888888);
+                driver.fill_rect(fx + 27, y + 1, 4, 4, 0xFFCCCCCC);
+                driver.fill_rect(fx + 20, y + 8, 8, 1, 0xFFAAAAAA);
+                driver.fill_rect(fx + 20, y + 12, 8, 1, 0xFFAAAAAA);
+                driver.draw_text_prop(&name, fx + 42, y, palette::text_black(), 1);
+            }
             y += 20;
         }
         if self.fm_display_count() == 0 {
-            driver.draw_text_prop("(empty or not mounted)", fx + 20, fy + 48, 0xFF666666, 1);
+            driver.draw_text_prop("(empty or not mounted)", fx + 42, fy + 48, 0xFF666666, 1);
         }
+        // Keyboard hint, bottom of the window.
+        driver.draw_text_prop(
+            "Up/Down: select   Enter: open   type: jump",
+            fx + 14, fy + FM_HEIGHT as i32 - 18, 0xFF888888, 1);
 
         // Scrollbar (TK2-29): only when the listing is longer
         // than the window. The thumb shows where the visible
@@ -1306,6 +1453,9 @@ impl DesktopUI {
                 let lines = wrap_lines(&app.note_text, (w as i32 - 24) as usize);
                 let mut ly = content_y + 8;
                 for line in lines.iter().take(((content_h - 16) / line_h) as usize) {
+                    if self.select_all && app.note_prompt == 0 && !line.is_empty() {
+                        driver.fill_rect(x + 10, ly - 2, w - 20, line_h as u32, 0xFFCCE5FF);
+                    }
                     driver.draw_text_prop(line, x + 12, ly, palette::text_black(), scale);
                     ly += line_h;
                 }
@@ -1351,6 +1501,9 @@ impl DesktopUI {
                         "^ scrolled back - PgDn to return (Up/Down: history)",
                         x + 12, ly, 0xFF666666, 1);
                 } else {
+                    if self.select_all && !app.term_input.is_empty() {
+                        driver.fill_rect(x + 10, ly - 2, w - 20, 16, 0xFFCCE5FF);
+                    }
                     let prompt = format!("{} $ {}", app.term_cwd, app.term_input);
                     driver.draw_text_mono_aa(&prompt, x + 12, ly, palette::text_black(), 1);
                     driver.draw_text_mono_aa("_", x + 12 + (prompt.len() as i32) * 8, ly, palette::text_black(), 1);
@@ -2684,6 +2837,25 @@ impl DesktopUI {
         self.z_order.push(win);
     }
 
+    /// Beta 1.01: the topmost *open* window. `z_order` keeps
+    /// closed windows in place, so `z_order.last()` alone would
+    /// route keys to a closed browser over an open app (one
+    /// reason address-bar typing could vanish behind an app
+    /// window). Keyboard routing uses this, not the raw order.
+    fn effective_top(&self) -> Option<WinId> {
+        for win in self.z_order.iter().rev() {
+            let open = match win {
+                WinId::Browser => self.browser_open,
+                WinId::FileManager => self.filemanager_open,
+                WinId::App => self.app_window.is_some(),
+            };
+            if open {
+                return Some(*win);
+            }
+        }
+        None
+    }
+
     /// Current top-left corner of a window (TK-11).
     fn win_pos(&self, win: WinId) -> (i32, i32) {
         match win {
@@ -2827,46 +2999,25 @@ impl DesktopUI {
                 return true; // Redraw needed
             }
         }
-        // TK2-30: row click — select the row, or go up on "..".
+        // Row click selects (Beta 1.01: ".." too — single click
+        // used to navigate up immediately, so it could never be
+        // selected; Enter / double-click opens, as for folders).
         if let Some(idx) = self.fm_row_at(y) {
-            if let Some(name) = self.fm_row_name(idx) {
-                if name == ".." {
-                    let parent = match self.fm_path.rfind('/') {
-                        Some(0) | None => String::from("/"),
-                        Some(i) => self.fm_path[..i].to_string(),
-                    };
-                    self.fm_navigate(&parent);
-                } else {
-                    self.fm_selected = Some(idx);
-                    println!("[desktop] File Manager selected {}", name);
-                }
+            if self.fm_row_name(idx).is_some() {
+                self.fm_select(idx);
                 return true; // Redraw needed
             }
         }
         false
     }
 
-    /// TK2-30: double-click inside the File Manager window: a
-    /// directory row navigates into that directory; a file row
-    /// just stays selected (no viewer yet).
+    /// Double-click inside the File Manager window opens the row
+    /// (Beta 1.01: .htm/.html in the browser, .txt in Notepad,
+    /// folders navigate — a file row used to just stay selected).
     fn handle_fm_double_click(&mut self, _x: i32, y: i32) -> bool {
         let Some(idx) = self.fm_row_at(y) else { return false };
-        let Some(name) = self.fm_row_name(idx) else { return false };
-        if name == ".." {
-            return false; // ".." navigates on single click
-        }
-        let child = if self.fm_path == "/" {
-            format!("/{}", name)
-        } else {
-            format!("{}/{}", self.fm_path, name)
-        };
-        if crate::fs::boot_disk::is_dir(&child) {
-            self.fm_navigate(&child);
-            return true; // Redraw needed
-        }
-        self.fm_selected = Some(idx);
-        println!("[desktop] File Manager selected {}", name);
-        true
+        self.raise(WinId::FileManager);
+        self.fm_open_row(idx)
     }
 
     /// Click inside the browser window: close circle, Go button,
@@ -2924,14 +3075,45 @@ impl DesktopUI {
             return true;
         }
 
-        // Address bar: focus it for typing
+        // Address bar: focus it for typing. Beta 1.01: the first
+        // click selects the whole URL (typing replaces it —
+        // before, typed text appended to file:///hello.html and
+        // navigation failed, which read as "cannot type an
+        // address"); a second click places the caret.
         if x >= url_x && x < url_x + (bw - 160) as i32 &&
            y >= url_y && y < url_y + BROWSER_URL_H as i32 {
             if !self.browser_url_focused {
                 self.browser_url_focused = true;
-                return true; // Redraw to show cursor
+                self.select_all = !self.browser_url.is_empty();
+                self.browser_url_caret = self.browser_url.len();
+                println!("[desktop] Address bar focused (URL selected, type to replace)");
+                return true; // Redraw to show selection/cursor
             }
-            return false;
+            // Place caret nearest the click (proportional font:
+            // walk char prefixes; account for the 100-char tail).
+            self.select_all = false;
+            let total = self.browser_url.chars().count();
+            let skip = total.saturating_sub(100);
+            let shown: String = self.browser_url.chars().skip(skip).collect();
+            let rel = x - (bx + 90);
+            let mut best = shown.len();
+            let mut prefix = String::new();
+            // prop widths need the driver; approximate with the
+            // free function the layout code uses.
+            for (i, ch) in shown.char_indices() {
+                if crate::drivers::vesa::prop_text_width(&prefix, 1) >= rel {
+                    best = i;
+                    break;
+                }
+                prefix.push(ch);
+            }
+            let caret_chars = skip + shown[..best].chars().count();
+            self.browser_url_caret = self.browser_url
+                .char_indices()
+                .nth(caret_chars)
+                .map(|(i, _)| i)
+                .unwrap_or(self.browser_url.len());
+            return true;
         }
 
         // Press inside the page area: pointerdown/mousedown +
@@ -2943,6 +3125,7 @@ impl DesktopUI {
             crate::browser::pointer_down(px, py, 0, 0);
             self.page_pressed = true;
             self.browser_url_focused = false;
+            self.select_all = false;
             self.sync_browser_viewport();
             return true; // Redraw (focus/caret/page may have changed)
         }
@@ -3044,6 +3227,11 @@ impl DesktopUI {
                                 self.browser_url = String::from("file:///hello.html");
                                 self.browser_navigate();
                             }
+                            // Beta 1.01: address bar ready to type
+                            // into straight away, URL selected.
+                            self.browser_url_focused = true;
+                            self.select_all = !self.browser_url.is_empty();
+                            self.browser_url_caret = self.browser_url.len();
                             return true; // Redraw needed
                         } else if app_name == "appstore" {
                             println!("[desktop] Opening app store");
@@ -3107,6 +3295,8 @@ impl DesktopUI {
         // reload of the same URL.
         let from = crate::browser::current_url();
         self.browser_url_focused = false;
+        self.select_all = false;
+        self.browser_url_caret = self.browser_url.len();
         match crate::browser::navigate(&url) {
             Ok(()) => {
                 println!("[desktop] Browser navigated to {}", url);
@@ -3125,6 +3315,8 @@ impl DesktopUI {
     fn browser_navigate_history(&mut self, url: &str) {
         self.browser_url = String::from(url);
         self.browser_url_focused = false;
+        self.select_all = false;
+        self.browser_url_caret = self.browser_url.len();
         match crate::browser::navigate(url) {
             Ok(()) => println!("[desktop] Browser navigated to {}", url),
             Err(e) => println!("[desktop] Browser navigate failed: {:?}", e),
@@ -3138,6 +3330,11 @@ impl DesktopUI {
     /// key was consumed.
     fn handle_app_key(&mut self, ascii: u8) -> bool {
         use crate::desktop::apps::AppKind;
+        // Beta 1.01: typing / Backspace replaces a Ctrl-A selection.
+        if self.select_all && matches!(ascii, 8 | 127 | 32..=126) {
+            self.clear_focused_text();
+            self.select_all = false;
+        }
         let app = match &mut self.app_window {
             Some(a) => a,
             None => return false,
@@ -3284,29 +3481,15 @@ impl DesktopUI {
         if (ch as u32) < 0x80 {
             return self.handle_key(ch as u8);
         }
-        use crate::desktop::apps::AppKind;
-        if let Some(app) = &mut self.app_window {
-            match app.kind {
-                AppKind::Notepad => {
-                    if app.note_text.len() < 16000 {
-                        app.note_text.push(ch);
-                    }
-                    return true;
-                }
-                AppKind::Terminal => {
-                    if app.term_input.len() < 100 {
-                        app.term_input.push(ch);
-                    }
-                    return true;
-                }
-                _ => return false,
-            }
-        }
-        if self.browser_open && self.browser_url_focused {
-            if self.browser_url.len() < 512 {
-                self.browser_url.push(ch);
-            }
-            return true;
+        // Beta 1.01: into the focused field of the top window
+        // (any app prompt field / address bar), replacing a
+        // Ctrl-A selection.
+        if matches!(self.effective_top(), Some(WinId::App))
+            || (self.effective_top() == Some(WinId::Browser)
+                && self.browser_url_focused)
+        {
+            let mut buf = [0u8; 4];
+            return self.paste_focused(ch.encode_utf8(&mut buf));
         }
         // Slice C: non-ASCII text into the page (focused
         // input/textarea/contentEditable, keydown/input events).
@@ -3322,10 +3505,12 @@ impl DesktopUI {
     /// Is the page (not URL bar / app / File Manager) the
     /// keyboard target?
     fn page_is_key_target(&self) -> bool {
+        // Beta 1.01: the browser must be the top *open* window;
+        // an app/FM window behind it must not steal page keys,
+        // and one in front must.
         self.browser_open
             && !self.browser_url_focused
-            && self.app_window.is_none()
-            && !(self.filemanager_open && self.z_order.last() == Some(&WinId::FileManager))
+            && self.effective_top() == Some(WinId::Browser)
     }
 
     /// Slice C: rich key event. Page-targeted keys dispatch to
@@ -3420,20 +3605,31 @@ impl DesktopUI {
         // Tab from the URL bar moves into the page focus order;
         // Ctrl+L from the page focuses the URL bar.
         if ev.down && ev.ascii == 9 && self.browser_open && self.browser_url_focused
-            && self.app_window.is_none()
+            && self.effective_top() == Some(WinId::Browser)
         {
             self.browser_url_focused = false;
+            self.select_all = false;
             let shift = ev.modifiers & crate::drivers::input::MOD_SHIFT != 0;
             crate::browser::focus_next(shift);
             return true;
         }
         if ev.down && ev.ascii == 12 && self.page_is_key_target() {
             self.browser_url_focused = true;
+            self.select_all = !self.browser_url.is_empty();
+            self.browser_url_caret = self.browser_url.len();
             return true;
         }
         if !self.page_is_key_target() {
             if !ev.down {
                 return false;
+            }
+            // Extended keys (arrows etc.) carry ascii 0x81..;
+            // their `ch` is that byte as a char (>= 0x80), which
+            // used to route them into the Unicode text path and
+            // drop them — File Manager / Terminal arrows never
+            // arrived (Jeff: "arrow keys don't move up/down").
+            if ev.ascii >= 0x81 {
+                return self.handle_key(ev.ascii);
             }
             if (ev.ch as u32) >= 0x80 {
                 return self.handle_char(ev.ch);
@@ -3514,6 +3710,8 @@ impl DesktopUI {
             input::KEY_PGDN => (String::from("PageDown"), String::from("PageDown"), None),
             input::KEY_HOME => (String::from("Home"), String::from("Home"), None),
             input::KEY_END => (String::from("End"), String::from("End"), None),
+            input::KEY_DELETE => (String::from("Delete"), String::from("Delete"), None),
+            input::KEY_INSERT => (String::from("Insert"), String::from("Insert"), None),
             8 | 127 => (String::from("Backspace"), String::from("Backspace"), None),
             9 => (String::from("Tab"), String::from("Tab"), Some('\t')),
             10 | 13 => (String::from("Enter"), String::from("Enter"), Some('\n')),
@@ -3568,6 +3766,164 @@ impl DesktopUI {
         (key, code, text, mods, repeat)
     }
 
+
+    /// Beta 1.01: text of the focused field in the top window,
+    /// for Ctrl-C. Password fields return None — the clipboard
+    /// must not become a password leak.
+    fn focused_text(&self) -> Option<String> {
+        use crate::desktop::apps::AppKind;
+        match self.effective_top() {
+            Some(WinId::Browser) if self.browser_url_focused => {
+                Some(self.browser_url.clone())
+            }
+            Some(WinId::Browser) => Some(crate::browser::current_url()),
+            Some(WinId::FileManager) => self
+                .fm_selected
+                .and_then(|idx| self.fm_row_path(idx)),
+            Some(WinId::App) => {
+                let app = self.app_window.as_ref()?;
+                match app.kind {
+                    AppKind::Notepad if app.note_prompt > 0 => {
+                        Some(app.note_prompt_text.clone())
+                    }
+                    AppKind::Notepad => Some(app.note_text.clone()),
+                    AppKind::Terminal => Some(app.term_input.clone()),
+                    AppKind::Settings if app.set_edit_stage > 0 => Some(
+                        match app.set_edit_stage {
+                            1 => app.set_name.clone(),
+                            2 => app.set_spec.clone(),
+                            _ => app.set_prompt.clone(),
+                        },
+                    ),
+                    AppKind::UserManager if app.add_stage == 1 => {
+                        Some(app.add_username.clone())
+                    }
+                    AppKind::Paint if app.paint_text_pos.is_some() => {
+                        Some(app.paint_text.clone())
+                    }
+                    _ => None,
+                }
+            }
+            None => None,
+        }
+    }
+
+    /// Beta 1.01: the mutable focused app field + cap + multiline,
+    /// for paste / cut / select-all-replace.
+    fn app_field_mut(
+        app: &mut crate::desktop::apps::AppWindow,
+    ) -> Option<(&mut String, usize, bool)> {
+        use crate::desktop::apps::AppKind;
+        match app.kind {
+            AppKind::Notepad if app.note_prompt > 0 => {
+                Some((&mut app.note_prompt_text, 128, false))
+            }
+            AppKind::Notepad => Some((&mut app.note_text, 16000, true)),
+            AppKind::Terminal => Some((&mut app.term_input, 100, false)),
+            AppKind::Settings if app.set_edit_stage == 1 => {
+                Some((&mut app.set_name, 40, false))
+            }
+            AppKind::Settings if app.set_edit_stage == 2 => {
+                Some((&mut app.set_spec, 60, false))
+            }
+            AppKind::Settings if app.set_edit_stage > 0 => {
+                Some((&mut app.set_prompt, 500, false))
+            }
+            AppKind::UserManager if app.add_stage == 1 => {
+                Some((&mut app.add_username, 32, false))
+            }
+            AppKind::UserManager if app.add_stage > 0 => {
+                Some((&mut app.add_password, 32, false))
+            }
+            AppKind::Paint if app.paint_text_pos.is_some() => {
+                Some((&mut app.paint_text, 64, false))
+            }
+            _ => None,
+        }
+    }
+
+    /// Beta 1.01: clear the focused text field (cut, or the
+    /// replace half of select-all + typing/paste).
+    fn clear_focused_text(&mut self) -> bool {
+        match self.effective_top() {
+            Some(WinId::Browser) if self.browser_url_focused => {
+                self.browser_url.clear();
+                self.browser_url_caret = 0;
+                true
+            }
+            Some(WinId::App) => match &mut self.app_window {
+                Some(app) => match Self::app_field_mut(app) {
+                    Some((field, _, _)) => {
+                        field.clear();
+                        true
+                    }
+                    None => false,
+                },
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Beta 1.01: paste into the focused field, replacing a
+    /// Ctrl-A selection. Single-line fields strip newlines.
+    fn paste_focused(&mut self, text: &str) -> bool {
+        if self.select_all {
+            self.clear_focused_text();
+            self.select_all = false;
+        }
+        match self.effective_top() {
+            Some(WinId::Browser) if self.browser_url_focused => {
+                for ch in text.chars() {
+                    if self.browser_url.len() >= 512 {
+                        break;
+                    }
+                    if (ch as u32) >= 0x20 && ch as u32 != 0x7F {
+                        self.browser_url.insert(self.browser_url_caret, ch);
+                        self.browser_url_caret += ch.len_utf8();
+                    }
+                }
+                true
+            }
+            Some(WinId::App) => match &mut self.app_window {
+                Some(app) => match Self::app_field_mut(app) {
+                    Some((field, cap, multiline)) => {
+                        for ch in text.chars() {
+                            if field.len() >= cap {
+                                break;
+                            }
+                            if (multiline && ch == '\n')
+                                || ((ch as u32) >= 0x20 && ch as u32 != 0x7F)
+                            {
+                                field.push(ch);
+                            }
+                        }
+                        true
+                    }
+                    None => false,
+                },
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Beta 1.01: does the open app have a Tab-traversable text
+    /// field / form right now?
+    fn app_tab_field(&self) -> bool {
+        use crate::desktop::apps::AppKind;
+        match &self.app_window {
+            Some(app) => match app.kind {
+                AppKind::Settings => app.set_edit_stage > 0,
+                AppKind::UserManager => app.add_stage > 0,
+                AppKind::Notepad => true,
+                AppKind::Paint => app.paint_text_pos.is_some(),
+                _ => false,
+            },
+            None => false,
+        }
+    }
+
     /// Route a typed key to the browser URL bar when it has focus.
     /// Returns true if the key was consumed (redraw needed).
     pub fn handle_key(&mut self, ascii: u8) -> bool {
@@ -3592,96 +3948,67 @@ impl DesktopUI {
         // navigation (Tab cycles dock focus, Enter activates).
         match ascii {
             3 | 24 => {
-                // Copy (3) / cut (24) the focused text field.
-                let text = if let Some(app) = &self.app_window {
-                    match app.kind {
-                        crate::desktop::apps::AppKind::Notepad => Some(app.note_text.clone()),
-                        crate::desktop::apps::AppKind::Terminal => Some(app.term_input.clone()),
-                        _ => None,
+                // Ctrl-C copy / Ctrl-X cut the focused field
+                // (Beta 1.01: top-window aware, all app prompt
+                // fields included, passwords never copied).
+                let text = self.focused_text();
+                match text {
+                    Some(text) if !text.is_empty() => {
+                        crate::platform::clipboard_set(&text);
+                        println!("[desktop] Copied {} bytes to clipboard", text.len());
                     }
-                } else if self.browser_open {
-                    Some(if self.browser_url_focused {
-                        self.browser_url.clone()
-                    } else {
-                        crate::browser::current_url()
-                    })
-                } else {
-                    None
-                };
-                if let Some(text) = text {
-                    crate::platform::clipboard_set(&text);
-                    if ascii == 24 {
-                        if let Some(app) = &mut self.app_window {
-                            match app.kind {
-                                crate::desktop::apps::AppKind::Notepad => app.note_text.clear(),
-                                crate::desktop::apps::AppKind::Terminal => app.term_input.clear(),
-                                _ => {}
-                            }
-                        } else if self.browser_url_focused {
-                            self.browser_url.clear();
+                    _ => {
+                        if ascii == 3 {
+                            return false;
                         }
                     }
-                    return true;
                 }
-                return false;
+                if ascii == 24 {
+                    self.clear_focused_text();
+                    self.select_all = false;
+                }
+                return true;
             }
             22 => {
-                // Paste into the focused field (printable + newline
-                // for Notepad; single-line fields strip newlines).
+                // Ctrl-V paste into the focused field.
                 let text = crate::platform::clipboard_get();
                 if text.is_empty() {
                     return false;
                 }
-                if let Some(app) = &mut self.app_window {
-                    match app.kind {
-                        crate::desktop::apps::AppKind::Notepad => {
-                            for ch in text.chars() {
-                                if app.note_text.len() >= 16000 {
-                                    break;
-                                }
-                                if ch == '\n' || ((ch as u32) >= 0x20 && ch as u32 != 0x7F) {
-                                    app.note_text.push(ch);
-                                }
-                            }
-                            return true;
-                        }
-                        crate::desktop::apps::AppKind::Terminal => {
-                            for ch in text.chars() {
-                                if app.term_input.len() >= 100 {
-                                    break;
-                                }
-                                if (ch as u32) >= 0x20 && ch as u32 != 0x7F {
-                                    app.term_input.push(ch);
-                                }
-                            }
-                            return true;
-                        }
-                        _ => return false,
-                    }
-                }
-                if self.browser_open && self.browser_url_focused {
-                    for ch in text.chars() {
-                        if self.browser_url.len() >= 512 {
-                            break;
-                        }
-                        if (ch as u32) >= 0x20 && ch as u32 != 0x7F {
-                            self.browser_url.push(ch);
-                        }
-                    }
-                    return true;
-                }
-                return false;
+                return self.paste_focused(&text);
             }
             1 => {
-                // Ctrl+A: select-all == copy-all in this UI (no
-                // selection model yet); same source as Ctrl+C.
-                return self.handle_key(3);
+                // Ctrl-A: select all in the focused field
+                // (Beta 1.01: a real selection — highlighted,
+                // replaced by typing/paste — not copy-all).
+                // In Files it selects the first row's path field
+                // equivalent: no text field, so just report.
+                let has = self.focused_text().map(|t| !t.is_empty()).unwrap_or(false);
+                self.select_all = has
+                    && matches!(self.effective_top(), Some(WinId::Browser) | Some(WinId::App))
+                    && !(self.effective_top() == Some(WinId::Browser)
+                        && !self.browser_url_focused);
+                if self.browser_url_focused {
+                    self.browser_url_caret = self.browser_url.len();
+                }
+                return self.select_all;
             }
-            9 if self.browser_open && !self.browser_url_focused && self.app_window.is_none() => {
+            9 if self.browser_open && self.browser_url_focused
+                && self.effective_top() == Some(WinId::Browser) =>
+            {
+                // Tab out of the address bar into the page.
+                self.browser_url_focused = false;
+                self.select_all = false;
+                crate::browser::focus_next(false);
+                return true;
+            }
+            9 if self.browser_open && !self.browser_url_focused
+                && self.effective_top() == Some(WinId::Browser) =>
+            {
                 // Tab in the browser: cycle screen-reader stops on
                 // the page (Stage 76), speaking each when the
-                // reader is on. Dock Tab resumes when the browser
-                // window is closed.
+                // reader is on. (Rich key events take the page
+                // focus-traversal path in handle_key_event.)
                 match crate::browser::a11y_focus_next() {
                     Some(desc) => {
                         crate::platform::speak(&desc);
@@ -3690,9 +4017,75 @@ impl DesktopUI {
                     None => return false,
                 }
             }
-            9 if matches!(self.app_window.as_ref().map(|a| a.kind),
-                    Some(crate::desktop::apps::AppKind::Terminal)) => {
+            9 if self.effective_top() == Some(WinId::App)
+                && matches!(self.app_window.as_ref().map(|a| a.kind),
+                    Some(crate::desktop::apps::AppKind::Terminal)) =>
+            {
                 if let Some(app) = &mut self.app_window { app.term_complete(); }
+                return true;
+            }
+            9 if self.effective_top() == Some(WinId::App) && self.app_tab_field() => {
+                // Beta 1.01 (Jeff): Tab moves between fields in
+                // app forms, like Enter but without submitting
+                // the last field.
+                use crate::desktop::apps::AppKind;
+                self.select_all = false;
+                if let Some(app) = &mut self.app_window {
+                    match app.kind {
+                        AppKind::Settings => {
+                            app.set_edit_stage = match app.set_edit_stage {
+                                1 => 2,
+                                2 => 3,
+                                _ => 1,
+                            };
+                            app.set_status = String::from(match app.set_edit_stage {
+                                1 => "Name field (Tab: next, Enter on prompt: save)",
+                                2 => "Schedule field (Tab: next)",
+                                _ => "Prompt field (Tab: back to name, Enter: save)",
+                            });
+                        }
+                        AppKind::UserManager => {
+                            app.add_stage = if app.add_stage == 1 { 2 } else { 1 };
+                            app.user_status = String::from(if app.add_stage == 1 {
+                                "New username (Tab: password)"
+                            } else {
+                                "New password, 4+ chars (Tab: username, Enter: create)"
+                            });
+                        }
+                        AppKind::Notepad if app.note_prompt == 4 => {
+                            app.note_replace_from = app.note_prompt_text.clone();
+                            app.note_prompt_text.clear();
+                            app.note_prompt = 5;
+                            app.note_status =
+                                String::from("Replace with: type, Enter");
+                        }
+                        AppKind::Notepad if app.note_prompt > 0 => {
+                            app.note_prompt_enter();
+                        }
+                        AppKind::Notepad => {
+                            if app.note_text.len() < 16000 {
+                                app.note_text.push('\t');
+                            }
+                        }
+                        AppKind::Paint => {
+                            app.paint_stamp_text();
+                        }
+                        _ => {}
+                    }
+                }
+                return true;
+            }
+            9 if self.effective_top() == Some(WinId::FileManager) => {
+                // Tab in Files: next row (wraps).
+                let count = self.fm_display_count();
+                if count == 0 {
+                    return false;
+                }
+                let next = match self.fm_selected {
+                    Some(i) if i + 1 < count => i + 1,
+                    _ => 0,
+                };
+                self.fm_select(next);
                 return true;
             }
             9 => {
@@ -3716,18 +4109,15 @@ impl DesktopUI {
             }
             b'\n' | b'\r' if self.browser_open
                 && !self.browser_url_focused
-                && self.app_window.is_none() =>
+                && self.effective_top() == Some(WinId::Browser) =>
             {
                 // Enter activates the screen-reader focused
-                // link/button on the page (Stage 76). If nothing
-                // activatable is focused, fall through by
-                // returning false is wrong (key would type into
-                // the page) — consume it either way.
+                // link/button on the page (Stage 76).
                 crate::browser::a11y_activate();
                 return true;
             }
             b'\n' | b'\r' if self.dock_focus.is_some()
-                && self.app_window.is_none()
+                && self.effective_top().is_none()
                 && !self.browser_url_focused =>
             {
                 // Enter activates the Tab-focused dock icon, via
@@ -3742,67 +4132,192 @@ impl DesktopUI {
             }
             _ => {}
         }
-        // Stage 11: an open app window has keyboard focus first.
-        if self.app_window.is_some() && self.handle_app_key(ascii) {
+        use crate::drivers::input as input;
+        // Beta 1.01: the address bar, when the browser is the top
+        // window and the bar is focused, gets keys before any app
+        // window behind it (that precedence bug made typing
+        // vanish into a covered Notepad/Terminal).
+        if self.effective_top() == Some(WinId::Browser) && self.browser_url_focused {
+            match ascii {
+                b'\n' | b'\r' => {
+                    self.browser_navigate();
+                    return true;
+                }
+                8 | 127 => {
+                    if self.select_all {
+                        self.clear_focused_text();
+                        self.select_all = false;
+                    } else if self.browser_url_caret > 0 {
+                        let prev = self.browser_url[..self.browser_url_caret]
+                            .char_indices().last().map(|(i, _)| i).unwrap_or(0);
+                        self.browser_url.remove(prev);
+                        self.browser_url_caret = prev;
+                    }
+                    return true;
+                }
+                input::KEY_DELETE => {
+                    if self.select_all {
+                        self.clear_focused_text();
+                        self.select_all = false;
+                    } else if self.browser_url_caret < self.browser_url.len() {
+                        self.browser_url.remove(self.browser_url_caret);
+                    }
+                    return true;
+                }
+                input::KEY_LEFT => {
+                    self.select_all = false;
+                    if self.browser_url_caret > 0 {
+                        self.browser_url_caret = self.browser_url[..self.browser_url_caret]
+                            .char_indices().last().map(|(i, _)| i).unwrap_or(0);
+                    }
+                    return true;
+                }
+                input::KEY_RIGHT => {
+                    self.select_all = false;
+                    if self.browser_url_caret < self.browser_url.len() {
+                        let ch_len = self.browser_url[self.browser_url_caret..]
+                            .chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+                        self.browser_url_caret += ch_len;
+                    }
+                    return true;
+                }
+                input::KEY_HOME => {
+                    self.select_all = false;
+                    self.browser_url_caret = 0;
+                    return true;
+                }
+                input::KEY_END => {
+                    self.select_all = false;
+                    self.browser_url_caret = self.browser_url.len();
+                    return true;
+                }
+                32..=126 => {
+                    if self.select_all {
+                        self.clear_focused_text();
+                        self.select_all = false;
+                    }
+                    // TK2-28: 512-char cap with a once-per-edit warning.
+                    if self.browser_url.len() < 512 {
+                        self.browser_url.insert(self.browser_url_caret, ascii as char);
+                        self.browser_url_caret += 1;
+                        self.browser_url_warned = false;
+                    } else if !self.browser_url_warned {
+                        self.browser_url_warned = true;
+                        println!("[desktop] URL too long: kept the first 512 characters");
+                    }
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        // An app window gets keys when it is the top window.
+        if self.effective_top() == Some(WinId::App) && self.handle_app_key(ascii) {
             return true;
         }
-        // TK2-42: arrow / page keys scroll the Terminal's
-        // scroll-back when it is open. (Checked after the app
-        // window, so typing still goes to the Terminal — its key
-        // handler ignores these codes — and before the browser, so
-        // they do not scroll the page underneath.)
-        if let Some(app) = &mut self.app_window {
-            if app.kind == crate::desktop::apps::AppKind::Terminal {
-                use crate::drivers::input as input;
-                let max_lines = crate::desktop::apps::AppWindow::term_max_lines() as isize;
-                let max_scroll = app.term_max_scroll() as isize;
-                if ascii == input::KEY_UP { app.term_history_move(-1); return true; }
-                if ascii == input::KEY_DOWN { app.term_history_move(1); return true; }
-                let delta: Option<isize> = match ascii {
-                    input::KEY_PGDN => Some(-max_lines),
-                    input::KEY_PGUP => Some(max_lines),
-                    input::KEY_HOME => Some(max_scroll - app.term_scroll as isize),
-                    input::KEY_END => Some(-(app.term_scroll as isize)),
-                    _ => None,
-                };
-                if let Some(delta) = delta {
-                    app.term_scroll_by(delta);
-                    return true; // Consumed, even at the limit
+        // TK2-42: Terminal scroll-back / history keys.
+        if self.effective_top() == Some(WinId::App) {
+            if let Some(app) = &mut self.app_window {
+                if app.kind == crate::desktop::apps::AppKind::Terminal {
+                    let max_lines = crate::desktop::apps::AppWindow::term_max_lines() as isize;
+                    let max_scroll = app.term_max_scroll() as isize;
+                    if ascii == input::KEY_UP { app.term_history_move(-1); return true; }
+                    if ascii == input::KEY_DOWN { app.term_history_move(1); return true; }
+                    let delta: Option<isize> = match ascii {
+                        input::KEY_PGDN => Some(-max_lines),
+                        input::KEY_PGUP => Some(max_lines),
+                        input::KEY_HOME => Some(max_scroll - app.term_scroll as isize),
+                        input::KEY_END => Some(-(app.term_scroll as isize)),
+                        _ => None,
+                    };
+                    if let Some(delta) = delta {
+                        app.term_scroll_by(delta);
+                        return true;
+                    }
                 }
             }
         }
-        // TK2-29: arrow / page keys scroll the File Manager listing
-        // when it is the top window. (Checked before the browser, so
-        // the keys go to the window on top; with the browser on top
-        // they scroll the page as before.)
-        if self.filemanager_open
-            && self.z_order.last() == Some(&WinId::FileManager)
-        {
-            use crate::drivers::input as input;
-            let max = self.fm_display_count()
-                .saturating_sub(Self::FM_VISIBLE_ROWS) as isize;
-            let delta: Option<isize> = match ascii {
-                input::KEY_DOWN => Some(1),
-                input::KEY_UP => Some(-1),
-                input::KEY_PGDN => Some(Self::FM_VISIBLE_ROWS as isize),
-                input::KEY_PGUP => Some(-(Self::FM_VISIBLE_ROWS as isize)),
-                input::KEY_HOME => Some(-(self.fm_scroll as isize)),
-                input::KEY_END => Some(max - self.fm_scroll as isize),
-                _ => None,
-            };
-            if let Some(delta) = delta {
-                self.fm_scroll_by(delta);
-                return true; // Consumed, even at the limit
+        // Beta 1.01: File Manager keyboard — arrows move the
+        // selection (they only scrolled before, so on a short
+        // listing they visibly did nothing), Enter/Right opens,
+        // Left goes up, typing jumps to a name (type-ahead).
+        if self.effective_top() == Some(WinId::FileManager) {
+            let count = self.fm_display_count();
+            let cur = self.fm_selected.unwrap_or(0);
+            match ascii {
+                input::KEY_DOWN => {
+                    if count > 0 { self.fm_select((cur + 1).min(count - 1)); }
+                    return true;
+                }
+                input::KEY_UP => {
+                    if count > 0 { self.fm_select(cur.saturating_sub(1)); }
+                    return true;
+                }
+                input::KEY_PGDN => {
+                    if count > 0 {
+                        self.fm_select((cur + Self::FM_VISIBLE_ROWS).min(count - 1));
+                    }
+                    return true;
+                }
+                input::KEY_PGUP => {
+                    if count > 0 {
+                        self.fm_select(cur.saturating_sub(Self::FM_VISIBLE_ROWS));
+                    }
+                    return true;
+                }
+                input::KEY_HOME => {
+                    if count > 0 { self.fm_select(0); }
+                    return true;
+                }
+                input::KEY_END => {
+                    if count > 0 { self.fm_select(count - 1); }
+                    return true;
+                }
+                b'\n' | b'\r' | input::KEY_RIGHT => {
+                    if count > 0 {
+                        // Right only enters folders; Enter opens anything.
+                        if ascii == input::KEY_RIGHT && !self.fm_row_is_dir(cur) {
+                            return true;
+                        }
+                        return self.fm_open_row(cur);
+                    }
+                    return true;
+                }
+                input::KEY_LEFT => {
+                    if self.fm_path != "/" {
+                        let parent = match self.fm_path.rfind('/') {
+                            Some(0) | None => String::from("/"),
+                            Some(i) => self.fm_path[..i].to_string(),
+                        };
+                        self.fm_navigate(&parent);
+                    }
+                    return true;
+                }
+                32..=126 => {
+                    // Type-ahead: next row starting with this
+                    // letter, wrapping (repeated presses cycle).
+                    if count > 0 {
+                        let want = (ascii as char).to_ascii_lowercase();
+                        for step in 1..=count {
+                            let idx = (cur + step) % count;
+                            if let Some(name) = self.fm_row_name(idx) {
+                                if name.chars().next()
+                                    .map(|c| c.to_ascii_lowercase() == want)
+                                    .unwrap_or(false)
+                                {
+                                    self.fm_select(idx);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }
+                _ => {}
             }
         }
-        // TK2-06: arrow / page keys scroll the browser page when it
-        // is open. (Checked after the app window, so an open app keeps
-        // its keys; the app handlers ignore these codes, so with no
-        // app open they reach the browser. They are also ignored while
-        // typing in the URL bar — scrolling there would fight editing.)
-        if self.browser_open && !self.browser_url_focused {
-            use crate::drivers::input as input;
-            // Content area is the window minus the 80 px toolbar.
+        // TK2-06: arrow / page keys scroll the browser page when
+        // it is the top window and the address bar is not focused.
+        if self.effective_top() == Some(WinId::Browser) && !self.browser_url_focused {
             const VISIBLE_H: u32 = BROWSER_HEIGHT - 80;
             let dy: Option<i32> = match ascii {
                 input::KEY_DOWN => Some(60),
@@ -3815,37 +4330,7 @@ impl DesktopUI {
                 return crate::browser::scroll_by(dy, VISIBLE_H);
             }
         }
-        if !self.browser_open || !self.browser_url_focused {
-            return false;
-        }
-        match ascii {
-            b'\n' | b'\r' => {
-                // Enter: navigate and drop focus
-                self.browser_navigate();
-                true
-            }
-            8 | 127 => {
-                // Backspace
-                self.browser_url.pop();
-                true
-            }
-            32..=126 => {
-                // Printable ASCII. TK2-28: the old 100-char cap
-                // silently truncated URLs (a 222-char URL navigated
-                // mangled and 404d with no warning). The bar now
-                // takes 512 chars, and hitting the cap prints a
-                // warning once per over-long edit.
-                if self.browser_url.len() < 512 {
-                    self.browser_url.push(ascii as char);
-                    self.browser_url_warned = false;
-                } else if !self.browser_url_warned {
-                    self.browser_url_warned = true;
-                    println!("[desktop] URL too long: kept the first 512 characters");
-                }
-                true
-            }
-            _ => false,
-        }
+        false
     }
 
     /// Switch access: activate the scanned item (dock icon or

@@ -204,6 +204,9 @@ struct WizardUi {
     graphical: bool,
     values: [String; 5],
     error: String,
+    /// Beta 1.01: Ctrl-A selected the whole focused field;
+    /// typing / Backspace / paste replaces it (drawn highlighted).
+    selected_all: bool,
 }
 
 const FIELD_LABELS: [&str; 5] = [
@@ -225,6 +228,7 @@ impl WizardUi {
             graphical,
             values: Default::default(),
             error: String::new(),
+            selected_all: false,
         }
     }
 
@@ -271,7 +275,12 @@ impl WizardUi {
             } else {
                 colors::rgb(200, 200, 205)
             };
-            driver.fill_rect(card_x + 32, y, (card_w - 64) as u32, 34, colors::rgb(248, 248, 250));
+            let field_bg = if focused && self.selected_all && !self.values[i].is_empty() {
+                colors::rgb(204, 229, 255)
+            } else {
+                colors::rgb(248, 248, 250)
+            };
+            driver.fill_rect(card_x + 32, y, (card_w - 64) as u32, 34, field_bg);
             driver.draw_rect(card_x + 32, y, (card_w - 64) as u32, 34, border);
             if focused {
                 driver.draw_rect(card_x + 33, y + 1, (card_w - 66) as u32, 32, border);
@@ -307,7 +316,7 @@ impl WizardUi {
             driver.draw_text_prop(&self.error, card_x + 32, y + 4, colors::rgb(190, 30, 30), 1);
         }
         driver.draw_text_prop(
-            "Enter: next field    Ctrl-C: restart setup (cannot be skipped)",
+            "Tab/Enter: next field    Ctrl-A: select all    Ctrl-V: paste    Ctrl-C: restart",
             card_x + 32,
             card_y + card_h - 30,
             colors::rgb(110, 110, 120),
@@ -321,6 +330,7 @@ impl WizardUi {
     /// graphical. Returns None on Ctrl-C/Ctrl-D.
     fn prompt(&mut self, idx: usize, prompt: &str, masked: bool) -> Option<String> {
         self.values[idx].clear();
+        self.selected_all = false;
         if self.graphical {
             self.draw(idx);
         }
@@ -329,16 +339,71 @@ impl WizardUi {
             crate::drivers::timer::watchdog_kick();
             match crate::console::getchar() {
                 None => core::hint::spin_loop(),
-                Some(b'\n') | Some(b'\r') => {
+                // Beta 1.01 (Jeff): Tab moves to the next field,
+                // exactly like Enter — the form is sequential, so
+                // both advance; validation still runs per field.
+                Some(b'\n') | Some(b'\r') | Some(b'\t') => {
                     println!();
+                    self.selected_all = false;
                     return Some(self.values[idx].clone());
+                }
+                Some(1) => {
+                    // Ctrl-A: select all in this field.
+                    self.selected_all = !self.values[idx].is_empty();
+                    if self.graphical {
+                        self.draw(idx);
+                    }
+                }
+                Some(22) => {
+                    // Ctrl-V: paste (single line, printable only),
+                    // replacing a Ctrl-A selection.
+                    let text = crate::platform::clipboard_get();
+                    if self.selected_all {
+                        self.values[idx].clear();
+                        self.selected_all = false;
+                    }
+                    for ch in text.chars() {
+                        if self.values[idx].len() >= 64 {
+                            break;
+                        }
+                        if (' '..='~').contains(&ch) {
+                            self.values[idx].push(ch);
+                            if masked {
+                                print!("*");
+                            } else {
+                                print!("{}", ch);
+                            }
+                        }
+                    }
+                    if self.graphical {
+                        self.draw(idx);
+                    }
+                }
+                Some(24) => {
+                    // Ctrl-X: cut (never a password field — the
+                    // clipboard must not become a password leak;
+                    // Ctrl-C stays the documented setup restart).
+                    if !masked && !self.values[idx].is_empty() {
+                        crate::platform::clipboard_set(&self.values[idx].clone());
+                    }
+                    self.values[idx].clear();
+                    self.selected_all = false;
+                    if self.graphical {
+                        self.draw(idx);
+                    }
                 }
                 Some(3) | Some(4) => {
                     println!();
                     return None;
                 }
                 Some(8) | Some(127) => {
-                    if self.values[idx].pop().is_some() {
+                    if self.selected_all {
+                        self.values[idx].clear();
+                        self.selected_all = false;
+                        if self.graphical {
+                            self.draw(idx);
+                        }
+                    } else if self.values[idx].pop().is_some() {
                         print!("\x08 \x08");
                         if self.graphical {
                             self.draw(idx);
@@ -346,6 +411,10 @@ impl WizardUi {
                     }
                 }
                 Some(c) if (32..=126).contains(&c) && self.values[idx].len() < 64 => {
+                    if self.selected_all {
+                        self.values[idx].clear();
+                        self.selected_all = false;
+                    }
                     self.values[idx].push(c as char);
                     if masked {
                         print!("*");

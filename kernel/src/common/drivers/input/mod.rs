@@ -147,11 +147,41 @@ static MOUSE_BTNS: AtomicU64 = AtomicU64::new(0);
 /// never seen — the Go button "did nothing" 0/4 after a typing burst.
 /// The IRQ handler latches the 0->1 edge with the position at that
 /// moment; the event loop consumes it with `take_button_press()`.
-/// One flag, not a queue: two presses inside one blocked window
-/// collapse to one click.
-static MOUSE_PRESS_PENDING: AtomicU64 = AtomicU64::new(0);
-static MOUSE_PRESS_X: AtomicI32 = AtomicI32::new(0);
-static MOUSE_PRESS_Y: AtomicI32 = AtomicI32::new(0);
+/// Beta 1.01: a small SPSC ring, not one flag — two presses
+/// inside one blocked redraw (a double-click on a .htm file)
+/// used to collapse to one click, and the tick each press
+/// actually happened at travels with it so double-click timing
+/// measures press-to-press, not consumption-to-consumption.
+const PRESS_Q_LEN: usize = 8;
+static PRESS_Q_HEAD: AtomicU64 = AtomicU64::new(0);
+static PRESS_Q_TAIL: AtomicU64 = AtomicU64::new(0);
+static PRESS_Q_X: [AtomicI32; PRESS_Q_LEN] = [
+    AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0),
+    AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0),
+];
+static PRESS_Q_Y: [AtomicI32; PRESS_Q_LEN] = [
+    AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0),
+    AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0),
+];
+static PRESS_Q_TICK: [AtomicU64; PRESS_Q_LEN] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+
+/// Queue one left-button press edge (IRQ / USB inject producer).
+fn push_button_press(x: i32, y: i32) {
+    let tail = PRESS_Q_TAIL.load(Ordering::Relaxed);
+    let head = PRESS_Q_HEAD.load(Ordering::Relaxed);
+    if tail.wrapping_sub(head) >= PRESS_Q_LEN as u64 {
+        return; // full: drop, never block the IRQ handler
+    }
+    let idx = (tail % PRESS_Q_LEN as u64) as usize;
+    PRESS_Q_X[idx].store(x, Ordering::Relaxed);
+    PRESS_Q_Y[idx].store(y, Ordering::Relaxed);
+    PRESS_Q_TICK[idx].store(
+        crate::arch::interrupts::get_timer_ticks(), Ordering::Relaxed);
+    PRESS_Q_TAIL.store(tail.wrapping_add(1), Ordering::Release);
+}
 /// Latched left-button release (TK2-14). Same pattern as the press
 /// latch: the event loop samples the button LEVEL at ~40 Hz but can
 /// block for ~0.7 s inside a redraw, so a drag whose move steps and
@@ -230,6 +260,8 @@ pub const KEY_LEFT: u8 = 0x85;
 pub const KEY_RIGHT: u8 = 0x86;
 pub const KEY_HOME: u8 = 0x87;
 pub const KEY_END: u8 = 0x88;
+pub const KEY_DELETE: u8 = 0x89;
+pub const KEY_INSERT: u8 = 0x8A;
 
 /// Keyboard driver
 pub struct KeyboardDriver {
@@ -327,6 +359,8 @@ impl KeyboardDriver {
                     0x4D => KEY_RIGHT,
                     0x47 => KEY_HOME,
                     0x4F => KEY_END,
+                    0x53 => KEY_DELETE,
+                    0x52 => KEY_INSERT,
                     _ => 0,
                 }
             };
@@ -761,9 +795,7 @@ impl MouseDriver {
         // that moment, so a press that starts and ends while the event
         // loop is blocked is still delivered as a click.
         if new_btns & 0x01 != 0 && old_btns & 0x01 == 0 {
-            MOUSE_PRESS_X.store(x, Ordering::Relaxed);
-            MOUSE_PRESS_Y.store(y, Ordering::Relaxed);
-            MOUSE_PRESS_PENDING.store(1, Ordering::Relaxed);
+            push_button_press(x, y);
         }
         // TK2-14: latch the left-button 1->0 edge the same way, so a
         // drag that ends while the event loop is blocked still lands
@@ -939,13 +971,24 @@ pub fn mouse_buttons() -> u8 {
 /// Take a latched left-button press, if one is pending (TK-03).
 /// Returns the mouse position at the moment the button went down.
 pub fn take_button_press() -> Option<(i32, i32)> {
-    if MOUSE_PRESS_PENDING.swap(0, Ordering::Relaxed) == 0 {
+    take_button_press_timed().map(|(x, y, _)| (x, y))
+}
+
+/// Beta 1.01: next queued press with the tick it happened at.
+pub fn take_button_press_timed() -> Option<(i32, i32, u64)> {
+    let head = PRESS_Q_HEAD.load(Ordering::Relaxed);
+    let tail = PRESS_Q_TAIL.load(Ordering::Acquire);
+    if head == tail {
         return None;
     }
-    Some((
-        MOUSE_PRESS_X.load(Ordering::Relaxed),
-        MOUSE_PRESS_Y.load(Ordering::Relaxed),
-    ))
+    let idx = (head % PRESS_Q_LEN as u64) as usize;
+    let out = (
+        PRESS_Q_X[idx].load(Ordering::Relaxed),
+        PRESS_Q_Y[idx].load(Ordering::Relaxed),
+        PRESS_Q_TICK[idx].load(Ordering::Relaxed),
+    );
+    PRESS_Q_HEAD.store(head.wrapping_add(1), Ordering::Release);
+    Some(out)
 }
 
 /// Take a latched left-button release, if one is pending (TK2-14).
@@ -1052,9 +1095,7 @@ pub fn inject_mouse_state(x: i32, y: i32, buttons: u8) {
     let new_btns = (buttons & 0x07) as u64;
     let old_btns = MOUSE_BTNS.swap(new_btns, Ordering::Relaxed);
     if new_btns & 0x01 != 0 && old_btns & 0x01 == 0 {
-        MOUSE_PRESS_X.store(x, Ordering::Relaxed);
-        MOUSE_PRESS_Y.store(y, Ordering::Relaxed);
-        MOUSE_PRESS_PENDING.store(1, Ordering::Relaxed);
+        push_button_press(x, y);
     }
     if new_btns & 0x01 == 0 && old_btns & 0x01 != 0 {
         MOUSE_RELEASE_X.store(x, Ordering::Relaxed);

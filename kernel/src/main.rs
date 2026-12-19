@@ -942,7 +942,7 @@ fn desktop_event_loop() {
     let mut last_click_x: i32 = 0;
     let mut last_click_y: i32 = 0;
     let mut last_button_state: u8 = 0;
-    const DOUBLE_CLICK_TIME: u64 = 500; // ~500 ms at the PIT's nominal 1000 Hz (the old comment said 100 ticks/s — wrong; the PIT is programmed for 1000 Hz in drivers/timer.rs, so the old value of 50 was ~50 ms, far too short for a human double-click, and 150 was ~150 ms). A click also triggers a full desktop redraw, and under QEMU/TCG that redraw can take ~0.7 s before the loop consumes the next press, so the window must cover both the human gap and one redraw cycle (TK2-30).
+    const DOUBLE_CLICK_TIME: u64 = 1000; // Beta 1.01: press-to-press (latched tick), forgiving window // ~500 ms at the PIT's nominal 1000 Hz (the old comment said 100 ticks/s — wrong; the PIT is programmed for 1000 Hz in drivers/timer.rs, so the old value of 50 was ~50 ms, far too short for a human double-click, and 150 was ~150 ms). A click also triggers a full desktop redraw, and under QEMU/TCG that redraw can take ~0.7 s before the loop consumes the next press, so the window must cover both the human gap and one redraw cycle (TK2-30).
     const DOUBLE_CLICK_DIST: i32 = 20; // 20 pixels radius (was 10)
 
     loop {
@@ -1102,8 +1102,13 @@ fn desktop_event_loop() {
                             }
                             let ch = if event.unicode != 0 {
                                 char::from_u32(event.unicode).unwrap_or('\0')
-                            } else {
+                            } else if event.ascii < 0x80 {
                                 event.ascii as char
+                            } else {
+                                // Extended-key codes (0x81..) are
+                                // not text; as a char they would
+                                // masquerade as Unicode input.
+                                '\0'
                             };
                             keys[nkeys] = desktop::ui::KeyEvent {
                                 ch,
@@ -1145,17 +1150,25 @@ fn desktop_event_loop() {
             #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
             let current_buttons = drivers::input::mouse_buttons();
             let button_just_pressed = (current_buttons & 0x01) != 0 && (last_button_state & 0x01) == 0;
-            let click_pos: Option<(i32, i32)> = drivers::input::take_button_press().or_else(|| {
-                if button_just_pressed {
-                    Some(drivers::input::mouse_position())
-                } else {
-                    None
-                }
-            });
+            let click_timed: Option<(i32, i32, u64)> =
+                drivers::input::take_button_press_timed().or_else(|| {
+                    if button_just_pressed {
+                        let (mx, my) = drivers::input::mouse_position();
+                        Some((mx, my, current_tick))
+                    } else {
+                        None
+                    }
+                });
+            let click_pos: Option<(i32, i32)> =
+                click_timed.map(|(mx, my, _)| (mx, my));
 
             if let Some((mouse_x, mouse_y)) = click_pos {
                 // Check for double-click
-                let time_since_last = current_tick - last_click_time;
+                // Press-to-press, not consumption-to-consumption:
+                // the redraw after the first click must not eat
+                // the double-click window (Beta 1.01).
+                let press_tick = click_timed.map(|(_, _, t)| t).unwrap_or(current_tick);
+                let time_since_last = press_tick.saturating_sub(last_click_time);
                 let dx = mouse_x - last_click_x;
                 let dy = mouse_y - last_click_y;
                 let dist_sq = dx * dx + dy * dy;
@@ -1170,7 +1183,7 @@ fn desktop_event_loop() {
                 }
                 
                 // Update last click state
-                last_click_time = current_tick;
+                last_click_time = press_tick;
                 last_click_x = mouse_x;
                 last_click_y = mouse_y;
             }

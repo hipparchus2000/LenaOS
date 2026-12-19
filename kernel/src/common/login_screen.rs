@@ -45,6 +45,9 @@ pub struct LoginScreen {
     /// TK-13: set when the last login attempt failed, so draw() can
     /// show a visible error. Cleared as soon as the user types again.
     login_failed: bool,
+    /// Beta 1.01: Ctrl-A selected the whole focused field;
+    /// typing / Backspace / paste replaces it.
+    selected_all: bool,
 }
 
 /// Focusable fields
@@ -66,6 +69,7 @@ impl LoginScreen {
             cursor_position: 0,
             show_password: false,
             login_failed: false,
+            selected_all: false,
         }
     }
     
@@ -78,6 +82,7 @@ impl LoginScreen {
         self.focused_field = Field::Username;
         self.cursor_position = 0;
         self.login_failed = false;
+        self.selected_all = false;
         self.draw();
     }
     
@@ -158,7 +163,8 @@ impl LoginScreen {
         // Draw username field
         driver.draw_text_prop("Username:", rect_x + 20, rect_y + 130, palette::TEXT_PRIMARY, 1);
         let username_bg = if self.focused_field == Field::Username { palette::INPUT_BORDER_FOCUS } else { palette::INPUT_BORDER };
-        driver.fill_rect(input_x, rect_y + 125, input_w, input_h, colors::WHITE);
+        driver.fill_rect(input_x, rect_y + 125, input_w, input_h,
+            if self.selected_all && self.focused_field == Field::Username { palette::rgb(204, 229, 255) } else { colors::WHITE });
         driver.draw_rect(input_x, rect_y + 125, input_w, input_h, username_bg);
         driver.draw_text_prop(&self.username, input_x + 8, rect_y + 132, palette::TEXT_PRIMARY, 1);
         // Draw cursor if focused
@@ -170,7 +176,8 @@ impl LoginScreen {
         // Draw password field
         driver.draw_text_prop("Password:", rect_x + 20, rect_y + 170, palette::TEXT_PRIMARY, 1);
         let password_bg = if self.focused_field == Field::Password { palette::INPUT_BORDER_FOCUS } else { palette::INPUT_BORDER };
-        driver.fill_rect(input_x, rect_y + 165, input_w, input_h, colors::WHITE);
+        driver.fill_rect(input_x, rect_y + 165, input_w, input_h,
+            if self.selected_all && self.focused_field == Field::Password { palette::rgb(204, 229, 255) } else { colors::WHITE });
         driver.draw_rect(input_x, rect_y + 165, input_w, input_h, password_bg);
         // Use bullets for password display
         let bullets: alloc::string::String = (0..self.password.len()).map(|_| '•').collect();
@@ -201,7 +208,7 @@ impl LoginScreen {
         // Draw hint box
         driver.fill_rect(rect_x + 20, rect_y + 260, 360, 24, palette::HINT_BG);
         driver.draw_rect(rect_x + 20, rect_y + 260, 360, 24, palette::HINT_BORDER);
-        driver.draw_text_prop("Tab: switch field  |  Enter: submit", rect_x + 30, rect_y + 267, palette::TEXT_SECONDARY, 1);
+        driver.draw_text_prop("Tab: switch field  |  Ctrl-A/C/V: select/copy/paste  |  Enter: submit", rect_x + 30, rect_y + 267, palette::TEXT_SECONDARY, 1);
 
         // TK2-15: flip the finished frame to the visible framebuffer.
         driver.present();
@@ -242,7 +249,8 @@ impl LoginScreen {
         // double-buffering above covers the full draw().
         // Redraw username field
         let username_bg = if self.focused_field == Field::Username { palette::INPUT_BORDER_FOCUS } else { palette::INPUT_BORDER };
-        driver.fill_rect(input_x, rect_y + 125, input_w, input_h, colors::WHITE);
+        driver.fill_rect(input_x, rect_y + 125, input_w, input_h,
+            if self.selected_all && self.focused_field == Field::Username { palette::rgb(204, 229, 255) } else { colors::WHITE });
         driver.draw_rect(input_x, rect_y + 125, input_w, input_h, username_bg);
         driver.draw_text_prop(&self.username, input_x + 8, rect_y + 132, palette::TEXT_PRIMARY, 1);
         if self.focused_field == Field::Username {
@@ -252,7 +260,8 @@ impl LoginScreen {
 
         // Redraw password field
         let password_bg = if self.focused_field == Field::Password { palette::INPUT_BORDER_FOCUS } else { palette::INPUT_BORDER };
-        driver.fill_rect(input_x, rect_y + 165, input_w, input_h, colors::WHITE);
+        driver.fill_rect(input_x, rect_y + 165, input_w, input_h,
+            if self.selected_all && self.focused_field == Field::Password { palette::rgb(204, 229, 255) } else { colors::WHITE });
         driver.draw_rect(input_x, rect_y + 165, input_w, input_h, password_bg);
         // Use bullets for password display
         let bullets: alloc::string::String = (0..self.password.len()).map(|_| '•').collect();
@@ -384,6 +393,7 @@ impl LoginScreen {
         match key {
             b'\t' => {
                 // Tab - move to next field
+                self.selected_all = false;
                 println!("[login_screen] Tab pressed, switching field");
                 self.focused_field = match self.focused_field {
                     Field::Username => Field::Password,
@@ -408,6 +418,60 @@ impl LoginScreen {
                     }
                 }
             }
+            1 => {
+                // Ctrl-A: select all in the focused field.
+                self.selected_all = match self.focused_field {
+                    Field::Username => !self.username.is_empty(),
+                    Field::Password => !self.password.is_empty(),
+                    Field::Button => false,
+                };
+                self.redraw_fields();
+                LoginAction::None
+            }
+            3 | 24 => {
+                // Ctrl-C copy / Ctrl-X cut. Username only: the
+                // password must never reach the clipboard.
+                if self.focused_field == Field::Username && !self.username.is_empty() {
+                    crate::platform::clipboard_set(&self.username.clone());
+                }
+                if key == 24 {
+                    match self.focused_field {
+                        Field::Username => self.username.clear(),
+                        Field::Password => self.password.clear(),
+                        Field::Button => {}
+                    }
+                    self.selected_all = false;
+                }
+                self.redraw_fields();
+                LoginAction::None
+            }
+            22 => {
+                // Ctrl-V: paste into the focused field (printable,
+                // single line), replacing a Ctrl-A selection.
+                let text = crate::platform::clipboard_get();
+                let field = match self.focused_field {
+                    Field::Username => Some(&mut self.username),
+                    Field::Password => Some(&mut self.password),
+                    Field::Button => None,
+                };
+                if let Some(field) = field {
+                    if self.selected_all {
+                        field.clear();
+                    }
+                    for ch in text.chars() {
+                        if field.len() >= 32 {
+                            break;
+                        }
+                        if (' '..='~').contains(&ch) {
+                            field.push(ch);
+                        }
+                    }
+                }
+                self.selected_all = false;
+                self.login_failed = false;
+                self.redraw_fields();
+                LoginAction::None
+            }
             27 => {
                 // Escape - clear current field or cancel
                 match self.focused_field {
@@ -425,18 +489,27 @@ impl LoginScreen {
             8 | 127 => {
                 // Backspace — typing again clears a shown login error.
                 self.login_failed = false;
-                match self.focused_field {
-                    Field::Username => {
-                        if !self.username.is_empty() {
-                            self.username.pop();
-                        }
+                if self.selected_all {
+                    match self.focused_field {
+                        Field::Username => self.username.clear(),
+                        Field::Password => self.password.clear(),
+                        Field::Button => {}
                     }
-                    Field::Password => {
-                        if !self.password.is_empty() {
-                            self.password.pop();
+                    self.selected_all = false;
+                } else {
+                    match self.focused_field {
+                        Field::Username => {
+                            if !self.username.is_empty() {
+                                self.username.pop();
+                            }
                         }
+                        Field::Password => {
+                            if !self.password.is_empty() {
+                                self.password.pop();
+                            }
+                        }
+                        Field::Button => {}
                     }
-                    Field::Button => {}
                 }
                 self.redraw_fields(); // Only redraw fields
                 LoginAction::None
@@ -444,6 +517,14 @@ impl LoginScreen {
             c if c >= 32 && c <= 126 => {
                 // Printable character — typing again clears a shown login error.
                 self.login_failed = false;
+                if self.selected_all {
+                    match self.focused_field {
+                        Field::Username => self.username.clear(),
+                        Field::Password => self.password.clear(),
+                        Field::Button => {}
+                    }
+                    self.selected_all = false;
+                }
                 match self.focused_field {
                     Field::Username => {
                         if self.username.len() < 32 {
