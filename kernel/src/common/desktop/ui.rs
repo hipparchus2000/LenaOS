@@ -551,6 +551,7 @@ impl DesktopUI {
             Some(kind) => {
                 self.select_all = false;
                 println!("[desktop] Opening app window: {}", name);
+                crate::hanglog::event("app-open", &alloc::format!("app={}", name));
                 crate::platform::accessibility::announce("Window", kind.title());
                 self.app_window = Some(crate::desktop::apps::AppWindow::new(kind));
                 self.raise(WinId::App);
@@ -2616,6 +2617,7 @@ impl DesktopUI {
                 return true;
             }
             println!("[desktop] Closing app window: {}", app.title());
+            crate::hanglog::event("app-close", &alloc::format!("app={}", app.title()));
             self.app_window = None;
             return true;
         }
@@ -3157,6 +3159,7 @@ impl DesktopUI {
         if dist_sq < 36 {
             // Within 6px radius
             println!("[desktop] Closing browser window");
+            crate::hanglog::event("app-close", "app=browser");
             crate::platform::accessibility::announce("Window", "Browser closed");
             self.browser_open = false;
             self.browser_url_focused = false;
@@ -3336,6 +3339,7 @@ impl DesktopUI {
                     IconAction::LaunchApp(app_name) => {
                         if app_name == "browser" {
                             println!("[desktop] Opening browser window");
+                            crate::hanglog::event("app-open", "app=browser");
                             crate::platform::accessibility::announce("Window", "Browser");
                             self.browser_open = true;  // Use UI's own browser flag
                             self.sync_browser_viewport();
@@ -3357,6 +3361,7 @@ impl DesktopUI {
                             return true; // Redraw needed
                         } else if app_name == "appstore" {
                             println!("[desktop] Opening app store");
+                            crate::hanglog::event("app-open", "app=appstore");
                             crate::platform::accessibility::announce("Window", "App Store");
                             self.browser_open = true;
                             self.sync_browser_viewport();
@@ -5133,6 +5138,7 @@ pub fn open_named(name: &str) -> bool {
     let mut desktop = DESKTOP_UI.lock();
     match name {
         "browser" => {
+            crate::hanglog::event("app-open", "app=browser");
             desktop.browser_open = true;
             desktop.raise(WinId::Browser);
             crate::platform::accessibility::announce("Window", "Browser");

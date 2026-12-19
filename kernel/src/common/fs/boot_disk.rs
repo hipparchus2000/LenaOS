@@ -547,7 +547,7 @@ pub fn is_system_path(path: &str) -> bool {
             "USERS.TXT", "SETTINGS.CFG", "BUNDLE2.TXT", "DRIVE.TXT",
             "FACEPIN.TXT", "NOTIFY.TXT", "PODCAST.TXT", "SMB.TXT",
             "VNC.TXT", "WG.TXT", "SETUP.TXT", "JOBS.TXT", "JOBS.LOG",
-            "COOKIES.TXT", "WEBSTOR.TXT", "OTAKEY.TXT", "OTASTATE.TXT",
+            "COOKIES.TXT", "WEBSTOR.TXT", "OTAKEY.TXT", "OTASTATE.TXT", "HANGLOG.TXT",
             "STOREKEY.TXT", "STOREVER.TXT", "APPPERM.TXT", "APPKEY.TXT",
             "VAULT.IMG", "KNOWLEDG.LKB",
             "KNOWLEDG.IDX", "KNOWLEDG.CFG", "QWEN.GGUF",

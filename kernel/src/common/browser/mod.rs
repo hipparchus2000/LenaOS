@@ -296,8 +296,27 @@ impl Browser {
         }
     }
 
-    /// Navigate to URL
+    /// Navigate to URL (hang-instrumented wrapper: nav-start /
+    /// nav-done / nav-error persisted with total ms + heap, so a
+    /// navigation that never finishes leaves its start line and
+    /// last completed stage in /HANGLOG.TXT).
     pub fn navigate(&mut self, url: &str) -> Result<(), BrowserError> {
+        let t0 = crate::drivers::timer::elapsed_ms();
+        crate::hanglog::phase("nav");
+        crate::hanglog::event("nav-start", &alloc::format!("url={}", url));
+        let result = self.navigate_inner(url);
+        let ms = crate::drivers::timer::elapsed_ms() - t0;
+        match &result {
+            Ok(()) => crate::hanglog::event(
+                "nav-done", &alloc::format!("url={} total_ms={}", url, ms)),
+            Err(e) => crate::hanglog::event(
+                "nav-error", &alloc::format!("url={} total_ms={} err={:?}", url, ms, e)),
+        }
+        crate::hanglog::phase_done();
+        result
+    }
+
+    fn navigate_inner(&mut self, url: &str) -> Result<(), BrowserError> {
         println!("[browser] Navigating to: {}", url);
         // OOM slice 5 watermark gate. At refuse level, first
         // tear down the current page's JS and re-check:
@@ -371,8 +390,13 @@ impl Browser {
         // yet), so it is a first-party top-level context for
         // SameSite; a cross-site redirect hop rewrites that
         // inside the HTTP client.
+        crate::hanglog::phase("nav-fetch");
+        let t_stage = crate::drivers::timer::elapsed_ms();
         let content = self.fetch_ctx(&parsed_url, None, true)?;
         println!("[browser] navigate: fetched {} bytes", content.len());
+        crate::hanglog::event("nav-phase", &alloc::format!(
+            "stage=fetch ms={} bytes={} url={}",
+            crate::drivers::timer::elapsed_ms() - t_stage, content.len(), url));
 
         // The fetch succeeded and this is an HTML page: record it
         // now — execute_scripts() resolves relative <script src>
@@ -385,6 +409,7 @@ impl Browser {
         // Parse based on content type
         match parsed_url.content_type() {
             ContentType::Html => {
+                crate::hanglog::phase("nav-parse");
                 println!("[browser] navigate: parsing HTML...");
                 // Free the old page (document, layout tree, JS
                 // context) before parsing the new one: the heap is
@@ -418,8 +443,12 @@ impl Browser {
                 self.img_pixels = 0;
                 layout::clear_background_images();
                 self.content_img_attempted.clear();
+                let t_stage = crate::drivers::timer::elapsed_ms();
                 let document = html::parse(&content)?;
                 println!("[browser] navigate: parsed OK");
+                crate::hanglog::event("nav-phase", &alloc::format!(
+                    "stage=parse ms={} url={}",
+                    crate::drivers::timer::elapsed_ms() - t_stage, url));
                 let document = Arc::new(Mutex::new(document));
                 self.document = Some(document.clone());
                 // Fresh JS context per page, sharing the document.
@@ -444,9 +473,14 @@ impl Browser {
                 
                 // Apply CSS if enabled
                 if self.config.css_enabled {
+                    crate::hanglog::phase("nav-css");
                     println!("[browser] navigate: applying stylesheets...");
+                    let t_stage = crate::drivers::timer::elapsed_ms();
                     self.apply_stylesheets()?;
                     println!("[browser] navigate: stylesheets OK");
+                    crate::hanglog::event("nav-phase", &alloc::format!(
+                        "stage=css ms={} url={}",
+                        crate::drivers::timer::elapsed_ms() - t_stage, url));
                 }
                 
                 // Slice C: install input/event hooks (focus,
@@ -460,9 +494,14 @@ impl Browser {
                 self.load_iframes();
                 // Execute JavaScript if enabled
                 if self.config.js_enabled {
+                    crate::hanglog::phase("nav-scripts");
                     println!("[browser] navigate: executing scripts...");
+                    let t_stage = crate::drivers::timer::elapsed_ms();
                     self.execute_scripts()?;
                     println!("[browser] navigate: scripts OK");
+                    crate::hanglog::event("nav-phase", &alloc::format!(
+                        "stage=scripts+load ms={} url={}",
+                        crate::drivers::timer::elapsed_ms() - t_stage, url));
                 }
                 
                 // Stage 72/77: fetch + decode <img> images
@@ -471,9 +510,11 @@ impl Browser {
                 // or with a JS-changed src are swept up by
                 // load_new_images from poll_timers / click
                 // dispatch, animation registration included).
+                crate::hanglog::phase("nav-images");
                 if self.config.images_enabled {
                     self.load_new_images();
                 }
+                crate::hanglog::phase("nav-videos");
                 self.load_new_videos();
                 // Iframes scripts added get their documents too.
                 self.load_iframes();
@@ -483,11 +524,21 @@ impl Browser {
                 self.sync_title();
 
                 // Layout and render
+                crate::hanglog::phase("nav-layout");
                 println!("[browser] navigate: layout...");
+                let t_stage = crate::drivers::timer::elapsed_ms();
                 self.layout()?;
+                crate::hanglog::event("nav-phase", &alloc::format!(
+                    "stage=layout ms={} url={}",
+                    crate::drivers::timer::elapsed_ms() - t_stage, url));
+                crate::hanglog::phase("nav-render");
                 println!("[browser] navigate: layout OK, rendering...");
+                let t_stage = crate::drivers::timer::elapsed_ms();
                 self.render()?;
                 println!("[browser] navigate: render OK");
+                crate::hanglog::event("nav-phase", &alloc::format!(
+                    "stage=render ms={} url={}",
+                    crate::drivers::timer::elapsed_ms() - t_stage, url));
             }
             ContentType::Css => {
                 // CSS file - not a document
@@ -731,6 +782,7 @@ impl Browser {
             return Ok(());
         };
         for (script, is_module, url) in &bodies {
+            crate::hanglog::phase("js-script");
             crate::drivers::timer::watchdog_kick();
             let t0 = crate::drivers::timer::elapsed_ms();
             println!("[browser] script run: {} bytes ({})", script.len(), url);
@@ -743,12 +795,22 @@ impl Browser {
             }
             println!("[browser] script done: {} ms",
                      crate::drivers::timer::elapsed_ms() - t0);
+            crate::hanglog::event("js-script-done", &alloc::format!(
+                "bytes={} ms={} url={}", script.len(),
+                crate::drivers::timer::elapsed_ms() - t0, url));
             crate::drivers::timer::watchdog_kick();
         }
+        // Soak 4/5 hangs stopped exactly here (after script
+        // done, before load handlers done): persist the start
+        // line so the trail names this stage even on power loss.
+        crate::hanglog::phase("js-load-handlers");
+        crate::hanglog::event("js-load-start", "firing DOMContentLoaded/body-onload/window-load");
         let t0 = crate::drivers::timer::elapsed_ms();
         ctx.fire_load();
         println!("[browser] load handlers done: {} ms",
                  crate::drivers::timer::elapsed_ms() - t0);
+        crate::hanglog::event("js-load-done", &alloc::format!(
+            "ms={}", crate::drivers::timer::elapsed_ms() - t0));
         crate::drivers::timer::watchdog_kick();
         Ok(())
     }
@@ -1710,6 +1772,15 @@ impl Browser {
 
     /// Perform layout
     fn layout(&mut self) -> Result<(), BrowserError> {
+        let prev = (crate::hanglog::current_phase(),
+                    crate::hanglog::phase_start_ms());
+        crate::hanglog::phase("layout");
+        let result = self.layout_inner();
+        crate::hanglog::phase_restore(prev.0, prev.1);
+        result
+    }
+
+    fn layout_inner(&mut self) -> Result<(), BrowserError> {
         if let Some(ref doc) = self.document {
             let tree = layout::layout(&doc.lock(), self.config.viewport_width, self.config.viewport_height)?;
             self.render_context.layout_tree = Some(tree);
@@ -1971,6 +2042,15 @@ impl Browser {
 
     /// Render to framebuffer
     fn render(&mut self) -> Result<(), BrowserError> {
+        let prev = (crate::hanglog::current_phase(),
+                    crate::hanglog::phase_start_ms());
+        crate::hanglog::phase("render");
+        let result = self.render_inner();
+        crate::hanglog::phase_restore(prev.0, prev.1);
+        result
+    }
+
+    fn render_inner(&mut self) -> Result<(), BrowserError> {
         // Initialize framebuffer if not already done
         if self.render_context.framebuffer.is_none() {
             println!("[browser] render: init framebuffer {}x{}...",
@@ -2305,9 +2385,11 @@ pub fn poll_timers() -> bool {
     if let Some(ref mut browser) = *BROWSER.lock() {
         let mut dirty = false;
         if let Some(ctx) = browser.js.as_mut() {
+            crate::hanglog::phase("js-timer");
             if ctx.pump_timers() {
                 dirty = true;
             }
+            crate::hanglog::phase_done();
         }
         // Stage 77: timer callbacks may add/change imgs;
         // sweep before advancing animations so a just-added
@@ -3032,6 +3114,7 @@ impl Browser {
     }
 
     pub fn install_hooks(&mut self) {
+        crate::hanglog::phase("install-hooks");
         if self.js.is_none() {
             return;
         }

@@ -695,6 +695,16 @@ improvement and dock text are next-release items.
   per hour, per app, per unique bug); calibrate the
   campaign budget from the first measured period rather
   than guessing upfront.
+- [x] **Hang instrumentation (Beta 1.01, 19 Dec 2026)** —
+  navigation phase timing, JS progress-aware watchdog
+  (20 s spin / 60 s hard cap), heap + largest free block,
+  app open/close and heartbeat/phase STUCK lines from the
+  timer IRQ, all persisted to /HANGLOG.TXT (docs/HANGLOG.md,
+  tests/hang_instrumentation_qemu.py 20/20). CLOCK -> SHEET
+  repro verdict: not an OS wedge — SHEET window-load init
+  (1,300-cell DOM build) takes 29.2 s guest under QEMU at
+  ~10k JS steps/s, progressing; DOM-build speed is the
+  remaining root-cause work.
 - [ ] **Task Manager -> resource monitor (next release)**
   — current Task Manager is process list + total heap
   used/free + End Task. Upgrade: heap used/free/largest

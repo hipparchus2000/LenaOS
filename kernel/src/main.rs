@@ -60,6 +60,8 @@ mod mm;
 mod console;
 #[path = "common/panic.rs"]
 mod panic;
+#[path = "common/hanglog.rs"]
+mod hanglog;
 #[path = "common/process/mod.rs"]
 mod process;
 #[path = "common/syscall/mod.rs"]
@@ -366,6 +368,7 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
         // OOM slice 6: report/clear last boot's panic record
         // and arm the panic sector for this boot.
         crate::panic::init_panic_log();
+        crate::hanglog::event("boot", "hang instrumentation armed, log=/HANGLOG.TXT");
         platform::load_settings();
         // Beta 1.01 GGUF autoload (default off): resident agent
         // framework at startup only when the user opted in.
@@ -954,6 +957,7 @@ fn desktop_event_loop() {
         
         if current_tick >= last_timer + 2 { // 40Hz polling (was 5 for 20Hz)
             LAST_TIMER_TICK.store(current_tick, Ordering::Relaxed);
+            crate::hanglog::heartbeat();
 
             // TK-15: the desktop only redraws on input events, so
             // the menu-bar clock would otherwise stay frozen while
@@ -1299,6 +1303,7 @@ fn kernel_main() -> ! {
         // Simple command loop
         loop {
             drivers::timer::watchdog_kick();
+            crate::hanglog::heartbeat();
             // Check for input
             let key_opt = console::getchar();
 
@@ -3032,6 +3037,7 @@ fn process_command(cmd: &[u8]) {
             println!("  clip       - Clipboard: clip | clip set <text> | clip clear");
             println!("  display    - GOP modes; display set <W>x<H> (applies on reboot)");
             println!("  a11y       - Accessibility: a11y contrast on/off, a11y text 1/2");
+            println!("  hanglog    - Hang instrumentation log (also persisted /HANGLOG.TXT)");
             println!("  locale     - Locale/layout: locale en-GB|en-US|de-DE|ar|he, locale layout uk|us");
             println!("  fontpack   - Font pack status; fontpack load <path> (glyf .ttf / CFF .otf/.ttc)");
             println!("  pdf        - PDF viewer: pdf <path> [render]");
@@ -3058,6 +3064,9 @@ fn process_command(cmd: &[u8]) {
             #[cfg(target_arch = "aarch64")]
             println!("  Architecture: aarch64");
             cpu::print_info();
+        }
+        "hanglog" => {
+            crate::hanglog::print_log();
         }
         "memory" => {
             mm::print_stats();

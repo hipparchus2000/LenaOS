@@ -173,6 +173,9 @@ pub unsafe fn timer_tick() {
     };
 
     scheduler.ticks += 1;
+    // Hang instrumentation: report a named main-thread phase
+    // stuck >10 s (proves timer IRQ alive vs whole-OS wedge).
+    crate::hanglog::irq_check();
     // Stage 71 software watchdog: no progress stamp for
     // WD_TIMEOUT_MS => reboot (appliance must not hang forever).
     if crate::drivers::timer::watchdog_stale() {

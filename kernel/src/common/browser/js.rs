@@ -1842,6 +1842,15 @@ pub struct JsContext {
     /// run until QEMU was killed). The budget aborts the script with
     /// a hard error instead; it is reset at each entry point.
     steps: u64,
+    /// Hang instrumentation: guest-ms when the current script /
+    /// handler run started (steps==1) and when the last
+    /// js-long progress line was persisted. The step budget
+    /// alone let a slow-but-stepping script freeze the desktop
+    /// for minutes under QEMU (10M steps) while kicking the
+    /// 120 s watchdog forever; the time budget below is the
+    /// bound a user actually experiences.
+    run_start_ms: u64,
+    last_progress_ms: u64,
     /// Strict mode of currently executing code.
     strict: bool,
     /// While binding a `var` declaration, define() targets the
@@ -1895,6 +1904,23 @@ pub struct JsContext {
 // alone exceeds it while finishing in ~0.2s on host). 10M still
 // bounds a genuine infinite loop to seconds, not forever.
 const MAX_STEPS: u64 = 10_000_000;
+/// JS execution watchdog (guest ms per script block / event
+/// handler / timer / load handler), progress-aware. Measured
+/// 19 Dec 2026 (CLOCK -> SHEET repro, docs/HANGLOG.md): a
+/// spinning while(true){} runs ~430k steps/s guest, while
+/// SHEET's window-load init (1,300-cell DOM build, heap
+/// +8 MB) runs ~10k steps/s and needs >20 s guest under
+/// QEMU — a flat 20 s budget aborted that legit init
+/// half-built. So: abort at 20 s only when the step count
+/// shows spinning (>=2M steps, ~100k/s), and give slow
+/// native-bound work a 60 s hard cap. Either way a hang
+/// becomes a recoverable abort with a persisted js-abort
+/// line instead of an indefinite freeze, and js-long
+/// progress is persisted every 5 s while it runs.
+const MAX_JS_SPIN_MS: u64 = 20_000;
+const MAX_JS_SPIN_STEPS: u64 = 2_000_000;
+const MAX_JS_HARD_MS: u64 = 60_000;
+const JS_PROGRESS_MS: u64 = 5_000;
 
 impl JsContext {
     pub fn new() -> Self {
@@ -1913,6 +1939,8 @@ impl JsContext {
             needs_rerender: false,
             depth: 0,
             steps: 0,
+            run_start_ms: 0,
+            last_progress_ms: 0,
             microtasks: alloc::collections::VecDeque::new(),
             next_promise_id: 1,
             promise_ids: BTreeMap::new(),
@@ -1976,19 +2004,46 @@ impl JsContext {
     /// a runaway loop inside a try/catch must not be caught and resume.
     fn tick(&mut self) -> Result<(), JsErr> {
         self.steps += 1;
+        if self.steps == 1 {
+            crate::hanglog::phase_js_run();
+            self.run_start_ms = crate::drivers::timer::elapsed_ms();
+            self.last_progress_ms = self.run_start_ms;
+        }
         // Progress petting: a long but finite script (sheet.html
         // init builds ~2,700 DOM nodes) must not trip the 120 s
-        // watchdog. This cannot mask a true infinite loop
-        // forever — MAX_STEPS still aborts it, just later than
-        // the watchdog would have rebooted the machine.
+        // watchdog. Bounded now by the progress-aware time
+        // budget as well as MAX_STEPS: petting stops and the
+        // script aborts, with js-long/js-abort lines persisted
+        // to /HANGLOG.TXT naming steps, elapsed and phase.
         if self.steps & 0xFFF == 0 {
+            let now = crate::drivers::timer::elapsed_ms();
+            let run_ms = now.saturating_sub(self.run_start_ms);
+            let spinning = run_ms > MAX_JS_SPIN_MS
+                && self.steps >= MAX_JS_SPIN_STEPS;
+            if spinning || run_ms > MAX_JS_HARD_MS {
+                crate::hanglog::event("js-abort", &alloc::format!(
+                    "reason={} steps={} run_ms={} spin_budget_ms={} hard_budget_ms={}",
+                    if spinning { "spin-time-budget" } else { "hard-time-budget" },
+                    self.steps, run_ms, MAX_JS_SPIN_MS, MAX_JS_HARD_MS));
+                self.log("Script aborted: time limit exceeded (possible hang)");
+                return Err(JsErr::Browser(BrowserError::JsTimeout));
+            }
             crate::drivers::timer::watchdog_kick();
+            if now.saturating_sub(self.last_progress_ms) >= JS_PROGRESS_MS {
+                self.last_progress_ms = now;
+                crate::hanglog::event("js-long", &alloc::format!(
+                    "steps={} run_ms={}", self.steps, run_ms));
+            }
             if self.steps % 1_000_000 == 0 {
                 println!("[js] progress: {} steps, {} ms elapsed",
                          self.steps, crate::drivers::timer::elapsed_ms());
             }
         }
         if self.steps > MAX_STEPS {
+            crate::hanglog::event("js-abort", &alloc::format!(
+                "reason=step-budget steps={} run_ms={}",
+                self.steps,
+                crate::drivers::timer::elapsed_ms().saturating_sub(self.run_start_ms)));
             self.log("Script aborted: step limit exceeded (possible infinite loop)");
             return Err(JsErr::Browser(BrowserError::JsTimeout));
         }
@@ -14373,11 +14428,13 @@ impl JsContext {
     /// body onload attribute handler.
     pub fn fire_load(&mut self) {
         self.steps = 0;
+        crate::hanglog::phase("js-domcontentloaded");
         if let Some(d) = self.document_obj.clone() {
             let target = Value::Object(d);
             let _ = self.dispatch_event(&target, "DOMContentLoaded");
         }
         // <body onload="...">
+        crate::hanglog::phase("js-body-onload");
         if let Some(dom) = self.dom.clone() {
             let body_path = html::find_first_tag(&dom.lock(), "body");
             if let Some(body_path) = body_path {
@@ -14389,6 +14446,7 @@ impl JsContext {
                 let _ = self.dispatch_event_init(&body, &init);
             }
         }
+        crate::hanglog::phase("js-window-load");
         if let Some(w) = self.window_obj.clone() {
             let target = Value::Object(w);
             match self.dispatch_event(&target, "load") {
@@ -14399,6 +14457,7 @@ impl JsContext {
                 Err(_) => {}
             }
         }
+        crate::hanglog::phase("js-microtasks");
         self.drain_microtasks();
     }
 }
