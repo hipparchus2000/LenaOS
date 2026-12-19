@@ -176,7 +176,7 @@ impl Request {
         result.extend_from_slice(b"Connection: close\r\n");
         
         // User-Agent
-        result.extend_from_slice(b"User-Agent: WebbOS/1.0\r\n");
+        result.extend_from_slice(b"User-Agent: LenaOS/1.0\r\n");
         
         // Accept
         result.extend_from_slice(b"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n");

@@ -614,6 +614,20 @@ impl AppWindow {
 
     // ---- Task Manager --------------------------------------------
 
+    /// Bytes this app window itself owns (its buffers), for
+    /// the resource monitor. Honest scope: single address
+    /// space, no per-app allocator tagging, so this is the
+    /// window's own state only — the rest of the heap is
+    /// kernel/browser/shared and reported as unattributed.
+    pub fn owned_bytes(&self) -> usize {
+        let term: usize = self.term_lines.iter().map(|l| l.len() + 24).sum::<usize>()
+            + self.term_history.iter().map(|l| l.len() + 24).sum::<usize>();
+        self.note_text.len() + self.note_saved.len() + term
+            + self.paint_pixels.len() * 4
+            + self.paint_undo.iter().map(|p| p.len() * 4).sum::<usize>()
+            + self.paint_redo.iter().map(|p| p.len() * 4).sum::<usize>()
+    }
+
     pub fn sorted_processes(&self) -> Vec<crate::process::ProcessInfo> {
         let mut procs = crate::process::list_processes();
         match self.task_sort {

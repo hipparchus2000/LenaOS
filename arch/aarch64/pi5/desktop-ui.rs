@@ -641,7 +641,7 @@ impl DesktopUI {
         );
 
         // Title text
-        driver.draw_text("WebbOS Browser", BROWSER_X + 40, BROWSER_Y + 10, palette::TEXT_BLACK, 1);
+        driver.draw_text("Browser", BROWSER_X + 40, BROWSER_Y + 10, palette::TEXT_BLACK, 1);
 
         // Traffic light buttons (macOS style - left side)
         // Close (red)
@@ -666,11 +666,11 @@ impl DesktopUI {
             28,
             0xFFCCCCCC
         );
-        driver.draw_text("https://webbos.local", BROWSER_X + 90, BROWSER_Y + 48, 0xFF666666, 1);
+        driver.draw_text("https://lenaos.local", BROWSER_X + 90, BROWSER_Y + 48, 0xFF666666, 1);
 
         // Content area with welcome message
         let content_y = BROWSER_Y + 80;
-        driver.draw_text("Welcome to WebbOS Browser!", BROWSER_X + 40, content_y, palette::TEXT_BLACK, 2);
+        driver.draw_text("Welcome to LenaOS Browser!", BROWSER_X + 40, content_y, palette::TEXT_BLACK, 2);
         driver.draw_text("A minimal web browser built into the OS", BROWSER_X + 40, content_y + 40, 0xFF666666, 1);
 
         // Some demo content

@@ -279,6 +279,7 @@ pub fn print_stats() {
         heap_pressure(),
         if emergency_reserve_held() { "held (8 MiB)" } else { "not held" }
     );
+    println!("  {}", snapshot_line());
 }
 
 /// Convert physical address to virtual address
@@ -468,16 +469,147 @@ pub fn heap_pressure() -> HeapPressure {
     if total == 0 {
         return HeapPressure::Ok;
     }
-    let refuse_free = (total / 16).clamp(4 << 20, 32 << 20);
-    let refuse_largest = (total / 32).clamp(2 << 20, 16 << 20);
+    let (refuse_free, refuse_largest) = refuse_thresholds(total);
     if free < refuse_free && allocator::largest_free_block() < refuse_largest {
         return HeapPressure::Refuse;
     }
-    let warn_free = (total / 8).clamp(8 << 20, 64 << 20);
+    let warn_free = warn_free_threshold(total);
     if free < warn_free {
         return HeapPressure::Warn;
     }
     HeapPressure::Ok
+}
+
+// ---------------------------------------------------------------------
+// Beta 1.01 slice 4: resource-monitor snapshot + history.
+//
+// One honest snapshot from the allocator counters that
+// already exist (used/free/largest/churn/histogram) plus the
+// watermark thresholds above, so Task Manager and the serial
+// `memory` command show the same numbers. History is a
+// 64-sample ring of used KiB, sampled at most once a second
+// from the desktop draw path (sample_history is a cheap
+// elapsed check when not due); peak is the highest used
+// seen since boot by sampling/snapshot, labelled as such.
+#[derive(Clone, Copy)]
+pub struct HeapSnapshot {
+    pub used: u64,
+    pub free: u64,
+    pub total: u64,
+    pub largest_free: u64,
+    /// free - largest_free: free bytes not in the biggest block.
+    pub fragmented: u64,
+    pub peak_used: u64,
+    pub warn_free: u64,
+    pub refuse_free: u64,
+    pub refuse_largest: u64,
+    pub pressure: HeapPressure,
+    pub emergency_held: bool,
+    pub allocs: u64,
+    pub alloc_bytes: u64,
+    pub frees: u64,
+}
+
+pub fn warn_free_threshold(total: u64) -> u64 {
+    (total / 8).clamp(8 << 20, 64 << 20)
+}
+pub fn refuse_thresholds(total: u64) -> (u64, u64) {
+    ((total / 16).clamp(4 << 20, 32 << 20),
+     (total / 32).clamp(2 << 20, 16 << 20))
+}
+
+const HISTORY_LEN: usize = 64;
+struct History {
+    samples_kib: [u32; HISTORY_LEN],
+    head: usize,
+    count: usize,
+    last_ms: u64,
+    peak_used: u64,
+}
+static HISTORY: spin::Mutex<History> = spin::Mutex::new(History {
+    samples_kib: [0; HISTORY_LEN],
+    head: 0,
+    count: 0,
+    last_ms: 0,
+    peak_used: 0,
+});
+
+/// Sample used-heap into the history ring if a second has
+/// passed. Called from the desktop draw path; also updates
+/// the peak. Never allocates.
+pub fn sample_history() {
+    let now = crate::drivers::timer::elapsed_ms();
+    let mut h = HISTORY.lock();
+    if h.count > 0 && now.saturating_sub(h.last_ms) < 1000 {
+        return;
+    }
+    let used = allocator::used_heap();
+    if used > h.peak_used {
+        h.peak_used = used;
+    }
+    let head = h.head;
+    h.samples_kib[head] = (used / 1024) as u32;
+    h.head = (h.head + 1) % HISTORY_LEN;
+    if h.count < HISTORY_LEN {
+        h.count += 1;
+    }
+    h.last_ms = now;
+}
+
+/// History oldest-first as used KiB, plus peak used bytes.
+pub fn history() -> ([u32; HISTORY_LEN], usize, u64) {
+    let h = HISTORY.lock();
+    let mut out = [0u32; HISTORY_LEN];
+    let start = (h.head + HISTORY_LEN - h.count) % HISTORY_LEN;
+    for i in 0..h.count {
+        out[i] = h.samples_kib[(start + i) % HISTORY_LEN];
+    }
+    (out, h.count, h.peak_used)
+}
+
+pub fn snapshot() -> HeapSnapshot {
+    let used = allocator::used_heap();
+    let free = allocator::free_heap();
+    let total = used + free;
+    let largest_free = allocator::largest_free_block();
+    let (allocs, alloc_bytes, frees) = allocator::churn();
+    let (refuse_free, refuse_largest) = refuse_thresholds(total);
+    let (_, _, mut peak_used) = history();
+    if used > peak_used {
+        peak_used = used;
+    }
+    HeapSnapshot {
+        used,
+        free,
+        total,
+        largest_free,
+        fragmented: free.saturating_sub(largest_free),
+        peak_used,
+        warn_free: warn_free_threshold(total),
+        refuse_free,
+        refuse_largest,
+        pressure: heap_pressure(),
+        emergency_held: emergency_reserve_held(),
+        allocs,
+        alloc_bytes,
+        frees,
+    }
+}
+
+/// One-line form for serial/tests: same numbers as the
+/// Task Manager resource monitor.
+pub fn snapshot_line() -> alloc::string::String {
+    let s = snapshot();
+    let (_, samples, _) = history();
+    alloc::format!(
+        "resource: used_kib={} free_kib={} total_kib={} largest_kib={} fragmented_kib={} peak_kib={} warn_free_kib={} refuse_free_kib={} pressure={:?} emergency={} allocs={} frees={} history_samples={}",
+        s.used / 1024, s.free / 1024, s.total / 1024,
+        s.largest_free / 1024, s.fragmented / 1024,
+        s.peak_used / 1024, s.warn_free / 1024,
+        s.refuse_free / 1024, s.pressure,
+        if s.emergency_held { "held" } else { "not-held" },
+        s.allocs, s.frees, samples
+    )
 }
 
 const EMERGENCY_RESERVE_BYTES: usize = 8 << 20;

@@ -332,6 +332,10 @@ pub struct DesktopUI {
     /// Stage 75 keyboard-only navigation: Tab cycles this dock
     /// focus index, Enter activates it. None = no keyboard focus.
     dock_focus: Option<usize>,
+    /// Dock icon under the pointer (Beta 1.01 slice 4):
+    /// drives the hover tooltip; a change forces one redraw
+    /// in update_mouse, plain motion stays cursor-only.
+    dock_hover: Option<usize>,
     mouse_x: i32,
     mouse_y: i32,
     old_mouse_x: i32,
@@ -701,6 +705,7 @@ impl DesktopUI {
             desktop_icons: Vec::new(),
             selected_icon: None,
             dock_focus: None,
+            dock_hover: None,
             mouse_x: 640,
             mouse_y: 400,
             old_mouse_x: 640,
@@ -1036,6 +1041,8 @@ impl DesktopUI {
 
     /// Draw the entire desktop
     pub fn draw(&mut self, driver: &mut VesaDriver) {
+        // Resource-monitor history: at most one sample/sec.
+        crate::mm::sample_history();
         let frame_t0 = crate::drivers::timer::elapsed_ms();
         // TK-02: render the whole frame into the off-screen backbuffer
         // and flip it in one bulk copy, so a screendump (or a user)
@@ -2033,51 +2040,123 @@ impl DesktopUI {
                 }
             }
             AppKind::TaskManager => {
+                // Resource monitor (Beta 1.01 slice 4): honest
+                // allocator numbers, same snapshot as serial
+                // `memory`. Single address space: no per-app
+                // allocator tagging exists, so the only
+                // per-app figure is this window's own buffers;
+                // the rest is labelled unattributed, not
+                // invented per process.
                 self.app_toolbar_button(driver, x, y, 0, msg("refresh"));
                 self.app_toolbar_button(driver, x, y, 1, msg("end_task"));
                 self.app_toolbar_button(driver, x, y, 2, msg("sort"));
                 driver.draw_text_prop(&app.task_status, x + 290, y + 44, 0xFF666666, 1);
                 let procs = app.sorted_processes();
+                let s = crate::mm::snapshot();
+                let mib = |b: u64| format!("{}.{} MiB", b / 1048576, (b % 1048576) * 10 / 1048576);
+                let pct = if s.total > 0 { s.used * 100 / s.total } else { 0 };
                 driver.draw_text_prop(
-                    &format!("Processes: {}   Heap: {} used / {} free",
-                        procs.len(),
-                        crate::mm::allocator::used_heap(),
-                        crate::mm::allocator::free_heap()),
+                    &format!("Processes: {}   Heap: {} used / {} total ({}%)",
+                        procs.len(), mib(s.used), mib(s.total), pct),
                     x + 12, content_y + 8, palette::text_black(), 1);
-                // Task table header/rows stay monospace (#86), AA:
-                // the columns are aligned by character position.
-                // Heap bar
-                let used = crate::mm::allocator::used_heap() as u64;
-                let free = crate::mm::allocator::free_heap() as u64;
-                let frac = if used+free>0 { (used*300/(used+free)) as u32 } else {0};
-                driver.fill_rect(x+400, content_y+6, 300, 10, 0xFFE8E8E8);
-                driver.fill_rect(x+400, content_y+6, frac.min(300), 10, 0xFF4A90D9);
-                driver.draw_text_mono_aa("PID  PPID State Name        Thr Child", x + 12, content_y + 28, palette::text_black(), 1);
-                let mut ly = content_y + 48;
-                for p in procs.iter().take(((content_h - 56) / 20) as usize) {
+                // Heap bar with warn/refuse watermark markers:
+                // free below warn = toast, below refuse (and
+                // largest block small) = new page loads refused.
+                let bar_w = (w - 24).max(60);
+                let frac = if s.total > 0 { (s.used * bar_w as u64 / s.total) as u32 } else { 0 };
+                driver.fill_rect(x + 12, content_y + 26, bar_w as u32, 10, 0xFFE8E8E8);
+                driver.fill_rect(x + 12, content_y + 26, frac.min(bar_w as u32), 10,
+                    match s.pressure {
+                        crate::mm::HeapPressure::Ok => 0xFF4A90D9,
+                        crate::mm::HeapPressure::Warn => 0xFFE0A030,
+                        crate::mm::HeapPressure::Refuse => 0xFFD94A4A,
+                    });
+                for (free_at, colour) in [(s.warn_free, 0xFFE0A030u32), (s.refuse_free, 0xFFD94A4A)] {
+                    if s.total > free_at {
+                        let mx = x + 12 + ((s.total - free_at) * bar_w as u64 / s.total) as i32;
+                        driver.fill_rect(mx, content_y + 24, 2, 14, colour);
+                    }
+                }
+                // History graph: used KiB, 1 sample/sec, last
+                // 64 samples (ring in mm). Scale = heap total,
+                // so the line's height is the bar's fraction.
+                driver.draw_text_prop("Heap used, last 64s (1 sample/s)",
+                    x + 12, content_y + 44, 0xFF666666, 1);
+                let (hist, n, _peak) = crate::mm::history();
+                let (gx, gy, gw, gh) = (x + 12, content_y + 62, 360i32, 72i32);
+                driver.fill_rect(gx, gy, gw as u32, gh as u32, 0xFFF4F7FA);
+                driver.draw_rect(gx, gy, gw as u32, gh as u32, 0xFFCCCCCC);
+                if n >= 2 && s.total > 0 {
+                    let total_kib = (s.total / 1024).max(1);
+                    let pt = |i: usize| {
+                        let px = gx + 2 + (i as i32 * (gw - 4)) / 63;
+                        let py = gy + gh - 2
+                            - ((hist[i] as u64 * (gh as u64 - 4)) / total_kib).min(gh as u64 - 4) as i32;
+                        (px, py)
+                    };
+                    for i in 1..n {
+                        let (x0, y0) = pt(i - 1);
+                        let (x1, y1) = pt(i);
+                        driver.draw_line(x0, y0, x1, y1, 0xFF4A90D9);
+                    }
+                } else {
+                    driver.draw_text_prop("collecting samples...",
+                        gx + 8, gy + 28, 0xFF888888, 1);
+                }
+                let frag_pct = if s.free > 0 { s.fragmented * 100 / s.free } else { 0 };
+                let stats = [
+                    format!("Free {}   largest block {}", mib(s.free), mib(s.largest_free)),
+                    format!("Fragmented {} ({}% of free)", mib(s.fragmented), frag_pct),
+                    format!("Peak used (sampled) {}", mib(s.peak_used)),
+                    format!("Warn at free < {} ({} away)", mib(s.warn_free),
+                        mib(s.free.saturating_sub(s.warn_free))),
+                    format!("Refuse at free < {} + largest < {}", mib(s.refuse_free), mib(s.refuse_largest)),
+                    format!("Pressure {:?}   emergency reserve {}", s.pressure,
+                        if s.emergency_held { "held 8 MiB" } else { "not held" }),
+                ];
+                for (i, line) in stats.iter().enumerate() {
+                    driver.draw_text_prop(line, x + 388,
+                        content_y + 62 + i as i32 * 14, palette::text_black(), 1);
+                }
+                let dom = crate::browser::resource_counts()
+                    .map(|c| format!("{} DOM elements", c))
+                    .unwrap_or_else(|| String::from("no page loaded"));
+                let (sweeps, swept, since) = crate::browser::js::cycle_sweep_stats();
+                driver.draw_text_prop(
+                    &format!("Browser: {}   JS cycle sweeps {} ({} cleared, {} since sweep)",
+                        dom, sweeps, swept, since),
+                    x + 12, content_y + 142, palette::text_black(), 1);
+                let owned = app.owned_bytes() as u64;
+                driver.draw_text_prop(
+                    &format!("This window's own buffers {}   rest of heap unattributed (single address space)   churn {} allocs / {} frees",
+                        mib(owned), s.allocs, s.frees),
+                    x + 12, content_y + 158, 0xFF666666, 1);
+                // Live-block histogram, biggest classes only.
+                let histo = crate::mm::allocator::live_histogram();
+                let mut hline = String::from("Live blocks by size:");
+                for (i, (count, bytes)) in histo.iter().enumerate().rev() {
+                    if *count > 0 && hline.len() < 92 {
+                        hline.push_str(&format!(" <={}K:{}/{}K",
+                            (32usize << i) / 1024, count, bytes / 1024));
+                    }
+                }
+                driver.draw_text_prop(&hline, x + 12, content_y + 174, 0xFF666666, 1);
+                driver.draw_text_mono_aa("PID  PPID State Name        Thr Child", x + 12, content_y + 196, palette::text_black(), 1);
+                let mut ly = content_y + 216;
+                for p in procs.iter().take((((content_h - 216 - 40) / 18).max(1)) as usize) {
                     if app.selected_pid == Some(p.pid) {
-                        driver.fill_rect(x + 8, ly - 2, w - 16, 18, 0xFFCCE5FF);
+                        driver.fill_rect(x + 8, ly - 2, w - 16, 16, 0xFFCCE5FF);
                     }
                     driver.draw_text_mono_aa(
                         &format!("{:>3}  {:>4} {:<5} {:<11} {:>3} {:>5}", p.pid,
                             p.parent.map(|v| format!("{}",v)).unwrap_or_else(|| String::from("-")),
                             p.state, p.name, p.threads, p.children),
                         x + 12, ly, palette::text_black(), 1);
-                    ly += 20;
+                    ly += 18;
                 }
-                // TK-19: explain the count. Only the idle process and
-                // processes created with `spawn` are in the table — the
-                // desktop event loop and the serial shell run on the
-                // kernel's main thread, not as separate processes
-                // (the scheduler does not switch contexts yet), so
-                // inventing rows for them would be fake. The note
-                // stops a user wondering where everything else is.
                 driver.draw_text_prop(
-                    "Desktop + serial shell run on the kernel main thread,",
-                    x + 12, ly + 8, 0xFF666666, 1);
-                driver.draw_text_prop(
-                    "not as separate processes. Use spawn <name> to create one.",
-                    x + 12, ly + 24, 0xFF666666, 1);
+                    "Desktop + serial shell run on the kernel main thread, not as separate processes.",
+                    x + 12, ly + 6, 0xFF666666, 1);
             }
             AppKind::UserManager => {
                 self.app_toolbar_button(driver, x, y, 0, msg("add_user"));
@@ -2254,7 +2333,7 @@ impl DesktopUI {
                     let on_off = |on: bool| -> String {
                         String::from(if on { msg("on") } else { msg("off") })
                     };
-                    let rows: [(&str, String); 13] = [
+                    let rows: [(&str, String); 14] = [
                         (msg("high_contrast"), on_off(crate::platform::high_contrast())),
                         (msg("text_scale"), format!("{}", crate::platform::text_scale())),
                         (msg("screen_reader"), on_off(crate::platform::screen_reader())),
@@ -2268,6 +2347,7 @@ impl DesktopUI {
                         (msg("on_screen_keyboard"), on_off(crate::bundle2::touch::osk_on())),
                         (msg("microphone"), if crate::platform::bundle1::mic_muted() { "MUTED".into() } else { "explicit only".into() }),
                         (msg("wake_word"), if crate::platform::bundle1::wake_armed() { format!("armed: say {:?}", crate::platform::accessibility::wake_phrase()) } else { on_off(false) }),
+                        ("Dock labels", if crate::platform::dock_labels() { "on".into() } else { "off - tooltip on hover".into() }),
                     ];
                     let mut ry = y + 74;
                     for (i, (label, value)) in rows.iter().enumerate() {
@@ -2864,6 +2944,20 @@ impl DesktopUI {
                 driver.draw_rect(icon.x - 4, icon.y - 4, icon.width + 8, icon.height + 8, 0xFFFFFF00);
             }
         }
+        // Hover tooltip (Beta 1.01 slice 4): full label above
+        // the dock. Always on hover, so a truncated label
+        // (Einstellungen) and labels-off mode both read fully.
+        if let Some(icon) = self.dock_hover.and_then(|i| self.dock_icons.get(i)) {
+            let label = icon_label(&icon.label);
+            let tw = driver.prop_text_width(label, 1) + 16;
+            let tx = (icon.x + icon.width as i32 / 2 - tw / 2)
+                .clamp(4, (screen_w as i32 - tw - 4).max(4));
+            let ty = dock_y - 30;
+            driver.fill_rounded_rect_border(tx, ty, tw as u32, 24,
+                BUTTON_RADIUS, palette::dock_border(), palette::dock_bg());
+            driver.draw_text_prop(label, tx + 8, ty + 6,
+                palette::text_white(), 1);
+        }
     }
 
     /// Dock icon, drawn procedurally in the user's chosen theme
@@ -2996,7 +3090,9 @@ impl DesktopUI {
                 driver.set_pixel(sx as u32, sy as u32, col);
             }
         }
-        self.draw_dock_label(driver, icon);
+        if crate::platform::dock_labels() {
+            self.draw_dock_label(driver, icon);
+        }
     }
 
 
@@ -3455,7 +3551,7 @@ impl DesktopUI {
                         ["PID","name","state","threads"][app.task_sort as usize]);
                     println!("[apps] Task Manager sort {}", app.task_sort);
                 } else {
-                    let row = (y - (content_y + 48)) / 20;
+                    let row = (y - (content_y + 216)) / 18;
                     if row >= 0 {
                         let procs = app.sorted_processes();
                         if let Some(p) = procs.get(row as usize) {
@@ -3622,7 +3718,7 @@ impl DesktopUI {
                     // General rows: y+74, 26px each, Change at x+560.
                     if x >= ox + 560 && x < ox + 670 {
                         let row = (y - (oy + 74)) / 26;
-                        if y >= oy + 74 && (0..13).contains(&row) {
+                        if y >= oy + 74 && (0..14).contains(&row) {
                             match row {
                                 0 => crate::platform::set_high_contrast(!crate::platform::high_contrast()),
                                 1 => crate::platform::set_text_scale(if crate::platform::text_scale() == 1 { 2 } else { 1 }),
@@ -3642,7 +3738,8 @@ impl DesktopUI {
                                 }
                                 10 => crate::bundle2::touch::set_osk(!crate::bundle2::touch::osk_on()),
                                 11 => crate::platform::bundle1::set_mic_muted(!crate::platform::bundle1::mic_muted()),
-                                _ => crate::platform::bundle1::set_wake_armed(!crate::platform::bundle1::wake_armed()),
+                                12 => crate::platform::bundle1::set_wake_armed(!crate::platform::bundle1::wake_armed()),
+                                _ => crate::platform::set_dock_labels(!crate::platform::dock_labels()),
                             }
                             if row == 4 {
                                 app.set_status =
@@ -5660,6 +5757,7 @@ lazy_static! {
 /// Note: this can erase the mouse cursor if it happens to sit in
 /// the menu bar; the cursor is redrawn on the next mouse move.
 pub fn refresh_menu_bar_clock() {
+    crate::mm::sample_history();
     let mut driver = vesa::driver().lock();
     if !driver.is_initialized() {
         return;
@@ -5809,6 +5907,18 @@ pub fn update_mouse(x: i32, y: i32) {
     let pending = crate::platform::permissions::pending_prompts();
     if pending.first().map(|q| q.id) != desktop.prompt_drawn_id {
         desktop.draw(&mut driver);
+    }
+    // Dock hover tooltip: redraw once when the hovered icon
+    // changes (enter/leave/switch), not per mouse packet.
+    let hover = desktop.dock_icons.iter().position(|icon| {
+        x >= icon.x && x < icon.x + icon.width as i32
+            && y >= icon.y && y < icon.y + icon.height as i32 + 16
+    });
+    if hover != desktop.dock_hover {
+        desktop.dock_hover = hover;
+        desktop.draw(&mut driver);
+        desktop.save_under_cursor(&mut driver);
+        desktop.draw_mouse_cursor(&mut driver);
     }
 
     if should_trace {

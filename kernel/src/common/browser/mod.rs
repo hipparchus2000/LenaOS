@@ -58,7 +58,7 @@ impl BrowserConfig {
     /// Create default browser configuration
     pub fn default() -> Self {
         Self {
-            user_agent: String::from("WebbOS/1.0 Browser"),
+            user_agent: String::from("LenaOS/1.0 Browser"),
             js_enabled: true,
             wasm_enabled: true,
             images_enabled: true,
@@ -2600,6 +2600,16 @@ pub fn with_framebuffer<R, F: FnOnce(u32, u32, &[u32]) -> R>(f: F) -> Option<R> 
     let browser = browser.as_ref()?;
     let fb = browser.render_context.framebuffer.as_ref()?;
     Some(f(fb.width, fb.height, &fb.data))
+}
+
+/// Counts for the Task Manager resource monitor: DOM
+/// elements in the current document (None = no page) and
+/// whether a page is loaded. JS heap-graph counters live in
+/// `js::cycle_sweep_stats` / `js::scope_release_stats`.
+pub fn resource_counts() -> Option<usize> {
+    let browser = BROWSER.lock();
+    let browser = browser.as_ref()?;
+    browser.document.as_ref().map(|doc| doc.lock().element_count())
 }
 
 /// Print browser statistics

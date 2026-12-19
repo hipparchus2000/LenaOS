@@ -1100,12 +1100,12 @@ pub fn create_test_document() -> Document {
     
     // Add title
     let mut title = Element::new("title");
-    title.children.push(Node::Text(String::from("WebbOS Browser")));
+    title.children.push(Node::Text(String::from("LenaOS Browser")));
     head.children.push(Node::Element(title));
     
     // Add heading
     let mut h1 = Element::new("h1");
-    h1.children.push(Node::Text(String::from("Welcome to WebbOS!")));
+    h1.children.push(Node::Text(String::from("Welcome to LenaOS!")));
     body.children.push(Node::Element(h1));
     
     // Add paragraph

@@ -217,6 +217,19 @@ static READER_VOICE: AtomicU32 = AtomicU32::new(0);
 static TEXT_SCALE: AtomicU32 = AtomicU32::new(1); // 1 or 2
 static LOCALE: AtomicU32 = AtomicU32::new(0); // Locale::index
 static LAYOUT: AtomicU32 = AtomicU32::new(0); // KeyboardLayout::index
+/// Beta 1.01 slice 4: dock text labels under icons (default
+/// on, as shipped); off = icons only, full label as a hover
+/// tooltip above the dock.
+static DOCK_LABELS: AtomicBool = AtomicBool::new(true);
+
+pub fn dock_labels() -> bool {
+    DOCK_LABELS.load(Ordering::Relaxed)
+}
+pub fn set_dock_labels(on: bool) {
+    DOCK_LABELS.store(on, Ordering::Relaxed);
+    println!("[desktop] dock labels {}", if on { "on" } else { "off (tooltip on hover)" });
+    save_settings();
+}
 
 pub fn high_contrast() -> bool {
     HIGH_CONTRAST.load(Ordering::Relaxed)
@@ -322,7 +335,7 @@ pub(crate) fn save_settings() {
         return;
     }
     let text = format!(
-        "contrast={}\ntext_scale={}\nlocale={}\nlayout={}\nreader={}\nreader_voice={}\nstore_url={}\nmic_muted={}\nwake_armed={}\n{}",
+        "contrast={}\ntext_scale={}\nlocale={}\nlayout={}\nreader={}\nreader_voice={}\nstore_url={}\nmic_muted={}\nwake_armed={}\ndock_labels={}\n{}",
         if high_contrast() { "on" } else { "off" },
         text_scale(),
         locale().name(),
@@ -332,6 +345,7 @@ pub(crate) fn save_settings() {
         appstore::store_url(),
         if bundle1::mic_muted() { "on" } else { "off" },
         if bundle1::wake_armed() { "on" } else { "off" },
+        if dock_labels() { "on" } else { "off" },
         accessibility::settings_lines()
     );
     let _sys = crate::fs::boot_disk::as_caller(
@@ -367,6 +381,7 @@ pub fn load_settings() {
                 }
                 Some(("mic_muted", "on")) => bundle1::load_privacy(true, bundle1::wake_armed()),
                 Some(("wake_armed", "on")) => bundle1::load_privacy(bundle1::mic_muted(), true),
+                Some(("dock_labels", v)) => DOCK_LABELS.store(v != "off", Ordering::Relaxed),
                 Some((k, v)) => {
                     accessibility::load_setting(k, v);
                 }

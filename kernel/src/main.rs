@@ -958,6 +958,9 @@ fn desktop_event_loop() {
         if current_tick >= last_timer + 2 { // 40Hz polling (was 5 for 20Hz)
             LAST_TIMER_TICK.store(current_tick, Ordering::Relaxed);
             crate::hanglog::heartbeat();
+            // Resource-monitor history (slice 4): throttled
+            // to 1 sample/sec inside, cheap when not due.
+            mm::sample_history();
 
             // TK-15: the desktop only redraws on input events, so
             // the menu-bar clock would otherwise stay frozen while

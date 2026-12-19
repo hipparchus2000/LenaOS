@@ -147,7 +147,7 @@ impl LoginScreen {
         driver.draw_rect(rect_x, rect_y, rect_w, rect_h, palette::INPUT_BORDER);
 
         // Draw title
-        let title = "WebbOS Login";
+        let title = "LenaOS Login";
         let title_x = rect_x + 20;
         let title_y = rect_y + 30;
         driver.draw_text_prop(title, title_x, title_y, palette::TEXT_PRIMARY, 2);

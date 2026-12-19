@@ -529,7 +529,7 @@ fn generate_login_page() -> String {
     String::from(r#"<!DOCTYPE html>
 <html>
 <head>
-    <title>WebbOS Login</title>
+    <title>LenaOS Login</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body {
@@ -620,7 +620,7 @@ fn generate_login_page() -> String {
 <body>
     <div class="login-container">
         <div class="logo">🌐</div>
-        <h1>Welcome to WebbOS</h1>
+        <h1>Welcome to LenaOS</h1>
         <p class="subtitle">Web Browser Operating System</p>
         <form id="loginForm">
             <div class="input-group">
@@ -694,7 +694,7 @@ fn generate_desktop_page(manager: &DesktopManager) -> String {
     format!(r#"<!DOCTYPE html>
 <html>
 <head>
-    <title>WebbOS Desktop</title>
+    <title>LenaOS Desktop</title>
     <style>
         * {{ margin: 0; padding: 0; box-sizing: border-box; }}
         body {{
@@ -957,7 +957,7 @@ fn generate_desktop_page(manager: &DesktopManager) -> String {
     </div>
     
     <div id="taskbar">
-        <button id="start-btn">🌐 WebbOS</button>
+        <button id="start-btn">🌐 LenaOS</button>
         <div class="taskbar-items">
             {}
         </div>

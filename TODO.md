@@ -728,22 +728,29 @@ improvement and dock text are next-release items.
   (not proven zero); writer typing batches timed out under
   host load both before and after, so no writer per-char
   figure this slice. No release cut.
-- [ ] **Task Manager -> resource monitor (next release)**
-  — current Task Manager is process list + total heap
-  used/free + End Task. Upgrade: heap used/free/largest
-  free block (fragmentation) as a live graph, watermark
-  distance, per-subsystem/app allocation accounting
-  (tagged allocations; single address space, so no
-  per-process memory the Windows way), DOM node and JS
-  object counts, cache sizes, disk/network activity, CPU
-  time per app, heap delta since boot and since last
-  navigation (leak slope visible at a glance).
+- [x] **Task Manager -> resource monitor (Beta 1.01
+  slice 4, 19 Dec 2026)** — heap used/free/total bar with
+  warn/refuse watermark markers, 64 s used-heap history
+  graph (1 sample/s ring in mm), largest free block +
+  fragmented bytes/%, sampled peak, watermark distances,
+  pressure + emergency reserve, DOM element count, JS
+  cycle-sweep counters, live-block histogram, churn, and
+  the window's own buffer bytes with the rest honestly
+  labelled unattributed (single address space, no tagged
+  allocations). Same snapshot on serial `memory`
+  (`resource:` line). Still open from the original item:
+  tagged per-subsystem accounting, cache sizes,
+  disk/network activity, CPU time per app, heap delta
+  since navigation.
 - [x] **Dock icon text (next release)** — labels under
   dock icons (always on; designer called the labelled dock
   a strength), running dots + taskbar buttons, Apps/Games
   launcher panels with each app's own icon colour/glyph
-  (Beta 1.01 slice 2). Optional-label toggle in Settings
-  not done.
+  (Beta 1.01 slice 2). Optional-label toggle done in
+  slice 4: Settings > General > Dock labels (persisted
+  `dock_labels` in /settings.cfg); off = icons only with
+  a full-label hover tooltip above the dock (tooltip also
+  shows on hover with labels on, for truncated labels).
 - [ ] **Incremental layout** — full relayout/re-render per
   key press remains (OOM slice 2 limit); typing slows as
   documents grow.
