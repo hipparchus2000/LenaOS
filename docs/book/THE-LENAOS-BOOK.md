@@ -179,9 +179,12 @@ Sans, CJK, Arabic and Hebrew subsets (SIL OFL 1.1) render
 large text crisply; a full CJK font pack can be copied to
 the boot disk and takes precedence where it has a glyph.
 Fourteen locales: en-GB, en-US, es-ES, de-DE, fr-FR, pt-PT,
-it-IT, nl-NL, pl-PL, ru-RU, zh-CN, ja-JP, ar-EG, he-IL, with
-a flag language picker, locale formats, plurals and
-accent-folded collation. Right-to-left text uses a bounded
+it-IT, nl-NL, pl-PL, ru-RU, zh-CN, ja-JP, ar-EG, he-IL.
+First-boot setup asks language first (flag + native-name
+grid), then location/timezone pre-filled from the language,
+like a normal OS; Settings has the same picker grid, and the
+desktop and HTML apps follow the chosen locale. Locale
+formats, plurals and accent-folded collation included. Right-to-left text uses a bounded
 UAX #9 bidi implementation and Arabic presentation-forms
 shaping with lam-alef ligatures. Welsh is excluded by
 decision; Indic shaping is later work, noted not faked.

@@ -83,15 +83,31 @@ shaping is later work, noted not faked.
   no Arabic/Hebrew keyboard layout yet.
 
 - **One place for OS strings:** `system/i18n/catalogue.txt`
-  (84 keys × 13 languages). `scripts/gen_i18n.py` generates the
-  kernel table (`platform/i18n_table.rs`) and the HTML games
-  snippet (`system/i18n/lang-snippet.html`) from it. Edit the
-  catalogue, regenerate, never edit generated files.
-- **Flag picker:** Settings → General → Locale shows a
+  (160 keys × 13 languages, 100% filled — measured by
+  `tests/i18n_catalogue_host.py` and the in-guest
+  `platformtest`). `scripts/gen_i18n.py` generates the kernel
+  table (`platform/i18n_table.rs`) and the HTML snippet
+  (`system/i18n/lang-snippet.html`) from it, and injects/
+  refreshes that snippet in every vendored app and game.
+  Edit the catalogue, regenerate, never edit generated files.
+- **Onboarding (Beta 1.01):** first-boot setup starts like a
+  normal OS — language first (flag + native-name grid,
+  graphical and serial; number, code or native name, Enter
+  keeps the highlighted language), then location/timezone
+  pre-filled from the language (Deutsch → Europe/Berlin,
+  Español → Europe/Madrid, …), then hostname and admin.
+  Choosing a language applies locale + default keyboard
+  layout immediately, so the rest of setup, the desktop
+  (dock, icons, window titles, toolbars, Settings) and HTML
+  apps (`navigator.language`) speak it. The choice is
+  persisted in `/settings.cfg` and recorded in `/SETUP.TXT`.
+- **Flag picker:** Settings → General → Language shows a
   procedurally drawn flag (stripes/disc/cross — flag emoji
   glyphs aren't in the embedded font) + native name; Change
-  cycles all 12 locales. Persisted in `/settings.cfg`.
-  Serial: `locale es`, `locale zh`, `locale layout de`, …
+  opens a 2×7 flag/native-name grid (no more cycling through
+  14). Persisted in `/settings.cfg`.
+  Serial: `locale es`, `locale zh`, `locale layout de`,
+  `setup language de`, …
 - **Formats:** date order (incl. 年月日), decimal/thousands
   separators, currency (£ $ € zł ₽ 元 円), month and weekday
   names, first day of week, CLDR-ish plural categories
@@ -100,12 +116,19 @@ shaping is later work, noted not faked.
 - **Keyboards:** UK, US, ES, DE (QWERTZ + umlauts/ß), FR
   (AZERTY letters + é/è/ç/à), with dead-key composition
   (´ ` ^ ¨ ~ ¸ — so ŵ/ŷ already type via ^w/^y).
-- **Games:** every HTML game carries the generated snippet:
+- **Apps + games:** every vendored HTML app (16/16) and game
+  (15/15, Capy Kart included) carries the generated snippet:
   a flag-emoji language picker (top-right), persisted in
-  `localStorage['lenaos-lang']`, defaulting from
-  `navigator.language`, translating catalogue phrases in text
-  nodes (incl. dynamically added ones via MutationObserver).
-  Capy Kart skipped in the first injection (concurrent edit);
-  inject on next sync.
+  `localStorage['lenaos-lang']`, defaulting from the OS locale
+  via `navigator.language` (an OS language change wins over a
+  stale in-app choice), translating catalogue phrases in text
+  nodes, `placeholder`/`title`/`aria-label` and the document
+  title (incl. dynamically added nodes via MutationObserver),
+  with RTL `dir` switching for ar/he. `scripts/sync-apps.py`
+  re-runs the generator so a re-sync cannot drop it.
+  Honest limit: only catalogue phrases translate — app-specific
+  strings outside the 160 keys stay in their source language
+  until the catalogue grows; native desktop status lines and
+  long help text are likewise still English.
 - Translations are **machine-drafted**; native review welcome.
   Never ship silent MT as if native.

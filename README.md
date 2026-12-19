@@ -85,7 +85,9 @@ book wins.
 - **Browser** — own HTML/CSS/JS engine, in-tree TLS 1.3
   with the full Mozilla root store, localStorage, cookies
   with SameSite, WebM/VP8 video, CFF+glyf vector fonts,
-  14 locales with RTL (Welsh excluded). WebAssembly execution with
+  14 locales with RTL (Welsh excluded), chosen at first-boot
+  setup (language + location first, like a normal OS) or in
+  Settings. WebAssembly execution with
   type validation.
 - **Local AI** — Qwen2.5 0.5B/1.5B GGUF on the bare metal,
   Whisper speech-in, Piper speech-out, allowlisted tools,
