@@ -40,7 +40,7 @@ mod palette {
 /// Procedural flag for the language picker (24x16): stripes /
 /// disc / cross per locale — flag emoji glyphs are not in the
 /// embedded font, and drawing them is honest pixels anyway.
-fn draw_flag(driver: &mut VesaDriver, x: i32, y: i32, loc: crate::platform::Locale) {
+pub(crate) fn draw_flag(driver: &mut VesaDriver, x: i32, y: i32, loc: crate::platform::Locale) {
     use crate::platform::Locale::*;
     let (w, h) = (24u32, 16u32);
     let stripe_h = |driver: &mut VesaDriver, colors: &[u32]| {
@@ -96,6 +96,32 @@ fn draw_flag(driver: &mut VesaDriver, x: i32, y: i32, loc: crate::platform::Loca
     }
     driver.fill_rect(x, y, w, 1, 0xFF888888);
     driver.fill_rect(x, y + h as i32 - 1, w, 1, 0xFF888888);
+}
+
+/// Catalogue lookup for desktop chrome (dock, menus, windows,
+/// Settings). Internal labels stay English identifiers; only
+/// what is drawn goes through here, so changing locale in
+/// Settings re-labels the desktop on the next frame.
+fn msg(key: &str) -> &'static str {
+    crate::platform::message(key)
+}
+
+/// Drawn label for an internal dock/desktop icon label.
+fn icon_label(label: &str) -> &str {
+    msg(match label {
+        "Browser" => "browser",
+        "Files" => "files",
+        "Notepad" => "notepad",
+        "Terminal" => "terminal",
+        "Tasks" => "tasks",
+        "Users" => "users",
+        "Paint" => "paint",
+        "Settings" => "settings",
+        "App Store" => "app_store",
+        "Documents" => "documents",
+        "Downloads" => "downloads",
+        _ => return label,
+    })
 }
 
 /// Desktop icon
@@ -1061,9 +1087,9 @@ impl DesktopUI {
         // the title goes back to bx+40, clear of it).
         let title = crate::browser::get_title();
         let title = if title.is_empty() || title == "New Tab" {
-            String::from("WebbOS Browser")
+            String::from(msg("lenaos_browser"))
         } else {
-            alloc::format!("WebbOS Browser - {}", title)
+            alloc::format!("{} - {}", msg("lenaos_browser"), title)
         };
         driver.draw_text_prop(&title, bx + 40, by + 10, palette::text_black(), 1);
 
@@ -1139,11 +1165,11 @@ impl DesktopUI {
             );
         });
         if page_drawn.is_none() {
-            driver.draw_text_prop("Welcome to WebbOS Browser!", bx + 40, content_y, palette::text_black(), 2);
-            driver.draw_text_prop("A minimal web browser built into the OS", bx + 40, content_y + 40, 0xFF666666, 1);
+            driver.draw_text_prop(msg("welcome_browser"), bx + 40, content_y, palette::text_black(), 2);
+            driver.draw_text_prop(msg("browser_subtitle"), bx + 40, content_y + 40, 0xFF666666, 1);
 
             // Some demo content
-            driver.draw_text_prop("Features:", bx + 40, content_y + 80, palette::text_black(), 1);
+            driver.draw_text_prop(msg("features"), bx + 40, content_y + 80, palette::text_black(), 1);
             driver.draw_text_prop("- HTML5 parsing engine", bx + 60, content_y + 100, 0xFF666666, 1);
             driver.draw_text_prop("- CSS3 styling support", bx + 60, content_y + 120, 0xFF666666, 1);
             driver.draw_text_prop("- JavaScript with DOM and events", bx + 60, content_y + 140, 0xFF666666, 1);
@@ -1359,7 +1385,8 @@ impl DesktopUI {
         // Title bar: rounded top corners, square bottom edge.
         driver.fill_rounded_rect_top(fx + 1, fy + 1, FM_WIDTH - 2, 32, WINDOW_RADIUS - 1, palette::window_title());
         let title = format!(
-            "File Manager - {} ({} entries)", self.fm_path, self.filemanager_entries.len());
+            "{} - {} ({} {})", msg("file_manager"), self.fm_path,
+            self.filemanager_entries.len(), msg("entries"));
         driver.draw_text_prop(&title, fx + 40, fy + 10, palette::text_black(), 1);
         // Close (red)
         driver.fill_circle(fx + 12, fy + 16, 6, 0xFFFF5F56);
@@ -1394,7 +1421,7 @@ impl DesktopUI {
             y += 20;
         }
         if self.fm_display_count() == 0 {
-            driver.draw_text_prop("(empty or not mounted)", fx + 42, fy + 48, 0xFF666666, 1);
+            driver.draw_text_prop(msg("empty_or_not_mounted"), fx + 42, fy + 48, 0xFF666666, 1);
         }
         // Keyboard hint, bottom of the window.
         driver.draw_text_prop(
@@ -1432,11 +1459,11 @@ impl DesktopUI {
         let content_h = h as i32 - 76;
         match app.kind {
             AppKind::Notepad => {
-                for (i,label) in ["Save","Open","Save As","Find","Replace"].iter().enumerate() {
-                    self.app_toolbar_button(driver, x, y, i as i32, label);
+                for (i,key) in ["save","open","save_as","find","replace"].iter().enumerate() {
+                    self.app_toolbar_button(driver, x, y, i as i32, msg(key));
                 }
                 let (words,chars,lines_n) = app.note_counts();
-                driver.draw_text_prop(&format!("{} words {} chars {} lines{}",words,chars,lines_n,
+                driver.draw_text_prop(&format!("{} {} {} {} {} {}{}",words,msg("words"),chars,msg("chars"),lines_n,msg("lines"),
                     if app.note_dirty() {" *"} else {""}), x + 462, y + 44, 0xFF666666, 1);
                 if app.note_prompt > 0 {
                     let label = match app.note_prompt {1=>"Open file: ",2=>"Save as: ",3=>"Find: ",4=>"Replace: ",_=>"Replace with: "};
@@ -1466,9 +1493,10 @@ impl DesktopUI {
                     let px = x + 130;
                     let py = y + 200;
                     driver.fill_rounded_rect_border(px, py, 500, 150, 8, 0xFF888888, 0xFFFFFFFF);
-                    driver.draw_text_prop("Unsaved changes", px + 20, py + 16, palette::text_black(), 1);
-                    driver.draw_text_prop("Save before closing?", px + 20, py + 44, 0xFF666666, 1);
-                    for (i, label) in ["Save", "Discard", "Cancel"].iter().enumerate() {
+                    driver.draw_text_prop(msg("unsaved_changes"), px + 20, py + 16, palette::text_black(), 1);
+                    driver.draw_text_prop(msg("save_before_closing"), px + 20, py + 44, 0xFF666666, 1);
+                    for (i, key) in ["save", "discard", "cancel"].iter().enumerate() {
+                        let label = msg(key);
                         let (bx, by, bw, bh) = Self::confirm_close_buttons(x, y)[i];
                         driver.fill_rounded_rect_border(bx, by, bw as u32, bh as u32, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
                         driver.draw_text_prop(label, bx + 8, by + 8, palette::text_black(), 1);
@@ -1480,7 +1508,7 @@ impl DesktopUI {
             // correct here — columns align and the prompt cursor
             // is placed by `prompt.len() * 8`.
             AppKind::Terminal => {
-                self.app_toolbar_button(driver, x, y, 0, "Clear");
+                self.app_toolbar_button(driver, x, y, 0, msg("clear"));
                 let max_lines = ((content_h - 24) / 14) as usize;
                 let total = app.term_lines.len();
                 // TK2-42: scroll-back. term_scroll = lines hidden
@@ -1519,9 +1547,9 @@ impl DesktopUI {
                 }
             }
             AppKind::TaskManager => {
-                self.app_toolbar_button(driver, x, y, 0, "Refresh");
-                self.app_toolbar_button(driver, x, y, 1, "End Task");
-                self.app_toolbar_button(driver, x, y, 2, "Sort");
+                self.app_toolbar_button(driver, x, y, 0, msg("refresh"));
+                self.app_toolbar_button(driver, x, y, 1, msg("end_task"));
+                self.app_toolbar_button(driver, x, y, 2, msg("sort"));
                 driver.draw_text_prop(&app.task_status, x + 290, y + 44, 0xFF666666, 1);
                 let procs = app.sorted_processes();
                 driver.draw_text_prop(
@@ -1566,10 +1594,10 @@ impl DesktopUI {
                     x + 12, ly + 24, 0xFF666666, 1);
             }
             AppKind::UserManager => {
-                self.app_toolbar_button(driver, x, y, 0, "Add User");
-                self.app_toolbar_button(driver, x, y, 1, "Activate");
-                self.app_toolbar_button(driver, x, y, 2, "Delete");
-                self.app_toolbar_button(driver, x, y, 3, "Admin");
+                self.app_toolbar_button(driver, x, y, 0, msg("add_user"));
+                self.app_toolbar_button(driver, x, y, 1, msg("activate"));
+                self.app_toolbar_button(driver, x, y, 2, msg("delete"));
+                self.app_toolbar_button(driver, x, y, 3, msg("admin"));
                 driver.draw_text_prop(&app.user_status, x + 380, y + 44, 0xFF666666, 1);
                 let users = crate::users::list_users();
                 // User table header/rows stay monospace (#86), AA,
@@ -1601,7 +1629,8 @@ impl DesktopUI {
             }
             AppKind::Paint => {
                 use crate::desktop::apps::PaintTool;
-                for (i,label) in ["Clear","Save","Open","PNG","Undo","Redo"].iter().enumerate() {
+                for (i,key) in ["clear","save","open","PNG","undo","redo"].iter().enumerate() {
+                    let label = if *key == "PNG" { "PNG" } else { msg(key) };
                     self.app_toolbar_button(driver, x, y, i as i32, label);
                 }
                 let swatches: [u32; 8] = [0xFF000000,0xFFFF0000,0xFF0000FF,0xFF00AA00,
@@ -1618,14 +1647,14 @@ impl DesktopUI {
                     driver.fill_rounded_rect_border(bx,by,64,24,BUTTON_RADIUS,0xFFCCCCCC,bg);
                     driver.draw_text_prop(tool.label(),bx+6,by+6,palette::text_black(),1);
                 }
-                driver.draw_text_prop("Size:",x+560,y+74,palette::text_black(),1);
+                driver.draw_text_prop(&format!("{}:", msg("size")),x+560,y+74,palette::text_black(),1);
                 for (bx,label) in [(x+604,"-"),(x+656,"+")] {
                     driver.fill_rounded_rect_border(bx,y+68,24,24,BUTTON_RADIUS,0xFFCCCCCC,0xFFE0E0E0);
                     driver.draw_text_prop(label,bx+8,y+74,palette::text_black(),1);
                 }
                 driver.draw_text_prop(&format!("{}",app.paint_size),x+632,y+74,palette::text_black(),1);
                 driver.fill_rounded_rect_border(x+688,y+68,64,24,BUTTON_RADIUS,0xFFCCCCCC,0xFFE0E0E0);
-                driver.draw_text_prop("Canvas",x+694,y+74,palette::text_black(),1);
+                driver.draw_text_prop(msg("canvas"),x+694,y+74,palette::text_black(),1);
                 // Canvas below tool row
                 let cx=x+8; let cy=y+98; let cw=w-16; let ch=(h as i32-106) as u32;
                 driver.fill_rect(cx,cy,cw,ch,0xFFFFFFFF);
@@ -1648,13 +1677,13 @@ impl DesktopUI {
                 driver.draw_text_prop(&app.paint_status,x+12,y+h as i32-20,0xFF666666,1);
             }
             AppKind::Settings => {
-                self.app_toolbar_button(driver, x, y, 0, "Jobs");
-                self.app_toolbar_button(driver, x, y, 1, "General");
-                self.app_toolbar_button(driver, x, y, 2, "Bluetooth");
-                self.app_toolbar_button(driver, x, y, 3, "Apps");
-                self.app_toolbar_button(driver, x, y, 4, "Backup");
+                self.app_toolbar_button(driver, x, y, 0, msg("jobs"));
+                self.app_toolbar_button(driver, x, y, 1, msg("general"));
+                self.app_toolbar_button(driver, x, y, 2, msg("bluetooth"));
+                self.app_toolbar_button(driver, x, y, 3, msg("apps"));
+                self.app_toolbar_button(driver, x, y, 4, msg("backup"));
                 self.app_toolbar_button(driver, x, y, 5, "Access");
-                driver.draw_text_prop(&crate::scheduler::clock_status(), x + 290, y + 44, 0xFF666666, 1);
+                driver.draw_text_prop(&crate::scheduler::clock_status(), x + 570, y + 44, 0xFF666666, 1);
                 let btn = |driver: &mut VesaDriver, bx: i32, by: i32, bw: i32, label: &str, active: bool| {
                     let bg = if active { 0xFFCCE5FF } else { 0xFFE0E0E0 };
                     driver.fill_rounded_rect_border(bx, by, bw as u32, 24, BUTTON_RADIUS, 0xFFCCCCCC, bg);
@@ -1689,9 +1718,14 @@ impl DesktopUI {
                             x + 12, ly, 0xFF666666, 1);
                     }
                     // Action buttons (geometry shared with click handler)
-                    for (i, label) in ["New", "Edit", "On/Off", "Run Now", "Delete"].iter().enumerate() {
+                    for (i, key) in ["new", "edit", "on_off", "run_now", "delete"].iter().enumerate() {
+                        let label = match *key {
+                            "on_off" => "On/Off",
+                            "run_now" => "Run Now",
+                            k => msg(k),
+                        };
                         btn(driver, x + 12 + i as i32 * 120, y + 268, 110, label,
-                            *label == "Delete" && app.set_confirm_delete);
+                            *key == "delete" && app.set_confirm_delete);
                     }
                     if app.set_edit_stage > 0 {
                         let fields = [
@@ -1731,20 +1765,23 @@ impl DesktopUI {
                 } else if app.set_tab == 1 {
                     // General tab: real platform settings, persisted
                     // by platform::save_settings on every change.
+                    let on_off = |on: bool| -> String {
+                        String::from(if on { msg("on") } else { msg("off") })
+                    };
                     let rows: [(&str, String); 13] = [
-                        ("High contrast", if crate::platform::high_contrast() { "on".into() } else { "off".into() }),
-                        ("Text scale", format!("{}", crate::platform::text_scale())),
-                        ("Screen reader", if crate::platform::screen_reader() { "on".into() } else { "off".into() }),
-                        ("Reader voice", if crate::platform::reader_voice_piper() { "Piper".into() } else { "formant".into() }),
-                        ("Locale", format!("{} ({})", crate::platform::locale().native_name(), crate::platform::locale().name())),
-                        ("Keyboard layout", crate::platform::keyboard_layout().name().into()),
-                        ("App store", crate::platform::appstore::store_url()),
-                        ("Wallpaper", crate::bundle2::wallpaper::describe()),
-                        ("Dock icons", crate::bundle2::wallpaper::icon_theme().label().into()),
-                        ("Drive mirror", crate::bundle2::drive::settings_value().into()),
-                        ("On-screen keyboard", if crate::bundle2::touch::osk_on() { "on".into() } else { "off".into() }),
-                        ("Microphone", if crate::platform::bundle1::mic_muted() { "MUTED".into() } else { "explicit only".into() }),
-                        ("Wake word", if crate::platform::bundle1::wake_armed() { format!("armed: say {:?}", crate::platform::accessibility::wake_phrase()) } else { "off".into() }),
+                        (msg("high_contrast"), on_off(crate::platform::high_contrast())),
+                        (msg("text_scale"), format!("{}", crate::platform::text_scale())),
+                        (msg("screen_reader"), on_off(crate::platform::screen_reader())),
+                        (msg("reader_voice"), if crate::platform::reader_voice_piper() { "Piper".into() } else { "formant".into() }),
+                        (msg("language"), format!("{} ({})", crate::platform::locale().native_name(), crate::platform::locale().name())),
+                        (msg("keyboard_layout"), crate::platform::keyboard_layout().name().into()),
+                        (msg("app_store"), crate::platform::appstore::store_url()),
+                        (msg("wallpaper"), crate::bundle2::wallpaper::describe()),
+                        (msg("dock_icons"), crate::bundle2::wallpaper::icon_theme().label().into()),
+                        (msg("drive_mirror"), crate::bundle2::drive::settings_value().into()),
+                        (msg("on_screen_keyboard"), on_off(crate::bundle2::touch::osk_on())),
+                        (msg("microphone"), if crate::platform::bundle1::mic_muted() { "MUTED".into() } else { "explicit only".into() }),
+                        (msg("wake_word"), if crate::platform::bundle1::wake_armed() { format!("armed: say {:?}", crate::platform::accessibility::wake_phrase()) } else { on_off(false) }),
                     ];
                     let mut ry = y + 74;
                     for (i, (label, value)) in rows.iter().enumerate() {
@@ -1756,8 +1793,34 @@ impl DesktopUI {
                         } else {
                             driver.draw_text_prop(&shown, x + 300, ry + 6, palette::text_black(), 1);
                         }
-                        btn(driver, x + 560, ry, 110, if i == 6 { "Open" } else { "Change" }, false);
+                        btn(driver, x + 560, ry, 110, if i == 6 { msg("open") } else { msg("change") }, false);
                         ry += 26;
+                    }
+                    if app.set_locale_picker {
+                        // Language picker grid (flag + native
+                        // name, 2 x 7) replacing the old
+                        // cycle-one-by-one Change button.
+                        driver.fill_rect(x + 8, y + 68, w - 16, 452, palette::window_bg());
+                        driver.draw_text_prop(msg("choose_language"),
+                            x + 12, y + 74, palette::text_black(), 2);
+                        for (i, loc) in crate::platform::Locale::ALL.iter().enumerate() {
+                            let (cx, cy, cw, ch) =
+                                Self::locale_picker_cell(x, y, i);
+                            let selected = *loc == crate::platform::locale();
+                            let bg = if selected { 0xFFCCE5FF } else { 0xFFF8F8FA };
+                            driver.fill_rounded_rect_border(cx, cy, cw as u32, ch as u32,
+                                BUTTON_RADIUS, 0xFFCCCCCC, bg);
+                            draw_flag(driver, cx + 12, cy + 14, *loc);
+                            driver.draw_text_prop(loc.native_name(),
+                                cx + 48, cy + 8, palette::text_black(), 1);
+                            driver.draw_text_prop(loc.name(),
+                                cx + 48, cy + 26, 0xFF666666, 1);
+                        }
+                        let (bx, by, bw, bh) = Self::locale_picker_cancel(x, y);
+                        driver.fill_rounded_rect_border(bx, by, bw as u32, bh as u32,
+                            BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
+                        driver.draw_text_prop(msg("cancel"), bx + 8, by + 6,
+                            palette::text_black(), 1);
                     }
                     let modes = crate::platform::display_modes();
                     let cur = crate::platform::display_current_index();
@@ -1777,13 +1840,18 @@ impl DesktopUI {
                         "no model file (/QWEN.GGUF absent) - jobs will log an error"
                     };
                     let mut iy = ry + 10;
-                    for line in [
+                    for line in if app.set_locale_picker {
+                        alloc::vec::Vec::new()
+                    } else {
+                        alloc::vec![
+
                         format!("Display: {}", disp),
                         format!("Clock: {}", crate::scheduler::clock_status()),
                         format!("Knowledge: {}", know),
                         format!("Inference: {}", model),
                         format!("Network: DHCP {}", if crate::net::dhcp::is_bound() { "bound" } else { "not bound" }),
-                    ] {
+                        ]
+                    } {
                         driver.draw_text_prop(&line, x + 12, iy, 0xFF666666, 1);
                         iy += 18;
                     }
@@ -1942,6 +2010,19 @@ impl DesktopUI {
     /// window origin. The panel is 500x150 at (ox+130, oy+200); the
     /// buttons sit on its lower row. Draw and hit-test share this so
     /// they cannot drift apart.
+    /// Language picker grid geometry (Settings > General):
+    /// 2 columns x 7 rows of flag + native-name cells.
+    /// Draw and hit-test share this so they cannot drift.
+    fn locale_picker_cell(ox: i32, oy: i32, i: usize) -> (i32, i32, i32, i32) {
+        let cx = ox + 12 + (i as i32 % 2) * 368;
+        let cy = oy + 104 + (i as i32 / 2) * 52;
+        (cx, cy, 356, 44)
+    }
+
+    fn locale_picker_cancel(ox: i32, oy: i32) -> (i32, i32, i32, i32) {
+        (ox + 12, oy + 476, 110, 24)
+    }
+
     fn confirm_close_buttons(ox: i32, oy: i32) -> [(i32, i32, i32, i32); 3] {
         let by = oy + 200 + 90;
         [
@@ -2355,9 +2436,22 @@ impl DesktopUI {
 
 
     fn draw_dock_label(&self, driver: &mut VesaDriver, icon: &Icon) {
-        // Label (below icon), AA proportional font.
-        let label_x = icon.x + (icon.width as i32 / 2) - (crate::drivers::vesa::prop_text_width(&icon.label, 1) / 2);
-        driver.draw_text_prop(&icon.label, label_x, icon.y + icon.height as i32 + 4, palette::text_white(), 1);
+        // Label (below icon), AA proportional font, in the
+        // current locale (internal label stays the identifier).
+        // Long localised labels (Einstellungen) truncate to
+        // the 64 px dock spacing instead of overlapping.
+        let full = icon_label(&icon.label);
+        let mut label = String::from(full);
+        while crate::drivers::vesa::prop_text_width(&label, 1) > 60
+            && label.chars().count() > 4
+        {
+            label = label.chars().take(label.chars().count() - 2).collect();
+            label.push('…');
+        }
+        let label_x = icon.x + (icon.width as i32 / 2)
+            - (crate::drivers::vesa::prop_text_width(&label, 1) / 2);
+        driver.draw_text_prop(&label, label_x,
+            icon.y + icon.height as i32 + 4, palette::text_white(), 1);
     }
 
     /// Draw an RGBA icon scaled down to fit a box (never scaled up),
@@ -2462,9 +2556,10 @@ impl DesktopUI {
                                 icon.y + 10, palette::text_white(), 36.0);
         }
 
-        // Label (below icon)
-        let label_x = icon.x + (icon.width as i32 / 2) - (crate::drivers::vesa::prop_text_width(&icon.label, 1) / 2);
-        driver.draw_text_prop(&icon.label, label_x, icon.y + icon.height as i32 - 12, palette::text_white(), 1);
+        // Label (below icon), localised like the dock.
+        let label = icon_label(&icon.label);
+        let label_x = icon.x + (icon.width as i32 / 2) - (crate::drivers::vesa::prop_text_width(label, 1) / 2);
+        driver.draw_text_prop(label, label_x, icon.y + icon.height as i32 - 12, palette::text_white(), 1);
     }
 
 
@@ -2661,12 +2756,35 @@ impl DesktopUI {
                 true
             }
             AppKind::Settings => {
-                if Self::app_button_hit(x, y, 0, ox, oy) {
+                if app.set_locale_picker && app.set_tab == 1 {
+                    let (bx, by, bw, bh) = Self::locale_picker_cancel(ox, oy);
+                    if x >= bx && x < bx + bw && y >= by && y < by + bh {
+                        app.set_locale_picker = false;
+                        app.set_status = String::from(msg("general_saved"));
+                    } else {
+                        for (i, loc) in crate::platform::Locale::ALL.iter().enumerate() {
+                            let (cx, cy, cw, ch) =
+                                Self::locale_picker_cell(ox, oy, i);
+                            if x >= cx && x < cx + cw && y >= cy && y < cy + ch {
+                                crate::platform::set_locale(*loc);
+                                app.set_locale_picker = false;
+                                app.set_status = format!(
+                                    "{}: {} ({})",
+                                    msg("language_changed"),
+                                    loc.native_name(), loc.name());
+                                println!(
+                                    "[desktop] Settings language picker: {}",
+                                    loc.name());
+                                break;
+                            }
+                        }
+                    }
+                } else if Self::app_button_hit(x, y, 0, ox, oy) {
                     app.set_tab = 0;
                     app.set_status = format!("{} scheduled job(s). {}", crate::scheduler::list_jobs().len(), crate::scheduler::clock_status());
                 } else if Self::app_button_hit(x, y, 1, ox, oy) {
                     app.set_tab = 1;
-                    app.set_status = String::from("General settings (saved immediately)");
+                    app.set_status = String::from(msg("general_saved"));
                 } else if Self::app_button_hit(x, y, 2, ox, oy) {
                     app.set_tab = 2;
                     let (_, bt_status, _) = crate::platform::bluetooth::snapshot();
@@ -2728,7 +2846,7 @@ impl DesktopUI {
                                 1 => crate::platform::set_text_scale(if crate::platform::text_scale() == 1 { 2 } else { 1 }),
                                 2 => crate::platform::set_screen_reader(!crate::platform::screen_reader()),
                                 3 => crate::platform::set_reader_voice_piper(!crate::platform::reader_voice_piper()),
-                                4 => crate::platform::set_locale(crate::platform::locale().next()),
+                                4 => app.set_locale_picker = true,
                                 5 => crate::platform::set_keyboard_layout(crate::platform::keyboard_layout().next()),
                                 6 => {
                                     app.set_status = format!("App store: {} (set via serial: store url <url>)", crate::platform::appstore::store_url());
@@ -2744,8 +2862,12 @@ impl DesktopUI {
                                 11 => crate::platform::bundle1::set_mic_muted(!crate::platform::bundle1::mic_muted()),
                                 _ => crate::platform::bundle1::set_wake_armed(!crate::platform::bundle1::wake_armed()),
                             }
-                            if row != 6 && row != 9 {
-                                app.set_status = String::from("Setting changed and saved");
+                            if row == 4 {
+                                app.set_status =
+                                    String::from(msg("choose_language"));
+                            } else if row != 6 && row != 9 {
+                                app.set_status =
+                                    String::from(msg("setting_saved"));
                             }
                             println!("[desktop] Settings general row {} changed", row);
                         }

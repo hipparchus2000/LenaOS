@@ -3,9 +3,11 @@
 //! A freshly installed system carries `/SETUP.TXT` with
 //! `state=pending` (written by the installer, or by
 //! `create-image.py --setup-pending` for a first-boot test image).
-//! On boot, before the login screen, the kernel runs a serial-console
-//! wizard: hostname, timezone, admin username and password. The
-//! answers are persisted back to `/SETUP.TXT` (`state=done`) and the
+//! On boot, before the login screen, the kernel runs a wizard
+//! like a normal OS setup: language first (flag + native-name
+//! grid, sets locale + keyboard layout), then location/timezone
+//! (pre-filled from the language), hostname, admin username and
+//! password. The answers are persisted back to `/SETUP.TXT` (`state=done`) and the
 //! admin account replaces the built-in default users in
 //! `/users.txt`, so the well-known `admin`/`admin` and `user`/`user`
 //! defaults do not survive first boot on an installed system.
@@ -26,9 +28,9 @@
 //! boot; `setup run` runs it immediately.
 //!
 //! Stage 76: the wizard is graphical when a framebuffer is up
-//! (form with hostname/timezone/admin/password/confirm, focused
-//! field highlighted), with the serial console mirroring the
-//! same prompts and input merged from serial/PS/2/USB — so the
+//! (language grid, then a form with timezone/hostname/admin/
+//! password/confirm, focused field highlighted), with the
+//! serial console mirroring the same prompts and input merged from serial/PS/2/USB — so the
 //! QEMU serial harness drives the identical path. No framebuffer
 //! means serial-only, as before.
 //!
@@ -58,6 +60,8 @@ pub enum SetupState {
 pub struct SetupConfig {
     pub state: SetupState,
     pub hostname: String,
+    /// Locale chosen on the first setup step (e.g. "de-DE").
+    pub locale: String,
     pub timezone: String,
     /// Fixed UTC offset in minutes (no DST; see module docs).
     pub tz_offset_min: i32,
@@ -73,6 +77,7 @@ impl Default for SetupConfig {
         Self {
             state: SetupState::Absent,
             hostname: String::from("lenaos"),
+            locale: String::from("en-GB"),
             timezone: String::from("UTC"),
             tz_offset_min: 0,
             admin: String::new(),
@@ -87,7 +92,11 @@ impl Default for SetupConfig {
 fn tz_offset_min(name: &str) -> Option<i32> {
     Some(match name {
         "UTC" | "Etc/UTC" | "Europe/London" | "Europe/Dublin" => 0,
-        "Europe/Paris" | "Europe/Berlin" | "Europe/Madrid" | "Europe/Rome" => 60,
+        "Europe/Paris" | "Europe/Berlin" | "Europe/Madrid" | "Europe/Rome"
+        | "Europe/Amsterdam" | "Europe/Warsaw" => 60,
+        "Europe/Lisbon" => 0,
+        "Europe/Moscow" => 180,
+        "Africa/Cairo" | "Asia/Jerusalem" => 120,
         "Europe/Athens" | "Europe/Helsinki" => 120,
         "Asia/Dubai" => 240,
         "Asia/Karachi" => 300,
@@ -150,6 +159,11 @@ pub fn load() -> SetupConfig {
                 saw_state = true;
             }
             ("hostname", v) if valid_hostname(v) => cfg.hostname = String::from(v),
+            ("locale", v) => {
+                if let Some(loc) = crate::platform::Locale::from_name(v) {
+                    cfg.locale = String::from(loc.name());
+                }
+            }
             ("timezone", v) if valid_timezone(v) => cfg.timezone = String::from(v),
             ("tz_offset_min", v) => {
                 if let Ok(n) = v.parse::<i32>() {
@@ -180,9 +194,10 @@ pub fn save(cfg: &SetupConfig) -> bool {
         SetupState::Absent => return false,
     };
     let text = format!(
-        "state={}\nhostname={}\ntimezone={}\ntz_offset_min={}\nadmin={}\nwelcome={}\n",
+        "state={}\nhostname={}\nlocale={}\ntimezone={}\ntz_offset_min={}\nadmin={}\nwelcome={}\n",
         state,
         cfg.hostname,
+        cfg.locale,
         cfg.timezone,
         cfg.tz_offset_min,
         cfg.admin,
@@ -202,21 +217,27 @@ pub fn save(cfg: &SetupConfig) -> bool {
 /// wizard is serial-only exactly as before.
 struct WizardUi {
     graphical: bool,
+    /// timezone, hostname, admin, password, confirm.
     values: [String; 5],
+    /// Location step default, from the chosen language.
+    tz_default: String,
     error: String,
     /// Beta 1.01: Ctrl-A selected the whole focused field;
     /// typing / Backspace / paste replaces it (drawn highlighted).
     selected_all: bool,
 }
 
-const FIELD_LABELS: [&str; 5] = [
-    "Hostname",
-    "Timezone",
-    "Admin username",
-    "Admin password (min 8 chars)",
-    "Confirm password",
-];
-const FIELD_PLACEHOLDERS: [&str; 5] = ["lenaos", "Europe/London", "", "", ""];
+/// Form labels in the chosen language (catalogue keys).
+fn field_label(i: usize) -> String {
+    use crate::platform::message;
+    match i {
+        0 => format!("{} ({})", message("location"), message("timezone")),
+        1 => String::from(message("hostname")),
+        2 => String::from(message("admin_username")),
+        3 => format!("{} (min 8 chars)", message("admin_password")),
+        _ => String::from(message("confirm_password")),
+    }
+}
 
 impl WizardUi {
     fn new() -> Self {
@@ -227,6 +248,7 @@ impl WizardUi {
         Self {
             graphical,
             values: Default::default(),
+            tz_default: String::from("Europe/London"),
             error: String::new(),
             selected_all: false,
         }
@@ -257,9 +279,9 @@ impl WizardUi {
         let card_x = (screen_w - card_w) / 2;
         let card_y = (screen_h - card_h) / 2;
         driver.fill_rect(card_x, card_y, card_w as u32, card_h as u32, colors::WHITE);
-        driver.draw_text_prop("LenaOS first-boot setup", card_x + 32, card_y + 24, colors::rgb(30, 30, 40), 3);
+        driver.draw_text_prop(crate::platform::message("first_boot_setup"), card_x + 32, card_y + 24, colors::rgb(30, 30, 40), 3);
         driver.draw_text_prop(
-            "Creates the admin account; default accounts are removed.",
+            crate::platform::message("setup_subtitle"),
             card_x + 32,
             card_y + 62,
             colors::rgb(90, 90, 100),
@@ -267,7 +289,7 @@ impl WizardUi {
         );
         let mut y = card_y + 96;
         for i in 0..5 {
-            driver.draw_text_prop(FIELD_LABELS[i], card_x + 32, y, colors::rgb(50, 50, 60), 1);
+            driver.draw_text_prop(&field_label(i), card_x + 32, y, colors::rgb(50, 50, 60), 1);
             y += 18;
             let focused = i == focus;
             let border = if focused {
@@ -295,9 +317,14 @@ impl WizardUi {
             } else {
                 self.values[i].clone()
             };
-            if shown.is_empty() && !FIELD_PLACEHOLDERS[i].is_empty() {
+            let placeholder = match i {
+                0 => self.tz_default.as_str(),
+                1 => "lenaos",
+                _ => "",
+            };
+            if shown.is_empty() && !placeholder.is_empty() {
                 driver.draw_text_prop(
-                    FIELD_PLACEHOLDERS[i],
+                    placeholder,
                     card_x + 42,
                     y + 10,
                     colors::rgb(160, 160, 165),
@@ -323,6 +350,154 @@ impl WizardUi {
             1,
         );
         driver.present();
+    }
+
+
+    /// First step, like a normal OS setup: choose language.
+    /// Graphical: flag + native-name grid (2 x 7), current
+    /// locale highlighted. Serial mirrors it as a numbered
+    /// list. Type a number, a code (de, de-DE) or the native
+    /// name; Enter keeps the highlighted language. Choosing
+    /// applies locale + default keyboard layout immediately,
+    /// so the rest of setup speaks the chosen language, and
+    /// pre-fills the location/timezone step.
+    fn draw_language(&self, input: &str) {
+        use crate::drivers::vesa::colors;
+        let mut driver = crate::drivers::vesa::driver().lock();
+        if !driver.is_initialized() {
+            return;
+        }
+        let (screen_w, screen_h) = {
+            let info = driver.info();
+            (info.width as i32, info.height as i32)
+        };
+        driver.begin_frame();
+        driver.clear(colors::rgb(38, 44, 66));
+        let card_w = 780i32.min(screen_w - 40);
+        let card_h = 580i32.min(screen_h - 40);
+        let card_x = (screen_w - card_w) / 2;
+        let card_y = (screen_h - card_h) / 2;
+        driver.fill_rect(card_x, card_y, card_w as u32, card_h as u32, colors::WHITE);
+        driver.draw_text_prop(
+            crate::platform::message("choose_language"),
+            card_x + 32, card_y + 24, colors::rgb(30, 30, 40), 3);
+        driver.draw_text_prop(
+            "Language - Sprache - Langue - Idioma - Lingua - Taal - Jezyk",
+            card_x + 32, card_y + 62, colors::rgb(90, 90, 100), 1);
+        let current = crate::platform::locale();
+        let col_w = (card_w - 80) / 2;
+        for (i, loc) in crate::platform::Locale::ALL.iter().enumerate() {
+            let cx = card_x + 32 + (i as i32 % 2) * (col_w + 16);
+            let cy = card_y + 92 + (i as i32 / 2) * 52;
+            let selected = *loc == current;
+            let bg = if selected { colors::rgb(220, 232, 255) } else { colors::rgb(248, 248, 250) };
+            let border = if selected { colors::rgb(70, 110, 220) } else { colors::rgb(205, 205, 210) };
+            driver.fill_rect(cx, cy, col_w as u32, 44, bg);
+            driver.draw_rect(cx, cy, col_w as u32, 44, border);
+            if selected {
+                driver.draw_rect(cx + 1, cy + 1, (col_w - 2) as u32, 42, border);
+            }
+            crate::desktop::ui::draw_flag(&mut driver, cx + 12, cy + 14, *loc);
+            driver.draw_text_prop(
+                &format!("{}. {}", i + 1, loc.native_name()),
+                cx + 48, cy + 8, colors::rgb(20, 20, 25), 2);
+            driver.draw_text_prop(
+                loc.name(), cx + col_w - 52, cy + 16, colors::rgb(110, 110, 120), 1);
+        }
+        let iy = card_y + card_h - 76;
+        if !self.error.is_empty() {
+            driver.draw_text_prop(&self.error, card_x + 32, iy - 22,
+                colors::rgb(190, 30, 30), 1);
+        }
+        driver.draw_text_prop(
+            &format!("{}: {}_", crate::platform::message("language"), input),
+            card_x + 32, iy, colors::rgb(20, 20, 25), 2);
+        driver.draw_text_prop(
+            "Type a number or code, Enter to continue    Ctrl-C: restart setup",
+            card_x + 32, card_y + card_h - 30, colors::rgb(110, 110, 120), 1);
+        driver.present();
+    }
+
+    fn prompt_language(&mut self) -> Option<crate::platform::Locale> {
+        use crate::platform::Locale;
+        loop {
+            let current = crate::platform::locale();
+            println!("[setup] {}:", crate::platform::message("choose_language"));
+            for (i, loc) in Locale::ALL.iter().enumerate() {
+                println!("[setup]  {:>2}. {} ({})", i + 1, loc.native_name(), loc.name());
+            }
+            if self.graphical {
+                self.draw_language("");
+            }
+            print!("Language [{} {}]: ", current.index() + 1, current.native_name());
+            let mut input = String::new();
+            let line = loop {
+                crate::drivers::timer::watchdog_kick();
+                match crate::console::getchar() {
+                    None => core::hint::spin_loop(),
+                    Some(b'\n') | Some(b'\r') | Some(b'\t') => {
+                        println!();
+                        break Some(input.clone());
+                    }
+                    Some(3) | Some(4) => {
+                        println!();
+                        break None;
+                    }
+                    Some(8) | Some(127) => {
+                        if input.pop().is_some() {
+                            print!("\x08 \x08");
+                            if self.graphical {
+                                self.draw_language(&input);
+                            }
+                        }
+                    }
+                    Some(c) if (32..=126).contains(&c) && input.len() < 32 => {
+                        input.push(c as char);
+                        print!("{}", c as char);
+                        if self.graphical {
+                            self.draw_language(&input);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            };
+            let line = line?;
+            let line = line.trim();
+            let chosen = if line.is_empty() {
+                Some(current)
+            } else if let Ok(n) = line.parse::<u32>() {
+                if (1..=14).contains(&n) {
+                    Some(Locale::from_index(n - 1))
+                } else {
+                    None
+                }
+            } else {
+                Locale::from_name(line).or_else(|| {
+                    Locale::ALL.iter().copied().find(|l| {
+                        l.native_name().eq_ignore_ascii_case(line)
+                    })
+                })
+            };
+            match chosen {
+                Some(loc) => {
+                    self.error.clear();
+                    crate::platform::apply_locale_with_defaults(loc);
+                    self.tz_default = String::from(loc.default_timezone());
+                    println!(
+                        "[setup] Language: {} ({}), keyboard {}, {} default {}",
+                        loc.native_name(), loc.name(),
+                        loc.default_keyboard_layout().name(),
+                        crate::platform::message("timezone"),
+                        loc.default_timezone());
+                    return Some(loc);
+                }
+                None => {
+                    self.error = format!(
+                        "Choose 1-14 or a code like de, fr, es (got '{}').", line);
+                    println!("[setup] {}", self.error);
+                }
+            }
+        }
     }
 
     /// Prompt for field `idx`, mirroring the serial prompt exactly
@@ -446,30 +621,33 @@ pub fn run_wizard() -> bool {
     println!("[setup] Ctrl-C restarts setup; it cannot be skipped.");
     let mut ui = WizardUi::new();
 
-    // Hostname, with a default.
-    let hostname = loop {
-        let Some(line) = ui.prompt(0, "Hostname [lenaos]: ", false) else {
-            println!("[setup] Aborted; setup remains pending.");
-            return false;
-        };
-        let line = line.trim();
-        if line.is_empty() {
-            break String::from("lenaos");
-        }
-        if valid_hostname(line) {
-            break String::from(line);
-        }
-        ui.set_error("Hostname must be 1-32 chars of a-z, 0-9, '-' (not leading/trailing '-').");
+    // Step 1: language (flag + native-name grid). Applies
+    // locale + keyboard defaults at once, so every step below
+    // is in the chosen language.
+    let Some(locale) = ui.prompt_language() else {
+        println!("[setup] Aborted; setup remains pending.");
+        return false;
     };
 
-    // Timezone, with a default.
+    // Step 2: location / timezone, pre-filled from the
+    // language (Europe/Berlin for Deutsch, and so on); typing
+    // another Area/City overrides it.
     let (timezone, tz_offset_min) = loop {
-        let Some(line) = ui.prompt(1, "Timezone [Europe/London]: ", false) else {
+        let prompt = format!(
+            "{} [{}]: ",
+            crate::platform::message("timezone"),
+            locale.default_timezone()
+        );
+        let Some(line) = ui.prompt(0, &prompt, false) else {
             println!("[setup] Aborted; setup remains pending.");
             return false;
         };
         let line = line.trim();
-        let name = if line.is_empty() { "Europe/London" } else { line };
+        let name = if line.is_empty() {
+            locale.default_timezone()
+        } else {
+            line
+        };
         if !valid_timezone(name) {
             ui.set_error("Timezone must look like Europe/London, America/New_York, or UTC.");
             continue;
@@ -486,11 +664,29 @@ pub fn run_wizard() -> bool {
         }
     };
 
+    // Hostname, with a default.
+    let hostname = loop {
+        let prompt = format!("{} [lenaos]: ", crate::platform::message("hostname"));
+        let Some(line) = ui.prompt(1, &prompt, false) else {
+            println!("[setup] Aborted; setup remains pending.");
+            return false;
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            break String::from("lenaos");
+        }
+        if valid_hostname(line) {
+            break String::from(line);
+        }
+        ui.set_error("Hostname must be 1-32 chars of a-z, 0-9, '-' (not leading/trailing '-').");
+    };
+
     // Admin username + password (confirmed, minimum length 8 —
     // stricter than the user manager's 4, this is the account that
     // replaces the well-known defaults).
     let (admin, password) = loop {
-        let Some(user) = ui.prompt(2, "Admin username: ", false) else {
+        let user_prompt = format!("{}: ", crate::platform::message("admin_username"));
+        let Some(user) = ui.prompt(2, &user_prompt, false) else {
             println!("[setup] Aborted; setup remains pending.");
             return false;
         };
@@ -499,7 +695,8 @@ pub fn run_wizard() -> bool {
             ui.set_error("Username must be 1-32 chars with no spaces or ':'.");
             continue;
         }
-        let Some(pw1) = ui.prompt(3, "Admin password (min 8 chars): ", true) else {
+        let pw_prompt = format!("{} (min 8 chars): ", crate::platform::message("admin_password"));
+        let Some(pw1) = ui.prompt(3, &pw_prompt, true) else {
             println!("[setup] Aborted; setup remains pending.");
             return false;
         };
@@ -507,7 +704,8 @@ pub fn run_wizard() -> bool {
             ui.set_error("Password too short (min 8 chars).");
             continue;
         }
-        let Some(pw2) = ui.prompt(4, "Confirm password: ", true) else {
+        let confirm_prompt = format!("{}: ", crate::platform::message("confirm_password"));
+        let Some(pw2) = ui.prompt(4, &confirm_prompt, true) else {
             println!("[setup] Aborted; setup remains pending.");
             return false;
         };
@@ -532,6 +730,7 @@ pub fn run_wizard() -> bool {
     let cfg = SetupConfig {
         state: SetupState::Done,
         hostname,
+        locale: String::from(locale.name()),
         timezone,
         tz_offset_min,
         admin: admin.clone(),
@@ -542,8 +741,8 @@ pub fn run_wizard() -> bool {
         return false;
     }
     println!(
-        "[setup] Setup complete: hostname={} timezone={} (UTC{:+} min) admin={}",
-        cfg.hostname, cfg.timezone, cfg.tz_offset_min, cfg.admin
+        "[setup] Setup complete: hostname={} locale={} timezone={} (UTC{:+} min) admin={}",
+        cfg.hostname, cfg.locale, cfg.timezone, cfg.tz_offset_min, cfg.admin
     );
     println!("[setup] Default accounts removed; log in as {}.", admin);
     println!("[setup] Welcome checklist pending: after login run 'setup welcome' (wallpaper, phone companion, Drive/SMB/WireGuard defaults, on-screen keyboard).");
@@ -568,8 +767,8 @@ pub fn maybe_run_first_boot() {
         }
         SetupState::Done => {
             println!(
-                "[setup] hostname={} timezone={} admin={}",
-                cfg.hostname, cfg.timezone, cfg.admin
+                "[setup] hostname={} locale={} timezone={} admin={}",
+                cfg.hostname, cfg.locale, cfg.timezone, cfg.admin
             );
         }
         SetupState::Absent => {
@@ -585,9 +784,10 @@ pub fn handle_command(rest: &str) {
         None | Some("status") => {
             let cfg = load();
             println!(
-                "[setup] state={:?} hostname={} timezone={} tz_offset_min={} admin={} welcome={}",
+                "[setup] state={:?} hostname={} locale={} timezone={} tz_offset_min={} admin={} welcome={}",
                 cfg.state,
                 cfg.hostname,
+                cfg.locale,
                 cfg.timezone,
                 cfg.tz_offset_min,
                 cfg.admin,
@@ -663,8 +863,29 @@ pub fn handle_command(rest: &str) {
             }
             _ => println!("Usage: setup timezone <Area/City|UTC>"),
         },
+        Some("language") => match parts.next() {
+            Some(code) => match crate::platform::Locale::from_name(code) {
+                Some(loc) => {
+                    crate::platform::apply_locale_with_defaults(loc);
+                    let mut cfg = load();
+                    if cfg.state != SetupState::Absent {
+                        cfg.locale = String::from(loc.name());
+                        let _ = save(&cfg);
+                    }
+                    println!("[setup] locale={} layout={} timezone-default={}",
+                        loc.name(), loc.default_keyboard_layout().name(),
+                        loc.default_timezone());
+                }
+                None => println!("Usage: setup language <en-GB|en-US|es|de|fr|pt|it|nl|pl|ru|zh|ja|ar|he>"),
+            },
+            None => {
+                for (i, loc) in crate::platform::Locale::ALL.iter().enumerate() {
+                    println!("[setup]  {:>2}. {} ({})", i + 1, loc.native_name(), loc.name());
+                }
+            }
+        },
         _ => {
-            println!("Usage: setup [status|run|welcome|reset|hostname <name>|timezone <Area/City>]");
+            println!("Usage: setup [status|run|welcome|reset|hostname <name>|timezone <Area/City>|language <code>]");
         }
     }
 }

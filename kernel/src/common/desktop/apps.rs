@@ -49,15 +49,16 @@ impl AppKind {
         }
     }
 
+    /// Window title in the current locale (catalogue keys).
     pub fn title(&self) -> &'static str {
-        match self {
-            AppKind::Notepad => "Notepad",
-            AppKind::Terminal => "Terminal",
-            AppKind::TaskManager => "Task Manager",
-            AppKind::UserManager => "User Manager",
-            AppKind::Paint => "Paint",
-            AppKind::Settings => "Settings",
-        }
+        crate::platform::message(match self {
+            AppKind::Notepad => "notepad",
+            AppKind::Terminal => "terminal",
+            AppKind::TaskManager => "task_manager",
+            AppKind::UserManager => "user_manager",
+            AppKind::Paint => "paint",
+            AppKind::Settings => "settings",
+        })
     }
 }
 
@@ -75,10 +76,14 @@ pub struct Stroke {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaintTool { Brush, Eraser, Fill, Line, Rect, Ellipse, Eyedropper, Text }
 impl PaintTool {
-    pub fn label(&self) -> &'static str { match self {
-        PaintTool::Brush=>"Brush", PaintTool::Eraser=>"Eraser", PaintTool::Fill=>"Fill",
-        PaintTool::Line=>"Line", PaintTool::Rect=>"Rect", PaintTool::Ellipse=>"Ellipse",
-        PaintTool::Eyedropper=>"Pick", PaintTool::Text=>"Text" } }
+    pub fn label(&self) -> &'static str {
+        crate::platform::message(match self {
+            PaintTool::Brush => "brush", PaintTool::Eraser => "eraser",
+            PaintTool::Fill => "fill", PaintTool::Line => "line",
+            PaintTool::Rect => "rect", PaintTool::Ellipse => "ellipse",
+            PaintTool::Eyedropper => "pick", PaintTool::Text => "text",
+        })
+    }
     pub fn all() -> [PaintTool;8] { [PaintTool::Brush,PaintTool::Eraser,PaintTool::Fill,PaintTool::Line,PaintTool::Rect,PaintTool::Ellipse,PaintTool::Eyedropper,PaintTool::Text] }
 }
 
@@ -159,6 +164,8 @@ pub struct AppWindow {
     pub set_spec: String,
     pub set_prompt: String,
     pub set_confirm_delete: bool,
+    /// Settings > General language picker grid is open.
+    pub set_locale_picker: bool,
 }
 
 impl AppWindow {
@@ -213,6 +220,7 @@ impl AppWindow {
             set_spec: String::new(),
             set_prompt: String::new(),
             set_confirm_delete: false,
+            set_locale_picker: false,
         };
         match kind {
             AppKind::Notepad => {

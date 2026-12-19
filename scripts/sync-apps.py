@@ -18,7 +18,7 @@ derby game, with its three.min.js) is likewise excluded: Jeff,
 14 Dec 2026, it is not in keeping with LenaOS. It stays in the apps
 repo; it just does not ship on the OS.
 """
-import glob, os, shutil, sys
+import glob, os, shutil, subprocess, sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser(
@@ -74,6 +74,12 @@ def main():
                          os.path.join(store_dst, dst_name)); n += 1
             print("vendored store/" + dst_name)
     print(f"{n} files vendored from {SRC}")
+    # Vendored HTML must carry the OS language snippet (apps as
+    # well as games); regenerate + inject from the catalogue so a
+    # re-sync cannot drop it or resurrect a stale copy.
+    subprocess.run([sys.executable,
+                    os.path.join(REPO, "scripts", "gen_i18n.py")],
+                   check=True)
 
 if __name__ == "__main__":
     main()

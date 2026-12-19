@@ -161,7 +161,7 @@ impl LoginScreen {
         let input_h = 24;
 
         // Draw username field
-        driver.draw_text_prop("Username:", rect_x + 20, rect_y + 130, palette::TEXT_PRIMARY, 1);
+        driver.draw_text_prop(&alloc::format!("{}:", crate::platform::message("username")), rect_x + 20, rect_y + 130, palette::TEXT_PRIMARY, 1);
         let username_bg = if self.focused_field == Field::Username { palette::INPUT_BORDER_FOCUS } else { palette::INPUT_BORDER };
         driver.fill_rect(input_x, rect_y + 125, input_w, input_h,
             if self.selected_all && self.focused_field == Field::Username { palette::rgb(204, 229, 255) } else { colors::WHITE });
@@ -174,7 +174,7 @@ impl LoginScreen {
         }
 
         // Draw password field
-        driver.draw_text_prop("Password:", rect_x + 20, rect_y + 170, palette::TEXT_PRIMARY, 1);
+        driver.draw_text_prop(&alloc::format!("{}:", crate::platform::message("password")), rect_x + 20, rect_y + 170, palette::TEXT_PRIMARY, 1);
         let password_bg = if self.focused_field == Field::Password { palette::INPUT_BORDER_FOCUS } else { palette::INPUT_BORDER };
         driver.fill_rect(input_x, rect_y + 165, input_w, input_h,
             if self.selected_all && self.focused_field == Field::Password { palette::rgb(204, 229, 255) } else { colors::WHITE });
@@ -196,13 +196,13 @@ impl LoginScreen {
         let btn_color = if self.focused_field == Field::Button { palette::BUTTON_HOVER } else { palette::BUTTON_BG };
         driver.fill_rect(btn_x, btn_y, btn_w, btn_h, btn_color);
         driver.draw_rect(btn_x, btn_y, btn_w, btn_h, palette::INPUT_BORDER);
-        driver.draw_text_prop("LOGIN", btn_x + 25, btn_y + 10, palette::BUTTON_TEXT, 1);
+        driver.draw_text_prop(crate::platform::message("login"), btn_x + 25, btn_y + 10, palette::BUTTON_TEXT, 1);
 
         // TK-13: visible error after a failed login, in the strip
         // between the button (ends rect_y+242) and the hint box (+260).
         driver.fill_rect(rect_x + 20, rect_y + 244, 360, 14, palette::CARD_BG);
         if self.login_failed {
-            driver.draw_text_prop("Incorrect username or password", rect_x + 20, rect_y + 246, palette::ERROR_TEXT, 1);
+            driver.draw_text_prop(crate::platform::message("incorrect_login"), rect_x + 20, rect_y + 246, palette::ERROR_TEXT, 1);
         }
 
         // Draw hint box
@@ -279,14 +279,14 @@ impl LoginScreen {
         let btn_color = if self.focused_field == Field::Button { palette::BUTTON_HOVER } else { palette::BUTTON_BG };
         driver.fill_rect(btn_x, btn_y, btn_w, btn_h, btn_color);
         driver.draw_rect(btn_x, btn_y, btn_w, btn_h, palette::INPUT_BORDER);
-        driver.draw_text_prop("LOGIN", btn_x + 25, btn_y + 10, palette::BUTTON_TEXT, 1);
+        driver.draw_text_prop(crate::platform::message("login"), btn_x + 25, btn_y + 10, palette::BUTTON_TEXT, 1);
 
         // TK-13: repaint the error strip too, so a stale error is
         // cleared as soon as the user starts retyping (redraw_fields
         // is what handle_key calls after every keystroke).
         driver.fill_rect(rect_x + 20, rect_y + 244, 360, 14, palette::CARD_BG);
         if self.login_failed {
-            driver.draw_text_prop("Incorrect username or password", rect_x + 20, rect_y + 246, palette::ERROR_TEXT, 1);
+            driver.draw_text_prop(crate::platform::message("incorrect_login"), rect_x + 20, rect_y + 246, palette::ERROR_TEXT, 1);
         }
     }
 

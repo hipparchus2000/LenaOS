@@ -138,6 +138,39 @@ impl Locale {
             _ => None,
         }
     }
+    /// Default timezone for the onboarding location step (the
+    /// user can type a different Area/City there; this is only
+    /// the pre-filled suggestion, like a normal OS setup).
+    pub fn default_timezone(self) -> &'static str {
+        match self {
+            Locale::EnGb => "Europe/London",
+            Locale::EnUs => "America/New_York",
+            Locale::EsEs => "Europe/Madrid",
+            Locale::DeDe => "Europe/Berlin",
+            Locale::FrFr => "Europe/Paris",
+            Locale::PtPt => "Europe/Lisbon",
+            Locale::ItIt => "Europe/Rome",
+            Locale::NlNl => "Europe/Amsterdam",
+            Locale::PlPl => "Europe/Warsaw",
+            Locale::RuRu => "Europe/Moscow",
+            Locale::ZhCn => "Asia/Shanghai",
+            Locale::JaJp => "Asia/Tokyo",
+            Locale::ArEg => "Africa/Cairo",
+            Locale::HeIl => "Asia/Jerusalem",
+        }
+    }
+    /// Default keyboard layout for this locale. Only UK/US/ES/
+    /// DE/FR layouts exist; other locales fall back to US (the
+    /// layout row in Settings stays changeable either way).
+    pub fn default_keyboard_layout(self) -> KeyboardLayout {
+        match self {
+            Locale::EnGb => KeyboardLayout::Uk,
+            Locale::EsEs => KeyboardLayout::Es,
+            Locale::DeDe => KeyboardLayout::De,
+            Locale::FrFr => KeyboardLayout::Fr,
+            _ => KeyboardLayout::Us,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -264,6 +297,19 @@ pub fn set_keyboard_layout(layout: KeyboardLayout) {
     LAYOUT.store(layout.index(), Ordering::Relaxed);
     println!("[locale] keyboard layout {}", layout.name());
     save_settings();
+}
+
+/// Onboarding language choice: set the locale and the keyboard
+/// layout that normally goes with it, persisted together.
+pub fn apply_locale_with_defaults(loc: Locale) {
+    set_locale(loc);
+    set_keyboard_layout(loc.default_keyboard_layout());
+    println!(
+        "[locale] defaults for {}: layout {} timezone {}",
+        loc.name(),
+        loc.default_keyboard_layout().name(),
+        loc.default_timezone()
+    );
 }
 
 static SETTINGS_LOADED: AtomicBool = AtomicBool::new(false);
@@ -1217,6 +1263,11 @@ pub fn l2cap_parse(packet: &[u8]) -> Result<(u16, u16, Vec<u8>), &'static str> {
 /// can assert on them. Hardware paths (GOP set, ACPI S5, IPP
 /// send) are verified by their own boot/command flows.
 pub fn selftest() {
+    // The locale/layout legs below switch locales; restore the
+    // user's own at the end (platformtest must not reset the
+    // language chosen in onboarding/Settings to en-GB).
+    let saved_locale = locale();
+    let saved_layout = keyboard_layout();
     let mut pass = 0u32;
     let mut fail = 0u32;
     let mut check = |name: &str, ok: bool| {
@@ -1275,6 +1326,49 @@ pub fn selftest() {
     check("catalogue HE", message("settings") == "הגדרות");
     check("locale HE rtl", locale().is_rtl());
     check("plural HE two", i18n::plural_category(Locale::HeIl, 2) == "two");
+    // Catalogue completeness: every key resolves non-empty in
+    // every locale (no silent English fallback, no missing
+    // marker), and the desktop/setup keys exist.
+    {
+        let mut complete = i18n_table::CATALOGUE.len() >= 150;
+        for loc in Locale::ALL {
+            for (key, _cols) in i18n_table::CATALOGUE {
+                let s = i18n::message_in(loc, key);
+                if s.is_empty() || s == "<missing message>" {
+                    complete = false;
+                }
+            }
+        }
+        check("catalogue complete all locales", complete);
+        check("catalogue desktop DE",
+            i18n::message_in(Locale::DeDe, "files") == "Dateien"
+                && i18n::message_in(Locale::DeDe, "choose_language")
+                    == "Wähle deine Sprache");
+        check("catalogue desktop ES",
+            i18n::message_in(Locale::EsEs, "settings") == "Ajustes"
+                && i18n::message_in(Locale::EsEs, "documents")
+                    == "Documentos");
+        check("catalogue desktop ZH",
+            i18n::message_in(Locale::ZhCn, "choose_language")
+                == "选择您的语言");
+        check("locale defaults DE",
+            Locale::DeDe.default_timezone() == "Europe/Berlin"
+                && Locale::DeDe.default_keyboard_layout()
+                    == KeyboardLayout::De);
+        check("locale defaults GB",
+            Locale::EnGb.default_timezone() == "Europe/London"
+                && Locale::EnGb.default_keyboard_layout()
+                    == KeyboardLayout::Uk);
+        check("locale defaults US",
+            Locale::EnUs.default_timezone() == "America/New_York"
+                && Locale::EnUs.default_keyboard_layout()
+                    == KeyboardLayout::Us);
+        check("locale defaults all timezones",
+            Locale::ALL.iter().all(|l| l.default_timezone().contains('/')));
+        // Picker/onboarding numbering is Locale::ALL order.
+        check("locale index round-trip",
+            Locale::ALL.iter().all(|l| Locale::from_index(l.index()) == *l));
+    }
     set_locale(Locale::EnGb);
 
     // Bidi + Arabic shaping (drivers::vesa::bidi).
@@ -1390,6 +1484,8 @@ pub fn selftest() {
     pass += p;
     fail += f;
 
+    set_locale(saved_locale);
+    set_keyboard_layout(saved_layout);
     println!("[platformtest] {} passed, {} failed", pass, fail);
 }
 
