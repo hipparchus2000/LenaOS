@@ -106,11 +106,10 @@ def main():
             failures.append(name)
 
     try:
-        # --- Onboarding: language+location first, Tab between
-        # fields, Ctrl-A replaces ---
-        check("setup prompt", vm.wait_for("Language [", 240))
-        vm.send("\t")            # default language, Tab on
-        check("setup Tab language->timezone",
+        # --- Onboarding: Tab between fields, Ctrl-A replaces ---
+        check("setup prompt", vm.wait_for("Language [1 English (UK)]:", 240))
+        vm.cmd("")   # English (language step landed after slice 1)
+        check("setup language->timezone",
               vm.wait_for("Timezone [Europe/London]:", 30))
         vm.send("\t")            # empty timezone (default), Tab on
         check("setup Tab timezone->hostname",
@@ -141,7 +140,7 @@ def main():
 
         mouse = Mouse(vm)
         # Screen size from a screendump (1920x1080 in QEMU now,
-        # was 1280x800): dock centres x=(w-592)//2+40+64*i,
+        # was 1280x800): dock centres x=(w-784)//2+40+64*i (12 icons since slice 2),
         # y=h-54 (layout_dock_icons).
         probe = os.path.join(WORK, "desktop.ppm")
         vm.mon(f"screendump {probe}")
@@ -149,7 +148,7 @@ def main():
         with open(probe, "rb") as f:
             header = f.read(64).split()
         screen_w, screen_h = int(header[1]), int(header[2])
-        dock_cx = (screen_w - 592) // 2 + 40
+        dock_cx = (screen_w - 784) // 2 + 40
         dock_cy = screen_h - 54
         print(f"screen {screen_w}x{screen_h}, dock x={dock_cx}+64*i y={dock_cy}",
               flush=True)

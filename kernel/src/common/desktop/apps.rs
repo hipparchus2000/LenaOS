@@ -236,7 +236,7 @@ impl AppWindow {
                 println!("[apps] Notepad opened: {}", w.note_status);
             }
             AppKind::Terminal => {
-                w.term_lines.push(String::from("WebbOS Terminal — type 'help'"));
+                w.term_lines.push(String::from("LenaOS Terminal — type 'help'"));
                 w.term_lines.push(String::from("Commands: help, echo, ls, cat, cd, pwd, ps, users, info, history, clear"));
             }
             AppKind::TaskManager => {

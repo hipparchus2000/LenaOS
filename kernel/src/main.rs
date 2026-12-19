@@ -1053,7 +1053,8 @@ fn desktop_event_loop() {
                     #[cfg(target_arch = "aarch64")]
                     if let Some(ascii) = pi_poll_key() {
                         nevents += 1;
-                        if ascii == '\u{1b}' && !browser::is_fullscreen() {
+                        if ascii == '\u{1b}' && !browser::is_fullscreen()
+                                && !desktop::ui::overlay_active() {
                             println!("[desktop] ESC pressed (USB), exiting desktop mode");
                             let dropped = crate::console::flush_serial_input();
                             if dropped > 0 {
@@ -1074,7 +1075,8 @@ fn desktop_event_loop() {
                     #[cfg(target_arch = "aarch64")]
                     if let Some(ascii) = pi_poll_serial_key() {
                         nevents += 1;
-                        if ascii == '\u{1b}' && !browser::is_fullscreen() {
+                        if ascii == '\u{1b}' && !browser::is_fullscreen()
+                                && !desktop::ui::overlay_active() {
                             println!("[desktop] ESC pressed (serial), exiting desktop mode");
                             return;
                         }
@@ -1092,7 +1094,8 @@ fn desktop_event_loop() {
                         Some(event) => {
                             nevents += 1;
                             let down = event.event_type == drivers::input::EventType::KeyPress;
-                            if down && event.ascii == 27 && !browser::is_fullscreen() {
+                            if down && event.ascii == 27 && !browser::is_fullscreen()
+                                && !desktop::ui::overlay_active() {
                                 println!("[desktop] ESC pressed, exiting desktop mode");
                                 // TK2-16: drop anything typed on the
                                 // serial console while the desktop

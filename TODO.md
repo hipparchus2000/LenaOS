@@ -715,9 +715,12 @@ improvement and dock text are next-release items.
   object counts, cache sizes, disk/network activity, CPU
   time per app, heap delta since boot and since last
   navigation (leak slope visible at a glance).
-- [ ] **Dock icon text (next release)** — optional text
-  labels under dock icons, toggleable in Settings, or at
-  least tooltips on hover.
+- [x] **Dock icon text (next release)** — labels under
+  dock icons (always on; designer called the labelled dock
+  a strength), running dots + taskbar buttons, Apps/Games
+  launcher panels with each app's own icon colour/glyph
+  (Beta 1.01 slice 2). Optional-label toggle in Settings
+  not done.
 - [ ] **Incremental layout** — full relayout/re-render per
   key press remains (OOM slice 2 limit); typing slows as
   documents grow.
@@ -729,7 +732,10 @@ improvement and dock text are next-release items.
 - [ ] **Approaching a big hardware partner** — plan
   drafted (ARM board at least Pi 5 8GB class, premium
   tier above); Jeff said talk about it later.
-- [ ] **Screen snipping** — future, not now.
+- [x] **Screen snipping** — dock Snip icon / F12, drag a
+  rectangle (click = full screen, Esc cancels), PNG saved
+  to /PICTURES/SNIPnnn.PNG with a toast (Beta 1.01 slice 2;
+  Jeff moved it into 1.01).
 - [ ] **Photos metadata** — EXIF/tags/albums/places search
   and face grouping not yet present.
 

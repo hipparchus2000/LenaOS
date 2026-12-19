@@ -193,6 +193,8 @@ fn icon_label(label: &str) -> &str {
         "Paint" => "paint",
         "Settings" => "settings",
         "App Store" => "app_store",
+        "Apps" => "apps",
+        "Games" => "games",
         "Documents" => "documents",
         "Downloads" => "downloads",
         _ => return label,
@@ -217,8 +219,69 @@ pub struct Icon {
 pub enum IconAction {
     LaunchApp(String),      // Launch application by name
     OpenFolder(String),     // Open folder in file manager
+    /// Beta 1.01 slice 2: dock Apps / Games launcher panel
+    /// (true = games). Jeff: "dock apps icon + games icon
+    /// bringing up list/icons using each app's ico".
+    Launcher(bool),
+    /// Beta 1.01 slice 2: screen snipping (Jeff, was future,
+    /// now in the 1.01 list). Also on F12.
+    Snip,
     None,
 }
+
+/// Which launcher panel is open (dock Apps / Games icons).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LauncherKind { Apps, Games }
+
+/// One launcher tile. `glyph` + `colour` are the app's own
+/// icon identity: the glyph its manifest SVG icon draws and
+/// its manifest theme colour (system/apps|games/*.manifest.json),
+/// so each tile looks like that app, not a generic square —
+/// the design review's complaint about the old Apps & Games
+/// page. Emoji glyphs from apps.html are not in the font, so
+/// the manifest's letter/symbol glyph is used where it has
+/// one, else the app's initial.
+struct LauncherItem {
+    name: &'static str,
+    url: &'static str,
+    glyph: &'static str,
+    colour: u32,
+}
+
+const LAUNCHER_APPS: &[LauncherItem] = &[
+    LauncherItem { name: "Writer", url: "file:///APPS/richtext-editor.html", glyph: "W", colour: 0xFF2C3E50 },
+    LauncherItem { name: "Spreadsheet", url: "file:///APPS/sheet.html", glyph: "S", colour: 0xFF1E8449 },
+    LauncherItem { name: "Slides", url: "file:///APPS/slides.html", glyph: "Sl", colour: 0xFF7D3C98 },
+    LauncherItem { name: "Draw", url: "file:///APPS/draw.html", glyph: "D", colour: 0xFFB03A2E },
+    LauncherItem { name: "Math", url: "file:///APPS/math.html", glyph: "\u{3c0}", colour: 0xFF2C3E50 },
+    LauncherItem { name: "Base", url: "file:///APPS/base.html", glyph: "B", colour: 0xFF5B2C6F },
+    LauncherItem { name: "Calculator", url: "file:///APPS/calc.html", glyph: "123", colour: 0xFF2A2A2A },
+    LauncherItem { name: "Calendar", url: "file:///APPS/calendar.html", glyph: "C", colour: 0xFF2471A3 },
+    LauncherItem { name: "Notes", url: "file:///APPS/notes.html", glyph: "N", colour: 0xFF7D6608 },
+    LauncherItem { name: "Weather", url: "file:///APPS/weather.html", glyph: "W", colour: 0xFF117A65 },
+    LauncherItem { name: "Clock", url: "file:///APPS/clock.html", glyph: "12", colour: 0xFF212F3D },
+    LauncherItem { name: "Photos", url: "file:///APPS/photos.html", glyph: "P", colour: 0xFF7D3C98 },
+    LauncherItem { name: "Music", url: "file:///APPS/music.html", glyph: "M", colour: 0xFF1E8449 },
+    LauncherItem { name: "Email", url: "file:///APPS/email.html", glyph: "@", colour: 0xFF2471A3 },
+];
+
+const LAUNCHER_GAMES: &[LauncherItem] = &[
+    LauncherItem { name: "Chess", url: "file:///GAMES/chess.html", glyph: "\u{265e}", colour: 0xFF5B4636 },
+    LauncherItem { name: "Solitaire", url: "file:///GAMES/solitaire.html", glyph: "A", colour: 0xFF2D9F5A },
+    LauncherItem { name: "Mahjong", url: "file:///GAMES/mahjong.html", glyph: "M", colour: 0xFF7A8450 },
+    LauncherItem { name: "Sudoku", url: "file:///GAMES/sudoku.html", glyph: "9", colour: 0xFF2F4B7C },
+    LauncherItem { name: "Minesweeper", url: "file:///GAMES/minesweeper.html", glyph: "*", colour: 0xFF37474F },
+    LauncherItem { name: "Blocks", url: "file:///GAMES/blocks.html", glyph: "B", colour: 0xFF263238 },
+    LauncherItem { name: "Snake", url: "file:///GAMES/snake.html", glyph: "S", colour: 0xFF1E7A3E },
+    LauncherItem { name: "2048", url: "file:///GAMES/game2048.html", glyph: "2048", colour: 0xFF8F7A66 },
+    LauncherItem { name: "Backgammon", url: "file:///GAMES/backgammon.html", glyph: "Bg", colour: 0xFF8B4513 },
+    LauncherItem { name: "Invaders", url: "file:///GAMES/invaders.html", glyph: "I", colour: 0xFF1A1A2E },
+    LauncherItem { name: "Platform", url: "file:///GAMES/platform.html", glyph: "P", colour: 0xFF667EEA },
+    LauncherItem { name: "Chicken Darts", url: "file:///GAMES/chicken-darts.html", glyph: "D", colour: 0xFF2C3E50 },
+    LauncherItem { name: "Decision", url: "file:///GAMES/decision.html", glyph: "?", colour: 0xFF6366F1 },
+    LauncherItem { name: "Capy Kart", url: "file:///GAMES/capy-kart.html", glyph: "K", colour: 0xFF2E7D32 },
+    LauncherItem { name: "Capybara Castle", url: "file:///GAMES/capybara-castle.html", glyph: "C", colour: 0xFF1E7A3E },
+];
 
 /// Cursor save-under buffer size (must be larger than cursor)
 const CURSOR_SIZE: usize = 48;
@@ -230,6 +293,19 @@ enum WinId {
     Browser,
     FileManager,
     App,
+}
+
+impl WinId {
+    /// Index into the per-window state arrays (minimised /
+    /// maximised, Beta 1.01 slice 2).
+    fn idx(self) -> usize {
+        match self {
+            WinId::Browser => 0,
+            WinId::FileManager => 1,
+            WinId::App => 2,
+        }
+    }
+    const ALL: [WinId; 3] = [WinId::Browser, WinId::FileManager, WinId::App];
 }
 
 /// Slice C: one physical key event from the desktop loop,
@@ -336,6 +412,33 @@ pub struct DesktopUI {
     screen_w: i32,
     screen_h: i32,
     /// Beta 1.01 motor access state.
+    /// Beta 1.01 slice 2 window management: minimised windows
+    /// are hidden but stay open (taskbar / dock click / Alt-Tab
+    /// restores them); maximised windows fill the work area
+    /// (below the menu bar, above the dock) and restore to
+    /// their previous position, which is kept untouched in
+    /// browser_pos / fm_pos / app.pos while maximised.
+    minimised: [bool; 3],
+    maximised: [bool; 3],
+    /// Open Apps/Games launcher panel + keyboard selection.
+    launcher: Option<LauncherKind>,
+    launcher_sel: usize,
+    /// Screen snipping: mode armed (dock Snip / F12), drag
+    /// start + current rectangle, and the pixels saved under
+    /// the directly-drawn selection border so it can be erased
+    /// without a full redraw per mouse move.
+    snip_mode: bool,
+    snip_start: Option<(i32, i32)>,
+    snip_rect: Option<(i32, i32, i32, i32)>,
+    snip_saved: Vec<(i32, i32, u32)>,
+    /// App pages (file:///APPS|GAMES/...) hide the browser
+    /// address bar — it belongs to Browser only (design
+    /// review P0). The title-bar Address button sets this to
+    /// bring the bar back for the current page.
+    browser_chrome_shown: bool,
+    /// Draw without the mouse cursor (snip capture frame, so
+    /// the pointer is not baked into the saved PNG).
+    suppress_cursor: bool,
     dwell: crate::platform::accessibility::Dwell,
     scanner: crate::platform::accessibility::Scanner,
     slow_pending: Option<(KeyEvent, u64)>,
@@ -541,6 +644,33 @@ fn glyph_shapes(
             push(gear, fg, out, &mut n);
             push(sdf_disc(px, py, 50.0, 50.0, 12.0), ac, out, &mut n);
         }
+        9 => {
+            // Apps launcher: 3x3 grid of rounded squares.
+            for gy in 0..3 {
+                for gx in 0..3 {
+                    let c = if (gx + gy) % 2 == 0 { fg } else { ac };
+                    push(sdf_rrect(px, py,
+                        16.0 + gx as f32 * 24.0, 16.0 + gy as f32 * 24.0,
+                        18.0, 18.0, 5.0), c, out, &mut n);
+                }
+            }
+        }
+        10 => {
+            // Games launcher: gamepad body, d-pad, buttons.
+            push(sdf_rrect(px, py, 12.0, 30.0, 76.0, 42.0, 20.0), fg, out, &mut n);
+            push(sdf_seg(px, py, 30.0, 42.0, 30.0, 60.0, 7.0), ac, out, &mut n);
+            push(sdf_seg(px, py, 21.0, 51.0, 39.0, 51.0, 7.0), ac, out, &mut n);
+            push(sdf_disc(px, py, 64.0, 44.0, 6.0), ac, out, &mut n);
+            push(sdf_disc(px, py, 76.0, 56.0, 6.0), ac, out, &mut n);
+        }
+        11 => {
+            // Snip: scissors — two finger rings, crossed blades.
+            push(sdf_ring(px, py, 28.0, 72.0, 11.0, lw), fg, out, &mut n);
+            push(sdf_ring(px, py, 28.0, 28.0, 11.0, lw), fg, out, &mut n);
+            push(sdf_seg(px, py, 36.0, 64.0, 82.0, 22.0, 7.0), ac, out, &mut n);
+            push(sdf_seg(px, py, 36.0, 36.0, 82.0, 78.0, 7.0), ac, out, &mut n);
+            push(sdf_disc(px, py, 50.0, 50.0, 5.0), fg, out, &mut n);
+        }
         _ => {
             // App Store: shopping bag, handle, rivets.
             push(sdf_poly(px, py, &[(26.0, 36.0), (74.0, 36.0),
@@ -605,6 +735,16 @@ impl DesktopUI {
             prompt_drawn_id: None,
             screen_w: 1280,
             screen_h: 800,
+            minimised: [false; 3],
+            maximised: [false; 3],
+            launcher: None,
+            launcher_sel: 0,
+            snip_mode: false,
+            snip_start: None,
+            snip_rect: None,
+            snip_saved: Vec::new(),
+            browser_chrome_shown: false,
+            suppress_cursor: false,
             dwell: crate::platform::accessibility::Dwell::default(),
             scanner: crate::platform::accessibility::Scanner::default(),
             slow_pending: None,
@@ -668,10 +808,83 @@ impl DesktopUI {
     /// the menu bar; the toolbar stays so close/URL still work
     /// and Escape exits fullscreen.
     fn browser_rect(&self) -> (i32, i32, u32, u32) {
-        if crate::browser::is_fullscreen() {
-            (0, 24, 1280, 776)
+        let (x, y, w, h) = self.win_rect(WinId::Browser);
+        (x, y, w as u32, h as u32)
+    }
+
+    /// Beta 1.01 slice 2: one geometry source for every window.
+    /// Maximised = work area (below the 24 px menu bar, above
+    /// the 88 px dock zone); browser fullscreen = everything
+    /// below the menu bar. Otherwise the stored position and
+    /// the window's fixed size — which is also the restore
+    /// geometry, untouched while maximised.
+    fn win_rect(&self, win: WinId) -> (i32, i32, i32, i32) {
+        let sw = self.screen_w.max(640);
+        let sh = self.screen_h.max(480);
+        if win == WinId::Browser && crate::browser::is_fullscreen() {
+            return (0, 24, sw, sh - 24);
+        }
+        if self.maximised[win.idx()] {
+            return (0, 24, sw, sh - 24 - 88);
+        }
+        match win {
+            WinId::Browser => (self.browser_pos.0, self.browser_pos.1,
+                               BROWSER_WIDTH as i32, BROWSER_HEIGHT as i32),
+            WinId::FileManager => (self.fm_pos.0, self.fm_pos.1,
+                                   FM_WIDTH as i32, FM_HEIGHT as i32),
+            WinId::App => {
+                let (x, y) = self.app_window.as_ref().map(|w| w.pos)
+                    .unwrap_or((crate::desktop::apps::APP_X,
+                                crate::desktop::apps::APP_Y));
+                (x, y, crate::desktop::apps::APP_W,
+                 crate::desktop::apps::APP_H)
+            }
+        }
+    }
+
+    fn win_open(&self, win: WinId) -> bool {
+        match win {
+            WinId::Browser => self.browser_open,
+            WinId::FileManager => self.filemanager_open,
+            WinId::App => self.app_window.is_some(),
+        }
+    }
+
+    /// Title shown in the taskbar for a window.
+    fn win_title(&self, win: WinId) -> String {
+        match win {
+            WinId::Browser => {
+                let t = crate::browser::get_title();
+                if t.is_empty() || t == "New Tab" {
+                    String::from("Browser")
+                } else {
+                    t.chars().take(18).collect()
+                }
+            }
+            WinId::FileManager => String::from("Files"),
+            WinId::App => self.app_window.as_ref()
+                .map(|a| String::from(a.title()))
+                .unwrap_or_else(|| String::from("App")),
+        }
+    }
+
+    /// Is the browser showing a first-party app/game page?
+    /// Those are app windows, not web pages: no address bar
+    /// (design review P0), title is the app's name.
+    fn browser_app_page(&self) -> bool {
+        let u = self.browser_url.to_ascii_uppercase();
+        u.contains("/APPS/") || u.contains("/GAMES/")
+            || u.ends_with("/APPS.HTML") || u.ends_with("/APPS.HTM")
+    }
+
+    /// Browser toolbar height: 80 with the address bar, 32
+    /// (title bar only) on app pages unless the user asked
+    /// for the address bar back.
+    fn browser_toolbar_h(&self) -> i32 {
+        if self.browser_app_page() && !self.browser_chrome_shown {
+            32
         } else {
-            (self.browser_pos.0, self.browser_pos.1, BROWSER_WIDTH, BROWSER_HEIGHT)
+            80
         }
     }
     /// Page content rect inside the browser window (below the
@@ -679,7 +892,8 @@ impl DesktopUI {
     /// 1:1 with the page viewport (see sync_browser_viewport).
     fn browser_content_rect(&self) -> (i32, i32, u32, u32) {
         let (bx, by, bw, bh) = self.browser_rect();
-        (bx, by + 80, bw, bh - 80)
+        let th = self.browser_toolbar_h();
+        (bx, by + th, bw, (bh as i32 - th).max(0) as u32)
     }
     /// Keep the page viewport equal to the content area, so
     /// layout, hit-testing and scroll limits match what is
@@ -718,7 +932,7 @@ impl DesktopUI {
         // with the real framebuffer size) is authoritative, so
         // click hit-testing always matches what was drawn.
         // (label, char, icon path, app name)
-        let defs: [(&str, char, Option<&str>, &str); 9] = [
+        let defs: [(&str, char, Option<&str>, &str); 12] = [
             ("Browser", 'B', Some("system/icons/globe_icon_64.png"), "browser"),
             ("Files", 'F', Some("system/icons/filemanager_icon_64.png"), "filemanager"),
             ("Notepad", 'N', Some("system/icons/notepad_icon_64.png"), "notepad"),
@@ -728,6 +942,12 @@ impl DesktopUI {
             ("Paint", 'P', Some("system/icons/paint_icon_64.png"), "paint"),
             ("Settings", 'S', Some("system/icons/settings_gear.png"), "settings"),
             ("App Store", 'A', Some("system/icons/appstore_icon_64.png"), "appstore"),
+            // Beta 1.01 slice 2 (Jeff): Apps + Games launcher
+            // panels and the snipping tool, appended so the
+            // existing nine keep their positions.
+            ("Apps", 'a', None, "launcher-apps"),
+            ("Games", 'g', None, "launcher-games"),
+            ("Snip", 's', None, "snip"),
         ];
         self.dock_icons = defs
             .iter()
@@ -739,7 +959,12 @@ impl DesktopUI {
                 label: label.to_string(),
                 icon_char: *ch,
                 icon_path: path.map(|p| p.to_string()),
-                action: IconAction::LaunchApp(app.to_string()),
+                action: match *app {
+                    "launcher-apps" => IconAction::Launcher(false),
+                    "launcher-games" => IconAction::Launcher(true),
+                    "snip" => IconAction::Snip,
+                    other => IconAction::LaunchApp(other.to_string()),
+                },
                 is_folder: false,
             })
             .collect();
@@ -793,6 +1018,19 @@ impl DesktopUI {
                 action: IconAction::OpenFolder("/home/user/downloads".to_string()),
                 is_folder: true,
             },
+            // Beta 1.01 slice 2 (design review mockup): Pictures,
+            // where snips are saved (/PICTURES/SNIPnnn.PNG).
+            Icon {
+                x: 24,
+                y: 248,
+                width: 64,
+                height: 80,
+                label: "Pictures".to_string(),
+                icon_char: 'P',
+                icon_path: Some("system/icons/folder_icon_64.png".to_string()),
+                action: IconAction::OpenFolder("/PICTURES".to_string()),
+                is_folder: true,
+            },
         ];
     }
 
@@ -830,6 +1068,11 @@ impl DesktopUI {
         // the last entry in z_order is on top. Closed windows are
         // skipped; the order list itself always holds all three.
         for win in self.z_order.clone() {
+            // Minimised windows stay open but are not drawn
+            // (Beta 1.01 slice 2); the taskbar shows them.
+            if self.minimised[win.idx()] {
+                continue;
+            }
             match win {
                 WinId::Browser => {
                     if self.browser_open {
@@ -846,6 +1089,26 @@ impl DesktopUI {
                         self.draw_app_window(driver, app);
                     }
                 }
+            }
+        }
+
+        // Launcher panel above windows, below the dock.
+        self.draw_launcher(driver, screen_w, screen_h);
+        // Snipping hint / selection border on a full redraw.
+        // The saved-under border pixels are stale after a full
+        // repaint, so drop them; finish_snip redraws clean
+        // before capturing either way.
+        if self.snip_mode {
+            self.snip_saved.clear();
+            if self.snip_start.is_none() {
+                let msg = "Snipping: drag a rectangle, click for full screen, Esc cancels";
+                let tw = driver.prop_text_width(msg, 1);
+                let hx = (screen_w as i32 - tw) / 2 - 16;
+                driver.fill_rounded_rect_border(hx, 36, (tw + 32) as u32, 32,
+                    8, 0xFF2A3B4D, 0xE60A1119);
+                driver.draw_text_prop(msg, hx + 16, 45, 0xFFFFFFFF, 1);
+            } else if let Some((x0, y0, x1, y1)) = self.snip_rect {
+                Self::draw_snip_border(driver, x0, y0, x1, y1);
             }
         }
 
@@ -886,8 +1149,11 @@ impl DesktopUI {
         // cursor" means.
         self.save_under_cursor(driver);
 
-        // Draw mouse cursor (always on top)
-        self.draw_mouse_cursor(driver);
+        // Draw mouse cursor (always on top; suppressed for the
+        // snip capture frame).
+        if !self.suppress_cursor {
+            self.draw_mouse_cursor(driver);
+        }
 
         let frame_t_over = crate::drivers::timer::elapsed_ms();
         // TK-02: flip the finished frame to the visible framebuffer.
@@ -972,44 +1238,55 @@ impl DesktopUI {
     }
 
     fn draw_mouse_cursor(&self, driver: &mut VesaDriver) {
-        // Simple arrow cursor (11x16 pixels)
-        let cursor_data: &[(i32, i32)] = &[
-            // Arrow shape (x, y) offsets
-            (0,0),(0,1),(0,2),(0,3),(0,4),(0,5),(0,6),(0,7),(0,8),(0,9),(0,10),
-            (1,0),(1,1),(1,2),(1,3),(1,4),(1,5),(1,6),(1,7),(1,8),(1,9),
-            (2,0),(2,1),(2,2),(2,3),(2,4),(2,5),(2,6),(2,7),(2,8),
-            (3,0),(3,1),(3,2),(3,3),(3,4),(3,5),(3,6),(3,7),
-            (4,0),(4,1),(4,2),(4,3),(4,4),(4,5),(4,6),
-            (5,0),(5,1),(5,2),(5,3),(5,4),(5,5),(5,6),(5,7),
-            (6,0),(6,1),(6,2),(6,3),(6,4),(6,5),(6,6),(6,7),(6,8),
-            (7,0),(7,1),(7,2),(7,3),(7,4),(7,5),(7,6),(7,7),(7,8),(7,9),
-            (8,0),(8,1),(8,2),(8,3),(8,4),(8,5),(8,6),(8,7),(8,8),(8,9),(8,10),
+        // Beta 1.01 slice 2 (Jeff: "mouse pointer square ->
+        // nice arrow cursor"): the old bitmap was a near-solid
+        // 9x11 rectangle — literally the square he saw. This
+        // is a proper arrow: tip at the hotspot (0,0), concave
+        // tail notch. '#' = black outline, 'W' = white fill.
+        const ARROW: &[&str] = &[
+            "#",
+            "##",
+            "#W#",
+            "#WW#",
+            "#WWW#",
+            "#WWWW#",
+            "#WWWWW#",
+            "#WWWWWW#",
+            "#WWWWWWW#",
+            "#WWWWWWWW#",
+            "#WWWWWWWWWW#",
+            "#WWWWWW#####",
+            "#WWWW#W#",
+            "#WW##W#",
+            "#W# ##W#",
+            "##   ##W#",
+            "#     ##W#",
+            "       ##W#",
+            "        ###",
         ];
-
-        // Get screen dimensions once, outside the loop
         let (screen_w, screen_h) = {
             let info = driver.info();
             (info.width, info.height)
         };
-
-        // Draw white cursor with black border (scaled by the
-        // cursor-size accessibility setting, 1..3).
+        // Scaled by the cursor-size accessibility setting (1..3).
         let scale = crate::platform::accessibility::cursor_size() as i32;
-        for &(ox, oy) in cursor_data {
-            for sy in 0..scale {
-                for sx in 0..scale {
-            let px = self.mouse_x + ox * scale + sx;
-            let py = self.mouse_y + oy * scale + sy;
-
-            // Bounds check
-            if px >= 0 && px < screen_w as i32 && py >= 0 && py < screen_h as i32 {
-                // Black border
-                driver.set_pixel(px as u32, py as u32, 0xFF000000);
-                // White fill (slightly inside)
-                if ox > 0 && oy > 0 && ox < 8 && oy < 9 {
-                    driver.set_pixel(px as u32, py as u32, 0xFFFFFFFF);
-                }
-            }
+        for (oy, row) in ARROW.iter().enumerate() {
+            for (ox, cell) in row.chars().enumerate() {
+                let colour = match cell {
+                    '#' => 0xFF000000,
+                    'W' => 0xFFFFFFFF,
+                    _ => continue,
+                };
+                for sy in 0..scale {
+                    for sx in 0..scale {
+                        let px = self.mouse_x + ox as i32 * scale + sx;
+                        let py = self.mouse_y + oy as i32 * scale + sy;
+                        if px >= 0 && px < screen_w as i32
+                            && py >= 0 && py < screen_h as i32
+                        {
+                            driver.set_pixel(px as u32, py as u32, colour);
+                        }
+                    }
                 }
             }
         }
@@ -1122,6 +1399,107 @@ impl DesktopUI {
         }
     }
 
+    /// Beta 1.01 slice 2: close / minimise / maximise controls
+    /// on every window (design review P0 — TK2-12 removed the
+    /// yellow/green circles because no function sat behind
+    /// them; now minimisation + taskbar and maximisation do).
+    /// Centres at (x+12, y+16), (x+32, ...), (x+52, ...),
+    /// glyphs drawn in dark ink on the traffic-light colours
+    /// so the meaning is not colour alone.
+    fn draw_window_controls(&self, driver: &mut VesaDriver, x: i32, y: i32, win: WinId) {
+        let ink = 0xFF1A1A1A;
+        // Close (red, x glyph)
+        driver.fill_circle(x + 12, y + 16, 6, 0xFFFF5F56);
+        driver.draw_line(x + 9, y + 13, x + 15, y + 19, ink);
+        driver.draw_line(x + 15, y + 13, x + 9, y + 19, ink);
+        // Minimise (yellow, bar glyph)
+        driver.fill_circle(x + 32, y + 16, 6, 0xFFFFBD2E);
+        driver.fill_rect(x + 28, y + 15, 8, 2, ink);
+        // Maximise / restore (green, square glyph; double
+        // square when maximised)
+        driver.fill_circle(x + 52, y + 16, 6, 0xFF27C93F);
+        if self.maximised[win.idx()] {
+            driver.draw_rect(x + 48, y + 14, 6, 6, ink);
+            driver.draw_rect(x + 51, y + 11, 6, 6, ink);
+        } else {
+            driver.draw_rect(x + 48, y + 12, 8, 8, ink);
+        }
+    }
+
+    /// Which window control (0 close, 1 minimise, 2 maximise)
+    /// is at (x, y), if any. Hit radius 10, larger than the
+    /// drawn 6 px circle — these are small targets.
+    fn window_control_at(&self, win: WinId, x: i32, y: i32) -> Option<usize> {
+        let (wx, wy, _, _) = self.win_rect(win);
+        for (i, cx) in [wx + 12, wx + 32, wx + 52].iter().enumerate() {
+            let dx = x - cx;
+            let dy = y - (wy + 16);
+            if dx * dx + dy * dy < 100 {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn minimise_window(&mut self, win: WinId) {
+        self.minimised[win.idx()] = true;
+        self.drag = None;
+        println!("[desktop] Minimised {}", self.win_title(win));
+        crate::platform::accessibility::announce(
+            "Window", &format!("{} minimised", self.win_title(win)));
+    }
+
+    fn toggle_maximise(&mut self, win: WinId) {
+        let i = win.idx();
+        self.maximised[i] = !self.maximised[i];
+        self.minimised[i] = false;
+        self.raise(win);
+        if win == WinId::Browser {
+            self.sync_browser_viewport();
+        }
+        println!("[desktop] {} {}",
+            if self.maximised[i] { "Maximised" } else { "Restored" },
+            self.win_title(win));
+        crate::platform::accessibility::announce("Window",
+            &format!("{} {}", self.win_title(win),
+                if self.maximised[i] { "maximised" } else { "restored" }));
+    }
+
+    fn close_window(&mut self, win: WinId) {
+        match win {
+            WinId::Browser => {
+                println!("[desktop] Closing browser window");
+                crate::platform::accessibility::announce("Window", "Browser closed");
+                self.browser_open = false;
+                self.browser_url_focused = false;
+                self.page_pressed = false;
+                crate::browser::set_fullscreen(false);
+            }
+            WinId::FileManager => {
+                println!("[desktop] Closing file manager window");
+                crate::platform::accessibility::announce("Window", "Files closed");
+                self.filemanager_open = false;
+            }
+            WinId::App => {
+                if let Some(app) = &mut self.app_window {
+                    // TK2-40: unsaved Notepad asks first.
+                    if app.kind == crate::desktop::apps::AppKind::Notepad
+                        && app.note_dirty()
+                    {
+                        app.confirm_close = true;
+                        println!("[desktop] Notepad has unsaved changes — asking before close");
+                        return;
+                    }
+                    println!("[desktop] Closing app window: {}", app.title());
+                }
+                self.app_window = None;
+            }
+        }
+        self.minimised[win.idx()] = false;
+        self.maximised[win.idx()] = false;
+        self.drag = None;
+    }
+
     /// Draw browser window
     fn draw_browser_window(&self, driver: &mut VesaDriver) {
         // TK-11: the window moves, so geometry is local, not the constants.
@@ -1133,7 +1511,9 @@ impl DesktopUI {
         let go_x = bx + bw as i32 - 70;
         let go_y = by + 40;
         let content_x = bx;
-        let content_y = by + 80;
+        // App pages hide the address bar (toolbar 32, not 80).
+        let toolbar_h = self.browser_toolbar_h();
+        let content_y = by + toolbar_h;
         // Window shadow (optional, simple darkening)
         // TK-02: blended shadow — the old raw shadow fill was written
         // unblended and read as opaque black, blacking the frame out.
@@ -1168,26 +1548,33 @@ impl DesktopUI {
             palette::window_title()
         );
 
-        // Title text (TK-17: was bx+72 to clear the green
-        // traffic-light circle at bx+52; TK2-12 removed the yellow
-        // and green circles — there is no minimise/maximise function
-        // behind them, so they promised controls that did not exist —
-        // leaving only the red close circle, as on app windows, so
-        // the title goes back to bx+40, clear of it).
+        // Title text: the app/document name only. The stale
+        // "WebbOS Browser - <title>" prefix went in Beta 1.01
+        // slice 2 (design review P0); on app pages the title
+        // is the app's name, in Browser it is the page title.
         let title = crate::browser::get_title();
         let title = if title.is_empty() || title == "New Tab" {
-            String::from(msg("lenaos_browser"))
+            String::from(msg("browser"))
         } else {
-            alloc::format!("{} - {}", msg("lenaos_browser"), title)
+            title
         };
-        driver.draw_text_prop(&title, bx + 40, by + 10, palette::text_black(), 1);
+        driver.draw_text_prop(&title, bx + 72, by + 10, palette::text_black(), 1);
 
-        // Traffic light button: close (red) only. TK2-12 removed the
-        // yellow (minimise) and green (maximise) circles — no such
-        // functions exist, and a press on either was silently treated
-        // as a title-bar drag grab.
-        driver.fill_circle(bx + 12, by + 16, 6, 0xFFFF5F56);
+        // Close / minimise / maximise (Beta 1.01 slice 2).
+        self.draw_window_controls(driver, bx, by, WinId::Browser);
 
+        if toolbar_h == 32 {
+            // App window: back + Address buttons in the title
+            // bar instead of the full browser furniture.
+            driver.fill_rounded_rect_border(bx + bw as i32 - 172, by + 4, 30, 24,
+                BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
+            driver.draw_text_prop("<", bx + bw as i32 - 162, by + 10,
+                palette::text_black(), 1);
+            driver.fill_rounded_rect_border(bx + bw as i32 - 132, by + 4, 122, 24,
+                BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
+            driver.draw_text_prop("Address bar", bx + bw as i32 - 116, by + 10,
+                palette::text_black(), 1);
+        } else {
         // Address bar (URL text comes from state; focused bar shows a cursor)
         driver.fill_rect(
             url_x,
@@ -1209,7 +1596,7 @@ impl DesktopUI {
             if self.browser_url_focused { 0xFF4488FF } else { 0xFFCCCCCC }
         );
         if self.browser_url.is_empty() {
-            driver.draw_text_prop("https://webbos.local", bx + 90, by + 48, 0xFFAAAAAA, 1);
+            driver.draw_text_prop("Type an address, e.g. https://example.org", bx + 90, by + 48, 0xFFAAAAAA, 1);
         } else {
             // Show the URL, plus a text cursor when focused.
             // TK2-28: the bar is ~100 chars wide on screen; a longer
@@ -1243,6 +1630,8 @@ impl DesktopUI {
         );
         driver.draw_text_prop("Go", go_x + 20, go_y + 8, palette::text_black(), 1);
 
+        } // end address-bar toolbar (hidden on app pages)
+
         // Content area: blit the rendered page if one is loaded,
         // otherwise show the welcome message.
 
@@ -1250,7 +1639,7 @@ impl DesktopUI {
             driver.blit_clipped(
                 data, w, h,
                 content_x, content_y,
-                bw, bh - 80,
+                bw, (bh as i32 - toolbar_h).max(0) as u32,
             );
         });
         if page_drawn.is_none() {
@@ -1265,12 +1654,14 @@ impl DesktopUI {
             driver.draw_text_prop("- WebAssembly parsing only (no execution yet)", bx + 60, content_y + 160, 0xFF666666, 1);
         }
 
-        // Navigation buttons (rounded)
+        // Navigation buttons (rounded; address-bar toolbar only)
+        if toolbar_h == 80 {
         driver.fill_rounded_rect_border(bx + 10, by + 40, 30, 28, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
         driver.draw_text_prop("<", bx + 20, by + 48, palette::text_black(), 1);
 
         driver.fill_rounded_rect_border(bx + 45, by + 40, 30, 28, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
         driver.draw_text_prop(">", bx + 55, by + 48, palette::text_black(), 1);
+        }
 
         // The page blit above is rectangular: restore the corner
         // cutouts so the window keeps its rounded corners.
@@ -1279,7 +1670,12 @@ impl DesktopUI {
 
     /// TK2-29: rows of the File Manager listing visible at once:
     /// entries start at fy+48, 20 px per row, 8 px bottom margin.
-    const FM_VISIBLE_ROWS: usize = (FM_HEIGHT as usize - 48 - 28) / 20; // 28: keyboard hint row
+    /// Rows visible at the window's current height (maximised
+    /// Files shows more rows; Beta 1.01 slice 2).
+    fn fm_visible_rows(&self) -> usize {
+        let (_, _, _, h) = self.win_rect(WinId::FileManager);
+        ((h - 48 - 28) / 20).max(1) as usize // 28: keyboard hint row
+    }
 
     /// TK2-30: rows shown in the File Manager listing, including
     /// the ".." row when the path is not "/".
@@ -1329,9 +1725,9 @@ impl DesktopUI {
     /// TK2-30: display-row index of the point (x, y) in the
     /// listing area, or None when the click is outside it.
     fn fm_row_at(&self, y: i32) -> Option<usize> {
-        let (_, fy) = self.fm_pos;
+        let (_, fy, _, _) = self.win_rect(WinId::FileManager);
         let rel = y - (fy + 48);
-        if rel < 0 || rel >= (Self::FM_VISIBLE_ROWS as i32) * 20 {
+        if rel < 0 || rel >= (self.fm_visible_rows() as i32) * 20 {
             return None;
         }
         let idx = self.fm_scroll + (rel / 20) as usize;
@@ -1385,8 +1781,8 @@ impl DesktopUI {
         self.fm_selected = Some(idx);
         if idx < self.fm_scroll {
             self.fm_scroll = idx;
-        } else if idx >= self.fm_scroll + Self::FM_VISIBLE_ROWS {
-            self.fm_scroll = idx + 1 - Self::FM_VISIBLE_ROWS;
+        } else if idx >= self.fm_scroll + self.fm_visible_rows() {
+            self.fm_scroll = idx + 1 - self.fm_visible_rows();
         }
         if let Some(name) = self.fm_row_name(idx) {
             println!("[desktop] File Manager selected {}", name);
@@ -1434,7 +1830,7 @@ impl DesktopUI {
     /// move it by `delta` rows (negative = up). Always leaves the
     /// last page full when the listing is longer than the window.
     fn fm_scroll_by(&mut self, delta: isize) {
-        let max = self.fm_display_count().saturating_sub(Self::FM_VISIBLE_ROWS);
+        let max = self.fm_display_count().saturating_sub(self.fm_visible_rows());
         let cur = self.fm_scroll as isize;
         let next = (cur + delta).clamp(0, max as isize);
         self.fm_scroll = next as usize;
@@ -1445,12 +1841,12 @@ impl DesktopUI {
     /// window-relative pixels. The track runs the full height of
     /// the listing area; the thumb is sized by visible/total.
     fn fm_scrollbar(&self) -> (i32, i32, i32, i32, i32) {
-        let (fx, fy) = self.fm_pos;
-        let track_x = fx + FM_WIDTH as i32 - 16;
+        let (fx, fy, fw, fh) = self.win_rect(WinId::FileManager);
+        let track_x = fx + fw - 16;
         let track_y = fy + 40;
-        let track_h = FM_HEIGHT as i32 - 48;
+        let track_h = fh - 48;
         let total = self.fm_display_count();
-        let visible = Self::FM_VISIBLE_ROWS;
+        let visible = self.fm_visible_rows();
         if total <= visible {
             return (track_x, track_y, track_h, track_y, track_h);
         }
@@ -1466,28 +1862,28 @@ impl DesktopUI {
     /// scrollbar track to page — so every entry is reachable.
     /// Entries are loaded when the window is opened.
     fn draw_filemanager_window(&self, driver: &mut VesaDriver) {
-        let (fx, fy) = self.fm_pos;
+        let (fx, fy, fw, fh) = self.win_rect(WinId::FileManager);
+        let (fw_u, fh_u) = (fw as u32, fh as u32);
         // Window shadow + background + border, all rounded.
         // TK-02: blended shadow (see browser window above).
-        driver.fill_rounded_rect_blend(fx + 4, fy + 4, FM_WIDTH, FM_HEIGHT, WINDOW_RADIUS);
-        driver.fill_rounded_rect_border(fx, fy, FM_WIDTH, FM_HEIGHT, WINDOW_RADIUS, 0xFF888888, palette::window_bg());
+        driver.fill_rounded_rect_blend(fx + 4, fy + 4, fw_u, fh_u, WINDOW_RADIUS);
+        driver.fill_rounded_rect_border(fx, fy, fw_u, fh_u, WINDOW_RADIUS, 0xFF888888, palette::window_bg());
         // Title bar: rounded top corners, square bottom edge.
-        driver.fill_rounded_rect_top(fx + 1, fy + 1, FM_WIDTH - 2, 32, WINDOW_RADIUS - 1, palette::window_title());
+        driver.fill_rounded_rect_top(fx + 1, fy + 1, fw_u - 2, 32, WINDOW_RADIUS - 1, palette::window_title());
         let title = format!(
             "{} - {} ({} {})", msg("file_manager"), self.fm_path,
             self.filemanager_entries.len(), msg("entries"));
-        driver.draw_text_prop(&title, fx + 40, fy + 10, palette::text_black(), 1);
-        // Close (red)
-        driver.fill_circle(fx + 12, fy + 16, 6, 0xFFFF5F56);
+        driver.draw_text_prop(&title, fx + 72, fy + 10, palette::text_black(), 1);
+        self.draw_window_controls(driver, fx, fy, WinId::FileManager);
 
         // Entries, one per line, from the scroll offset. Row 0 is
         // ".." when the path is not "/" (TK2-30); the selected row
         // is highlighted.
         let mut y = fy + 48;
-        for idx in self.fm_scroll..(self.fm_scroll + Self::FM_VISIBLE_ROWS) {
+        for idx in self.fm_scroll..(self.fm_scroll + self.fm_visible_rows()) {
             let Some(name) = self.fm_row_name(idx) else { break };
             if self.fm_selected == Some(idx) {
-                driver.fill_rect(fx + 8, y - 2, FM_WIDTH - 32, 18, 0xFFCCE5FF);
+                driver.fill_rect(fx + 8, y - 2, (fw - 32) as u32, 18, 0xFFCCE5FF);
             }
             // Beta 1.01: folder icon (amber, with tab) vs file
             // icon (white page, folded corner) — folders were
@@ -1515,12 +1911,12 @@ impl DesktopUI {
         // Keyboard hint, bottom of the window.
         driver.draw_text_prop(
             "Up/Down: select   Enter: open   type: jump",
-            fx + 14, fy + FM_HEIGHT as i32 - 18, 0xFF888888, 1);
+            fx + 14, fy + fh - 18, 0xFF888888, 1);
 
         // Scrollbar (TK2-29): only when the listing is longer
         // than the window. The thumb shows where the visible
         // page sits in the whole listing.
-        if self.fm_display_count() > Self::FM_VISIBLE_ROWS {
+        if self.fm_display_count() > self.fm_visible_rows() {
             let (tx, ty, th, hy, hh) = self.fm_scrollbar();
             driver.fill_rect(tx, ty, 10, th as u32, 0xFFE8E8E8);
             driver.draw_rect(tx, ty, 10, th as u32, 0xFFCCCCCC);
@@ -1532,17 +1928,18 @@ impl DesktopUI {
     /// the toolbar buttons are laid out by `app_toolbar_button` and
     /// hit-tested by `app_button_hit` with the same geometry.
     fn draw_app_window(&self, driver: &mut VesaDriver, app: &crate::desktop::apps::AppWindow) {
-        use crate::desktop::apps::{AppKind, APP_W, APP_H};
-        let x = app.pos.0;
-        let y = app.pos.1;
-        let w = APP_W as u32;
-        let h = APP_H as u32;
+        use crate::desktop::apps::AppKind;
+        // Current rect (maximised fills the work area; the
+        // content layout below is width/height-relative).
+        let (x, y, rw, rh) = self.win_rect(WinId::App);
+        let w = rw as u32;
+        let h = rh as u32;
         // TK-02: blended shadow (see browser window above).
         driver.fill_rounded_rect_blend(x + 4, y + 4, w, h, WINDOW_RADIUS);
         driver.fill_rounded_rect_border(x, y, w, h, WINDOW_RADIUS, 0xFF888888, palette::window_bg());
         driver.fill_rounded_rect_top(x + 1, y + 1, w - 2, 32, WINDOW_RADIUS - 1, palette::window_title());
-        driver.draw_text_prop(app.title(), x + 40, y + 10, palette::text_black(), 1);
-        driver.fill_circle(x + 12, y + 16, 6, 0xFFFF5F56);
+        driver.draw_text_prop(app.title(), x + 72, y + 10, palette::text_black(), 1);
+        self.draw_window_controls(driver, x, y, WinId::App);
 
         let content_y = y + 68;
         let content_h = h as i32 - 76;
@@ -2234,8 +2631,8 @@ impl DesktopUI {
     /// announce the top window and a content summary.
     fn read_current_window(&self) {
         use crate::platform::accessibility::announce;
-        match self.z_order.last() {
-            Some(WinId::App) if self.app_window.is_some() => {
+        match self.effective_top() {
+            Some(WinId::App) => {
                 let app = self.app_window.as_ref().unwrap();
                 let detail = match app.kind {
                     crate::desktop::apps::AppKind::Notepad => {
@@ -2252,7 +2649,7 @@ impl DesktopUI {
                 };
                 announce("Window", &format!("{}. {}", app.title(), detail));
             }
-            Some(WinId::Browser) if self.browser_open => {
+            Some(WinId::Browser) => {
                 let items = crate::browser::a11y_items();
                 let first = items
                     .first()
@@ -2260,7 +2657,7 @@ impl DesktopUI {
                     .unwrap_or_else(|| String::from("no readable content"));
                 announce("Window", &format!("Browser, {}. {}", self.browser_url, first));
             }
-            Some(WinId::FileManager) if self.filemanager_open => {
+            Some(WinId::FileManager) => {
                 announce(
                     "Window",
                     &format!("Files, {}, {} entries", self.fm_path, self.fm_display_count()),
@@ -2271,6 +2668,22 @@ impl DesktopUI {
                 announce("Desktop", &format!("Dock: {}. {}", names.join(", "), crate::platform::accessibility::listen_indicator()));
             }
         }
+    }
+
+    /// Taskbar buttons in the menu bar (Beta 1.01 slice 2):
+    /// one per open window, minimised ones included — that is
+    /// where minimised windows live. Geometry shared by draw
+    /// and click so they cannot drift apart.
+    fn taskbar_rects(&self) -> Vec<(WinId, i32, i32, i32, i32)> {
+        let mut out = Vec::new();
+        let mut x = 92;
+        for win in WinId::ALL {
+            if self.win_open(win) {
+                out.push((win, x, 2, 140, 20));
+                x += 148;
+            }
+        }
+        out
     }
 
     fn draw_menu_bar(&self, driver: &mut VesaDriver, screen_w: u32) {
@@ -2298,6 +2711,46 @@ impl DesktopUI {
         time_buf[4] = b'0' + rtc.minute % 10;
         let time_str = core::str::from_utf8(&time_buf).unwrap_or("12:00");
         driver.draw_text_prop(time_str, (screen_w - 60) as i32, 6, palette::menu_bar_text(), 1);
+        // Date (design review: top bar was clock only). Weekday
+        // by Sakamoto's algorithm; RTC year is full (2026).
+        const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        if rtc.month >= 1 && rtc.month <= 12 && rtc.day >= 1 && rtc.year >= 2000 {
+            let (mut y, m, d) = (rtc.year as i32, rtc.month as i32, rtc.day as i32);
+            const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+            if m < 3 { y -= 1; }
+            let wd = (y + y / 4 - y / 100 + y / 400 + T[(m - 1) as usize] + d)
+                .rem_euclid(7) as usize;
+            let date = format!("{} {} {}", DAYS[wd], rtc.day,
+                MONTHS[(rtc.month - 1) as usize]);
+            let dw = driver.prop_text_width(&date, 1);
+            driver.draw_text_prop(&date, screen_w as i32 - 292 - dw, 6,
+                palette::menu_bar_text(), 1);
+        }
+        // Taskbar: open-window buttons. Top window highlighted,
+        // minimised dimmed with a bar glyph — never colour alone.
+        let top = self.effective_top();
+        for (win, x, y, w, h) in self.taskbar_rects() {
+            let minimised = self.minimised[win.idx()];
+            let bg = if top == Some(win) && !minimised {
+                0xFF2E5E8C
+            } else if minimised {
+                0xFF333A42
+            } else {
+                0xFF22303E
+            };
+            driver.fill_rounded_rect_border(x, y, w as u32, h as u32, 5,
+                palette::dock_border(), bg);
+            if minimised {
+                driver.fill_rect(x + 8, y + 13, 10, 2, 0xFFAAAAAA);
+            } else {
+                driver.fill_circle(x + 12, y + 10, 3, 0xFF7ED491);
+            }
+            let label: String = self.win_title(win).chars().take(16).collect();
+            driver.draw_text_prop(&label, x + 22, y + 5,
+                if minimised { 0xFFAAAAAA } else { 0xFFFFFFFF }, 1);
+        }
         self.draw_listen_switch(driver, screen_w);
     }
 
@@ -2385,6 +2838,20 @@ impl DesktopUI {
         // Draw dock icons
         for (idx, icon) in self.dock_icons.iter().enumerate() {
             self.draw_dock_icon(driver, icon);
+            // Running dot (Beta 1.01 slice 2, design review):
+            // under the label, lit when that app's window is
+            // open (minimised included), hollow when minimised.
+            if let Some(win) = self.dock_window(icon) {
+                if self.win_open(win) {
+                    let cx = icon.x + icon.width as i32 / 2;
+                    let cy = icon.y + icon.height as i32 + 20;
+                    if self.minimised[win.idx()] {
+                        driver.draw_rect(cx - 3, cy - 1, 6, 2, 0xFFAAAAAA);
+                    } else {
+                        driver.fill_circle(cx, cy, 3, 0xFF7ED491);
+                    }
+                }
+            }
             // Switch-access scan highlight.
             if crate::platform::accessibility::switch_access()
                 && self.scanner.index == idx
@@ -2419,6 +2886,9 @@ impl DesktopUI {
             "Users" => 5,
             "Paint" => 6,
             "Settings" => 7,
+            "Apps" => 9,
+            "Games" => 10,
+            "Snip" => 11,
             _ => 8, // App Store
         };
         let theme = crate::bundle2::wallpaper::icon_theme();
@@ -2428,27 +2898,33 @@ impl DesktopUI {
         // where white-on-white would vanish). Dark glass: near-black
         // tile, neon glyph + rim, white accent. Warm paper: cream
         // tile, slate glyph, single accent.
-        const COASTAL_TILE: [(u32, u32); 9] = [
+        const COASTAL_TILE: [(u32, u32); 12] = [
             (0xFF0F6FD6, 0xFF38C6E8), (0xFFF2A51A, 0xFFF7C948),
             (0xFFE4572E, 0xFFF28C5A), (0xFF12202E, 0xFF274B63),
             (0xFF0E9F8A, 0xFF35D0B2), (0xFF6C5CE7, 0xFF9A7BFF),
             (0xFF8E44AD, 0xFFE05AA0), (0xFF5B6B7C, 0xFF93A5B8),
             (0xFF1463E6, 0xFF4DA3FF),
+            // Apps / Games / Snip (Beta 1.01 slice 2)
+            (0xFF34495E, 0xFF5D7A94), (0xFF6C3483, 0xFFAF7AC5),
+            (0xFFB03A2E, 0xFFE67E6B),
         ];
-        const COASTAL_ACCENT: [u32; 9] = [
+        const COASTAL_ACCENT: [u32; 12] = [
             0xFFFFFFFF, 0xFF9A6503, 0xFF8F2F0E, 0xFF3DDC84,
             0xFF065F52, 0xFFFFFFFF, 0xFF4A1E5C, 0xFF2E3B47,
             0xFF0B3D91,
+            0xFFF7C948, 0xFFF9E79F, 0xFFFFFFFF,
         ];
-        const NEON: [u32; 9] = [
+        const NEON: [u32; 12] = [
             0xFF38C6E8, 0xFFF7C948, 0xFFFF8A5C, 0xFF3DDC84,
             0xFF35D0B2, 0xFF9A7BFF, 0xFFFF5AA0, 0xFFC7D3E0,
             0xFF4DA3FF,
+            0xFFAED6F1, 0xFFD2B4DE, 0xFFF5B7B1,
         ];
-        const PAPER_ACCENT: [u32; 9] = [
+        const PAPER_ACCENT: [u32; 12] = [
             0xFF0F6FD6, 0xFFD98A06, 0xFFE4572E, 0xFF1D7A4F,
             0xFF0E9F8A, 0xFF6C5CE7, 0xFFC2187A, 0xFF5B6B7C,
             0xFF1463E6,
+            0xFF34495E, 0xFF6C3483, 0xFFB03A2E,
         ];
         let (tile_top, tile_bot, fg, accent, rim) = if hc {
             (0xFF000000, 0xFF000000, 0xFFFFFF00, 0xFFFFFFFF, 0xFFFFFF00)
@@ -2523,6 +2999,221 @@ impl DesktopUI {
         self.draw_dock_label(driver, icon);
     }
 
+
+    /// Which window a dock icon controls, for running dots and
+    /// click-to-raise/minimise. Native apps share the one app
+    /// window, so only the currently-open kind maps to it.
+    fn dock_window(&self, icon: &Icon) -> Option<WinId> {
+        match &icon.action {
+            IconAction::LaunchApp(name) => match name.as_str() {
+                "browser" | "appstore" => Some(WinId::Browser),
+                "filemanager" => Some(WinId::FileManager),
+                other => {
+                    let kind = crate::desktop::apps::AppKind::from_name(other)?;
+                    match &self.app_window {
+                        Some(app) if app.kind == kind => Some(WinId::App),
+                        _ => None,
+                    }
+                }
+            },
+            _ => None,
+        }
+    }
+
+    fn launcher_items(&self) -> &'static [LauncherItem] {
+        match self.launcher {
+            Some(LauncherKind::Games) => LAUNCHER_GAMES,
+            _ => LAUNCHER_APPS,
+        }
+    }
+
+    /// Launcher panel geometry: 5 columns of 112 px tiles,
+    /// centred, sitting above the dock. (x, y, w, h, cols)
+    fn launcher_rect(&self, screen_w: i32, screen_h: i32) -> (i32, i32, i32, i32, usize) {
+        let cols = 5usize;
+        let rows = (self.launcher_items().len() + cols - 1) / cols;
+        let w = cols as i32 * 112 + 24;
+        let h = 52 + rows as i32 * 112 + 12;
+        let x = (screen_w - w) / 2;
+        let y = (screen_h - 100 - h).max(32);
+        (x, y, w, h, cols)
+    }
+
+    fn draw_launcher(&self, driver: &mut VesaDriver, screen_w: u32, screen_h: u32) {
+        let Some(kind) = self.launcher else { return };
+        let items = self.launcher_items();
+        let (x, y, w, h, cols) =
+            self.launcher_rect(screen_w as i32, screen_h as i32);
+        driver.fill_rounded_rect_blend(x + 4, y + 4, w as u32, h as u32, 16);
+        driver.fill_rounded_rect_border(x, y, w as u32, h as u32, 16,
+            palette::dock_border(), palette::dock_bg());
+        let title = if kind == LauncherKind::Games { "Games" } else { "Apps" };
+        driver.draw_text_prop(title, x + 20, y + 14, 0xFFFFFFFF, 2);
+        driver.draw_text_prop("click to open - Esc closes",
+            x + w - 210, y + 20, 0xFF9FB3C8, 1);
+        for (i, item) in items.iter().enumerate() {
+            let tx = x + 12 + (i % cols) as i32 * 112;
+            let ty = y + 52 + (i / cols) as i32 * 112;
+            if i == self.launcher_sel {
+                driver.fill_rounded_rect_border(tx + 2, ty + 2, 108, 108, 12,
+                    0xFF7ED491, 0xFF1C2B3A);
+            }
+            // The app's own icon: its manifest colour tile with
+            // its glyph, gradient to a lighter shade.
+            let ix = tx + 28;
+            let iy = ty + 8;
+            for row in 0..56 {
+                let c = lerp_rgb(item.colour, 0xFFFFFFFF,
+                    0.28 * (1.0 - row as f32 / 56.0));
+                driver.fill_rect(ix, iy + row, 56, 1, c);
+            }
+            driver.draw_rect(ix, iy, 56, 56, 0xFF000000);
+            let gw = driver.prop_text_width(item.glyph, 2);
+            driver.draw_text_prop(item.glyph, ix + (56 - gw) / 2, iy + 18,
+                0xFFFFFFFF, 2);
+            let nw = driver.prop_text_width(item.name, 1);
+            driver.draw_text_prop(item.name, tx + (112 - nw) / 2, ty + 74,
+                0xFFFFFFFF, 1);
+        }
+    }
+
+    /// Open a launcher item in its app window (browser chrome
+    /// hidden on app pages) and close the panel.
+    fn launch_item(&mut self, idx: usize) -> bool {
+        let items = self.launcher_items();
+        let Some(item) = items.get(idx) else { return false };
+        println!("[desktop] Launcher opening {} ({})", item.name, item.url);
+        crate::platform::accessibility::announce("Window", item.name);
+        self.launcher = None;
+        self.browser_open = true;
+        self.browser_chrome_shown = false;
+        self.browser_url = String::from(item.url);
+        self.browser_url_caret = self.browser_url.len();
+        self.browser_url_focused = false;
+        self.raise(WinId::Browser);
+        self.sync_browser_viewport();
+        self.browser_navigate();
+        true
+    }
+
+    // ---- screen snipping (Beta 1.01 slice 2) ----
+
+    fn start_snip(&mut self) {
+        self.launcher = None;
+        self.snip_mode = true;
+        self.snip_start = None;
+        self.snip_rect = None;
+        self.snip_saved.clear();
+        println!("[desktop] Snipping: drag a rectangle, click for full screen, Esc cancels");
+        crate::platform::accessibility::announce(
+            "Snipping", "drag a rectangle, click for full screen, Escape cancels");
+    }
+
+    fn cancel_snip(&mut self) {
+        self.snip_mode = false;
+        self.snip_start = None;
+        self.snip_rect = None;
+        self.snip_saved.clear();
+        println!("[desktop] Snipping cancelled");
+    }
+
+    fn draw_snip_border(driver: &mut VesaDriver, x0: i32, y0: i32, x1: i32, y1: i32) {
+        let (lx, rx) = (x0.min(x1), x0.max(x1));
+        let (ty, by) = (y0.min(y1), y0.max(y1));
+        let c = 0xFF2ECC71;
+        driver.fill_rect(lx, ty, (rx - lx + 1).max(1) as u32, 2, c);
+        driver.fill_rect(lx, by - 1, (rx - lx + 1).max(1) as u32, 2, c);
+        driver.fill_rect(lx, ty, 2, (by - ty + 1).max(1) as u32, c);
+        driver.fill_rect(rx - 1, ty, 2, (by - ty + 1).max(1) as u32, c);
+    }
+
+    /// Mouse moved during a snip drag: erase the old border
+    /// from saved pixels, save + draw the new one. Direct
+    /// framebuffer work, no full redraw per move (a full draw
+    /// takes ~a second at 1080p).
+    fn update_snip_border(&mut self, driver: &mut VesaDriver, x: i32, y: i32) {
+        let Some((sx, sy)) = self.snip_start else { return };
+        for (px, py, c) in self.snip_saved.drain(..) {
+            driver.set_pixel(px as u32, py as u32, c);
+        }
+        self.snip_rect = Some((sx, sy, x, y));
+        let (lx, rx) = (sx.min(x), sx.max(x));
+        let (ty, by) = (sy.min(y), sy.max(y));
+        let info = driver.info();
+        let (sw, sh) = (info.width as i32, info.height as i32);
+        let save = |px: i32, py: i32, saved: &mut Vec<(i32, i32, u32)>| {
+            if px >= 0 && py >= 0 && px < sw && py < sh {
+                saved.push((px, py, driver.get_pixel(px as u32, py as u32)));
+            }
+        };
+        let mut saved = Vec::new();
+        for px in lx..=rx {
+            save(px, ty, &mut saved); save(px, ty + 1, &mut saved);
+            save(px, by - 1, &mut saved); save(px, by, &mut saved);
+        }
+        for py in ty..=by {
+            save(lx, py, &mut saved); save(lx + 1, py, &mut saved);
+            save(rx - 1, py, &mut saved); save(rx, py, &mut saved);
+        }
+        self.snip_saved = saved;
+        Self::draw_snip_border(driver, sx, sy, x, y);
+    }
+
+    /// Release during snipping: capture the rectangle (a plain
+    /// click = full screen) as a PNG in /PICTURES, next free
+    /// SNIPnnn.PNG. The capture frame is drawn clean first —
+    /// no hint, no border, no cursor baked in.
+    fn finish_snip(&mut self, driver: &mut VesaDriver, x: i32, y: i32) {
+        let Some((sx, sy)) = self.snip_start else { return };
+        let info = driver.info();
+        let (sw, sh) = (info.width as i32, info.height as i32);
+        let (mut lx, mut rx) = (sx.min(x), sx.max(x));
+        let (mut ty, mut by) = (sy.min(y), sy.max(y));
+        if rx - lx < 8 && by - ty < 8 {
+            lx = 0; ty = 0; rx = sw - 1; by = sh - 1;
+        }
+        lx = lx.clamp(0, sw - 1); rx = rx.clamp(0, sw - 1);
+        ty = ty.clamp(0, sh - 1); by = by.clamp(0, sh - 1);
+        let (w, h) = ((rx - lx + 1) as usize, (by - ty + 1) as usize);
+        self.snip_mode = false;
+        self.snip_start = None;
+        self.snip_rect = None;
+        self.snip_saved.clear();
+        self.suppress_cursor = true;
+        self.draw(driver);
+        self.suppress_cursor = false;
+        let mut px = Vec::with_capacity(w * h);
+        for py in ty..=by {
+            for pxx in lx..=rx {
+                px.push(driver.get_pixel(pxx as u32, py as u32));
+            }
+        }
+        let png = crate::desktop::apps::encode_png(&px, w, h);
+        let _ = crate::fs::boot_disk::create_dir("/PICTURES");
+        let mut saved_path = String::new();
+        for n in 1..1000 {
+            let path = format!("/PICTURES/SNIP{:03}.PNG", n);
+            if !crate::fs::boot_disk::is_file(&path) {
+                if crate::fs::boot_disk::write_file(&path, &png) {
+                    saved_path = path;
+                }
+                break;
+            }
+        }
+        if saved_path.is_empty() {
+            println!("[desktop] Snip FAILED to save {}x{} PNG", w, h);
+            crate::bundle2::notify::post("Snipping", "Snip failed",
+                "Could not save the screenshot to /PICTURES");
+        } else {
+            println!("[desktop] Snip saved {} {}x{} ({} bytes)",
+                saved_path, w, h, png.len());
+            crate::bundle2::notify::post("Snipping", "Screenshot saved",
+                &format!("{} ({}x{})", saved_path, w, h));
+            crate::platform::accessibility::announce(
+                "Snipping", &format!("saved {}", saved_path));
+        }
+        self.draw(driver);
+    }
 
     fn draw_dock_label(&self, driver: &mut VesaDriver, icon: &Icon) {
         // Label (below icon), AA proportional font, in the
@@ -2656,15 +3347,16 @@ impl DesktopUI {
     /// click was inside the window (so the desktop does not also act
     /// on it). Buttons use the same geometry as `draw_app_window`.
     fn handle_app_click(&mut self, x: i32, y: i32) -> bool {
-        use crate::desktop::apps::{AppKind, APP_W, APP_H};
+        use crate::desktop::apps::AppKind;
+        // Current rect (maximised-aware); computed before the
+        // mutable app borrow.
+        let (ox, oy, aw, ah) = self.win_rect(WinId::App);
         let app = match &mut self.app_window {
             Some(a) => a,
             None => return false,
         };
-        // TK-11: the window moves; hit-testing uses its current origin.
-        let (ox, oy) = app.pos;
         // Inside the window at all?
-        if x < ox || x >= ox + APP_W || y < oy || y >= oy + APP_H {
+        if x < ox || x >= ox + aw || y < oy || y >= oy + ah {
             return false;
         }
         // TK2-40: while the unsaved-changes dialog is up, only its
@@ -2836,8 +3528,8 @@ impl DesktopUI {
                         }
                     }
                 }
-                else if x>=ox+8 && x<ox+APP_W-8 && y>=oy+98 && y<oy+APP_H-8 {
-                    let cw=APP_W-16; let ch=APP_H-106;
+                else if x>=ox+8 && x<ox+aw-8 && y>=oy+98 && y<oy+ah-8 {
+                    let cw=aw-16; let ch=ah-106;
                     let px=(x-(ox+8))*app.paint_w as i32/cw;
                     let py=(y-(oy+98))*app.paint_h as i32/ch;
                     app.paint_click(px,py);
@@ -3043,6 +3735,9 @@ impl DesktopUI {
 
     /// Move a window to the top of the stacking order (TK-10).
     fn raise(&mut self, win: WinId) {
+        // Raising a minimised window restores it (taskbar, dock
+        // and Alt-Tab all come through here).
+        self.minimised[win.idx()] = false;
         if let Some(pos) = self.z_order.iter().position(|w| *w == win) {
             self.z_order.remove(pos);
         }
@@ -3056,45 +3751,33 @@ impl DesktopUI {
     /// window). Keyboard routing uses this, not the raw order.
     fn effective_top(&self) -> Option<WinId> {
         for win in self.z_order.iter().rev() {
-            let open = match win {
-                WinId::Browser => self.browser_open,
-                WinId::FileManager => self.filemanager_open,
-                WinId::App => self.app_window.is_some(),
-            };
-            if open {
+            // Minimised windows take no keys (slice 2).
+            if self.win_open(*win) && !self.minimised[win.idx()] {
                 return Some(*win);
             }
         }
         None
     }
 
-    /// Current top-left corner of a window (TK-11).
+    /// Current top-left corner of a window (TK-11; maximised
+    /// windows report the work-area origin).
     fn win_pos(&self, win: WinId) -> (i32, i32) {
-        match win {
-            WinId::Browser => { let (x, y, _, _) = self.browser_rect(); (x, y) }
-            WinId::FileManager => self.fm_pos,
-            WinId::App => self
-                .app_window
-                .as_ref()
-                .map(|w| w.pos)
-                .unwrap_or((crate::desktop::apps::APP_X, crate::desktop::apps::APP_Y)),
-        }
+        let (x, y, _, _) = self.win_rect(win);
+        (x, y)
     }
 
-    /// Size of a window (all three are fixed-size).
+    /// Current size of a window (fixed, or work-area when
+    /// maximised).
     fn win_size(&self, win: WinId) -> (i32, i32) {
-        match win {
-            WinId::Browser => { let (_, _, w, h) = self.browser_rect(); (w as i32, h as i32) }
-            WinId::FileManager => (FM_WIDTH as i32, FM_HEIGHT as i32),
-            WinId::App => (
-                crate::desktop::apps::APP_W,
-                crate::desktop::apps::APP_H,
-            ),
-        }
+        let (_, _, w, h) = self.win_rect(win);
+        (w, h)
     }
 
     /// Move a window; returns true if the position changed.
     fn set_win_pos(&mut self, win: WinId, x: i32, y: i32) -> bool {
+        if self.maximised[win.idx()] {
+            return false; // maximised: no dragging
+        }
         match win {
             WinId::Browser => {
                 if crate::browser::is_fullscreen() {
@@ -3135,46 +3818,21 @@ impl DesktopUI {
         x >= wx && x < wx + w && y >= wy && y < wy + 32
     }
 
-    /// Is (x, y) on the window's close circle (top left)?
+    /// Is (x, y) on any window control (close/min/max)?
     fn on_close_circle(&self, win: WinId, x: i32, y: i32) -> bool {
-        let (wx, wy) = self.win_pos(win);
-        let dx = x - (wx + 12);
-        let dy = y - (wy + 16);
-        dx * dx + dy * dy < 36
+        self.window_control_at(win, x, y).is_some()
     }
 
     /// The topmost open window containing (x, y), if any. Windows
     /// are checked front to back, so a covered window never wins
     /// over the one drawn on top of it.
     fn top_window_at(&self, x: i32, y: i32) -> Option<WinId> {
-        let (ax, ay) = self.app_window.as_ref().map(|w| w.pos).unwrap_or((crate::desktop::apps::APP_X, crate::desktop::apps::APP_Y));
-
         for win in self.z_order.iter().rev() {
-            let inside = match win {
-                WinId::Browser => {
-                    let (bx, by, bw, bh) = self.browser_rect();
-                    self.browser_open
-                        && x >= bx
-                        && x < bx + bw as i32
-                        && y >= by
-                        && y < by + bh as i32
-                }
-                WinId::FileManager => {
-                    self.filemanager_open
-                        && x >= self.fm_pos.0
-                        && x < self.fm_pos.0 + FM_WIDTH as i32
-                        && y >= self.fm_pos.1
-                        && y < self.fm_pos.1 + FM_HEIGHT as i32
-                }
-                WinId::App => {
-                    self.app_window.is_some()
-                        && x >= ax
-                        && x < ax + crate::desktop::apps::APP_W
-                        && y >= ay
-                        && y < ay + crate::desktop::apps::APP_H
-                }
-            };
-            if inside {
+            if !self.win_open(*win) || self.minimised[win.idx()] {
+                continue;
+            }
+            let (wx, wy, ww, wh) = self.win_rect(*win);
+            if x >= wx && x < wx + ww && y >= wy && y < wy + wh {
                 return Some(*win);
             }
         }
@@ -3187,8 +3845,9 @@ impl DesktopUI {
     /// ".." row goes up a directory (TK2-30). Double-click on a
     /// directory row navigates into it (see handle_double_click).
     fn handle_fm_click(&mut self, x: i32, y: i32) -> bool {
-        let close_x = self.fm_pos.0 + 12;
-        let close_y = self.fm_pos.1 + 16;
+        let (fmx, fmy, _, _) = self.win_rect(WinId::FileManager);
+        let close_x = fmx + 12;
+        let close_y = fmy + 16;
         let dist_sq = (x - close_x) * (x - close_x) + (y - close_y) * (y - close_y);
         if dist_sq < 36 {
             // Within 6px radius
@@ -3200,13 +3859,13 @@ impl DesktopUI {
         // TK2-29: scrollbar track — click above the thumb to page
         // up, below it to page down. Only when the listing is
         // longer than the window.
-        if self.fm_display_count() > Self::FM_VISIBLE_ROWS {
+        if self.fm_display_count() > self.fm_visible_rows() {
             let (tx, ty, th, hy, hh) = self.fm_scrollbar();
             if x >= tx && x < tx + 10 && y >= ty && y < ty + th {
                 if y < hy {
-                    self.fm_scroll_by(-(Self::FM_VISIBLE_ROWS as isize));
+                    self.fm_scroll_by(-(self.fm_visible_rows() as isize));
                 } else if y >= hy + hh {
-                    self.fm_scroll_by(Self::FM_VISIBLE_ROWS as isize);
+                    self.fm_scroll_by(self.fm_visible_rows() as isize);
                 }
                 return true; // Redraw needed
             }
@@ -3245,15 +3904,46 @@ impl DesktopUI {
         let close_y = by + 16;
         let dist_sq = (x - close_x) * (x - close_x) + (y - close_y) * (y - close_y);
         if dist_sq < 36 {
-            // Within 6px radius
-            println!("[desktop] Closing browser window");
             crate::hanglog::event("app-close", "app=browser");
-            crate::platform::accessibility::announce("Window", "Browser closed");
-            self.browser_open = false;
-            self.browser_url_focused = false;
-            self.page_pressed = false;
-            crate::browser::set_fullscreen(false);
+            self.close_window(WinId::Browser);
             return true; // Redraw needed
+        }
+        // App page: title-bar back / Address buttons (the
+        // address bar itself is hidden; slice 2).
+        if self.browser_toolbar_h() == 32 {
+            if x >= bx + bw as i32 - 172 && x < bx + bw as i32 - 142
+                && y >= by + 4 && y < by + 28
+            {
+                if let Some(prev) = self.browser_back.pop() {
+                    let from = crate::browser::current_url();
+                    if !from.is_empty() {
+                        self.browser_forward.push(from);
+                    }
+                    self.browser_navigate_history(&prev);
+                }
+                return true;
+            }
+            if x >= bx + bw as i32 - 132 && x < bx + bw as i32 - 10
+                && y >= by + 4 && y < by + 28
+            {
+                self.browser_chrome_shown = true;
+                self.browser_url_focused = true;
+                self.select_all = !self.browser_url.is_empty();
+                self.browser_url_caret = self.browser_url.len();
+                self.sync_browser_viewport();
+                println!("[desktop] Address bar shown on app page");
+                return true;
+            }
+            // Page press below the title bar.
+            if let Some((px, py)) = self.page_coords(x, y) {
+                crate::browser::pointer_down(px, py, 0, 0);
+                self.page_pressed = true;
+                self.browser_url_focused = false;
+                self.select_all = false;
+                self.sync_browser_viewport();
+                return true;
+            }
+            return false;
         }
 
         // Go button: navigate to the URL in the bar
@@ -3388,15 +4078,75 @@ impl DesktopUI {
                 return self.listen_switch_click();
             }
         }
+        // Snipping press starts the selection anywhere (the
+        // release, in handle_mouse_release, captures it).
+        if self.snip_mode {
+            self.snip_start = Some((x, y));
+            self.snip_rect = Some((x, y, x, y));
+            self.snip_saved.clear();
+            return true;
+        }
+        // Launcher panel is modal-ish: tile launches, dock
+        // Apps/Games toggles, anywhere else closes.
+        if self.launcher.is_some() {
+            let (px, py, pw, ph, cols) =
+                self.launcher_rect(self.screen_w, self.screen_h);
+            if x >= px && x < px + pw && y >= py && y < py + ph {
+                let col = ((x - px - 12) / 112).max(0) as usize;
+                let row = ((y - py - 52) / 112).max(0) as usize;
+                if y >= py + 52 && col < cols {
+                    let idx = row * cols + col;
+                    if idx < self.launcher_items().len() {
+                        return self.launch_item(idx);
+                    }
+                }
+                return true;
+            }
+            // Fall through only for the dock icons, so Apps/
+            // Games can toggle the panel shut; other clicks
+            // just close it.
+            let on_dock = self.dock_icons.iter().any(|icon|
+                x >= icon.x && x < icon.x + icon.width as i32
+                    && y >= icon.y && y < icon.y + icon.height as i32);
+            if !on_dock {
+                self.launcher = None;
+                return true;
+            }
+        }
+        // Taskbar buttons (menu bar): restore/raise, or
+        // minimise when the window is already on top.
+        for (win, tx, ty, tw, th) in self.taskbar_rects() {
+            if x >= tx && x < tx + tw && y >= ty && y < ty + th {
+                if self.minimised[win.idx()] || self.effective_top() != Some(win) {
+                    self.raise(win);
+                    println!("[desktop] Taskbar raised {}", self.win_title(win));
+                } else {
+                    self.minimise_window(win);
+                }
+                return true;
+            }
+        }
         // Clicking a visible part of a window raises it (TK-10),
         // then the click goes to that window alone: a covered
         // window never receives a click meant for the one on top.
         if let Some(win) = self.top_window_at(x, y) {
+            // Window controls first (close/minimise/maximise).
+            if let Some(control) = self.window_control_at(win, x, y) {
+                match control {
+                    0 => self.close_window(win),
+                    1 => self.minimise_window(win),
+                    _ => self.toggle_maximise(win),
+                }
+                return true;
+            }
             self.raise(win);
-            // TK-11: pressing the title bar (anywhere but the close
-            // circle) grabs the window for dragging; the event loop
-            // moves it while the button is held (update_drag).
-            if self.on_title_bar(win, x, y) && !self.on_close_circle(win, x, y) {
+            // TK-11: pressing the title bar (anywhere but the
+            // controls) grabs the window for dragging; maximised
+            // windows do not drag.
+            if self.on_title_bar(win, x, y)
+                && !self.maximised[win.idx()]
+                && !(win == WinId::Browser && crate::browser::is_fullscreen())
+            {
                 let (wx, wy) = self.win_pos(win);
                 self.drag = Some((win, x - wx, y - wy));
                 self.drag_start = (x, y);
@@ -3424,29 +4174,87 @@ impl DesktopUI {
                 println!("[desktop] Clicked dock icon: {}", icon.label);
                 let action = icon.action.clone();
                 match action {
+                    IconAction::Launcher(games) => {
+                        let kind = if games {
+                            LauncherKind::Games
+                        } else {
+                            LauncherKind::Apps
+                        };
+                        if self.launcher == Some(kind) {
+                            self.launcher = None;
+                            println!("[desktop] Launcher closed");
+                        } else {
+                            self.launcher = Some(kind);
+                            self.launcher_sel = 0;
+                            println!("[desktop] Launcher open: {} ({} items)",
+                                if games { "Games" } else { "Apps" },
+                                self.launcher_items().len());
+                            crate::platform::accessibility::announce(
+                                "Launcher",
+                                if games { "Games" } else { "Apps" });
+                        }
+                        return true;
+                    }
+                    IconAction::Snip => {
+                        self.start_snip();
+                        return true;
+                    }
                     IconAction::LaunchApp(app_name) => {
+                        // Running app: dock click raises it, or
+                        // minimises it when already on top
+                        // (design review P0) instead of
+                        // recreating the window and losing state.
+                        let running = match app_name.as_str() {
+                            "browser" => self.browser_open
+                                && !self.browser_app_page(),
+                            "appstore" => self.browser_open
+                                && self.browser_url
+                                    == crate::platform::appstore::store_url(),
+                            "filemanager" => self.filemanager_open,
+                            other => match (
+                                crate::desktop::apps::AppKind::from_name(other),
+                                &self.app_window,
+                            ) {
+                                (Some(kind), Some(app)) => app.kind == kind,
+                                _ => false,
+                            },
+                        };
+                        if running {
+                            let win = match app_name.as_str() {
+                                "browser" | "appstore" => WinId::Browser,
+                                "filemanager" => WinId::FileManager,
+                                _ => WinId::App,
+                            };
+                            if self.minimised[win.idx()]
+                                || self.effective_top() != Some(win)
+                            {
+                                self.raise(win);
+                                println!("[desktop] Dock raised {}", app_name);
+                            } else {
+                                self.minimise_window(win);
+                            }
+                            return true;
+                        }
                         if app_name == "browser" {
                             println!("[desktop] Opening browser window");
                             crate::hanglog::event("app-open", "app=browser");
                             crate::platform::accessibility::announce("Window", "Browser");
-                            self.browser_open = true;  // Use UI's own browser flag
+                            self.browser_open = true;
+                            self.browser_chrome_shown = true;
                             self.sync_browser_viewport();
-                            // TK-10: a newly opened window comes to the front.
                             self.raise(WinId::Browser);
-                            if self.browser_url.is_empty() {
-                                // Default to the on-disk smoke-test page
-                                // and actually load it (TK-09): prefilling
-                                // the URL bar without navigating showed a
-                                // URL the browser had not loaded.
-                                self.browser_url = String::from("file:///hello.html");
+                            if self.browser_url.is_empty()
+                                || self.browser_app_page()
+                            {
+                                self.browser_url =
+                                    String::from("file:///hello.html");
                                 self.browser_navigate();
                             }
-                            // Beta 1.01: address bar ready to type
-                            // into straight away, URL selected.
+                            // Address bar ready to type into.
                             self.browser_url_focused = true;
                             self.select_all = !self.browser_url.is_empty();
                             self.browser_url_caret = self.browser_url.len();
-                            return true; // Redraw needed
+                            return true;
                         } else if app_name == "appstore" {
                             println!("[desktop] Opening app store");
                             crate::hanglog::event("app-open", "app=appstore");
@@ -3458,29 +4266,22 @@ impl DesktopUI {
                             self.browser_navigate();
                             return true;
                         } else if self.open_app_window(&app_name) {
-                            // Stage 11 native app window (notepad,
-                            // terminal, taskmanager, usermanager, paint)
                             return true;
                         } else if app_name == "filemanager" {
-                            self.open_file_manager_at("/"); // TK2-30: root, scroll/selection reset
-                            return true; // Redraw needed
+                            self.open_file_manager_at("/");
+                            return true;
                         }
                     }
-                    // Issue #2: a folder icon opens the File
-                    // Manager at its path (no dock icon uses this
-                    // today; desktop folders go through
-                    // handle_double_click, but the action must not
-                    // be a silent no-op wherever it is clicked).
                     IconAction::OpenFolder(path) => {
                         self.open_file_manager_at(&path);
-                        return true; // Redraw needed
+                        return true;
                     }
                     IconAction::None => {}
                 }
-                return true; // Redraw needed
+                return true;
             }
         }
-        
+
         // Check desktop icons (select on single click)
         for (idx, icon) in self.desktop_icons.iter().enumerate() {
             if x >= icon.x && x < icon.x + icon.width as i32 &&
@@ -3504,6 +4305,9 @@ impl DesktopUI {
         if self.browser_url.is_empty() {
             return;
         }
+        // New page decides its own chrome (app pages hide the
+        // address bar again).
+        self.browser_chrome_shown = false;
         let url = self.browser_url.clone();
         // The page we navigate away from (TK2-17). Read before
         // navigating; only recorded on success, and never for a
@@ -3528,6 +4332,7 @@ impl DesktopUI {
     /// caller already moved the entry between the stacks, so this
     /// must not push anything. Also sets the URL bar to the URL.
     fn browser_navigate_history(&mut self, url: &str) {
+        self.browser_chrome_shown = false;
         self.browser_url = String::from(url);
         self.browser_url_focused = false;
         self.select_all = false;
@@ -3762,6 +4567,14 @@ impl DesktopUI {
                     a11y::cycle_listen_mode();
                     return true;
                 }
+                0x58 => { // F12 snipping tool (slice 2)
+                    if self.snip_mode {
+                        self.cancel_snip();
+                    } else {
+                        self.start_snip();
+                    }
+                    return true;
+                }
                 _ => {}
             }
             if a11y::switch_access() && ev.ascii == b' '
@@ -3809,6 +4622,37 @@ impl DesktopUI {
             }
         }
         let ev = &owned;
+        // Alt-Tab cycles open windows (minimised included,
+        // restored on raise); Esc cancels snipping / closes
+        // the launcher before the page sees it.
+        if ev.down && ev.ascii == 9
+            && ev.modifiers & crate::drivers::input::MOD_ALT != 0
+        {
+            let open: Vec<WinId> = self.z_order.iter().copied()
+                .filter(|w| self.win_open(*w)).collect();
+            if !open.is_empty() {
+                let cur = self.effective_top()
+                    .and_then(|t| open.iter().position(|w| *w == t));
+                let next = match cur {
+                    Some(i) => open[(i + open.len() - 1) % open.len()],
+                    None => *open.last().unwrap(),
+                };
+                self.raise(next);
+                println!("[desktop] Alt-Tab to {}", self.win_title(next));
+                crate::platform::accessibility::announce(
+                    "Window", &self.win_title(next));
+            }
+            return true;
+        }
+        if ev.down && ev.ascii == 27 && (self.snip_mode || self.launcher.is_some()) {
+            if self.snip_mode {
+                self.cancel_snip();
+            } else {
+                self.launcher = None;
+                println!("[desktop] Launcher closed");
+            }
+            return true;
+        }
         // Modal permission prompt swallows rich key events too
         // (Escape denies, via handle_key).
         if !crate::platform::permissions::pending_prompts().is_empty() {
@@ -4158,6 +5002,47 @@ impl DesktopUI {
             }
             return true;
         }
+        // Launcher keyboard: arrows move, Enter opens, Esc
+        // closes (slice 2). Before clipboard/dock Tab.
+        if self.launcher.is_some() {
+            use crate::drivers::input as input;
+            let n = self.launcher_items().len();
+            match ascii {
+                27 => {
+                    self.launcher = None;
+                    println!("[desktop] Launcher closed");
+                    return true;
+                }
+                input::KEY_RIGHT => {
+                    self.launcher_sel = (self.launcher_sel + 1) % n;
+                    return true;
+                }
+                input::KEY_LEFT => {
+                    self.launcher_sel = (self.launcher_sel + n - 1) % n;
+                    return true;
+                }
+                input::KEY_DOWN => {
+                    self.launcher_sel = (self.launcher_sel + 5) % n;
+                    return true;
+                }
+                input::KEY_UP => {
+                    self.launcher_sel = (self.launcher_sel + n - 5) % n;
+                    return true;
+                }
+                9 => {
+                    self.launcher_sel = (self.launcher_sel + 1) % n;
+                    return true;
+                }
+                b'\n' | b'\r' => {
+                    return self.launch_item(self.launcher_sel);
+                }
+                _ => return true, // panel is modal for keys
+            }
+        }
+        if self.snip_mode && ascii == 27 {
+            self.cancel_snip();
+            return true;
+        }
         // Stage 75 clipboard (Ctrl+C/X/V/A arrive as control
         // codes 3/24/22/1 from the input driver) + keyboard-only
         // navigation (Tab cycles dock focus, Enter activates).
@@ -4469,13 +5354,13 @@ impl DesktopUI {
                 }
                 input::KEY_PGDN => {
                     if count > 0 {
-                        self.fm_select((cur + Self::FM_VISIBLE_ROWS).min(count - 1));
+                        self.fm_select((cur + self.fm_visible_rows()).min(count - 1));
                     }
                     return true;
                 }
                 input::KEY_PGUP => {
                     if count > 0 {
-                        self.fm_select(cur.saturating_sub(Self::FM_VISIBLE_ROWS));
+                        self.fm_select(cur.saturating_sub(self.fm_visible_rows()));
                     }
                     return true;
                 }
@@ -4604,6 +5489,9 @@ impl DesktopUI {
     /// only when a handler ran or the page repainted, so plain
     /// cursor motion over a static page stays cursor-only.
     pub fn handle_mouse_move(&mut self, x: i32, y: i32, buttons: u8) -> bool {
+        if self.snip_mode || self.launcher.is_some() {
+            return false; // selection / panel, not the page
+        }
         if !crate::platform::permissions::pending_prompts().is_empty() {
             return false; // modal permission prompt is up
         }
@@ -4683,6 +5571,15 @@ impl DesktopUI {
     }
 
     pub fn handle_double_click(&mut self, x: i32, y: i32) -> bool {
+        // Double-click a title bar: maximise / restore.
+        if let Some(win) = self.top_window_at(x, y) {
+            if self.on_title_bar(win, x, y)
+                && self.window_control_at(win, x, y).is_none()
+            {
+                self.toggle_maximise(win);
+                return true;
+            }
+        }
         // Slice C: a double-click press in the page is a normal
         // press; the browser derives detail=2 and fires dblclick
         // after the second click on release.
@@ -4895,6 +5792,11 @@ pub fn update_mouse(x: i32, y: i32) {
     }
     desktop.draw_mouse_cursor(&mut driver);
 
+    // Snip drag: selection border directly on the framebuffer.
+    if desktop.snip_start.is_some() {
+        desktop.update_snip_border(&mut driver, x, y);
+    }
+
     // Slice C: page hover/mousemove/drag. Only redraws when a
     // handler ran or the page repainted (games, drags); plain
     // motion over a static page stays cursor-only above.
@@ -4938,14 +5840,15 @@ pub fn update_drag(buttons: u8, x: i32, y: i32) {
     // is deliberately NOT cleared on release, so click-to-draw
     // polylines keep working.
     if buttons & 0x01 != 0 {
-        use crate::desktop::apps::{AppKind, APP_H, APP_W};
+        use crate::desktop::apps::AppKind;
         let mut drew = false;
+        let (ox, oy, aw, ah) = desktop.win_rect(WinId::App);
+        if !desktop.minimised[WinId::App.idx()] {
         if let Some(app) = desktop.app_window.as_mut() {
             if app.kind == AppKind::Paint {
-                let (ox, oy) = app.pos;
-                if x >= ox + 8 && x < ox + APP_W - 8 && y >= oy + 98 && y < oy + APP_H - 8 {
-                    let px = (x-(ox+8))*app.paint_w as i32/(APP_W-16);
-                    let py = (y-(oy+98))*app.paint_h as i32/(APP_H-106);
+                if x >= ox + 8 && x < ox + aw - 8 && y >= oy + 98 && y < oy + ah - 8 {
+                    let px = (x-(ox+8))*app.paint_w as i32/(aw-16);
+                    let py = (y-(oy+98))*app.paint_h as i32/(ah-106);
                     let before = (app.last_paint, app.shape_current);
                     app.paint_drag(px, py);
                     drew = before != (app.last_paint, app.shape_current);
@@ -4953,16 +5856,18 @@ pub fn update_drag(buttons: u8, x: i32, y: i32) {
             }
         }
         if drew { desktop.draw(&mut driver); }
+        }
     }
     let Some((win, dx, dy)) = desktop.drag else {
         return;
     };
     let (w, _h) = desktop.win_size(win);
-    // Screen is 1280x800 (VESA mode); keep the window reachable.
+    let (sw, sh) = (desktop.screen_w.max(640), desktop.screen_h.max(480));
+    // Keep the window reachable on the real screen size.
     let at = |px: i32, py: i32| -> (i32, i32) {
         (
-            (px - dx).clamp(-(w - 100), 1280 - 100),
-            (py - dy).clamp(24, 800 - 40),
+            (px - dx).clamp(-(w - 100), sw - 100),
+            (py - dy).clamp(24, sh - 40),
         )
     };
     if buttons & 0x01 != 0 {
@@ -5109,6 +6014,16 @@ pub fn handle_double_click(x: i32, y: i32) {
     }
 }
 
+/// Is a desktop overlay (launcher panel / snipping) up that
+/// should consume Escape instead of the main loop exiting
+/// the desktop? (Beta 1.01 slice 2: Esc closes the launcher
+/// and cancels snipping; it only exits the desktop when no
+/// overlay is open, like fullscreen.)
+pub fn overlay_active() -> bool {
+    let desktop = DESKTOP_UI.lock();
+    desktop.launcher.is_some() || desktop.snip_mode
+}
+
 /// Check if desktop is active
 pub fn is_active() -> bool {
     true // Desktop is always active after login
@@ -5140,6 +6055,12 @@ pub fn handle_mouse_release(x: i32, y: i32, button: u8) {
         return;
     }
     let mut desktop = DESKTOP_UI.lock();
+    // Snip release captures (finish_snip draws clean, saves
+    // the PNG, redraws with the toast).
+    if button == 0 && desktop.snip_start.is_some() {
+        desktop.finish_snip(&mut driver, x, y);
+        return;
+    }
     if desktop.handle_mouse_release(x, y, button) {
         desktop.draw(&mut driver);
     }
@@ -5178,7 +6099,7 @@ pub fn redraw_if_browser_open() {
         return;
     }
     let mut desktop = DESKTOP_UI.lock();
-    if desktop.browser_open {
+    if desktop.browser_open && !desktop.minimised[WinId::Browser.idx()] {
         desktop.sync_browser_viewport();
         desktop.draw(&mut driver);
     }

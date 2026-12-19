@@ -160,9 +160,9 @@ def main():
 
         # Native desktop + dock shots, on a clean desktop before
         # the gallery loop opens anything. Dock icon centres from
-        # layout_dock_icons: dock is 592x80, 8 px above the bottom
+        # layout_dock_icons: dock is 784x80 (12 icons since Beta 1.01 slice 2), 8 px above the bottom
         # edge, icons 48 px at dock_x+16+64*i, dock_y+10 — so
-        # centre x = (w-592)//2 + 40 + 64*i, y = h - 54. Screen
+        # centre x = (w-784)//2 + 40 + 64*i, y = h - 54. Screen
         # size is read from the desktop screendump (1920x1080 on
         # the current build; was 1280x800 before the HD merge).
         desktop_ppms = {}
@@ -172,7 +172,7 @@ def main():
         with open(desktop_ppms["desktop"], "rb") as f:
             header = f.read(64).split()
         screen_w, screen_h = int(header[1]), int(header[2])
-        dock_cx = (screen_w - 592) // 2 + 40
+        dock_cx = (screen_w - 784) // 2 + 40
         dock_cy = screen_h - 54
         print(f"screen {screen_w}x{screen_h}, dock centres "
               f"x={dock_cx}+64*i y={dock_cy}", flush=True)

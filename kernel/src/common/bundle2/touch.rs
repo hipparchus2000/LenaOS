@@ -591,7 +591,7 @@ pub fn draw_osk(driver: &mut VesaDriver, screen_w: i32, screen_h: i32) {
     // Toggle button always drawn (touch users need a way in).
     let (bx, by, bw, bh) = osk_button_rect(screen_w, screen_h);
     driver.fill_rounded_rect_border(bx, by, bw as u32, bh as u32, 10, 0xFF888888, 0xE62A2E3A);
-    driver.draw_text_prop("KBD", bx + 12, by + 20, 0xFFFFFFFF, 1);
+    driver.draw_text_prop("Keys", bx + 8, by + 20, 0xFFFFFFFF, 1); // labelled (design review: lonely KBD meant nothing)
     if !osk_on() {
         return;
     }
