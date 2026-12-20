@@ -16,7 +16,7 @@ checksum = "812e12b5285cc515a9c72a5c1d3b6d46a19dac5acfef5265968c166106e31dd3"
 
 [[package]]
 name = "bootloader"
-version = "1.0.0-beta"
+version = "1.0.1-beta"
 dependencies = [
  "uefi",
  "uefi-raw 0.9.0",
@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "bootloader-pi"
-version = "1.0.0-beta"
+version = "1.0.1-beta"
 dependencies = [
  "webbos-shared",
 ]
@@ -42,7 +42,7 @@ version = "0.1.0"
 
 [[package]]
 name = "kernel"
-version = "1.0.0-beta"
+version = "1.0.1-beta"
 dependencies = [
  "bit_field",
  "bitflags",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "kernel-pi"
-version = "1.0.0-beta"
+version = "1.0.1-beta"
 dependencies = [
  "lazy_static",
  "linked_list_allocator",
@@ -256,4 +256,4 @@ checksum = "af8ca9a5d4debca0633e697c88269395493cebf2e10db21ca2dbde37c1356452"
 
 [[package]]
 name = "webbos-shared"
-version = "1.0.0-beta"
+version = "1.0.1-beta"

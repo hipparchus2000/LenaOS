@@ -180,11 +180,11 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
     println!("║   ╚══╝╚══╝ ╚══════╝╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚══════╝");
     println!("║                                                  ║");
     #[cfg(target_arch = "x86_64")]
-    println!("║           Version 1.0-beta - x86_64                 ║");
+    println!("║           Version 1.01-beta - x86_64                ║");
     #[cfg(target_arch = "aarch64")]
-    println!("║           Version 1.0-beta - aarch64           ║");
+    println!("║           Version 1.01-beta - aarch64          ║");
     #[cfg(target_arch = "riscv64")]
-    println!("║           Version 1.0-beta - f64               ║");
+    println!("║           Version 1.01-beta - f64              ║");
     println!("╚══════════════════════════════════════════════════╝");
     println!();
 
@@ -3064,7 +3064,7 @@ fn process_command(cmd: &[u8]) {
         }
         "info" => {
             println!("System Information:");
-            println!("  OS: LenaOS 1.0-beta");
+            println!("  OS: LenaOS 1.01-beta");
             #[cfg(target_arch = "x86_64")]
             println!("  Architecture: x86_64");
             #[cfg(target_arch = "aarch64")]

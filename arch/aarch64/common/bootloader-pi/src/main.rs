@@ -102,7 +102,7 @@ pub extern "C" fn bootloader_main(dtb_addr: usize) -> ! {
     
     uart_puts("\n╔═══════════════════════════════════════╗\n");
     uart_puts("║      LenaOS Pi Bootloader             ║\n");
-    uart_puts("║      Version 1.0-beta                    ║\n");
+    uart_puts("║      Version 1.01-beta                   ║\n");
     uart_puts("╚═══════════════════════════════════════╝\n\n");
     
     uart_puts("DTB address: ");

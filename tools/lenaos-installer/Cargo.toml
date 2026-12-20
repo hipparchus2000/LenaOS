@@ -1,6 +1,6 @@
 [package]
 name = "lenaos-installer"
-version = "1.0.0-beta"
+version = "1.0.1-beta"
 edition = "2021"
 license = "MIT"
 description = "LenaOS SD/USB installer: backup-first image writer (CLI + egui GUI)"

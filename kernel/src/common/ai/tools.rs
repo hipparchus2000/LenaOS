@@ -519,7 +519,7 @@ pub fn dispatch_with_consent<F: FnMut(&str, &str) -> bool>(
             }
         }
         "system_info" => alloc::format!(
-            "LenaOS 1.0-beta; heap pressure {:?}; online knowledge fallback {}",
+            "LenaOS 1.01-beta; heap pressure {:?}; online knowledge fallback {}",
             crate::mm::heap_pressure(),
             if super::knowledge::online_enabled() { "on" } else { "off" }
         ),

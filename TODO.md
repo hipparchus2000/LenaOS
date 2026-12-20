@@ -837,15 +837,16 @@ improvement and dock text are next-release items.
   (docs/RELEASE-NOTES-v1.01-beta-DRAFT.md) for Jeff's
   approval. Fresh 1.01 screenshots captured locally;
   PNG upload via GitHub web UI still needed.
-- [ ] **Beta 1.01 release gate** — NOT released. Before
-  any `v1.01-beta`: Jeff's manual test on a real Pi
-  (the gate, above), release artefacts (x86/Pi images,
-  QEMU bundles, SHA256SUMS) built and boot-verified as
-  far as emulation allows with the rest labelled,
-  Windows/macOS installers (not built yet), screenshot
-  PNGs uploaded, version strings bumped to 1.01-beta
-  everywhere displayed, and Jeff's approval of the
-  release notes. No announcement before that.
+- [x] **Beta 1.01 release** — published 20 Dec 2026 as
+  GitHub pre-release `v1.01-beta` at Jeff's direction
+  (same artefact set as 1.0: x86_64 and Pi 3/4/5 images,
+  QEMU bundles, Linux installer, SHA256SUMS; version
+  strings bumped to 1.01-beta). Boot-verified: x86_64 in
+  QEMU to first-boot setup, Pi 3 in QEMU raspi3b to
+  login, Pi 4/5 in pi-emu to login — Pi 4/5 and all
+  real-hardware verification still open, Windows/macOS
+  installers not built, screenshot PNG upload still
+  needed. No announcement elsewhere.
 - [ ] **Incremental layout** — full relayout/re-render per
   key press remains (OOM slice 2 limit); typing slows as
   documents grow.

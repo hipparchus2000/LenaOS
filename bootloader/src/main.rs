@@ -133,7 +133,7 @@ fn main() -> Status {
     // Keep every bootloader message ASCII-only regardless.
     boot_println!("+=======================================+");
     boot_println!("|      LenaOS UEFI Bootloader            |");
-    boot_println!("|      Version 1.0-beta                    |");
+    boot_println!("|      Version 1.01-beta                   |");
     boot_println!("+=======================================+");
     boot_println!();
 

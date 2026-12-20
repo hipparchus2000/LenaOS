@@ -1,10 +1,10 @@
 # LenaOS
 
-**⬇ [Download LenaOS](https://github.com/hipparchus2000/LenaOS/releases)** — latest: [v1.0-beta](https://github.com/hipparchus2000/LenaOS/releases/tag/v1.0-beta) (x86_64 and Pi 3/4/5 images, QEMU bundles, SHA256SUMS)
+**⬇ [Download LenaOS](https://github.com/hipparchus2000/LenaOS/releases)** — latest: [v1.01-beta](https://github.com/hipparchus2000/LenaOS/releases/tag/v1.01-beta) (x86_64 and Pi 3/4/5 images, QEMU bundles, SHA256SUMS)
 
 ## How to run the beta
 
-Verify your download against `SHA256SUMS` first. Easiest: download `lenaos-qemu-x86_64.zip` from the [v1.0-beta release](https://github.com/hipparchus2000/LenaOS/releases/tag/v1.0-beta), unzip, run the bundled script — boots in QEMU, no build.
+Verify your download against `SHA256SUMS` first. Easiest: download `lenaos-qemu-x86_64.zip` from the [v1.01-beta release](https://github.com/hipparchus2000/LenaOS/releases/tag/v1.01-beta), unzip, run the bundled script — boots in QEMU, no build.
 
 Or the raw x86_64 image: decompress `lenaos-x86_64.img.xz` (7-Zip on Windows, `xz -d` on Linux/macOS), then:
 
@@ -65,11 +65,13 @@ Code: https://github.com/hipparchus2000/LenaOS (renamed from webbOS 14 Dec 2026;
 > Pi 3/4/5 in emulation, Pi 4/5 images not boot-verified).
 > Real-hardware testing is next.
 >
-> **Beta 1.01 is in development on master (19 Dec 2026) —
-> not released yet.** The download above is still v1.0-beta,
-> and the version shown by the OS itself stays `1.0-beta`
-> until a 1.01 release is actually cut. Landed on master so
-> far, from Jeff's manual test of the beta and the soak
+> **Beta 1.01 published (20 Dec 2026)** as a GitHub
+> pre-release
+> (https://github.com/hipparchus2000/LenaOS/releases/tag/v1.01-beta)
+> with the same artefact set as 1.0: x86_64 and separate
+> Pi 3/4/5 images, QEMU bundles, Linux installer and
+> SHA256SUMS. Landed in 1.01, from Jeff's manual test of
+> the beta and the soak
 > campaign: accessibility (wake word, default "Computer",
 > taskbar listen switch, reader announcements,
 > sticky/slow/dwell/switch access, magnifier, braille
@@ -101,11 +103,11 @@ Code: https://github.com/hipparchus2000/LenaOS (renamed from webbOS 14 Dec 2026;
 > navigation +201.8 → +6.0 KB/cycle, BASE click
 > +848 KB/click on the published beta → +7.2 KB/cycle);
 > a residual of a few KB per cycle remains and leaks are
-> **not proven zero**. Still ahead before any 1.01
-> release: Jeff's manual test on a real Pi (the gate),
-> release artefacts and checksums, Windows/macOS
-> installers (not built yet), and Jeff's approval.
-> Draft notes: [docs/RELEASE-NOTES-v1.01-beta-DRAFT.md](docs/RELEASE-NOTES-v1.01-beta-DRAFT.md).
+> **not proven zero**. Real-hardware verification is
+> still open (Pi 4/5 images are not boot-verified on real
+> hardware; Windows/macOS installers are not built yet —
+> Linux installer only, unsigned). Release notes:
+> [docs/RELEASE-NOTES-v1.01-beta.md](docs/RELEASE-NOTES-v1.01-beta.md).
 
 **Features, standards and test evidence live in one place:
 [The LenaOS Book](docs/book/THE-LENAOS-BOOK.md).** This

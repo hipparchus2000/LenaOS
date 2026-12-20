@@ -3,7 +3,7 @@ members = ["bootloader", "kernel", "shared", "kernel-pi", "arch/aarch64/common/b
 resolver = "2"
 
 [workspace.package]
-version = "1.0.0-beta"
+version = "1.0.1-beta"
 edition = "2021"
 authors = ["Jeff Davies"]
 license = "MIT"
