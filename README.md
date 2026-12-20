@@ -196,21 +196,64 @@ from LenaOS's own browser (all 29 navigate with no uncaught
 JS; retaken 15 Dec 2026 — they don't show the dock). Filenames
 keep their original dates so links don't break; captions give
 the retake date.
-Note:  the  first  three  shots  below  are  Beta  1.01
-(19  Dec  2026);  the  rest  are  14-16  Dec  2026  and
-predate  the  1.01  dock,  launchers  and  resource
-monitor.  The  21  shots  from  18  Dec  2026  are  not  in
-this  repository  yet.
+Note: the first three shots below are Beta 1.01
+(19 Dec 2026), followed by the 21 shots from 18 Dec 2026;
+the rest are 14-16 Dec 2026 and predate the 1.01 dock,
+launchers and resource monitor.
 
-###  Beta  1.01
+### Beta 1.01
 
 ![Desktop](screenshots/lenaos-101-desktop.png)
 
-![Apps  launcher](screenshots/lenaos-101-apps-launcher.png)
+![Apps launcher](screenshots/lenaos-101-apps-launcher.png)
 
-![Resource  monitor](screenshots/lenaos-101-resource-monitor.png)
+![Resource monitor](screenshots/lenaos-101-resource-monitor.png)
 
 
+
+### 18 December 2026
+
+![Desktop — Coastal theme (18 Dec 2026)](screenshots/lenaos-2026-12-18-desktop-coastal.png)
+
+![Desktop — Dark-glass theme (18 Dec 2026)](screenshots/lenaos-2026-12-18-desktop-darkglass.png)
+
+![Desktop — Warm-paper theme (18 Dec 2026)](screenshots/lenaos-2026-12-18-desktop-warmpaper.png)
+
+![Browser showing local Apps & Games page (18 Dec 2026)](screenshots/lenaos-2026-12-18-browser-apps.png)
+
+![Writer — rich text editor with formatted sample document (18 Dec 2026)](screenshots/lenaos-2026-12-18-writer.png)
+
+![Spreadsheet with Month/Sales sample data (18 Dec 2026)](screenshots/lenaos-2026-12-18-spreadsheet.png)
+
+![Slides editor, title slide template (18 Dec 2026)](screenshots/lenaos-2026-12-18-slides.png)
+
+![Draw with Start to Finish flowchart sample (18 Dec 2026)](screenshots/lenaos-2026-12-18-draw.png)
+
+![Math editor, quadratic formula preview (18 Dec 2026)](screenshots/lenaos-2026-12-18-math.png)
+
+![Photos, SAMPLE-labelled placeholders (18 Dec 2026)](screenshots/lenaos-2026-12-18-photos.png)
+
+![Music, sample tracks (18 Dec 2026)](screenshots/lenaos-2026-12-18-music.png)
+
+![Email, sample inbox (18 Dec 2026)](screenshots/lenaos-2026-12-18-email.png)
+
+![Calendar, December 2026, 18th highlighted (18 Dec 2026)](screenshots/lenaos-2026-12-18-calendar.png)
+
+![Settings — General (18 Dec 2026)](screenshots/lenaos-2026-12-18-settings-general.png)
+
+![Settings — Apps permissions (18 Dec 2026)](screenshots/lenaos-2026-12-18-settings-apps.png)
+
+![Settings — Backup (18 Dec 2026)](screenshots/lenaos-2026-12-18-settings-backup.png)
+
+![App Store catalogue (18 Dec 2026)](screenshots/lenaos-2026-12-18-app-store.png)
+
+![Native Paint with brush strokes (18 Dec 2026)](screenshots/lenaos-2026-12-18-paint.png)
+
+![Chess, pieces on board, White to move (18 Dec 2026)](screenshots/lenaos-2026-12-18-chess.png)
+
+![Mahjongg, tiles dealt (18 Dec 2026)](screenshots/lenaos-2026-12-18-mahjongg.png)
+
+![Native Terminal after help/ls/info (18 Dec 2026)](screenshots/lenaos-2026-12-18-terminal.png)
 
 ### The device (concept)
 
