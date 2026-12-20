@@ -1,3 +1,4 @@
+// LENAOS-LINK: 5e967284-b37a-51a5-842b-be69b3e3b871 component=ttf area=ttf
 //! TrueType/OpenType rasteriser, in-tree, no external
 //! crates (15 Dec 2026, Jeff: scalable fonts). Both outline
 //! flavours: glyf (quadratic) and CFF/Type2 (cubic, incl.

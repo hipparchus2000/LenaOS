@@ -1,3 +1,4 @@
+// LENAOS-LINK: e29019ec-ea7f-5564-a627-584fc6c6707c component=http-client area=http-client
 //! HTTP/HTTPS Client
 //!
 //! HTTP/1.1 and HTTP/2 client implementation for WebbOS.

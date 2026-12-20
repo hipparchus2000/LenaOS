@@ -1,3 +1,4 @@
+// LENAOS-LINK: ba42267a-6422-59ae-9782-b078c9deffd7 component=initrd area=initrd
 //! Initial RAM Disk (initrd)
 //!
 //! Simple RAM-based filesystem for early boot.

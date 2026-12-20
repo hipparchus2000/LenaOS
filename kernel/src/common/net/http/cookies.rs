@@ -1,3 +1,4 @@
+// LENAOS-LINK: 2550d7d9-3fb6-5a6a-9bb5-d3d5b28cbb09 component=cookies area=cookies
 //! Cookie jar (Stage 72, browser leftovers).
 //!
 //! One global jar shared by every HTTP caller — navigation,

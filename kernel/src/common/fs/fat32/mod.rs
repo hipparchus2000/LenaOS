@@ -1,3 +1,5 @@
+// LENAOS-LINK: 77b724ff-e2e3-58f0-8b5a-ab92f56ba5d3 component=fat-read-path area=fat-read-path
+// LENAOS-LINK: 18f6dcda-9b59-511a-82a1-cdead216590e component=fat32-write area=fat32-write
 //! FAT32 Filesystem
 //!
 //! Implementation of the FAT32 filesystem.

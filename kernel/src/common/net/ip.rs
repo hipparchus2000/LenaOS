@@ -1,3 +1,4 @@
+// LENAOS-LINK: f674a76c-ffda-567a-aa28-69c9c611e2a6 component=net-ip area=net-ip
 //! IP (Internet Protocol) layer
 //!
 //! Handles IPv4 packet processing and routing.

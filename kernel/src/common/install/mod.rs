@@ -1,3 +1,4 @@
+// LENAOS-LINK: 33773b78-10ea-59d5-8324-79d11cbc76a4 component=install area=install
 //! Installer (Stage 75 slice B): install LenaOS from the boot media
 //! onto a target disk.
 //!

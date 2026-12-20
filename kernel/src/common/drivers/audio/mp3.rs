@@ -1,3 +1,4 @@
+// LENAOS-LINK: 354eaa7c-4dbf-5a8d-9266-eb2ce840ee1b component=mp3 area=mp3
 //! MPEG Layer III (MP3) decoder — in-tree, no external crates.
 //!
 //! Written from the format specification (ISO/IEC 11172-3 MPEG-1 and

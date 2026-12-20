@@ -1,3 +1,4 @@
+// LENAOS-LINK: c6c6b018-0df1-59c9-bd05-ab61d493e2fd component=fs-vfs area=fs-vfs
 //! Virtual File System (VFS)
 //!
 //! Provides a unified interface for different filesystem implementations.

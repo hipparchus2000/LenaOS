@@ -1,3 +1,4 @@
+// LENAOS-LINK: f9e5c110-8da8-5dbc-b91d-aa305610e94c component=net-dns area=net-dns
 //! DNS client (Stage 71 hardening).
 //!
 //! Random source port + query ID, reply validation (source,

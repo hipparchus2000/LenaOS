@@ -1,3 +1,4 @@
+// LENAOS-LINK: ebbec45e-0670-5260-b00a-6014f9e8e0bf component=websocket area=websocket
 //! WebSocket client transport (RFC 6455) over the existing TCP
 //! socket layer, with TLS 1.3 for `wss://` via `crate::tls`.
 //!

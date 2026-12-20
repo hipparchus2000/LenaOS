@@ -1,3 +1,4 @@
+// LENAOS-LINK: 209fcaa2-932a-56b7-8b42-a8dfbffc9944 component=sha384 area=sha384
 //! SHA-384 and SHA-512 hash functions (FIPS 180-4).
 //!
 //! SHA-384 is SHA-512 with a different initial value and the digest

@@ -1,3 +1,4 @@
+// LENAOS-LINK: d523ce30-78db-5692-ac00-08e68b504219 component=bidi area=bidi
 //! Bidirectional text + Arabic shaping basics (15 Dec 2026,
 //! RTL stage). In-tree, no external crates.
 //!

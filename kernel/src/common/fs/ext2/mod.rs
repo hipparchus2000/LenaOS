@@ -1,3 +1,4 @@
+// LENAOS-LINK: 82e93beb-9ae9-5ed1-9bb2-654bb0e9dc87 component=ext2 area=ext2
 //! EXT2 Filesystem
 //!
 //! Read-only implementation of the Second Extended Filesystem.

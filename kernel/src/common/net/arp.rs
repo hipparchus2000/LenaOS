@@ -1,3 +1,4 @@
+// LENAOS-LINK: e4d91e0f-f339-5f5f-a73a-1ebb68db5e40 component=net-arp area=net-arp
 //! ARP (Address Resolution Protocol)
 //!
 //! Maps IP addresses to MAC addresses.

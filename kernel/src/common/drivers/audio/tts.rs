@@ -1,3 +1,4 @@
+// LENAOS-LINK: a0c3f9fe-ba7a-5c1a-828d-d1cf5f739982 component=tts area=tts
 //! Formant speech synthesis (Stage 72, VOICE_TOOLS_DESIGN §4a).
 //!
 //! Two halves, both needed later by Piper (which consumes

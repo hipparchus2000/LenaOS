@@ -1,3 +1,4 @@
+// LENAOS-LINK: d96fe329-42a8-5ffd-b6b9-e5d5b2270a59 component=brotli area=brotli
 //! Brotli decompression (RFC 7932), Stage 74.
 //!
 //! A complete decoder for the format as specified: window

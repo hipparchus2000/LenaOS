@@ -1,3 +1,4 @@
+// LENAOS-LINK: 64f675ce-0ea4-55e8-b396-ade909d2cab6 component=graphics area=graphics
 //! Graphics Subsystem
 //!
 //! Framebuffer and graphics rendering for WebbOS.

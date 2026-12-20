@@ -1,3 +1,4 @@
+// LENAOS-LINK: b505b452-0579-5210-9eaf-89bb5c8259b1 component=pcm area=pcm
 //! PCM plumbing for voice (Stage 72, VOICE_TOOLS_DESIGN §2).
 //!
 //! One format contract above the drivers:

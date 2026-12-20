@@ -1,3 +1,5 @@
+// LENAOS-LINK: 55c65558-f162-5631-b7ca-089dee39b6f4 component=exfat-read area=exfat-read
+// LENAOS-LINK: 378a2285-4c4a-590b-8228-e41258161f03 component=exfat-write area=exfat-write
 //! exFAT filesystem (Stage 64).
 //!
 //! Mount/read/write support alongside the existing FAT32 path, for

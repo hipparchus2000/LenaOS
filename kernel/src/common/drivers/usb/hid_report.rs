@@ -1,3 +1,4 @@
+// LENAOS-LINK: cf794655-9d4a-5ee5-ac7f-0e57532969c0 component=hid-report area=hid-report
 //! USB HID boot-protocol report parsing — shared (Stage 75).
 //!
 //! This is the report parser that used to live only in the Pi

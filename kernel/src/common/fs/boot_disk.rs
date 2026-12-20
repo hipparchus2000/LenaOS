@@ -1,3 +1,4 @@
+// LENAOS-LINK: 3f6da6d3-bba4-53c5-983b-1fb32014840b component=fs-boot-disk area=fs-boot-disk
 // Boot-disk file access (FAT32 or exFAT, Stage 64).
 //
 // The boot disk is the first registered block device (usually the ATA

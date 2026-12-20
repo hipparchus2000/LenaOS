@@ -1,3 +1,4 @@
+// LENAOS-LINK: 3a57198c-d885-58c2-a3c5-de94a9c75fbe component=desktop-ui area=desktop-ui
 //! Graphical Desktop UI (macOS-style)
 //!
 //! Renders a desktop environment with:

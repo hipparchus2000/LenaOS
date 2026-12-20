@@ -1,3 +1,4 @@
+// LENAOS-LINK: 9d22924d-5725-58bc-b74c-57ee071ea8ce component=tlsf-allocator area=tlsf-allocator
 //! Kernel heap core — two-level segregated fit (TLSF) with
 //! boundary-tag coalescing. Pure `core`, no crate dependencies,
 //! so the host test (`tests/allocator_host_test.rs`) can include

@@ -1,3 +1,4 @@
+// LENAOS-LINK: 1c320f30-f841-5243-9f73-eec8336ca468 component=desktop-apps area=desktop-apps
 //! Native app windows for the graphical desktop.
 //!
 //! Stage 11: the 5 stub apps (Notepad, Terminal, Task Manager, User

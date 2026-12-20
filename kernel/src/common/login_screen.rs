@@ -1,3 +1,4 @@
+// LENAOS-LINK: e3e1de52-6ce5-5916-b194-e2c8faa6841d component=login-screen area=login-screen
 //! Pixel-Based Login Screen for WebbOS
 //!
 //! This module implements a graphical login screen using direct pixel drawing

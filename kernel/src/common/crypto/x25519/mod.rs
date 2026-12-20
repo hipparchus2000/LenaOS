@@ -1,3 +1,4 @@
+// LENAOS-LINK: 424aefe5-126f-54b7-8f17-8814b1b56228 component=x25519 area=x25519
 //! X25519 Elliptic Curve Diffie-Hellman (RFC 7748).
 //!
 //! Field elements are plain 256-bit little-endian integers (`[u64; 4]`),

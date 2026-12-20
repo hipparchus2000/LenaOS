@@ -1,3 +1,4 @@
+// LENAOS-LINK: 504e439a-7edf-5aab-81f1-53eb74a9ce6a component=net-dhcp area=net-dhcp
 //! DHCP (Dynamic Host Configuration Protocol)
 //!
 //! Client for automatic IP configuration.

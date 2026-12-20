@@ -1,3 +1,4 @@
+// LENAOS-LINK: 835a23e0-b88b-5270-b149-26ca9c423d6e component=desktop area=desktop
 //! WebbOS Desktop Environment
 //!
 //! HTML-based desktop with window manager, taskbar, and applications.

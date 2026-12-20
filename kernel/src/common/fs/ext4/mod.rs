@@ -1,3 +1,5 @@
+// LENAOS-LINK: 717bd0d4-c8ec-51d6-bf01-257c494b8711 component=ext4-read area=ext4-read
+// LENAOS-LINK: 58c23529-6df9-5822-b28b-0acf492c11c6 component=ext4-write area=ext4-write
 //! ext4 filesystem — second-drive support (15 Dec 2026).
 //!
 //! The use case (Jeff): boot LenaOS from SD/USB, mount the Linux
