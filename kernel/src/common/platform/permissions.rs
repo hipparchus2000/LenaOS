@@ -1465,6 +1465,9 @@ pub fn grant_file_access(p: &Principal, path: &str, write: bool, mode: GrantMode
 
 pub fn check_file_read(p: &Principal, path: &str) -> Result<String, String> {
     let canon = canonical_path(path).ok_or_else(|| "invalid path".to_string())?;
+    if is_protected_path(&canon) {
+        return Err(format!("{} is a protected system path", canon));
+    }
     // Own code and same-directory assets.
     if !p.source_path.is_empty() && path_eq(&canon, &p.source_path) {
         return Ok(canon);

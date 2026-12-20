@@ -26,6 +26,7 @@ pub mod context;
 pub use crate::arch::context;
 pub mod scheduler;
 pub mod isolation;
+pub mod folder_model;
 
 use context::Context;
 use webbos_shared::types::{Pid, Tid};

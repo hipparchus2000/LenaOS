@@ -1797,7 +1797,743 @@ pub fn boot_selftest(current_cr3: u64) -> BootReport {
     let sum = backup_manifest_checksum(&entries);
     let plan_r = plan_restore(&entries, sum, false, true);
     check(plan_r.map(|p| p.files == 1 && p.skipped_secrets == 1).unwrap_or(false));
+    // Slice 7 builders/gates (small values only; full tables are
+    // unit/differential tested, not built on the boot stack).
+    check(pml4_index(0xFFFF_8000_0010_0000) == KERNEL_HALF_START);
+    check(va_is_low_canonical(0x7FFF_FFFF_F000) && !va_is_low_canonical(0xFFFF_8000_0000_0000));
+    check(vtd_root_entry(0x40_0000) == Some((0x40_0001, 0)));
+    check(vtd_context_entry(0x50_0000, VtdAddressWidth::Aw48, 4, false)
+          .map(|(lo, hi)| lo & 1 == 1 && (hi >> 8) == 4).unwrap_or(false));
+    check(vtd_context_entry(0x50_0000, VtdAddressWidth::Aw48, 0, false).is_none());
+    check(vtd_sl_pte(0x80_0000, true, false) == Some(0x80_0001));
+    check(vtd_sl_pte(0x80_0000, false, true).is_none());
+    let gate = LiveSwitchGate::new();
+    check(gate.may_go_live(DomainKind::BrowserTab)
+          && !gate.may_go_live(DomainKind::Driver));
     BootReport { checks, passed, cr3_root: root, switch_valid }
+}
+
+
+// ---- Slice 7: live domain roots + VT-d root/context tables ----
+// Same app-isolation GUID area as the file header.
+//
+// Per-domain CR3: a domain root is a fresh PML4 whose kernel half
+// (entries 256..512) is copied verbatim from the live kernel root
+// and whose user half (0..256) belongs to the domain alone. The
+// kernel half being identical is what makes a live switch safe:
+// kernel text/stack/heap stay mapped at the same addresses, so the
+// switch (and the switch back) can always execute. Browser tab is
+// the first kind allowed to go live; other kinds are refused by
+// LiveSwitchGate until a tab switch has been proven (loaded, read
+// back, returned). Builders/validators are pure and identical in
+// Rust/Rattle; only execute_live_switch touches CR3, bare-metal
+// only, with readback and rollback to the previous CR3 on mismatch.
+//
+// VT-d: root table (256 bus entries) -> context table (256 devfn
+// entries per bus) -> second-level page tables. Translation is
+// only enabled through vtd_enable_translation_proven, which takes
+// a VtdTablesProof that certify_vtd_tables mints only when root +
+// context tables validate, every assigned driver domain has a
+// context entry, and at least one second-level DMA mapping exists
+// per assigned domain. No tables / no mappings = no enable, ever:
+// enabling translation with empty tables faults all DMA.
+
+pub const PML4_ENTRIES: usize = 512;
+pub const KERNEL_HALF_START: usize = 256;
+
+pub fn pml4_index(va: u64) -> usize { ((va >> 39) & 0x1FF) as usize }
+/// Low canonical half: bits 47..64 all zero (user space).
+pub fn va_is_low_canonical(va: u64) -> bool { va < (1u64 << 47) }
+/// High canonical half: bits 47..64 all one (kernel space).
+pub fn va_is_high_canonical(va: u64) -> bool { va >= (!0u64 << 47) }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootError {
+    KernelHalfEmpty,
+    KernelEntryUserAccessible,
+    UserEntryNotUser,
+    BadEntryAddress,
+    StaleNonPresentEntry,
+    KernelHalfDiffers,
+    UserHalfEmpty,
+    UserIndexOutOfRange,
+    EntryOccupied,
+    BadDomain,
+}
+
+fn check_pml4_entry(entry: u64, kernel_half: bool) -> Result<bool, RootError> {
+    if entry & pte::PRESENT == 0 {
+        // Non-present must be exactly zero: a stale address with
+        // PRESENT cleared is a landmine if anything sets the bit.
+        if entry != 0 { return Err(RootError::StaleNonPresentEntry); }
+        return Ok(false);
+    }
+    let addr = entry & CR3_ADDR_MASK;
+    if addr == 0 || entry & !(CR3_ADDR_MASK | 0xFFF | pte::NO_EXECUTE) != 0 {
+        return Err(RootError::BadEntryAddress);
+    }
+    if kernel_half && entry & pte::USER != 0 {
+        return Err(RootError::KernelEntryUserAccessible);
+    }
+    if !kernel_half && entry & pte::USER == 0 {
+        return Err(RootError::UserEntryNotUser);
+    }
+    Ok(true)
+}
+
+/// Build a domain PML4: kernel half copied verbatim from the live
+/// kernel root, user half supplied by the domain builder. Refuses
+/// a kernel half with nothing mapped (switch would fault on the
+/// next instruction) or any user-accessible kernel entry.
+pub fn build_domain_root(
+    kernel_root: &[u64; PML4_ENTRIES],
+    user_half: &[u64; KERNEL_HALF_START],
+) -> Result<[u64; PML4_ENTRIES], RootError> {
+    let mut kernel_present = 0u32;
+    for &e in &kernel_root[KERNEL_HALF_START..] {
+        if check_pml4_entry(e, true)? { kernel_present += 1; }
+    }
+    if kernel_present == 0 { return Err(RootError::KernelHalfEmpty); }
+    // Kernel root's own user half is not inherited: domains never
+    // see the shell's user mappings.
+    let mut out = [0u64; PML4_ENTRIES];
+    out[KERNEL_HALF_START..].copy_from_slice(&kernel_root[KERNEL_HALF_START..]);
+    for (i, &e) in user_half.iter().enumerate() {
+        check_pml4_entry(e, false)?;
+        out[i] = e;
+    }
+    Ok(out)
+}
+
+/// Re-validate a built root against the kernel root it claims to
+/// share: kernel half bit-identical, user half well-formed and
+/// non-empty (a tab with no user mappings cannot run).
+pub fn validate_domain_root(
+    root: &[u64; PML4_ENTRIES],
+    kernel_root: &[u64; PML4_ENTRIES],
+) -> Result<u32, RootError> {
+    if root[KERNEL_HALF_START..] != kernel_root[KERNEL_HALF_START..] {
+        return Err(RootError::KernelHalfDiffers);
+    }
+    let mut kernel_present = 0u32;
+    for &e in &root[KERNEL_HALF_START..] {
+        if check_pml4_entry(e, true)? { kernel_present += 1; }
+    }
+    if kernel_present == 0 { return Err(RootError::KernelHalfEmpty); }
+    let mut user_present = 0u32;
+    for &e in &root[..KERNEL_HALF_START] {
+        if check_pml4_entry(e, false)? { user_present += 1; }
+    }
+    if user_present == 0 { return Err(RootError::UserHalfEmpty); }
+    Ok(user_present)
+}
+
+/// Install one user-half PML4 entry (points at the domain's PDPT
+/// for that 512 GiB slot). Kernel-half indices are refused here:
+/// the shared half is only ever written by build_domain_root.
+pub fn install_user_pml4(
+    root: &mut [u64; PML4_ENTRIES],
+    va: u64,
+    pdpt_phys: u64,
+    writable: bool,
+    executable: bool,
+) -> Result<usize, RootError> {
+    if !va_is_low_canonical(va) { return Err(RootError::UserIndexOutOfRange); }
+    let idx = pml4_index(va);
+    if idx >= KERNEL_HALF_START { return Err(RootError::UserIndexOutOfRange); }
+    if pdpt_phys == 0 || pdpt_phys & !CR3_ADDR_MASK != 0 {
+        return Err(RootError::BadEntryAddress);
+    }
+    if root[idx] != 0 { return Err(RootError::EntryOccupied); }
+    let mut e = pdpt_phys | pte::PRESENT | pte::USER;
+    if writable { e |= pte::WRITABLE; }
+    if !executable { e |= pte::NO_EXECUTE; }
+    root[idx] = e;
+    Ok(idx)
+}
+
+/// A domain root that has passed validation: the only thing the
+/// live switch accepts. Minted by certify_domain_root, so a root
+/// whose kernel half differs can never reach CR3 through here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltDomainRoot {
+    pub domain: i32,
+    pub kind: DomainKind,
+    pub generation: u32,
+    pub root_phys: u64,
+    pub asid: u32,
+    pub user_entries: u32,
+}
+
+pub fn certify_domain_root(
+    domain: i32,
+    kind: DomainKind,
+    generation: u32,
+    root_phys: u64,
+    root: &[u64; PML4_ENTRIES],
+    kernel_root: &[u64; PML4_ENTRIES],
+) -> Result<BuiltDomainRoot, RootError> {
+    if domain < 0 || domain as usize >= MAX_DOMAINS {
+        return Err(RootError::BadDomain);
+    }
+    if root_phys == 0 || root_phys & !CR3_ADDR_MASK != 0 {
+        return Err(RootError::BadEntryAddress);
+    }
+    let user_entries = validate_domain_root(root, kernel_root)?;
+    Ok(BuiltDomainRoot {
+        domain, kind, generation, root_phys,
+        asid: domain as u32 + 1, user_entries,
+    })
+}
+
+/// Browser-tab-first gate for live CR3 switches. Until one tab
+/// switch has completed (load + readback + return to kernel root),
+/// every other domain kind is refused. Counters are the evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveSwitchGate {
+    pub tab_proven: bool,
+    pub live_switches: u64,
+    pub rollbacks: u64,
+    pub refused: u64,
+    pub current_domain: i32,
+}
+impl LiveSwitchGate {
+    pub const fn new() -> Self {
+        Self { tab_proven: false, live_switches: 0, rollbacks: 0,
+               refused: 0, current_domain: -1 }
+    }
+    pub fn may_go_live(&self, kind: DomainKind) -> bool {
+        kind == DomainKind::BrowserTab || self.tab_proven
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveSwitchError {
+    NotYetAllowed,
+    BadRoot,
+    ReadbackMismatch,
+    HostStub,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveSwitchPlan {
+    pub domain: i32,
+    pub kind: DomainKind,
+    pub cr3: u64,
+    pub prev_cr3: u64,
+    pub flush_tlb: bool,
+}
+
+/// Plan a live switch to a certified domain root. `prev_cr3` is
+/// the CR3 to return to (kernel/shell root); it must itself be a
+/// valid root so rollback always has somewhere safe to land.
+pub fn live_switch_plan(
+    built: &BuiltDomainRoot,
+    prev_cr3: u64,
+    pcid_enabled: bool,
+    gate: &mut LiveSwitchGate,
+) -> Result<LiveSwitchPlan, LiveSwitchError> {
+    if !gate.may_go_live(built.kind) {
+        gate.refused = gate.refused.saturating_add(1);
+        return Err(LiveSwitchError::NotYetAllowed);
+    }
+    if prev_cr3 & CR3_ADDR_MASK == 0
+        || prev_cr3 & !(CR3_ADDR_MASK | 0xFFF | CR3_NO_FLUSH) != 0 {
+        return Err(LiveSwitchError::BadRoot);
+    }
+    let cr3 = cr3_value(built.root_phys,
+                        if pcid_enabled { built.asid } else { 0 },
+                        pcid_enabled)
+        .ok_or(LiveSwitchError::BadRoot)?;
+    Ok(LiveSwitchPlan {
+        domain: built.domain, kind: built.kind, cr3,
+        prev_cr3: prev_cr3 & !CR3_NO_FLUSH,
+        // Without PCID a CR3 load flushes anyway; with PCID the
+        // ASID differs per domain, so no manual flush is needed.
+        flush_tlb: !pcid_enabled,
+    })
+}
+
+/// Execute a live switch: load CR3, read it back, and on any
+/// mismatch immediately reload the previous CR3 (kernel half is
+/// shared, so both roots execute this code identically). A proven
+/// tab switch unlocks the gate for other kinds. Host/Rattle stub
+/// refuses without touching the gate counters that matter.
+///
+/// # Safety
+/// The plan must come from live_switch_plan over a root frame that
+/// stays allocated and unmodified while it is loaded, and the
+/// caller must be running on a kernel stack (shared half).
+pub unsafe fn execute_live_switch(
+    plan: &LiveSwitchPlan,
+    gate: &mut LiveSwitchGate,
+) -> Result<u64, LiveSwitchError> {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        load_cr3(plan.cr3);
+        let back = read_cr3();
+        if back & CR3_ADDR_MASK != plan.cr3 & CR3_ADDR_MASK {
+            load_cr3(plan.prev_cr3);
+            gate.rollbacks = gate.rollbacks.saturating_add(1);
+            gate.current_domain = -1;
+            return Err(LiveSwitchError::ReadbackMismatch);
+        }
+        gate.live_switches = gate.live_switches.saturating_add(1);
+        gate.current_domain = plan.domain;
+        if plan.kind == DomainKind::BrowserTab { gate.tab_proven = true; }
+        Ok(back)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    { let _ = (plan, gate); Err(LiveSwitchError::HostStub) }
+}
+
+/// Return to the previous (kernel/shell) root after a domain run.
+/// Same readback discipline; failure here is reported, and the
+/// caller must treat the domain root as still loaded.
+///
+/// # Safety
+/// Same contract as execute_live_switch.
+pub unsafe fn return_from_domain(
+    plan: &LiveSwitchPlan,
+    gate: &mut LiveSwitchGate,
+) -> Result<u64, LiveSwitchError> {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        load_cr3(plan.prev_cr3);
+        let back = read_cr3();
+        if back & CR3_ADDR_MASK != plan.prev_cr3 & CR3_ADDR_MASK {
+            gate.rollbacks = gate.rollbacks.saturating_add(1);
+            return Err(LiveSwitchError::ReadbackMismatch);
+        }
+        gate.current_domain = -1;
+        Ok(back)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    { let _ = (plan, gate); Err(LiveSwitchError::HostStub) }
+}
+
+// VT-d root/context/second-level table builders (legacy mode).
+// Root entry (16 B): P bit0, context-table pointer bits 12..;
+// high qword reserved zero. Context entry (16 B): low P bit0,
+// FPD bit1, TT bits 2..4 (0 = multi-level translation), SLPTPTR
+// bits 12..; high AW bits 0..3, DID bits 8..24. Second-level PTE:
+// R bit0, W bit1, address bits 12...
+
+pub const VTD_ROOT_ENTRIES: usize = 256;
+pub const VTD_CONTEXT_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VtdAddressWidth { Aw30, Aw39, Aw48, Aw57 }
+impl VtdAddressWidth {
+    pub fn encoding(self) -> u64 {
+        match self { Self::Aw30 => 0, Self::Aw39 => 1,
+                     Self::Aw48 => 2, Self::Aw57 => 3 }
+    }
+    pub fn levels(self) -> u32 {
+        match self { Self::Aw30 => 3, Self::Aw39 => 3,
+                     Self::Aw48 => 4, Self::Aw57 => 5 }
+    }
+    pub fn bits(self) -> u32 {
+        match self { Self::Aw30 => 30, Self::Aw39 => 39,
+                     Self::Aw48 => 48, Self::Aw57 => 57 }
+    }
+}
+
+pub fn vtd_root_entry(context_table_phys: u64) -> Option<(u64, u64)> {
+    if context_table_phys == 0 || context_table_phys & !CR3_ADDR_MASK != 0 {
+        return None;
+    }
+    Some((context_table_phys | 1, 0))
+}
+
+pub fn vtd_context_entry(
+    slpt_phys: u64,
+    aw: VtdAddressWidth,
+    domain_id: u16,
+    fault_processing_disable: bool,
+) -> Option<(u64, u64)> {
+    if slpt_phys == 0 || slpt_phys & !CR3_ADDR_MASK != 0 { return None; }
+    // DID 0 is reserved in this design so an uninitialised entry
+    // can never alias a real driver domain.
+    if domain_id == 0 { return None; }
+    let mut lo = slpt_phys | 1; // P, TT=0 multi-level
+    if fault_processing_disable { lo |= 1 << 1; }
+    let hi = aw.encoding() | ((domain_id as u64) << 8);
+    Some((lo, hi))
+}
+
+/// Second-level PTE. Write without read is refused: DMA windows
+/// are read or read+write, never write-only.
+pub fn vtd_sl_pte(phys: u64, read: bool, write: bool) -> Option<u64> {
+    if phys == 0 || phys & !CR3_ADDR_MASK != 0 { return None; }
+    if !read && !write { return None; }
+    if write && !read { return None; }
+    let mut e = phys;
+    if read { e |= 1; }
+    if write { e |= 1 << 1; }
+    Some(e)
+}
+
+/// Index into a second-level table at `level` (1 = leaf 4 KiB,
+/// 4 = top for Aw48) for an IOVA.
+pub fn vtd_sl_index(iova: u64, level: u32) -> Option<usize> {
+    if level == 0 || level > 5 { return None; }
+    let shift = 12 + 9 * (level - 1);
+    Some(((iova >> shift) & 0x1FF) as usize)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VtdTableError {
+    BadAddress,
+    EntryOccupied,
+    StaleNonPresentEntry,
+    ReservedBitsSet,
+    EmptyRootTable,
+    EmptyContextTable,
+    ContextTableCountMismatch,
+    DomainWithoutContext,
+    DomainWithoutMapping,
+    UnassignedDevicesNotIsolated,
+    BadDomain,
+}
+
+/// Root table image: 256 entries x 16 B, exactly the frame the
+/// hardware walks. Arch code copies this into an allocated frame
+/// (and flushes caches where the platform requires it).
+#[derive(Debug, Clone, Copy)]
+pub struct VtdRootTable { pub entries: [u64; VTD_ROOT_ENTRIES * 2] }
+impl VtdRootTable {
+    pub const fn new() -> Self { Self { entries: [0; VTD_ROOT_ENTRIES * 2] } }
+    pub fn set_bus(&mut self, bus: u8, context_table_phys: u64)
+        -> Result<(), VtdTableError> {
+        let (lo, hi) = vtd_root_entry(context_table_phys)
+            .ok_or(VtdTableError::BadAddress)?;
+        let i = bus as usize * 2;
+        if self.entries[i] != 0 || self.entries[i + 1] != 0 {
+            return Err(VtdTableError::EntryOccupied);
+        }
+        self.entries[i] = lo;
+        self.entries[i + 1] = hi;
+        Ok(())
+    }
+    pub fn present_buses(&self) -> u32 {
+        (0..VTD_ROOT_ENTRIES).filter(|&b| self.entries[b * 2] & 1 != 0)
+            .count() as u32
+    }
+    pub fn validate(&self) -> Result<u32, VtdTableError> {
+        let mut present = 0u32;
+        for b in 0..VTD_ROOT_ENTRIES {
+            let (lo, hi) = (self.entries[b * 2], self.entries[b * 2 + 1]);
+            if lo & 1 == 0 {
+                if lo != 0 || hi != 0 {
+                    return Err(VtdTableError::StaleNonPresentEntry);
+                }
+                continue;
+            }
+            if hi != 0 || lo & !(CR3_ADDR_MASK | 1) != 0 {
+                return Err(VtdTableError::ReservedBitsSet);
+            }
+            if lo & CR3_ADDR_MASK == 0 {
+                return Err(VtdTableError::BadAddress);
+            }
+            present += 1;
+        }
+        if present == 0 { return Err(VtdTableError::EmptyRootTable); }
+        Ok(present)
+    }
+}
+
+/// Context table image for one bus: 256 devfn entries x 16 B.
+#[derive(Debug, Clone, Copy)]
+pub struct VtdContextTable { pub entries: [u64; VTD_CONTEXT_ENTRIES * 2] }
+impl VtdContextTable {
+    pub const fn new() -> Self { Self { entries: [0; VTD_CONTEXT_ENTRIES * 2] } }
+    pub fn set_device(&mut self, devfn: u8, slpt_phys: u64,
+                      aw: VtdAddressWidth, domain_id: u16)
+        -> Result<(), VtdTableError> {
+        // FPD stays 0: faults are reported, never silently dropped.
+        let (lo, hi) = vtd_context_entry(slpt_phys, aw, domain_id, false)
+            .ok_or(VtdTableError::BadAddress)?;
+        let i = devfn as usize * 2;
+        if self.entries[i] != 0 || self.entries[i + 1] != 0 {
+            return Err(VtdTableError::EntryOccupied);
+        }
+        self.entries[i] = lo;
+        self.entries[i + 1] = hi;
+        Ok(())
+    }
+    pub fn present_count(&self) -> u32 {
+        (0..VTD_CONTEXT_ENTRIES).filter(|&d| self.entries[d * 2] & 1 != 0)
+            .count() as u32
+    }
+    pub fn has_domain(&self, domain_id: u16) -> bool {
+        (0..VTD_CONTEXT_ENTRIES).any(|d| {
+            self.entries[d * 2] & 1 != 0
+                && ((self.entries[d * 2 + 1] >> 8) & 0xFFFF) as u16 == domain_id
+        })
+    }
+    pub fn validate(&self) -> Result<u32, VtdTableError> {
+        let mut present = 0u32;
+        for d in 0..VTD_CONTEXT_ENTRIES {
+            let (lo, hi) = (self.entries[d * 2], self.entries[d * 2 + 1]);
+            if lo & 1 == 0 {
+                if lo != 0 || hi != 0 {
+                    return Err(VtdTableError::StaleNonPresentEntry);
+                }
+                continue;
+            }
+            // TT must be 0 (multi-level); pass-through (TT=1) would
+            // give the device the whole physical address space.
+            if (lo >> 2) & 0b11 != 0 || lo & !(CR3_ADDR_MASK | 0b1111) != 0 {
+                return Err(VtdTableError::ReservedBitsSet);
+            }
+            if lo & CR3_ADDR_MASK == 0 {
+                return Err(VtdTableError::BadAddress);
+            }
+            let aw = hi & 0b111;
+            let did = (hi >> 8) & 0xFFFF;
+            if aw > 3 || did == 0 || hi & !(0b111 | (0xFFFF << 8)) != 0 {
+                return Err(VtdTableError::ReservedBitsSet);
+            }
+            present += 1;
+        }
+        if present == 0 { return Err(VtdTableError::EmptyContextTable); }
+        Ok(present)
+    }
+}
+
+/// Install one second-level entry. Intermediate levels get R|W so
+/// they never narrow the leaf's permissions; the leaf carries the
+/// DMA window's actual read/write grant.
+pub fn install_sl_entry(
+    table: &mut [u64; PML4_ENTRIES],
+    iova: u64,
+    level: u32,
+    phys: u64,
+    read: bool,
+    write: bool,
+    leaf: bool,
+) -> Result<usize, VtdTableError> {
+    let idx = vtd_sl_index(iova, level).ok_or(VtdTableError::BadAddress)?;
+    let entry = if leaf {
+        vtd_sl_pte(phys, read, write)
+    } else {
+        vtd_sl_pte(phys, true, true)
+    }.ok_or(VtdTableError::BadAddress)?;
+    if table[idx] != 0 { return Err(VtdTableError::EntryOccupied); }
+    table[idx] = entry;
+    Ok(idx)
+}
+
+pub const MAX_DRIVER_DEVICES: usize = 32;
+
+#[derive(Debug, Clone, Copy)]
+struct DriverDevice {
+    used: bool, bus: u8, devfn: u8, domain: i32,
+    domain_id: u16, generation: u32, mappings: u32,
+}
+impl DriverDevice {
+    const EMPTY: Self = Self { used: false, bus: 0, devfn: 0, domain: -1,
+                               domain_id: 0, generation: 0, mappings: 0 };
+}
+
+/// Which PCI device belongs to which driver domain (DID = domain
+/// + 1). A device has exactly one owner; revoking a domain (crash
+/// quiesce) frees its devices and their mapping counts together.
+#[derive(Debug, Clone, Copy)]
+pub struct DriverDomainAssignments {
+    devices: [DriverDevice; MAX_DRIVER_DEVICES],
+}
+impl DriverDomainAssignments {
+    pub const fn new() -> Self {
+        Self { devices: [DriverDevice::EMPTY; MAX_DRIVER_DEVICES] }
+    }
+    pub fn assign(&mut self, bus: u8, devfn: u8, domain: i32,
+                  generation: u32) -> Option<u16> {
+        if domain < 0 || domain as usize >= MAX_DOMAINS { return None; }
+        if self.devices.iter().any(|d| d.used && d.bus == bus && d.devfn == devfn) {
+            return None;
+        }
+        let did = domain as u16 + 1;
+        for d in self.devices.iter_mut() {
+            if !d.used {
+                *d = DriverDevice { used: true, bus, devfn, domain,
+                                    domain_id: did, generation,
+                                    mappings: 0 };
+                return Some(did);
+            }
+        }
+        None
+    }
+    /// Record a second-level mapping installed for this device.
+    pub fn note_mapping(&mut self, bus: u8, devfn: u8) -> bool {
+        for d in self.devices.iter_mut() {
+            if d.used && d.bus == bus && d.devfn == devfn {
+                d.mappings = d.mappings.saturating_add(1);
+                return true;
+            }
+        }
+        false
+    }
+    pub fn generation_of(&self, bus: u8, devfn: u8) -> Option<u32> {
+        self.devices.iter().find(|d| d.used && d.bus == bus && d.devfn == devfn)
+            .map(|d| d.generation)
+    }
+    pub fn did_of(&self, bus: u8, devfn: u8) -> Option<u16> {
+        self.devices.iter().find(|d| d.used && d.bus == bus && d.devfn == devfn)
+            .map(|d| d.domain_id)
+    }
+    pub fn device_count(&self) -> u32 {
+        self.devices.iter().filter(|d| d.used).count() as u32
+    }
+    pub fn mappings_for_domain(&self, domain: i32) -> u32 {
+        self.devices.iter().filter(|d| d.used && d.domain == domain)
+            .map(|d| d.mappings).sum()
+    }
+    pub fn revoke_domain(&mut self, domain: i32) -> u32 {
+        let mut n = 0;
+        for d in self.devices.iter_mut() {
+            if d.used && d.domain == domain { *d = DriverDevice::EMPTY; n += 1; }
+        }
+        n
+    }
+}
+
+/// Proof that real tables exist. Only certify_vtd_tables mints it;
+/// vtd_enable_translation_proven accepts nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VtdTablesProof {
+    pub root_phys: u64,
+    pub buses_with_context: u32,
+    pub context_entries: u32,
+    pub driver_devices: u32,
+    pub sl_mappings: u32,
+}
+
+/// Certify root + context tables for enable. Every assigned driver
+/// domain must appear in a context table and own at least one
+/// second-level mapping; the context tables supplied must match
+/// the buses present in the root table. When the DMAR says
+/// INCLUDE_PCI_ALL, unassigned devices will fault once translation
+/// is on, so the caller must explicitly accept that isolation
+/// (fault_isolate_unassigned) or assign every device first.
+pub fn certify_vtd_tables(
+    root_phys: u64,
+    root: &VtdRootTable,
+    contexts: &[VtdContextTable],
+    assignments: &DriverDomainAssignments,
+    include_all: bool,
+    fault_isolate_unassigned: bool,
+) -> Result<VtdTablesProof, VtdTableError> {
+    if root_phys == 0 || root_phys & !CR3_ADDR_MASK != 0 {
+        return Err(VtdTableError::BadAddress);
+    }
+    let buses = root.validate()?;
+    if contexts.len() as u32 != buses {
+        return Err(VtdTableError::ContextTableCountMismatch);
+    }
+    if assignments.device_count() == 0 {
+        return Err(VtdTableError::DomainWithoutContext);
+    }
+    if include_all && !fault_isolate_unassigned {
+        return Err(VtdTableError::UnassignedDevicesNotIsolated);
+    }
+    let mut context_entries = 0u32;
+    for c in contexts { context_entries += c.validate()?; }
+    let mut sl_mappings = 0u32;
+    for d in assignments.devices.iter().filter(|d| d.used) {
+        if !contexts.iter().any(|c| c.has_domain(d.domain_id)) {
+            return Err(VtdTableError::DomainWithoutContext);
+        }
+        if assignments.mappings_for_domain(d.domain) == 0 {
+            return Err(VtdTableError::DomainWithoutMapping);
+        }
+        sl_mappings += d.mappings;
+    }
+    Ok(VtdTablesProof {
+        root_phys, buses_with_context: buses, context_entries,
+        driver_devices: assignments.device_count(), sl_mappings,
+    })
+}
+
+/// Context-cache invalidate for one domain (CCMD CIRG=10b, DID in
+/// bits 0..16). Used when a driver domain is revoked/reassigned.
+pub fn vtd_ccmd_domain_invalidate(domain_id: u16) -> u64 {
+    vtd::CCMD_ICC | (0b10u64 << 61) | domain_id as u64
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VtdEnableStep {
+    WriteRtaddr,
+    SetRootTable,
+    PollRootTableSet,
+    InvalidateContextGlobal,
+    EnableTranslation,
+    PollTranslationEnabled,
+    CheckFaults,
+}
+pub const VTD_ENABLE_SEQUENCE: [VtdEnableStep; 7] = [
+    VtdEnableStep::WriteRtaddr,
+    VtdEnableStep::SetRootTable,
+    VtdEnableStep::PollRootTableSet,
+    VtdEnableStep::InvalidateContextGlobal,
+    VtdEnableStep::EnableTranslation,
+    VtdEnableStep::PollTranslationEnabled,
+    VtdEnableStep::CheckFaults,
+];
+
+/// Enable VT-d translation from certified tables only. Bounded
+/// polls throughout; if translation does not come up or faults are
+/// pending immediately after, TE is cleared again (rollback) so a
+/// bad table cannot leave the machine faulting all DMA. Host stub
+/// refuses.
+///
+/// # Safety
+/// base_virt must be the mapped VT-d register block; the proof's
+/// root frame and every table it points at must be live, copied to
+/// the frames the entries name, and stay so while TE is set.
+pub unsafe fn vtd_enable_translation_proven(
+    base_virt: u64,
+    proof: &VtdTablesProof,
+    max_polls: u32,
+) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        if base_virt == 0 || max_polls == 0 { return false; }
+        let Some(rt) = vtd_rtaddr(proof.root_phys) else { return false };
+        let w32 = |off: u64, v: u32| core::ptr::write_volatile((base_virt + off) as *mut u32, v);
+        let r32 = |off: u64| core::ptr::read_volatile((base_virt + off) as *const u32);
+        // Already on with some other root: refuse to swap live.
+        if vtd_translation_enabled(r32(vtd::GSTS)) { return false; }
+        core::ptr::write_volatile((base_virt + vtd::RTADDR) as *mut u64, rt);
+        w32(vtd::GCMD, vtd_gcmd(false, true, false));
+        let mut ok = false;
+        for _ in 0..max_polls {
+            if vtd_root_table_set(r32(vtd::GSTS)) { ok = true; break; }
+            core::hint::spin_loop();
+        }
+        if !ok { return false; }
+        core::ptr::write_volatile((base_virt + vtd::CCMD) as *mut u64,
+                                  vtd_ccmd_global_invalidate());
+        w32(vtd::GCMD, vtd_gcmd(true, false, false));
+        let mut enabled = false;
+        for _ in 0..max_polls {
+            if vtd_translation_enabled(r32(vtd::GSTS)) { enabled = true; break; }
+            core::hint::spin_loop();
+        }
+        if !enabled || vtd_fault_pending(r32(vtd::FSTS)) {
+            // Rollback: clear TE and wait (bounded) for TES to drop.
+            w32(vtd::GCMD, vtd_gcmd(false, false, false));
+            for _ in 0..max_polls {
+                if !vtd_translation_enabled(r32(vtd::GSTS)) { break; }
+                core::hint::spin_loop();
+            }
+            return false;
+        }
+        true
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    { let _ = (base_virt, proof, max_polls); false }
 }
 
 #[cfg(test)]
@@ -2231,6 +2967,177 @@ mod tests {
         assert_eq!(report.passed, report.checks);
         assert!(report.switch_valid);
         assert_eq!(report.cr3_root, 0x10_0000);
+    }
+
+    #[test]
+    fn domain_root_kernel_half_shared_user_half_own() {
+        let mut kernel = [0u64; PML4_ENTRIES];
+        kernel[256] = 0x10_0000 | pte::PRESENT | pte::WRITABLE;
+        kernel[511] = 0x11_0000 | pte::PRESENT;
+        kernel[0] = 0x12_0000 | pte::PRESENT | pte::USER; // shell user half
+        let mut user = [0u64; KERNEL_HALF_START];
+        user[0] = 0x20_0000 | pte::PRESENT | pte::USER | pte::WRITABLE;
+        let root = build_domain_root(&kernel, &user).unwrap();
+        assert_eq!(root[256], kernel[256]);
+        assert_eq!(root[511], kernel[511]);
+        assert_eq!(root[0], user[0]); // domain's, not shell's 0x12_0000
+        assert_eq!(validate_domain_root(&root, &kernel), Ok(1));
+        // Tampered kernel half / user-accessible kernel entry refused.
+        let mut bad = root;
+        bad[256] |= pte::USER;
+        assert_eq!(validate_domain_root(&bad, &kernel),
+                   Err(RootError::KernelHalfDiffers));
+        let mut bad_kernel = kernel;
+        bad_kernel[300] = 0x13_0000 | pte::PRESENT | pte::USER;
+        assert_eq!(build_domain_root(&bad_kernel, &user),
+                   Err(RootError::KernelEntryUserAccessible));
+        // Empty kernel half and stale non-present entries refused.
+        assert_eq!(build_domain_root(&[0; PML4_ENTRIES], &user),
+                   Err(RootError::KernelHalfEmpty));
+        let mut stale = user;
+        stale[3] = 0x20_0000; // address, PRESENT cleared
+        assert_eq!(build_domain_root(&kernel, &stale),
+                   Err(RootError::StaleNonPresentEntry));
+        let mut nouser = user;
+        nouser[0] &= !pte::USER;
+        assert_eq!(build_domain_root(&kernel, &nouser),
+                   Err(RootError::UserEntryNotUser));
+    }
+
+    #[test]
+    fn install_user_pml4_bounds_and_occupancy() {
+        let mut root = [0u64; PML4_ENTRIES];
+        assert_eq!(install_user_pml4(&mut root, 0x4000_0000, 0x20_0000, true, false),
+                   Ok(0));
+        assert_eq!(root[0] & pte::USER, pte::USER);
+        assert_eq!(root[0] & pte::NO_EXECUTE, pte::NO_EXECUTE);
+        assert_eq!(install_user_pml4(&mut root, 0x4000_0000, 0x21_0000, true, false),
+                   Err(RootError::EntryOccupied));
+        // Kernel-half VA can never be installed through this door.
+        assert_eq!(install_user_pml4(&mut root, 0xFFFF_8000_0000_0000, 0x20_0000, true, true),
+                   Err(RootError::UserIndexOutOfRange));
+        assert_eq!(install_user_pml4(&mut root, 0x80_0000_0000, 0x1234, true, true),
+                   Err(RootError::BadEntryAddress));
+        assert!(va_is_high_canonical(0xFFFF_8000_0000_0000));
+        assert!(!va_is_high_canonical(0x0000_8000_0000_0000));
+    }
+
+    #[test]
+    fn live_switch_gate_browser_tab_first() {
+        let mut kernel = [0u64; PML4_ENTRIES];
+        kernel[256] = 0x10_0000 | pte::PRESENT | pte::WRITABLE;
+        let mut user = [0u64; KERNEL_HALF_START];
+        user[0] = 0x20_0000 | pte::PRESENT | pte::USER;
+        let root = build_domain_root(&kernel, &user).unwrap();
+        let tab = certify_domain_root(1, DomainKind::BrowserTab, 1, 0x30_0000,
+                                      &root, &kernel).unwrap();
+        let driver = certify_domain_root(2, DomainKind::Driver, 1, 0x31_0000,
+                                         &root, &kernel).unwrap();
+        let gate = LiveSwitchGate::new();
+        // Driver refused until a tab switch is proven.
+        assert_eq!(live_switch_plan(&driver, 0x10_0000, false, &mut gate),
+                   Err(LiveSwitchError::NotYetAllowed));
+        assert_eq!(gate.refused, 1);
+        let plan = live_switch_plan(&tab, 0x10_0000, false, &mut gate).unwrap();
+        assert_eq!(plan.cr3, 0x30_0000);
+        assert_eq!(plan.prev_cr3, 0x10_0000);
+        assert!(plan.flush_tlb);
+        // Host stub refuses and does not prove the gate.
+        assert_eq!(unsafe { execute_live_switch(&plan, &mut gate) },
+                   Err(LiveSwitchError::HostStub));
+        assert!(!gate.tab_proven);
+        // Simulated proven tab switch (bare metal sets this) unlocks.
+        gate.tab_proven = true;
+        assert!(live_switch_plan(&driver, 0x10_0000, true, &mut gate).is_ok());
+        // Bad previous root refused: rollback needs a safe landing.
+        assert_eq!(live_switch_plan(&tab, 0, false, &mut gate),
+                   Err(LiveSwitchError::BadRoot));
+        assert_eq!(certify_domain_root(-1, DomainKind::App, 1, 0x30_0000,
+                                       &root, &kernel),
+                   Err(RootError::BadDomain));
+    }
+
+    #[test]
+    fn vtd_root_context_table_builders_validate() {
+        let mut root = VtdRootTable::new();
+        assert_eq!(root.validate(), Err(VtdTableError::EmptyRootTable));
+        assert!(root.set_bus(0, 0x40_0000).is_ok());
+        assert_eq!(root.set_bus(0, 0x41_0000), Err(VtdTableError::EntryOccupied));
+        assert_eq!(root.set_bus(1, 0x1234), Err(VtdTableError::BadAddress));
+        assert_eq!(root.validate(), Ok(1));
+        assert_eq!(root.present_buses(), 1);
+        let mut ctx = VtdContextTable::new();
+        assert_eq!(ctx.validate(), Err(VtdTableError::EmptyContextTable));
+        assert!(ctx.set_device(0x18, 0x50_0000, VtdAddressWidth::Aw48, 4).is_ok());
+        assert_eq!(ctx.set_device(0x18, 0x51_0000, VtdAddressWidth::Aw48, 4),
+                   Err(VtdTableError::EntryOccupied));
+        assert_eq!(ctx.validate(), Ok(1));
+        assert!(ctx.has_domain(4) && !ctx.has_domain(5));
+        // Pass-through TT and DID 0 are refused at validation/build.
+        let mut pt = ctx;
+        pt.entries[0x18 * 2] |= 0b01 << 2;
+        assert_eq!(pt.validate(), Err(VtdTableError::ReservedBitsSet));
+        assert!(vtd_context_entry(0x50_0000, VtdAddressWidth::Aw48, 0, false).is_none());
+        let (lo, hi) = vtd_context_entry(0x50_0000, VtdAddressWidth::Aw39, 7, false).unwrap();
+        assert_eq!((lo >> 2) & 0b11, 0);
+        assert_eq!(hi & 0b111, 1);
+        assert_eq!((hi >> 8) & 0xFFFF, 7);
+        assert_eq!(VtdAddressWidth::Aw48.levels(), 4);
+    }
+
+    #[test]
+    fn vtd_sl_entries_and_driver_assignments() {
+        assert_eq!(vtd_sl_index(0x1_0000, 1), Some(0x10));
+        assert_eq!(vtd_sl_index(0x1_0000, 4), Some(0));
+        assert_eq!(vtd_sl_index(0, 0), None);
+        let mut table = [0u64; PML4_ENTRIES];
+        assert_eq!(install_sl_entry(&mut table, 0x1_0000, 1, 0x80_0000, true, true, true),
+                   Ok(0x10));
+        assert_eq!(table[0x10], 0x80_0000 | 0b11);
+        assert_eq!(install_sl_entry(&mut table, 0x1_0000, 1, 0x81_0000, true, false, true),
+                   Err(VtdTableError::EntryOccupied));
+        assert_eq!(install_sl_entry(&mut table, 0x2_0000, 1, 0x82_0000, false, true, true),
+                   Err(VtdTableError::BadAddress));
+        let mut a = DriverDomainAssignments::new();
+        assert_eq!(a.assign(0, 0x18, 3, 1), Some(4));
+        assert_eq!(a.assign(0, 0x18, 5, 1), None); // one owner only
+        assert_eq!(a.did_of(0, 0x18), Some(4));
+        assert!(a.note_mapping(0, 0x18));
+        assert_eq!(a.mappings_for_domain(3), 1);
+        assert_eq!(a.revoke_domain(3), 1);
+        assert_eq!(a.did_of(0, 0x18), None);
+        assert_eq!(a.mappings_for_domain(3), 0);
+    }
+
+    #[test]
+    fn vtd_enable_requires_tables_context_and_mappings() {
+        let mut root = VtdRootTable::new();
+        root.set_bus(0, 0x40_0000).unwrap();
+        let mut ctx = VtdContextTable::new();
+        ctx.set_device(0x18, 0x50_0000, VtdAddressWidth::Aw48, 4).unwrap();
+        let mut a = DriverDomainAssignments::new();
+        a.assign(0, 0x18, 3, 1).unwrap();
+        // No second-level mapping yet: enable must be refused.
+        assert_eq!(certify_vtd_tables(0x3F_0000, &root, &[ctx], &a, false, false),
+                   Err(VtdTableError::DomainWithoutMapping));
+        a.note_mapping(0, 0x18);
+        // Context count must match buses in the root table.
+        assert_eq!(certify_vtd_tables(0x3F_0000, &root, &[], &a, false, false),
+                   Err(VtdTableError::ContextTableCountMismatch));
+        // INCLUDE_PCI_ALL needs explicit fault-isolation acceptance.
+        assert_eq!(certify_vtd_tables(0x3F_0000, &root, &[ctx], &a, true, false),
+                   Err(VtdTableError::UnassignedDevicesNotIsolated));
+        let proof = certify_vtd_tables(0x3F_0000, &root, &[ctx], &a, true, true)
+            .unwrap();
+        assert_eq!(proof.root_phys, 0x3F_0000);
+        assert_eq!((proof.buses_with_context, proof.context_entries,
+                    proof.driver_devices, proof.sl_mappings), (1, 1, 1, 1));
+        // Host stub never enables, even with a valid proof.
+        assert!(!unsafe { vtd_enable_translation_proven(0xFED9_0000, &proof, 100) });
+        assert_eq!(VTD_ENABLE_SEQUENCE[0], VtdEnableStep::WriteRtaddr);
+        assert_eq!(VTD_ENABLE_SEQUENCE[6], VtdEnableStep::CheckFaults);
+        assert_eq!(vtd_ccmd_domain_invalidate(4) >> 61, 0b110);
+        assert_eq!(vtd_ccmd_domain_invalidate(4) & 0xFFFF, 4);
     }
 
 }
