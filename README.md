@@ -196,14 +196,21 @@ from LenaOS's own browser (all 29 navigate with no uncaught
 JS; retaken 15 Dec 2026 — they don't show the dock). Filenames
 keep their original dates so links don't break; captions give
 the retake date.
-Note: the shots below are the 14–16 Dec 2026 set. Newer
-sets (21 shots captured 18 Dec 2026, and fresh Beta 1.01
-desktop / resource-monitor / launcher shots captured
-19 Dec 2026) are **not in this repository yet** — snapshot
-pushes are text-only, so PNG files need uploading via the
-GitHub web UI; until then the older shots below remain,
-and they predate the 1.01 dock, launchers and resource
-monitor.
+Note:  the  first  three  shots  below  are  Beta  1.01
+(19  Dec  2026);  the  rest  are  14-16  Dec  2026  and
+predate  the  1.01  dock,  launchers  and  resource
+monitor.  The  21  shots  from  18  Dec  2026  are  not  in
+this  repository  yet.
+
+###  Beta  1.01
+
+![Desktop](screenshots/lenaos-101-desktop.png)
+
+![Apps  launcher](screenshots/lenaos-101-apps-launcher.png)
+
+![Resource  monitor](screenshots/lenaos-101-resource-monitor.png)
+
+
 
 ### The device (concept)
 
