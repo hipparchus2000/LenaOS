@@ -2914,6 +2914,80 @@ impl DmaWindowTable {
     }
 }
 
+// ---- Slice 12: driver DMA-mapping API (true IOVA) ----
+// Drivers map physical pages into their own window; the IOVA
+// handed to hardware is window_base+offset, translating to a
+// non-identity physical address. Unmap/revoke kill translation.
+pub const MAX_DMA_MAPPINGS: usize = 64;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmaMapping { pub did: u16, pub iova: u64, pub phys: u64,
+    pub pages: u64, pub write: bool, pub live: bool }
+pub struct DmaMappingTable { maps: [DmaMapping; MAX_DMA_MAPPINGS],
+    pub count: u32 }
+impl DmaMappingTable {
+    pub fn new() -> Self { Self { maps: [DmaMapping{did:0,iova:0,
+        phys:0,pages:0,write:false,live:false}; MAX_DMA_MAPPINGS],
+        count: 0 } }
+    /// Map `pages` at `phys` into driver `did`'s window.
+    /// Returns the IOVA for hardware, None if window dead,
+    /// phys unaligned, or no room without overlap.
+    pub fn map(&mut self, wt: &DmaWindowTable, did: u16,
+               phys: u64, pages: u64, write: bool) -> Option<u64> {
+        if pages == 0 || phys % 4096 != 0 { return None; }
+        let w = (0..wt.count).filter_map(|i| wt.get(i))
+            .find(|w| w.live && w.did == did)?;
+        if write && !w.write { return None; }
+        let size = pages.checked_mul(4096)?;
+        if size > w.size { return None; }
+        // First-fit inside the window, skipping live mappings.
+        let mut base = w.iova_base;
+        loop {
+            if base + size > w.iova_base + w.size { return None; }
+            let clash = self.maps[..self.count as usize].iter()
+                .find(|m| m.live && m.did == did
+                    && base < m.iova + m.pages * 4096
+                    && m.iova < base + size);
+            match clash { None => break,
+                Some(m) => base = m.iova + m.pages * 4096 }
+        }
+        let slot = self.maps[..self.count as usize].iter()
+            .position(|m| !m.live);
+        let idx = match slot { Some(i) => i,
+            None if (self.count as usize) < MAX_DMA_MAPPINGS => {
+                let i = self.count as usize; self.count += 1; i }
+            None => return None };
+        self.maps[idx] = DmaMapping { did, iova: base, phys,
+            pages, write, live: true };
+        Some(base)
+    }
+    pub fn unmap(&mut self, did: u16, iova: u64) -> bool {
+        for m in &mut self.maps[..self.count as usize] {
+            if m.live && m.did == did && m.iova == iova {
+                m.live = false; return true; }
+        } false
+    }
+    /// True IOVA translation: only via a live mapping of this
+    /// driver; write needs a writable mapping.
+    pub fn translate(&self, did: u16, iova: u64, write: bool)
+                     -> Option<u64> {
+        let m = self.maps[..self.count as usize].iter()
+            .find(|m| m.live && m.did == did && iova >= m.iova
+                && iova < m.iova + m.pages * 4096)?;
+        if write && !m.write { return None; }
+        Some(m.phys + (iova - m.iova))
+    }
+    pub fn revoke_driver(&mut self, did: u16) -> u32 {
+        let mut n = 0;
+        for m in &mut self.maps[..self.count as usize] {
+            if m.live && m.did == did { m.live = false; n += 1; }
+        } n
+    }
+    pub fn live_count(&self) -> u32 {
+        self.maps[..self.count as usize].iter()
+            .filter(|m| m.live).count() as u32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3622,5 +3696,33 @@ mod tests {
         // Pool exhaustion refused, not wrapped.
         let mut small = DmaWindowTable::new(0, 32 << 20);
         assert_eq!(small.allocate_all(&inv, 4, 1), 0);
+    }
+    #[test]
+    fn slice12_dma_mapping_true_iova() {
+        let mut inv = DmaInventory::new();
+        assert!(inv.add(0, 0xF8, 0x01, 0x06, 0x4));
+        assert!(inv.add(0, 0x10, 0x02, 0x00, 0));
+        let mut wt = DmaWindowTable::new(0x1_0000_0000, 1 << 30);
+        assert_eq!(wt.allocate_all(&inv, 4, 1), 2);
+        let mut mt = DmaMappingTable::new();
+        // Non-identity: IOVA in window, phys elsewhere.
+        let iova = mt.map(&wt, 4, 0x80_0000, 4, true).unwrap();
+        assert!(iova >= 0x1_0000_0000);
+        assert_eq!(mt.translate(4, iova + 0x1234, true),
+                   Some(0x80_1234));
+        // Other driver cannot use it; unmapped IOVA faults.
+        assert_eq!(mt.translate(5, iova, false), None);
+        assert_eq!(mt.translate(4, iova + 0x4000, false), None);
+        // Second mapping does not overlap the first.
+        let i2 = mt.map(&wt, 4, 0x90_0000, 1, false).unwrap();
+        assert!(i2 >= iova + 0x4000);
+        assert_eq!(mt.translate(4, i2, true), None); // read-only
+        // Unaligned / dead window refused.
+        assert_eq!(mt.map(&wt, 4, 0x123, 1, true), None);
+        assert_eq!(mt.map(&wt, 99, 0x80_0000, 1, true), None);
+        assert!(mt.unmap(4, iova));
+        assert_eq!(mt.translate(4, iova, false), None);
+        assert_eq!(mt.revoke_driver(4), 1);
+        assert_eq!(mt.live_count(), 0);
     }
 }

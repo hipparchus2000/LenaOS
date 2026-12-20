@@ -6010,6 +6010,26 @@ fn wrap_lines(text: &str, width: usize) -> Vec<String> {
     out
 }
 
+
+/// Slice 12: icon hit-test feeding desktop_dispatch ids.
+/// Desktop icons are the left column grid (24,48+100n, 64x80);
+/// id = index+1 matches FolderTable seed order. Dock icons
+/// (bottom strip, 64px pitch from x=16) get ids 101+index.
+/// None = click missed every icon (dispatch Deny).
+pub fn icon_hit_id(x: i32, y: i32) -> Option<u32> {
+    if (24..88).contains(&x) && y >= 48 {
+        let idx = (y - 48) / 100;
+        if idx < 8 && (y - 48) % 100 < 80 {
+            return Some(idx as u32 + 1);
+        }
+    }
+    if y > 752 && x >= 16 {
+        let idx = (x - 16) / 64;
+        if idx < 16 { return Some(101 + idx as u32); }
+    }
+    None
+}
+
 // Global desktop UI instance
 lazy_static! {
     static ref DESKTOP_UI: Mutex<DesktopUI> = Mutex::new(DesktopUI::new());

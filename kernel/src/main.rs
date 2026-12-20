@@ -474,6 +474,16 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
                                     windows.get(0).map(|w| w.did).unwrap_or(0),
                                     windows.get(nwin.saturating_sub(1))
                                         .map(|w| w.did).unwrap_or(0));
+                                // Slice 12: DMA-mapping API proof:
+                                // map phys into driver 4 window,
+                                // true non-identity IOVA translate.
+                                let mut mt = iso::DmaMappingTable::new();
+                                let iova = mt.map(&windows, 4,
+                                    0x80_0000, 4, true).unwrap_or(0);
+                                println!("[iommu] slice12 dma_map did=4 iova={:#x} phys={:?} other={:?} live={}",
+                                    iova, mt.translate(4, iova + 0x1234, true),
+                                    mt.translate(5, iova, false),
+                                    mt.live_count());
                             } else {
                                 let _ = assign.assign(0, 0xF8, 3, 1);
                                 let _ = assign.note_mapping(0, 0xF8);
@@ -541,6 +551,26 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
             let dispatch = fm::desktop_dispatch(fm::Surface::Desktop, &table, &mut nav, &mut ws, 1, fm::Click::Primary);
             let focus = process::isolation::desktop_tab_focus(&mut tr, 1, 1);
             println!("[shell] slice10 dispatch={:?} focus={:?} taskbar={}", dispatch, focus, ws.taskbar_count());
+            // Slice 12: full backup create->open cycle in
+            // memory (same bundle1 archive the shell writes).
+            {
+                use alloc::string::String;
+                use alloc::vec::Vec;
+                let files: Vec<(String, Vec<u8>)> = alloc::vec![
+                    (String::from("/SETTINGS.CFG"),
+                     b"slice12-backup-proof".to_vec()),
+                    (String::from("/NOTE.TXT"),
+                     b"restore-me".to_vec())];
+                let cycle = platform::bundle1::backup_create(
+                        "slice12-proof-pass", &files)
+                    .and_then(|blob| platform::bundle1::backup_open(
+                        "slice12-proof-pass", &blob))
+                    .map(|back| back.len() == 2
+                        && back[0].1 == files[0].1
+                        && back[1].1 == files[1].1)
+                    .unwrap_or(false);
+                println!("[backup] slice12 create_restore_cycle ok={} files=2", cycle);
+            }
             println!("[shell] slice9 launch={:?} resources={:?} windows={} active={:?} menu_sys_delete={} tab_switch={:?}",
                 launch, resources, ws.taskbar_count(), ws.active(),
                 fm::context_menu_choose(fm::ResourceKind::SystemWebApp, fm::menu::DELETE),
@@ -1443,10 +1473,12 @@ fn desktop_event_loop() {
                     let surface = if mouse_y > 752 {
                         fm::Surface::Taskbar
                     } else { fm::Surface::Desktop };
+                    let hit = desktop::ui::icon_hit_id(mouse_x, mouse_y);
                     let action = fm::desktop_dispatch(surface,
-                        &table, &mut nav, &mut ws, 1, fm::Click::Primary);
-                    println!("[shell] slice11 mouse_dispatch surface={:?} at=({},{}) action={:?}",
-                        surface, mouse_x, mouse_y, action);
+                        &table, &mut nav, &mut ws,
+                        hit.unwrap_or(0), fm::Click::Primary);
+                    println!("[shell] slice12 mouse_dispatch surface={:?} at=({},{}) hit={:?} action={:?}",
+                        surface, mouse_x, mouse_y, hit, action);
                 }
                 if time_since_last < DOUBLE_CLICK_TIME && dist_sq < (DOUBLE_CLICK_DIST * DOUBLE_CLICK_DIST) {
                     // Double-click detected!
