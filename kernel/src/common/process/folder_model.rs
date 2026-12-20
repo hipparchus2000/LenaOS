@@ -1003,6 +1003,56 @@ pub fn context_menu_choose(kind: ResourceKind, item: u32) -> bool {
     item != 0 && item & (item - 1) == 0 && context_menu_items(kind) & item != 0
 }
 
+
+// ---- Slice 10: desktop click dispatch ----
+// One dispatch for desktop icons, file-manager rows and taskbar
+// buttons so all three surfaces behave identically (buglist #6):
+// primary launches/opens, context opens Resources/menu, taskbar
+// click toggles minimise/restore of that app's window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface { Desktop, FileManager, Taskbar }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchAction { Launch(u32), OpenFolder(u32),
+    OpenResources(u32), ShowMenu(u32), Restore(u32), Minimise(u32),
+    Deny }
+pub fn desktop_dispatch(surface: Surface, table: &FolderTable,
+                        nav: &mut FileManagerNav, wins: &mut WindowSet,
+                        id: u32, click: Click) -> DispatchAction {
+    match surface {
+        Surface::Taskbar => {
+            // id is a window id here.
+            if wins.active() == Some(id) {
+                if wins.minimise(id) { DispatchAction::Minimise(id) }
+                else { DispatchAction::Deny }
+            } else if wins.focus(id) { DispatchAction::Restore(id) }
+            else { DispatchAction::Deny }
+        }
+        Surface::Desktop | Surface::FileManager => {
+            let Some(entry) = table.get(id) else {
+                return DispatchAction::Deny;
+            };
+            if click == Click::Context
+                && surface == Surface::FileManager {
+                return DispatchAction::ShowMenu(id);
+            }
+            match nav.open(table, id, click) {
+                NavAction::Launch(i) => {
+                    let _ = wins.open(i);
+                    DispatchAction::Launch(i)
+                }
+                NavAction::OpenFolder(i) => DispatchAction::OpenFolder(i),
+                NavAction::OpenResources(i) =>
+                    DispatchAction::OpenResources(i),
+                NavAction::Deny => {
+                    let _ = entry;
+                    DispatchAction::Deny
+                }
+            }
+        }
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1346,5 +1396,20 @@ mod tests {
         assert!(context_menu_choose(ResourceKind::Document, menu::RENAME));
         assert!(!context_menu_choose(ResourceKind::SystemWebApp, menu::DELETE));
         assert!(!context_menu_choose(ResourceKind::Document, menu::OPEN|menu::COPY));
+    }
+
+    #[test]
+    fn slice10_desktop_dispatch() {
+        let mut t = FolderTable::new(); seed_resources(&mut t);
+        let mut nav = FileManagerNav::new();
+        let mut ws = WindowSet::new();
+        assert_eq!(desktop_dispatch(Surface::Desktop,&t,&mut nav,&mut ws,1,Click::Primary),DispatchAction::Launch(1));
+        assert_eq!(ws.taskbar_count(),1);
+        assert_eq!(desktop_dispatch(Surface::Desktop,&t,&mut nav,&mut ws,1,Click::Context),DispatchAction::OpenResources(1));
+        assert_eq!(desktop_dispatch(Surface::FileManager,&t,&mut nav,&mut ws,1,Click::Context),DispatchAction::ShowMenu(1));
+        assert_eq!(desktop_dispatch(Surface::Desktop,&t,&mut nav,&mut ws,999,Click::Primary),DispatchAction::Deny);
+        let win = ws.active().unwrap();
+        assert_eq!(desktop_dispatch(Surface::Taskbar,&t,&mut nav,&mut ws,win,Click::Primary),DispatchAction::Minimise(win));
+        assert_eq!(desktop_dispatch(Surface::Taskbar,&t,&mut nav,&mut ws,win,Click::Primary),DispatchAction::Restore(win));
     }
 }

@@ -406,34 +406,65 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
                 let base_virt = dmar.wrapping_add(0xFFFF_8000_0000_0000);
                 if let Some(probe) = iso::probe_vtd_mmio(base_virt) {
                     if let Some(aw) = iso::vtd_aw_from_cap(probe.cap) {
-                        // Assigned driver domain: bus0 devfn 0xF8 (no such
-                        // function in QEMU; assignment is the policy slot a
-                        // real driver domain will own). Unassigned devices
-                        // fault-isolated only for this proof, then TE is
-                        // cleared before any driver starts DMA.
-                        let frames = (alloc_frame(), alloc_frame(), alloc_frame(), alloc_frame(), alloc_frame());
+                        // Slice 10: enumerate real PCI DMA devices,
+                        // assign every one to the kernel driver domain
+                        // with a 0-16 GiB identity window (2 MiB
+                        // leaves), permanent TE only if assignment is
+                        // complete (bus 0, Aw39) and no fault appears.
+                        let mut inv = iso::DmaInventory::new();
+                        for bus in 0..=255u8 {
+                            for dev in 0..32u8 {
+                                for func in 0..8u8 {
+                                    let vendor = drivers::pci::read_config16(bus, dev, func, 0x00);
+                                    if vendor == 0xFFFF { continue; }
+                                    let class = drivers::pci::read_config8(bus, dev, func, 0x0B);
+                                    let subclass = drivers::pci::read_config8(bus, dev, func, 0x0A);
+                                    let command = drivers::pci::read_config16(bus, dev, func, 0x04);
+                                    inv.add(bus, (dev << 3) | func, class, subclass, command);
+                                    let header = drivers::pci::read_config8(bus, dev, func, 0x0E);
+                                    if func == 0 && header & 0x80 == 0 { break; }
+                                }
+                            }
+                        }
+                        let complete = inv.overflow == 0 && inv.buses_present() <= 1
+                            && aw == iso::VtdAddressWidth::Aw39 && inv.count > 0;
+                        let mut leaf_frames = alloc::vec::Vec::new();
+                        for _ in 0..16 { leaf_frames.push(alloc_frame()); }
+                        let frames = (alloc_frame(), alloc_frame(), alloc_frame());
                         if let (Some((root_ptr, root_phys)), Some((ctx_ptr, ctx_phys)),
-                                Some((sl3_ptr, sl3_phys)), Some((sl2_ptr, sl2_phys)),
-                                Some((_sl1_ptr, sl1_phys))) = frames {
-                            let dma_phys = sl1_phys; // mapped page itself as DMA window target
+                                Some((top_ptr, top_phys))) = frames {
+                            if leaf_frames.iter().any(|f| f.is_none()) {
+                                println!("[iommu] VT-d proof skipped: leaf frame alloc failed dma={}", inv.count);
+                            } else {
+                            for gib in 0..16usize {
+                                let (leaf_ptr, leaf_phys) = leaf_frames[gib].unwrap();
+                                for i in 0..512usize {
+                                    let phys = ((gib as u64) << 30) + ((i as u64) << 21);
+                                    let e = iso::vtd_sl_pte_2m(phys, true, true).unwrap_or(0);
+                                    unsafe { core::ptr::write_volatile(leaf_ptr.add(i), e) };
+                                }
+                                let top_e = iso::vtd_sl_pte(leaf_phys, true, true).unwrap_or(0);
+                                unsafe { core::ptr::write_volatile(top_ptr.add(gib), top_e) };
+                            }
                             let mut root = iso::VtdRootTable::new();
                             let mut ctx = iso::VtdContextTable::new();
                             let mut assign = iso::DriverDomainAssignments::new();
-                            let did = assign.assign(0, 0xF8, 3, 1).unwrap_or(0);
-                            let mut sl3 = [0u64; iso::PML4_ENTRIES];
-                            let mut sl2 = [0u64; iso::PML4_ENTRIES];
-                            let iova = 0x10_0000u64;
-                            let _ = iso::install_sl_entry(&mut sl3, iova, 3, sl2_phys, true, true, false);
-                            let _ = iso::install_sl_entry(&mut sl2, iova, 2, dma_phys, true, false, true);
-                            for i in 0..iso::PML4_ENTRIES {
-                                unsafe {
-                                    core::ptr::write_volatile(sl3_ptr.add(i), sl3[i]);
-                                    core::ptr::write_volatile(sl2_ptr.add(i), sl2[i]);
+                            let (assigned, mappings) = if complete {
+                                inv.assign_all(3, 1, 8192, &mut assign)
+                            } else { (0, 0) };
+                            let did = 4u16;
+                            if complete {
+                                for i in 0..inv.count {
+                                    if let Some(d) = inv.get(i) {
+                                        let _ = ctx.set_device(d.devfn, top_phys, aw, did);
+                                    }
                                 }
+                            } else {
+                                let _ = assign.assign(0, 0xF8, 3, 1);
+                                let _ = assign.note_mapping(0, 0xF8);
+                                let _ = ctx.set_device(0xF8, top_phys, aw, did);
                             }
                             let _ = root.set_bus(0, ctx_phys);
-                            let _ = ctx.set_device(0xF8, sl3_phys, aw, did);
-                            let _ = assign.note_mapping(0, 0xF8);
                             for i in 0..iso::VTD_ROOT_ENTRIES * 2 {
                                 unsafe {
                                     core::ptr::write_volatile(root_ptr.add(i), root.entries[i]);
@@ -441,32 +472,30 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
                                 }
                             }
                             match iso::certify_vtd_tables(root_phys, &root, &[ctx], &assign,
-                                platform::dmar_include_all(), true) {
+                                platform::dmar_include_all(), !complete) {
                                 Ok(proof) => {
                                     let enabled = unsafe { iso::vtd_enable_translation_proven(base_virt, &proof, 100_000) };
                                     let after = iso::probe_vtd_mmio(base_virt);
                                     let fault = unsafe { iso::vtd_read_fault(base_virt, probe.cap) };
-                                    // Present DMA devices are not yet enumerated/assigned
-                                    // (slice 9 QEMU: keeping TE on faulted SATA 00:1f.2),
-                                    // so permanent enable is refused until assignment
-                                    // covers every DMA-capable device.
-                                    let _include_all = platform::dmar_include_all();
-                                    let decision = iso::vtd_permanent_decision(
-                                        2, 1, 1,
-                                        if fault.present { 1 } else { 0 }, 16);
+                                    let decision = if complete && enabled {
+                                        iso::vtd_permanent_decision(inv.count, assigned, mappings,
+                                            if fault.present { 1 } else { 0 }, 16)
+                                    } else { iso::VtdPermanent::RollbackUnassigned };
                                     let mut flog = iso::DmaFaultLog::new();
-                                    let faction = flog.on_fault(fault.present, fault.source_id, fault.reason, None, 16);
+                                    let faction = flog.on_fault(fault.present, fault.source_id, fault.reason,
+                                        if complete { Some(3) } else { None }, 16);
                                     let disabled = if decision == iso::VtdPermanent::KeepEnabled { false }
                                         else { unsafe { iso::vtd_disable_translation(base_virt, 100_000) } };
-                                    println!("[iommu] VT-d proof aw={:?} did={} enabled={} translation={} fault_present={} fault_reason={} sid={:#x} permanent={:?} fault_action={:?} disabled={}",
-                                        aw, did, enabled,
+                                    println!("[iommu] VT-d slice10 dma={} assigned={} mappings={} overflow={} aw={:?} did={} enabled={} translation={} fault_present={} fault_reason={} sid={:#x} permanent={:?} fault_action={:?} disabled={}",
+                                        inv.count, assigned, mappings, inv.overflow, aw, did, enabled,
                                         after.map(|p| iso::vtd_translation_enabled(p.gsts)).unwrap_or(false),
                                         fault.present, fault.reason, fault.source_id, decision, faction, disabled);
                                 }
-                                Err(e) => println!("[iommu] VT-d certify refused {:?}", e),
+                                Err(e) => println!("[iommu] VT-d certify refused {:?} dma={}", e, inv.count),
+                            }
                             }
                         } else {
-                            println!("[iommu] VT-d proof skipped: frame alloc failed");
+                            println!("[iommu] VT-d proof skipped: frame alloc failed dma={}", inv.count);
                         }
                     } else {
                         println!("[iommu] VT-d CAP SAGAW unsupported cap={:#x}", probe.cap);
@@ -494,6 +523,9 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
             let mut tr = process::isolation::TabRuntime::new();
             let _ = tr.register(1, 0x10_0000, 1); let _ = tr.register(2, 0x11_0000, 1);
             let _ = tr.focus(1, 1); let sw = tr.focus(2, 1);
+            let dispatch = fm::desktop_dispatch(fm::Surface::Desktop, &table, &mut nav, &mut ws, 1, fm::Click::Primary);
+            let focus = process::isolation::desktop_tab_focus(&mut tr, 1, 1);
+            println!("[shell] slice10 dispatch={:?} focus={:?} taskbar={}", dispatch, focus, ws.taskbar_count());
             println!("[shell] slice9 launch={:?} resources={:?} windows={} active={:?} menu_sys_delete={} tab_switch={:?}",
                 launch, resources, ws.taskbar_count(), ws.active(),
                 fm::context_menu_choose(fm::ResourceKind::SystemWebApp, fm::menu::DELETE),

@@ -2697,6 +2697,142 @@ impl DmaFaultLog {
     }
 }
 
+
+// ---- Slice 10: DMA enumeration/assignment, backup executor ----
+// DMA inventory from PCI enumeration: a function is DMA-capable if
+// bus-mastering is enabled in COMMAND or its class is a known DMA
+// class (storage/network/display/multimedia/serial-bus). Bridges
+// and host/ISA functions are not DMA masters themselves.
+pub const MAX_DMA_DEVICES: usize = 32;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmaDevice { pub bus: u8, pub devfn: u8, pub class: u8,
+    pub subclass: u8, pub bus_master: bool }
+pub fn pci_is_dma_capable(class: u8, subclass: u8, command: u16) -> bool {
+    if command & 0x4 != 0 { return true; }
+    match class {
+        0x01 | 0x02 | 0x03 | 0x04 | 0x0C => true,
+        0x0B => subclass == 0x40,
+        _ => false,
+    }
+}
+#[derive(Debug, Clone, Copy)]
+pub struct DmaInventory { devices: [DmaDevice; MAX_DMA_DEVICES],
+    pub count: u32, pub overflow: u32 }
+impl DmaInventory {
+    pub const fn new() -> Self { Self { devices: [DmaDevice{bus:0,devfn:0,
+        class:0,subclass:0,bus_master:false}; MAX_DMA_DEVICES],
+        count: 0, overflow: 0 } }
+    pub fn add(&mut self, bus: u8, devfn: u8, class: u8, subclass: u8,
+               command: u16) -> bool {
+        if !pci_is_dma_capable(class, subclass, command) { return false; }
+        if self.devices[..self.count as usize].iter()
+            .any(|d| d.bus == bus && d.devfn == devfn) { return false; }
+        if self.count as usize >= MAX_DMA_DEVICES {
+            self.overflow += 1; return false;
+        }
+        let i = self.count as usize;
+        self.devices[i] = DmaDevice { bus, devfn, class, subclass,
+            bus_master: command & 0x4 != 0 };
+        self.count += 1; true
+    }
+    pub fn get(&self, i: u32) -> Option<DmaDevice> {
+        self.devices.get(i as usize).copied()
+            .filter(|_| i < self.count)
+    }
+    pub fn buses_present(&self) -> u32 {
+        let mut seen = [false; 256]; let mut n = 0;
+        for d in &self.devices[..self.count as usize] {
+            if !seen[d.bus as usize] { seen[d.bus as usize] = true; n += 1; }
+        } n
+    }
+    /// Assign every inventoried device to one kernel driver domain
+    /// (identity-window mappings noted per device). Returns
+    /// (assigned, mappings); permanent VT-d requires assigned ==
+    /// count and overflow == 0.
+    pub fn assign_all(&self, domain: i32, generation: u32,
+                      mappings_each: u32,
+                      out: &mut DriverDomainAssignments) -> (u32, u32) {
+        let mut assigned = 0; let mut mappings = 0;
+        for d in &self.devices[..self.count as usize] {
+            if out.assign(d.bus, d.devfn, domain, generation).is_some() {
+                assigned += 1;
+                for _ in 0..mappings_each {
+                    if out.note_mapping(d.bus, d.devfn) { mappings += 1; }
+                }
+            }
+        } (assigned, mappings)
+    }
+}
+/// 2 MiB second-level leaf (PS bit 7) for identity windows.
+pub fn vtd_sl_pte_2m(phys: u64, read: bool, write: bool) -> Option<u64> {
+    if phys & 0x1F_FFFF != 0 || phys & !CR3_ADDR_MASK != 0 { return None; }
+    if !read || (write && !read) { return None; }
+    let mut e = phys | (1 << 7) | 1;
+    if write { e |= 1 << 1; }
+    Some(e)
+}
+/// Identity-window plan: GiB covered by 2 MiB leaves from IOVA 0.
+pub fn identity_window_gib(ram_bytes: u64) -> u32 {
+    let gib = ram_bytes.div_ceil(1 << 30);
+    gib.clamp(1, 64) as u32
+}
+
+// Backup restore executor: verify -> snapshot -> apply -> commit,
+// rollback on any hash mismatch. Pure state machine; the shell
+// performs the file copies the steps name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreStep { VerifyManifest, TakeSnapshot, Apply(u32),
+    Commit, Rollback, Done, Refused }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreExecutor { pub plan: RestorePlan, pub applied: u32,
+    pub snapshot_taken: bool, pub rolled_back: bool }
+impl RestoreExecutor {
+    pub fn start(entries: &[BackupEntry], checksum: u64,
+                 include_secrets: bool)
+                 -> Result<(Self, RestoreStep), RestoreError> {
+        let plan = plan_restore(entries, checksum, include_secrets, false)?;
+        Ok((Self { plan, applied: 0, snapshot_taken: false,
+                   rolled_back: false }, RestoreStep::TakeSnapshot))
+    }
+    pub fn snapshot_done(&mut self) -> RestoreStep {
+        self.snapshot_taken = true;
+        if self.plan.files == 0 { RestoreStep::Commit }
+        else { RestoreStep::Apply(0) }
+    }
+    /// Report one applied file; hash_ok=false rolls everything back.
+    pub fn applied_file(&mut self, hash_ok: bool) -> RestoreStep {
+        if !self.snapshot_taken { return RestoreStep::Refused; }
+        if !hash_ok { self.rolled_back = true; return RestoreStep::Rollback; }
+        self.applied += 1;
+        if self.applied >= self.plan.files { RestoreStep::Commit }
+        else { RestoreStep::Apply(self.applied) }
+    }
+    pub fn commit(&mut self) -> RestoreStep {
+        if self.snapshot_taken && !self.rolled_back
+            && self.applied >= self.plan.files {
+            RestoreStep::Done
+        } else { RestoreStep::Refused }
+    }
+}
+
+// Live tab focus event from the desktop: focus carries the tab's
+// current generation; a stale event (tab reloaded since the click
+// was queued) is refused by TabRuntime and counted here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusOutcome { Switched(u32), AlreadyActive, StaleRefused,
+    UnknownTab }
+pub fn desktop_tab_focus(rt: &mut TabRuntime, tab: u32,
+                         generation: u32) -> FocusOutcome {
+    if rt.active_tab == tab { return FocusOutcome::AlreadyActive; }
+    let before = rt.refused_stale;
+    match rt.focus(tab, generation) {
+        Some(sw) => FocusOutcome::Switched(sw.to_tab),
+        None if rt.refused_stale > before => FocusOutcome::StaleRefused,
+        None => FocusOutcome::UnknownTab,
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3334,5 +3470,51 @@ mod tests {
         assert_eq!(log.on_fault(true,0x18,5,None,16), DmaFaultAction::ClearAndIsolate);
         assert_eq!(log.on_fault(true,0xF8,6,Some(3),16), DmaFaultAction::ClearAndQuarantineDomain);
         assert_eq!((log.total,log.isolated,log.quarantined), (2,1,1));
+    }
+
+    #[test]
+    fn slice10_dma_inventory_assignment_backup_executor() {
+        assert!(pci_is_dma_capable(0x01,0x06,0));
+        assert!(pci_is_dma_capable(0x06,0x01,0x4));
+        assert!(!pci_is_dma_capable(0x06,0x01,0));
+        let mut inv = DmaInventory::new();
+        assert!(inv.add(0,0xF8,0x01,0x06,0x4)); // SATA 00:1f.2
+        assert!(inv.add(0,0x10,0x02,0x00,0));
+        assert!(!inv.add(0,0xF8,0x01,0x06,0x4)); // duplicate
+        assert!(!inv.add(0,0x00,0x06,0x00,0)); // host bridge
+        assert_eq!((inv.count, inv.buses_present()), (2,1));
+        let mut assign = DriverDomainAssignments::new();
+        let (assigned, mappings) = inv.assign_all(3,1,4,&mut assign);
+        assert_eq!((assigned,mappings),(2,8));
+        assert_eq!(vtd_permanent_decision(inv.count,assigned,mappings,0,16),
+                   VtdPermanent::KeepEnabled);
+        assert_eq!(vtd_sl_pte_2m(0x20_0000,true,true),
+                   Some(0x20_0000|(1<<7)|0b11));
+        assert_eq!(vtd_sl_pte_2m(0x10_0000,true,true),None);
+        assert_eq!(identity_window_gib(3<<30),3);
+        assert_eq!(identity_window_gib(0),1);
+        let entries = [BackupEntry{path_hash:11,size:10,hash64:1,
+            secret:false,category:0},
+            BackupEntry{path_hash:12,size:20,hash64:2,secret:true,
+            category:0}];
+        let sum = backup_manifest_checksum(&entries);
+        let (mut ex, step) = RestoreExecutor::start(&entries,sum,false)
+            .unwrap();
+        assert_eq!(step, RestoreStep::TakeSnapshot);
+        assert_eq!(ex.applied_file(true), RestoreStep::Refused);
+        assert_eq!(ex.snapshot_done(), RestoreStep::Apply(0));
+        assert_eq!(ex.applied_file(true), RestoreStep::Commit);
+        assert_eq!(ex.commit(), RestoreStep::Done);
+        let (mut ex2, _) = RestoreExecutor::start(&entries,sum,true)
+            .unwrap();
+        ex2.snapshot_done();
+        assert_eq!(ex2.applied_file(false), RestoreStep::Rollback);
+        assert_eq!(ex2.commit(), RestoreStep::Refused);
+        let mut rt = TabRuntime::new();
+        rt.register(1,0x10_0000,1); rt.register(2,0x11_0000,1);
+        assert_eq!(desktop_tab_focus(&mut rt,1,1),FocusOutcome::Switched(1));
+        assert_eq!(desktop_tab_focus(&mut rt,1,1),FocusOutcome::AlreadyActive);
+        assert_eq!(desktop_tab_focus(&mut rt,2,9),FocusOutcome::StaleRefused);
+        assert_eq!(desktop_tab_focus(&mut rt,7,1),FocusOutcome::UnknownTab);
     }
 }
