@@ -1,3 +1,4 @@
+// LENAOS-LINK: cba6afd7-4499-5578-8450-e84824f2fcf1 component=net-ntp area=net-ntp
 //! SNTP client (Stage 71): UDP/123, originate-timestamp echo,
 //! stratum/mode/leap validation, sanity bounds. Sets the wall
 //! clock (drivers::timer) on success.

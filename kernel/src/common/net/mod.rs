@@ -1,3 +1,4 @@
+// LENAOS-LINK: fc458a77-4c09-5ee9-90ca-cfafe869d436 component=net area=net
 //! Network stack
 //!
 //! TCP/IP network implementation for WebbOS.

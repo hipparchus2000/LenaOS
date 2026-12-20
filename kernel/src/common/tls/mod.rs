@@ -1,3 +1,4 @@
+// LENAOS-LINK: 2033fb2d-644c-5f27-8939-b39482fc7cb1 component=tls-client area=tls-client
 //! TLS 1.3 client (RFC 8446) for WebbOS.
 //!
 //! Single cipher suite: TLS_CHACHA20_POLY1305_SHA256 (0x1303) with

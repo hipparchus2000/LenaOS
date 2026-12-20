@@ -1,3 +1,4 @@
+// LENAOS-LINK: e2d3b3ac-0857-5d9b-a6b4-9ca0fe0b2463 component=locale-catalogue area=locale-catalogue
 //! Language support (15 Dec 2026, Jeff: major languages first,
 //! Welsh later). All OS strings live in ONE place:
 //! `system/i18n/catalogue.txt`, generated into `i18n_table.rs`

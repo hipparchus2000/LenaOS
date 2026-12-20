@@ -1,3 +1,4 @@
+// LENAOS-LINK: e002e6a4-56c5-551b-a4ad-7795bf78dc47 component=platform area=platform
 //! Stage 75 slice C: later-list platform features completable in
 //! emulation. Clipboard, display-mode record, accessibility +
 //! localisation settings, power/ACPI readout, IPP printing basics

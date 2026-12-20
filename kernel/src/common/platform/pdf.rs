@@ -1,3 +1,4 @@
+// LENAOS-LINK: 6dced34e-f96b-51ba-804f-9b34842e7043 component=pdf area=pdf
 //! PDF viewer core (Stage 75 text, Stage 76 vector rendering):
 //! parse the cross-reference table (with an object-scan fallback
 //! for broken/absent xrefs), decode FlateDecode streams with the

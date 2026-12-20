@@ -1,3 +1,4 @@
+// LENAOS-LINK: 9a6d4b94-2d01-520c-93b7-041eacc6e8e2 component=bundle1 area=bundle1
 //! Bundle 1 (15 Dec 2026, Jeff's go-ahead; Welsh excluded):
 //! the parts of eight later-list items that can be built and
 //! verified in emulation, with the hardware-gated remainder

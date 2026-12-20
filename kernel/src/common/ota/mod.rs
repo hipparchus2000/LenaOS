@@ -1,3 +1,4 @@
+// LENAOS-LINK: 82afe438-0231-562b-98db-edadd9390bf0 component=ota area=ota
 //! Signed OTA updates (Stage 75 slice B).
 //!
 //! Package format (`*.PKG`, built by `scripts/ota-tool.py`):

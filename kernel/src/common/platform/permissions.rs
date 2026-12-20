@@ -1,3 +1,4 @@
+// LENAOS-LINK: fc0e6a6e-924c-55b4-9bfb-91efa3cec7bf component=permissions area=permissions
 //! HTML app permissions and sandbox (Jeff, 16 Dec 2026).
 //!
 //! Android-like prompts over a capability broker. Every page gets an

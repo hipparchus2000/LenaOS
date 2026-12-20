@@ -1,3 +1,4 @@
+// LENAOS-LINK: 4a02f0c4-759a-5db0-90a2-80eb96800515 component=net-tcp area=net-tcp
 //! TCP (Transmission Control Protocol)
 //!
 //! Full TCP implementation with connection state management.

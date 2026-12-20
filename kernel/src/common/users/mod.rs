@@ -1,3 +1,4 @@
+// LENAOS-LINK: f52b05e8-e118-521c-9986-6d70fb0ecf70 component=users area=users
 //! User Management System
 //!
 //! Multi-user support for WebbOS with authentication and permissions.

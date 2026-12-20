@@ -1,3 +1,4 @@
+// LENAOS-LINK: 585b225e-b09d-5b8d-ad93-5e3fc36c6220 component=net-socket area=net-socket
 //! Socket API
 //!
 //! BSD-style socket interface for network programming.

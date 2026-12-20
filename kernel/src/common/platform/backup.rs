@@ -1,3 +1,4 @@
+// LENAOS-LINK: 965d0186-46f8-5d04-84f6-b64fa1aec2eb component=backup area=backup
 //! OS backup/restore (Jeff, 16 Dec 2026, queued after app
 //! permissions). Category/manifest layer over the existing
 //! LENABAK1 encrypted container in bundle1 (PBKDF2 +

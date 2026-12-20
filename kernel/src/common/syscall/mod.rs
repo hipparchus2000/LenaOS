@@ -1,3 +1,4 @@
+// LENAOS-LINK: 919e40ba-baa7-5f90-8b6f-eab28b8fad87 component=syscall area=syscall
 //! System call interface
 //!
 //! Implements system calls for user space programs.

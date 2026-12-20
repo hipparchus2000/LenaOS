@@ -1,3 +1,4 @@
+// LENAOS-LINK: e61a4266-1a22-5bae-ba4f-3ab3b2f09463 component=accessibility-state-machine area=accessibility-state-machine
 //! Beta 1.01 accessibility programme (Jeff, 19 Dec 2026: do
 //! the whole plan; wake word default "Computer").
 //!

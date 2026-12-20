@@ -1,3 +1,4 @@
+// LENAOS-LINK: 8a698c71-75a9-5ed6-b0dd-796ba7f1141b component=bluetooth area=bluetooth
 //! Bluetooth Classic A2DP stack: HCI pairing/inquiry,
 //! L2CAP signalling, SDP, AVDTP, SBC media packets and
 //! AVRCP pass-through, over the existing USB HCI transport

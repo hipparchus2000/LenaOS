@@ -1,3 +1,4 @@
+// LENAOS-LINK: b9907fed-55d3-582c-8674-8eda56f29c04 component=testing area=testing
 //! Testing Framework
 //!
 //! Kernel testing framework for unit and integration tests.

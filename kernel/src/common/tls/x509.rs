@@ -1,3 +1,4 @@
+// LENAOS-LINK: 1c26f5b6-2ef8-58d3-9131-fc3291e8e664 component=x509 area=x509
 //! Minimal X.509 certificate parsing and chain verification.
 //!
 //! Only what TLS client authentication of a server needs: DER TLV

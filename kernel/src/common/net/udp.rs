@@ -1,3 +1,4 @@
+// LENAOS-LINK: 619c4cde-35bf-5a94-8aab-a8b7075434e1 component=net-udp area=net-udp
 //! UDP (User Datagram Protocol)
 //!
 //! Simple connectionless transport protocol.

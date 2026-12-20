@@ -1,3 +1,4 @@
+// LENAOS-LINK: a76f143c-aafe-5176-877a-8c97206b001d component=scheduler area=scheduler
 //! Scheduled inference jobs (Settings pane backend).
 //!
 //! Jeff's ask: "a settings pane where someone can say run a timed

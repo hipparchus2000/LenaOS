@@ -1,3 +1,4 @@
+// LENAOS-LINK: d95d6cd7-f697-5dd7-8c04-3096cb8619d1 component=appstore area=appstore
 //! App store (Jeff, 15 Dec 2026): the store URL lives in
 //! Settings; the store itself is a searchable HTML page
 //! (system/store/store.html, served from a zip or /STORE on the

@@ -1,3 +1,4 @@
+// LENAOS-LINK: 9acc9d68-9fe3-53f4-a1df-de65fb3f9218 component=shared-types area=shared-types
 //! Common type definitions for WebbOS
 
 /// Physical memory address

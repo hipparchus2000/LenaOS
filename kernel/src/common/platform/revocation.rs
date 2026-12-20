@@ -1,3 +1,4 @@
+// LENAOS-LINK: 6061fb9a-092e-506e-9c2c-ddd1faea3da0 component=revocation area=revocation
 //! TLS revocation checking (Stage 75, fetching/EKU/PSS Stage 76):
 //! CRL parsing/verification and OCSP response verification
 //! (RFC 5280 / RFC 6960), OCSP stapling in the TLS client, and

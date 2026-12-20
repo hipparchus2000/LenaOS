@@ -1,3 +1,4 @@
+// LENAOS-LINK: 340d4d37-eb60-5566-a8a4-520d96b7e239 component=setup area=setup
 //! First-boot setup (Stage 75 slice B).
 //!
 //! A freshly installed system carries `/SETUP.TXT` with

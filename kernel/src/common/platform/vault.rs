@@ -1,3 +1,4 @@
+// LENAOS-LINK: 0f4216e9-4194-5460-9cf1-0bebc46fe904 component=vault area=vault
 //! Encrypted volume layer (Stage 75, format v2 Stage 76):
 //! XChaCha20-Poly1305 sector encryption with a PBKDF2-HMAC-SHA256
 //! passphrase KDF.

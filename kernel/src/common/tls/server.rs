@@ -1,3 +1,4 @@
+// LENAOS-LINK: 6d92df1f-c288-59e0-a0ee-65ffe5854df8 component=tls-server area=tls-server
 //! TLS 1.3 server (RFC 8446), the mirror of the client in
 //! `super`: single cipher suite TLS_CHACHA20_POLY1305_SHA256
 //! (0x1303), X25519 key exchange, ECDSA P-256 server certificate

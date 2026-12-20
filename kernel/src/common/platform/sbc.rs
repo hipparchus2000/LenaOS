@@ -1,3 +1,4 @@
+// LENAOS-LINK: 3df05a45-5075-56f2-b8e2-99637af68e90 component=sbc area=sbc
 //! In-tree SBC encoder for A2DP (no crates).
 //!
 //! Configuration space we encode: 16/32/44.1/48 kHz, mono or
