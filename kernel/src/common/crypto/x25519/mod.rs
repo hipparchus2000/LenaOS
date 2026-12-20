@@ -380,9 +380,8 @@ pub fn generate_keypair() -> (PrivateKey, PublicKey) {
 /// our private key — an attacker who can substitute such a share
 /// knows the "secret" (RFC 7748 §6.1 contributory behaviour;
 /// TLS 1.3 RFC 8446 §7.4.2 requires aborting). Returns None for an
-/// all-zero result, checked in constant time. Callers in TLS and
-/// WireGuard must migrate to this and abort the handshake on None;
-/// shared_secret below is kept only until they do.
+/// all-zero result, checked in constant time. All TLS and
+/// WireGuard callers use this and abort the handshake on None.
 pub fn shared_secret_checked(
     private_key: &PrivateKey,
     public_key: &PublicKey,
@@ -400,8 +399,8 @@ pub fn shared_secret_checked(
 }
 
 /// Compute shared secret WITHOUT the all-zero/contributory check.
-/// Prefer shared_secret_checked; this remains only for existing
-/// callers that have not migrated yet.
+/// Only for shared_secret_checked itself; protocol code must use
+/// the checked form.
 pub fn shared_secret(private_key: &PrivateKey, public_key: &PublicKey) -> SharedSecret {
     let mut clamped = *private_key;
     clamp_private_key(&mut clamped);

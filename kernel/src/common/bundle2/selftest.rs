@@ -468,11 +468,11 @@ pub fn run() {
             hash = blake2s::hash_parts(&[&hash, &server_pub]);
             chaining = wg_kdf(&chaining, &eph_pub, 1)[0];
             hash = blake2s::hash_parts(&[&hash, &eph_pub]);
-            let keys = wg_kdf(&chaining, &x25519::shared_secret(&eph_priv, &server_pub), 2);
+            let keys = wg_kdf(&chaining, &x25519::shared_secret_checked(&eph_priv, &server_pub).expect("wg es"), 2);
             chaining = keys[0];
             let enc_static = wg_aead_enc(&keys[1], &client_pub, &hash);
             hash = blake2s::hash_parts(&[&hash, &enc_static]);
-            let keys = wg_kdf(&chaining, &x25519::shared_secret(&client_priv, &server_pub), 2);
+            let keys = wg_kdf(&chaining, &x25519::shared_secret_checked(&client_priv, &server_pub).expect("wg ss"), 2);
             chaining = keys[0];
             let enc_ts = wg_aead_enc(&keys[1], &timestamp, &hash);
             hash = blake2s::hash_parts(&[&hash, &enc_ts]);
@@ -504,8 +504,8 @@ pub fn run() {
             let peer_eph: [u8; 32] = resp[12..44].try_into().unwrap();
             let mut chaining = wg_kdf(&chaining, &peer_eph, 1)[0];
             let mut hash = blake2s::hash_parts(&[&hash, &peer_eph]);
-            chaining = wg_kdf(&chaining, &x25519::shared_secret(&eph_priv, &peer_eph), 1)[0];
-            chaining = wg_kdf(&chaining, &x25519::shared_secret(&client_priv, &peer_eph), 1)[0];
+            chaining = wg_kdf(&chaining, &x25519::shared_secret_checked(&eph_priv, &peer_eph).expect("wg ee"), 1)[0];
+            chaining = wg_kdf(&chaining, &x25519::shared_secret_checked(&client_priv, &peer_eph).expect("wg se"), 1)[0];
             let keys = wg_kdf(&chaining, &[0u8; 32], 3);
             chaining = keys[0];
             hash = blake2s::hash_parts(&[&hash, &keys[1]]);
@@ -663,6 +663,77 @@ pub fn run() {
             );
             let id1 = crate::tls::server::identity_from_private_key(&priv_key).unwrap();
             let id2 = crate::tls::server::identity_from_private_key(&priv_key).unwrap();
+            // TLS server phase/record guards (crypto batch 2):
+            // encrypt_app before Established emits nothing, a
+            // permissive ClientHello (legacy_version 0x0301) and
+            // an oversized plaintext record are rejected with an
+            // alert queued for the caller.
+            {
+                let id = crate::tls::server::generate_identity();
+                let mut session = crate::tls::server::TlsServerSession::new(&id);
+                t.check(
+                    "tls-server encrypt_app pre-handshake empty",
+                    session.encrypt_app(b"secret").is_empty(),
+                );
+                let (_priv, pub_key) = x25519::generate_keypair();
+                let hello = |version: u16| -> Vec<u8> {
+                    let mut body = Vec::new();
+                    body.extend_from_slice(&version.to_be_bytes());
+                    body.extend_from_slice(&[1u8; 32]);
+                    body.push(0);
+                    body.extend_from_slice(&[0, 2, 0x13, 0x03]);
+                    body.extend_from_slice(&[1, 0]);
+                    let mut exts = Vec::new();
+                    let mut add_ext = |t: u16, data: &[u8]| {
+                        exts.extend_from_slice(&t.to_be_bytes());
+                        exts.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                        exts.extend_from_slice(data);
+                    };
+                    add_ext(0x002b, &[2, 0x03, 0x04]);
+                    let mut ks = alloc::vec![0u8, 36, 0x00, 0x1d, 0x00, 0x20];
+                    ks.extend_from_slice(&pub_key);
+                    add_ext(0x0033, &ks);
+                    add_ext(0x000d, &[0, 2, 0x04, 0x03]);
+                    add_ext(0x000a, &[0, 2, 0x00, 0x1d]);
+                    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+                    body.extend_from_slice(&exts);
+                    let mut msg = alloc::vec![
+                        1u8,
+                        (body.len() >> 16) as u8,
+                        (body.len() >> 8) as u8,
+                        body.len() as u8,
+                    ];
+                    msg.extend_from_slice(&body);
+                    let mut rec = alloc::vec![
+                        22u8, 0x03, 0x03,
+                        (msg.len() >> 8) as u8, msg.len() as u8,
+                    ];
+                    rec.extend_from_slice(&msg);
+                    rec
+                };
+                let mut s1 = crate::tls::server::TlsServerSession::new(&id);
+                t.check(
+                    "tls-server valid ClientHello accepted",
+                    s1.feed(&hello(0x0303)).is_ok(),
+                );
+                let mut s2 = crate::tls::server::TlsServerSession::new(&id);
+                let bad = s2.feed(&hello(0x0301));
+                t.check(
+                    "tls-server ClientHello legacy_version rejected + alert",
+                    bad.is_err() && !s2.take_pending_alert().is_empty(),
+                );
+                let mut s3 = crate::tls::server::TlsServerSession::new(&id);
+                let mut big = hello(0x0303);
+                let frag_len = 16385usize;
+                big[3] = (frag_len >> 8) as u8;
+                big[4] = frag_len as u8;
+                big.resize(5 + frag_len, 0);
+                let over = s3.feed(&big);
+                t.check(
+                    "tls-server plaintext record >16384 rejected + alert",
+                    over.is_err() && !s3.take_pending_alert().is_empty(),
+                );
+            }
             t.check(
                 "vnc tls cert deterministic",
                 id1.cert_der == id2.cert_der

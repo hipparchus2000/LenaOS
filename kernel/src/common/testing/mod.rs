@@ -292,10 +292,11 @@ fn run_tls_tests() {
     )
     .unwrap_or([0u8; 32]);
     let b_pub = hex_bytes("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
-    let shared = crate::crypto::x25519::shared_secret(
+    let shared = crate::crypto::x25519::shared_secret_checked(
         &a_priv,
         &<crate::crypto::x25519::PublicKey>::try_from(b_pub.as_slice()).unwrap_or([0u8; 32]),
-    );
+    )
+    .unwrap_or([0u8; 32]);
     suite.add_test(
         "X25519 RFC 7748 §5.2",
         if hex_eq(&shared, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742") {
@@ -425,6 +426,140 @@ fn add_x509_tests(suite: &mut TestSuite) {
         && !crate::tls::x509::hostname_matches("*.example.com", "a.b.example.com")
         && !crate::tls::x509::hostname_matches("*.example.com", "example.com")
         && crate::tls::x509::hostname_matches("tls.test", "TLS.TEST");
+    // Strict extension/date/algorithm parsing (crypto batch 2):
+    // synthetic DER certs, signature bytes are dummy — parse-level
+    // checks only. Chain-level intermediate EKU/keyUsage/pathLen
+    // enforcement is covered by the host harness for this batch.
+    {
+        use alloc::vec::Vec;
+        fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+            let mut o = alloc::vec![tag];
+            if content.len() < 128 {
+                o.push(content.len() as u8);
+            } else {
+                o.push(0x81);
+                o.push(content.len() as u8);
+            }
+            o.extend_from_slice(content);
+            o
+        }
+        fn seq(parts: &[Vec<u8>]) -> Vec<u8> {
+            tlv(0x30, &parts.concat())
+        }
+        fn oid(c: &[u8]) -> Vec<u8> { tlv(0x06, c) }
+        fn name(cn: &str) -> Vec<u8> {
+            let atv = seq(&[oid(&[0x55, 0x04, 0x03]), tlv(0x0c, cn.as_bytes())]);
+            seq(&[tlv(0x31, &atv)])
+        }
+        fn ext(o: &[u8], v: &[u8]) -> Vec<u8> {
+            seq(&[oid(o), tlv(0x04, v)])
+        }
+        // cert(exts, not_before, outer_alg_oid)
+        let cert = |exts: Vec<Vec<u8>>, nb: &str, outer: &[u8]| -> Vec<u8> {
+            let alg = |o: &[u8]| seq(&[oid(o), tlv(0x05, &[])]);
+            let sha256_rsa: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+            let mut n = alloc::vec![0u8, 0xc0];
+            n.extend_from_slice(&[0x11; 62]);
+            let key = seq(&[tlv(0x02, &n), tlv(0x02, &[1, 0, 1])]);
+            let mut bits = alloc::vec![0u8];
+            bits.extend_from_slice(&key);
+            let spki = seq(&[
+                alg(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]),
+                tlv(0x03, &bits),
+            ]);
+            let validity = seq(&[
+                tlv(0x17, nb.as_bytes()),
+                tlv(0x17, b"350101000000Z"),
+            ]);
+            let mut tbs = alloc::vec![
+                tlv(0xa0, &tlv(0x02, &[2])),
+                tlv(0x02, &[1]),
+                alg(sha256_rsa),
+                name("Inter"),
+                validity,
+                name("example.com"),
+                spki,
+            ];
+            if !exts.is_empty() {
+                tbs.push(tlv(0xa3, &seq(&exts)));
+            }
+            let mut sig = alloc::vec![0u8];
+            sig.extend_from_slice(b"GOOD");
+            seq(&[seq(&tbs), alg(outer), tlv(0x03, &sig)])
+        };
+        let sha256_rsa: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+        let sha384_rsa: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+        let san = ext(&[0x55, 0x1d, 0x11],
+            &seq(&[tlv(0x82, b"example.com")]));
+        let parse = |der: &[u8]| crate::tls::x509::parse_certificate(der);
+        let good = cert(alloc::vec![san.clone()], "250101000000Z", sha256_rsa);
+        // Malformed EKU must not become unrestricted.
+        let bad_eku = cert(
+            alloc::vec![san.clone(), ext(&[0x55, 0x1d, 0x25], &tlv(0x02, &[1]))],
+            "250101000000Z", sha256_rsa);
+        // Duplicate extension (last-wins rescue) rejected.
+        let eku = |o: &[u8]| ext(&[0x55, 0x1d, 0x25], &seq(&[oid(o)]));
+        let dup = cert(
+            alloc::vec![
+                san.clone(),
+                eku(&[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02]),
+                eku(&[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]),
+            ],
+            "250101000000Z", sha256_rsa);
+        // TBS/outer algorithm mismatch rejected.
+        let alg_mismatch = cert(alloc::vec![san.clone()], "250101000000Z", sha384_rsa);
+        // 31 Feb and sec=60 rejected.
+        let feb31 = cert(alloc::vec![san.clone()], "250231000000Z", sha256_rsa);
+        let sec60 = cert(alloc::vec![san.clone()], "250101000060Z", sha256_rsa);
+        // basicConstraints pathLen extracted; keyUsage parsed.
+        let bc = seq(&[
+            oid(&[0x55, 0x1d, 0x13]),
+            tlv(0x01, &[0xff]),
+            tlv(0x04, &seq(&[tlv(0x01, &[0xff]), tlv(0x02, &[0])])),
+        ]);
+        let ku = seq(&[
+            oid(&[0x55, 0x1d, 0x0f]),
+            tlv(0x01, &[0xff]),
+            tlv(0x04, &tlv(0x03, &[2, 0x04])),
+        ]);
+        let ca = cert(alloc::vec![bc, ku], "250101000000Z", sha256_rsa);
+        let ca_ok = parse(&ca)
+            .map(|c| c.is_ca == Some(true) && c.path_len == Some(0)
+                && c.ku_allows(crate::tls::x509::ku::KEY_CERT_SIGN)
+                && !c.ku_allows(crate::tls::x509::ku::DIGITAL_SIGNATURE))
+            .unwrap_or(false);
+        // PSS params: MGF hash before hashAlgorithm, mismatched.
+        let pss_alg = {
+            let hash_f = tlv(0xa0, &seq(&[
+                oid(&[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]),
+                tlv(0x05, &[]),
+            ]));
+            let mgf_f = tlv(0xa1, &seq(&[
+                oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08]),
+                seq(&[
+                    oid(&[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02]),
+                    tlv(0x05, &[]),
+                ]),
+            ]));
+            let alg = seq(&[
+                oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]),
+                seq(&[mgf_f, hash_f]),
+            ]);
+            alg[2..].to_vec() // AlgorithmIdentifier contents
+        };
+        let strict_ok = parse(&good).is_ok()
+            && parse(&bad_eku).is_err()
+            && parse(&dup).is_err()
+            && parse(&alg_mismatch).is_err()
+            && parse(&feb31).is_err()
+            && parse(&sec60).is_err()
+            && ca_ok
+            && crate::tls::x509::parse_sig_scheme(&pss_alg).is_err();
+        suite.add_test(
+            "X.509 strict parse (EKU/dup/alg/dates/BC/KU/PSS)",
+            if strict_ok { TestResult::Passed } else { TestResult::Failed },
+        );
+    }
     suite.add_test(
         "Hostname match (wildcard + case)",
         if hn_ok { TestResult::Passed } else { TestResult::Failed },

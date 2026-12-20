@@ -127,27 +127,49 @@ fn name_tlv(contents: &[u8]) -> Vec<u8> {
 
 /// UTCTime (0x17) / GeneralizedTime (0x18) -> unix seconds.
 fn parse_time(tag: u8, v: &[u8]) -> Result<u64, &'static str> {
+    // Same strict profile as x509::parse_time: exact length,
+    // 'Z' only, real calendar dates, no leap second, no
+    // pre-1970. CRL/OCSP freshness decisions rest on these.
     let s = core::str::from_utf8(v).map_err(|_| "time: not ascii")?;
     let digits = |a: usize, b: usize| -> Result<u64, &'static str> {
-        s.get(a..b)
-            .ok_or("time: short")?
-            .parse::<u64>()
-            .map_err(|_| "time: not digits")
+        let part = s.get(a..b).ok_or("time: short")?;
+        if !part.bytes().all(|c| c.is_ascii_digit()) {
+            return Err("time: not digits");
+        }
+        part.parse::<u64>().map_err(|_| "time: not digits")
     };
     let (year, rest) = if tag == 0x17 {
+        if s.len() != 13 || !s.ends_with('Z') {
+            return Err("time: bad UTCTime");
+        }
         let yy = digits(0, 2)?;
         (if yy >= 50 { 1900 + yy } else { 2000 + yy }, 2usize)
     } else if tag == 0x18 {
+        if s.len() != 15 || !s.ends_with('Z') {
+            return Err("time: bad GeneralizedTime");
+        }
         (digits(0, 4)?, 4usize)
     } else {
         return Err("time: unexpected tag");
     };
+    if year < 1970 {
+        return Err("time: before epoch");
+    }
     let month = digits(rest, rest + 2)?;
     let day = digits(rest + 2, rest + 4)?;
     let hour = digits(rest + 4, rest + 6)?;
     let min = digits(rest + 6, rest + 8)?;
-    let sec = digits(rest + 8, rest + 10).unwrap_or(0);
-    if !(1..=12).contains(&month) || day == 0 || day > 31 {
+    let sec = digits(rest + 8, rest + 10)?;
+    if !(1..=12).contains(&month) || hour > 23 || min > 59 || sec > 59 {
+        return Err("time: out of range");
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => if leap { 29 } else { 28 },
+    };
+    if day == 0 || day > days_in_month {
         return Err("time: out of range");
     }
     // Days since epoch (Howard Hinnant's civil algorithm).
@@ -207,7 +229,10 @@ pub fn verify_crl(der: &[u8], issuer: &Certificate) -> Result<Crl, &'static str>
     if tbs.peek_tag() == Some(0x02) {
         let _ = tbs.read_tlv()?; // version (optional)
     }
-    let _ = tbs.expect(0x30)?; // signature alg (inside tbs)
+    // TBS signature alg must match the outer one (as for certs).
+    if tbs.expect(0x30)? != alg_value {
+        return Err("crl: tbs/outer signature algorithm mismatch");
+    }
     let issuer_name = tbs.expect(0x30)?.to_vec();
     if issuer_name != issuer.subject {
         return Err("crl: issuer does not match CA subject");

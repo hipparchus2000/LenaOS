@@ -1,10 +1,13 @@
 //! Minimal X.509 certificate parsing and chain verification.
 //!
 //! Only what TLS client authentication of a server needs: DER TLV
-//! walking, TBS/subject/issuer/validity/SPKI extraction, SAN + CN
-//! hostname matching, and RSA signature verification (PKCS#1 v1.5
-//! and RSASSA-PSS, SHA-256/384/512). ECDSA chains are rejected
-//! loudly — the kernel has no elliptic-curve verification.
+//! walking, TBS/subject/issuer/validity/SPKI extraction, SAN (+CN
+//! only when no SAN) hostname matching, and RSA (PKCS#1 v1.5 /
+//! RSASSA-PSS) + ECDSA signature verification, SHA-256/384/512.
+//! Extension parsing is strict: malformed or duplicated
+//! extensions, TBS/outer algorithm mismatch, and non-calendar
+//! validity dates all fail closed; intermediate EKU, keyUsage
+//! and pathLenConstraint are enforced during path building.
 //!
 //! Every parse is bounds-checked; a malformed certificate fails
 //! closed with `X509Error`, never a panic. Trust anchors are the
@@ -56,6 +59,7 @@ mod oid {
     pub const CURVE_P521: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
     pub const COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
     pub const SAN: &[u8] = &[0x55, 0x1d, 0x11];
+    pub const KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
     pub const BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
     pub const EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
     /// authorityInfoAccess 1.3.6.1.5.5.7.1.1
@@ -76,6 +80,13 @@ pub mod eku {
     pub const CLIENT_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
     /// OCSP signing 1.3.6.1.5.5.7.3.9
     pub const OCSP_SIGNING: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09];
+}
+
+/// keyUsage bit positions (RFC 5280 §4.2.1.3).
+pub mod ku {
+    pub const DIGITAL_SIGNATURE: u8 = 0;
+    pub const KEY_CERT_SIGN: u8 = 5;
+    pub const CRL_SIGN: u8 = 6;
 }
 
 /// Signature scheme of a certificate or CertificateVerify message.
@@ -117,6 +128,14 @@ pub struct Certificate {
     pub common_name: String,
     /// basicConstraints cA value; None if the extension is absent.
     pub is_ca: Option<bool>,
+    /// basicConstraints pathLenConstraint; None if absent.
+    pub path_len: Option<u32>,
+    /// keyUsage bits (bit i = usage i, see `ku`); None if absent
+    /// (absent = unrestricted, per RFC 5280).
+    pub key_usage: Option<u16>,
+    /// True when a subjectAltName extension was present at all:
+    /// hostname checking then uses SAN only, never the CN.
+    pub has_san: bool,
     /// extKeyUsage purposes (OID value bytes); None if absent
     /// (absent = unrestricted, per RFC 5280).
     pub ext_key_usage: Option<Vec<Vec<u8>>>,
@@ -148,6 +167,13 @@ impl Certificate {
             Some(list) => list.iter().any(|o| o == purpose),
         }
     }
+    /// True when keyUsage is absent (unrestricted) or sets `bit`.
+    pub fn ku_allows(&self, bit: u8) -> bool {
+        match self.key_usage {
+            None => true,
+            Some(mask) => mask & (1u16 << bit) != 0,
+        }
+    }
 }
 
 /// Minimal DER reader: bounds-checked TLV walking.
@@ -170,12 +196,16 @@ impl<'a> Der<'a> {
     }
 
     /// Read one TLV: returns (tag, value slice). Tag must be a single
-    /// byte (no multi-byte tags in X.509).
+    /// byte (no multi-byte tags in X.509). Length must be DER-minimal:
+    /// long form only for lengths >= 128, no leading zero length byte.
     fn read_tlv(&mut self) -> Result<(u8, &'a [u8]), X509Error> {
         if self.remaining() < 2 {
             return Err(X509Error::UnexpectedEof);
         }
         let tag = self.buf[self.pos];
+        if tag & 0x1f == 0x1f {
+            return Err(X509Error::Malformed); // multi-byte tag
+        }
         self.pos += 1;
         let len_byte = self.buf[self.pos];
         self.pos += 1;
@@ -186,10 +216,16 @@ impl<'a> Der<'a> {
             if nbytes == 0 || nbytes > 2 || self.remaining() < nbytes {
                 return Err(X509Error::Malformed);
             }
+            if self.buf[self.pos] == 0 {
+                return Err(X509Error::Malformed); // non-minimal length
+            }
             let mut len = 0usize;
             for _ in 0..nbytes {
                 len = (len << 8) | self.buf[self.pos] as usize;
                 self.pos += 1;
+            }
+            if len < 128 {
+                return Err(X509Error::Malformed); // long form for short length
             }
             len
         };
@@ -229,96 +265,196 @@ fn oid_to_hash(oid_bytes: &[u8]) -> Result<RsaHash, X509Error> {
     }
 }
 
-/// Parse an AlgorithmIdentifier value: (OID bytes, optional params).
+/// Validate OID content bytes: non-empty, base-128 subidentifiers
+/// minimal (no leading 0x80) and terminated.
+fn valid_oid(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes[bytes.len() - 1] & 0x80 != 0 {
+        return false;
+    }
+    let mut at_start = true;
+    for &b in bytes {
+        if at_start && b == 0x80 {
+            return false;
+        }
+        at_start = b & 0x80 == 0;
+    }
+    true
+}
+
+/// Parse an AlgorithmIdentifier value: (OID bytes, optional params
+/// value). Exactly OID + at most one params TLV, nothing trailing.
 fn parse_alg_id(value: &[u8]) -> Result<(&[u8], Option<&[u8]>), X509Error> {
     let mut r = Der::new(value);
     let alg_oid = r.expect(0x06)?;
+    if !valid_oid(alg_oid) {
+        return Err(X509Error::Malformed);
+    }
     let params = if r.is_empty() {
         None
     } else {
-        let (_, p) = r.read_tlv()?;
-        Some(p)
+        let (tag, p) = r.read_tlv()?;
+        if tag == 0x05 && !p.is_empty() {
+            return Err(X509Error::Malformed); // NULL must be empty
+        }
+        Some((tag, p))
     };
-    Ok((alg_oid, params))
+    if !r.is_empty() {
+        return Err(X509Error::Malformed);
+    }
+    Ok((alg_oid, params.map(|(_, p)| p)))
+}
+
+/// True when AlgorithmIdentifier params are absent or NULL — the
+/// only forms allowed for RSA PKCS#1 / hash identifiers.
+fn params_absent_or_null(value: &[u8]) -> Result<bool, X509Error> {
+    // Re-walk to see the params tag (parse_alg_id drops it).
+    let mut r = Der::new(value);
+    let _ = r.expect(0x06)?;
+    if r.is_empty() {
+        return Ok(true);
+    }
+    let (tag, p) = r.read_tlv()?;
+    Ok(tag == 0x05 && p.is_empty())
+}
+
+/// Hash AlgorithmIdentifier (SEQUENCE contents) -> hash, params
+/// absent/NULL only.
+fn parse_hash_alg_id(value: &[u8]) -> Result<RsaHash, X509Error> {
+    let (alg_oid, _) = parse_alg_id(value)?;
+    if !params_absent_or_null(value)? {
+        return Err(X509Error::Malformed);
+    }
+    oid_to_hash(alg_oid)
+}
+
+/// Non-negative DER INTEGER contents -> u32, minimal encoding.
+fn parse_uint32(bytes: &[u8]) -> Result<u32, X509Error> {
+    if bytes.is_empty() || bytes.len() > 5 || bytes[0] & 0x80 != 0 {
+        return Err(X509Error::Malformed); // empty / negative / huge
+    }
+    if bytes.len() > 1 && bytes[0] == 0 && bytes[1] & 0x80 == 0 {
+        return Err(X509Error::Malformed); // non-minimal
+    }
+    let mut n: u64 = 0;
+    for &b in bytes {
+        n = (n << 8) | b as u64;
+    }
+    u32::try_from(n).map_err(|_| X509Error::Malformed)
 }
 
 /// Parse an RSASSA-PSS parameters SEQUENCE (RFC 8017 §A.2.3).
-/// Returns (hash, salt_len). Defaults: hash SHA-1 (rejected),
-/// salt length 20. MGF must be MGF1 with the same hash.
+/// Returns (hash, salt_len). Strict and order-independent: each
+/// field at most once, unknown fields rejected, hashAlgorithm and
+/// maskGenAlgorithm (MGF1 with the SAME hash) both required —
+/// their defaults are SHA-1, which we do not accept — saltLength
+/// non-negative, trailerField must be 1 when present. The previous
+/// parser let a later hashAlgorithm silently override the MGF
+/// hash check, so [mgf=SHA-384, hash=SHA-256] was accepted.
 fn parse_pss_params(params: Option<&[u8]>) -> Result<(RsaHash, usize), X509Error> {
     let Some(p) = params else {
         return Err(X509Error::UnsupportedAlgorithm); // no params: SHA-1 defaults
     };
     let mut r = Der::new(p);
-    let mut hash = None;
-    let mut salt_len = 20usize;
+    let mut hash: Option<RsaHash> = None;
+    let mut mgf_hash: Option<RsaHash> = None;
+    let mut salt_len: Option<usize> = None;
+    let mut trailer_seen = false;
     while !r.is_empty() {
         let (tag, v) = r.read_tlv()?;
+        let mut inner = Der::new(v);
         match tag {
             0xa0 => {
                 // hashAlgorithm [0] EXPLICIT AlgorithmIdentifier
-                let mut inner = Der::new(v);
+                if hash.is_some() {
+                    return Err(X509Error::Malformed);
+                }
                 let alg_value = inner.expect(0x30)?;
-                let (alg_oid, _) = parse_alg_id(alg_value)?;
-                hash = Some(oid_to_hash(alg_oid)?);
+                hash = Some(parse_hash_alg_id(alg_value)?);
             }
             0xa1 => {
                 // maskGenAlgorithm [1] EXPLICIT — must be MGF1(hash)
-                let mut inner = Der::new(v);
+                if mgf_hash.is_some() {
+                    return Err(X509Error::Malformed);
+                }
                 let alg_value = inner.expect(0x30)?;
                 let (mgf_oid, mgf_params) = parse_alg_id(alg_value)?;
                 if mgf_oid != oid::MGF1 {
                     return Err(X509Error::UnsupportedAlgorithm);
                 }
-                if let Some(mp) = mgf_params {
-                    let mut m = Der::new(mp);
-                    let mgf_hash_oid = m.expect(0x06)?;
-                    let mgf_hash = oid_to_hash(mgf_hash_oid)?;
-                    if Some(mgf_hash) != hash && hash.is_some() {
-                        return Err(X509Error::UnsupportedAlgorithm);
-                    }
-                    if hash.is_none() {
-                        hash = Some(mgf_hash);
-                    }
-                }
+                // MGF1 params are the hash AlgorithmIdentifier;
+                // absent means SHA-1 default — reject.
+                let Some(mp) = mgf_params else {
+                    return Err(X509Error::UnsupportedAlgorithm);
+                };
+                mgf_hash = Some(parse_hash_alg_id(mp)?);
             }
             0xa2 => {
                 // saltLength [2] EXPLICIT INTEGER
-                let mut inner = Der::new(v);
-                let int_bytes = inner.expect(0x02)?;
-                let mut n = 0usize;
-                for &b in int_bytes {
-                    n = n
-                        .checked_mul(256)
-                        .and_then(|x| x.checked_add(b as usize))
-                        .ok_or(X509Error::Malformed)?;
+                if salt_len.is_some() {
+                    return Err(X509Error::Malformed);
                 }
-                salt_len = n;
+                let int_bytes = inner.expect(0x02)?;
+                salt_len = Some(parse_uint32(int_bytes)? as usize);
             }
-            _ => {} // trailerField [3] and anything else: ignore
+            0xa3 => {
+                // trailerField [3] EXPLICIT INTEGER, must be 1
+                if trailer_seen {
+                    return Err(X509Error::Malformed);
+                }
+                trailer_seen = true;
+                let int_bytes = inner.expect(0x02)?;
+                if parse_uint32(int_bytes)? != 1 {
+                    return Err(X509Error::UnsupportedAlgorithm);
+                }
+            }
+            _ => return Err(X509Error::Malformed),
+        }
+        if !inner.is_empty() {
+            return Err(X509Error::Malformed);
         }
     }
     let hash = hash.ok_or(X509Error::UnsupportedAlgorithm)?;
-    Ok((hash, salt_len))
+    let mgf_hash = mgf_hash.ok_or(X509Error::UnsupportedAlgorithm)?;
+    if hash != mgf_hash {
+        return Err(X509Error::UnsupportedAlgorithm);
+    }
+    // saltLength default is 20 when the field is absent.
+    Ok((hash, salt_len.unwrap_or(20)))
 }
 
 pub fn parse_sig_scheme(alg_value: &[u8]) -> Result<SigScheme, X509Error> {
     let (alg_oid, params) = parse_alg_id(alg_value)?;
+    let rsa_pkcs1 = |hash| -> Result<SigScheme, X509Error> {
+        if params_absent_or_null(alg_value)? {
+            Ok(SigScheme::RsaPkcs1(hash))
+        } else {
+            Err(X509Error::Malformed)
+        }
+    };
+    let ecdsa = |hash| -> Result<SigScheme, X509Error> {
+        // RFC 5754: ECDSA parameters MUST be absent; NULL is
+        // tolerated as some encoders emit it.
+        if params_absent_or_null(alg_value)? {
+            Ok(SigScheme::Ecdsa(hash))
+        } else {
+            Err(X509Error::Malformed)
+        }
+    };
     if alg_oid == oid::SHA256_WITH_RSA {
-        Ok(SigScheme::RsaPkcs1(RsaHash::Sha256))
+        rsa_pkcs1(RsaHash::Sha256)
     } else if alg_oid == oid::SHA384_WITH_RSA {
-        Ok(SigScheme::RsaPkcs1(RsaHash::Sha384))
+        rsa_pkcs1(RsaHash::Sha384)
     } else if alg_oid == oid::SHA512_WITH_RSA {
-        Ok(SigScheme::RsaPkcs1(RsaHash::Sha512))
+        rsa_pkcs1(RsaHash::Sha512)
     } else if alg_oid == oid::RSASSA_PSS {
         let (hash, salt_len) = parse_pss_params(params)?;
         Ok(SigScheme::RsaPss(hash, salt_len))
     } else if alg_oid == oid::ECDSA_SHA256 {
-        Ok(SigScheme::Ecdsa(RsaHash::Sha256))
+        ecdsa(RsaHash::Sha256)
     } else if alg_oid == oid::ECDSA_SHA384 {
-        Ok(SigScheme::Ecdsa(RsaHash::Sha384))
+        ecdsa(RsaHash::Sha384)
     } else if alg_oid == oid::ECDSA_SHA512 {
-        Ok(SigScheme::Ecdsa(RsaHash::Sha512))
+        ecdsa(RsaHash::Sha512)
     } else {
         Err(X509Error::UnsupportedAlgorithm)
     }
@@ -343,52 +479,64 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146097 + doe - 719468
 }
 
-/// Parse UTCTime / GeneralizedTime into Unix seconds (UTC, 'Z' only).
+/// Parse UTCTime / GeneralizedTime into Unix seconds. Strict
+/// RFC 5280 profile: exact length, 'Z' only (no offsets/fractions),
+/// UTCTime for years through 2049 and GeneralizedTime from 2050,
+/// real calendar dates (no 31 Feb, leap years honoured), no leap
+/// second (sec=60), nothing before 1970 — the previous parser
+/// rolled 31 Feb into March and cast pre-1970 dates to huge u64
+/// "far future" timestamps.
 fn parse_time(tag: u8, value: &[u8]) -> Result<u64, X509Error> {
     let s = core::str::from_utf8(value).map_err(|_| X509Error::Malformed)?;
     let digits = |a: usize, b: usize| -> Result<u32, X509Error> {
-        s.get(a..b)
-            .and_then(|x| x.parse::<u32>().ok())
-            .ok_or(X509Error::Malformed)
+        let part = s.get(a..b).ok_or(X509Error::Malformed)?;
+        if !part.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(X509Error::Malformed);
+        }
+        part.parse::<u32>().map_err(|_| X509Error::Malformed)
     };
     let (year, mo, d, h, mi, sec) = match tag {
         0x17 => {
-            // UTCTime YYMMDDHHMMSSZ
-            if s.len() < 13 || !s.ends_with('Z') {
+            // UTCTime YYMMDDHHMMSSZ, exactly 13 chars.
+            if s.len() != 13 || !s.ends_with('Z') {
                 return Err(X509Error::Malformed);
             }
             let yy = digits(0, 2)?;
             let year = if yy < 50 { 2000 + yy } else { 1900 + yy };
-            (
-                year,
-                digits(2, 4)?,
-                digits(4, 6)?,
-                digits(6, 8)?,
-                digits(8, 10)?,
-                digits(10, 12)?,
-            )
+            (year, digits(2, 4)?, digits(4, 6)?, digits(6, 8)?,
+             digits(8, 10)?, digits(10, 12)?)
         }
         0x18 => {
-            // GeneralizedTime YYYYMMDDHHMMSSZ
-            if s.len() < 15 || !s.ends_with('Z') {
+            // GeneralizedTime YYYYMMDDHHMMSSZ, exactly 15 chars.
+            if s.len() != 15 || !s.ends_with('Z') {
                 return Err(X509Error::Malformed);
             }
-            (
-                digits(0, 4)?,
-                digits(4, 6)?,
-                digits(6, 8)?,
-                digits(8, 10)?,
-                digits(10, 12)?,
-                digits(12, 14)?,
-            )
+            (digits(0, 4)?, digits(4, 6)?, digits(6, 8)?, digits(8, 10)?,
+             digits(10, 12)?, digits(12, 14)?)
         }
         _ => return Err(X509Error::UnexpectedTag),
     };
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+    // RFC 5280 §4.1.2.5: through 2049 UTCTime, 2050+ GeneralizedTime.
+    if (tag == 0x18 && year < 2050) || year < 1970 {
+        return Err(X509Error::Malformed);
+    }
+    if !(1..=12).contains(&mo) || h > 23 || mi > 59 || sec > 59 {
+        return Err(X509Error::Malformed);
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => if leap { 29 } else { 28 },
+    };
+    if d == 0 || d > days_in_month {
         return Err(X509Error::Malformed);
     }
     let days = days_from_civil(year as i64, mo, d);
-    Ok((days * 86400 + h as i64 * 3600 + mi as i64 * 60 + sec as i64) as u64)
+    if days < 0 {
+        return Err(X509Error::Malformed);
+    }
+    Ok(days as u64 * 86400 + h as u64 * 3600 + mi as u64 * 60 + sec as u64)
 }
 
 /// Extract the commonName (OID 2.5.4.3) from a Name value.
@@ -423,46 +571,137 @@ fn extract_cn(name_value: &[u8]) -> String {
 }
 
 /// Parse the SAN extension value (OCTET STRING wrapping a SEQUENCE
-/// of GeneralNames) into (dns names, ipv4 addresses).
-fn parse_san(ext_value: &[u8]) -> (Vec<String>, Vec<[u8; 4]>) {
+/// of GeneralNames) into (dns names, ipv4 addresses). Malformed
+/// SAN is a hard error: the previous parser returned empty lists,
+/// which silently re-enabled CN hostname fallback for a cert
+/// whose SAN was present but unreadable.
+fn parse_san(ext_value: &[u8]) -> Result<(Vec<String>, Vec<[u8; 4]>), X509Error> {
     let mut dns = Vec::new();
     let mut ips = Vec::new();
-    let Ok(mut r) = Der::new(ext_value).seq() else {
-        return (dns, ips);
-    };
+    let mut r = Der::new(ext_value).seq()?;
+    if r.is_empty() {
+        return Err(X509Error::Malformed); // empty GeneralNames
+    }
     while !r.is_empty() {
-        let Ok((tag, v)) = r.read_tlv() else { break };
+        let (tag, v) = r.read_tlv()?;
         match tag {
             0x82 => {
-                // dNSName [2] IA5String
-                if let Ok(text) = core::str::from_utf8(v) {
-                    dns.push(String::from(text));
+                // dNSName [2] IA5String: ASCII, non-empty, LDH + dots
+                // (+ leading "*." wildcard). Anything else is not a
+                // name we will match a hostname against.
+                if v.is_empty()
+                    || !v.iter().all(|&c| c.is_ascii_alphanumeric()
+                        || matches!(c, b'-' | b'.' | b'*' | b'_'))
+                {
+                    return Err(X509Error::Malformed);
                 }
+                let text = core::str::from_utf8(v).map_err(|_| X509Error::Malformed)?;
+                dns.push(String::from(text));
             }
             0x87 => {
-                // iPAddress [7] OCTET STRING, 4 bytes for IPv4
+                // iPAddress [7]: 4 bytes IPv4 or 16 bytes IPv6.
                 if v.len() == 4 {
                     ips.push([v[0], v[1], v[2], v[3]]);
+                } else if v.len() != 16 {
+                    return Err(X509Error::Malformed);
                 }
             }
-            _ => {}
+            // Other GeneralName forms ([0]..[8]) are legal in a SAN
+            // we do not use; unknown tags are not.
+            0xa0 | 0x81 | 0xa3 | 0xa4 | 0xa5 | 0x86 | 0x88 => {}
+            _ => return Err(X509Error::Malformed),
         }
     }
-    (dns, ips)
+    Ok((dns, ips))
 }
 
-
-/// Parse extKeyUsage value: SEQUENCE OF OID.
-fn parse_eku(ext_value: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let mut r = Der::new(ext_value).seq().ok()?;
-    let mut out = Vec::new();
+/// Parse extKeyUsage value: SEQUENCE OF OID, at least one, all
+/// OIDs. Malformed EKU is a hard error — previously it parsed as
+/// "extension absent", i.e. unrestricted.
+fn parse_eku(ext_value: &[u8]) -> Result<Vec<Vec<u8>>, X509Error> {
+    let mut r = Der::new(ext_value).seq()?;
+    if r.is_empty() {
+        return Err(X509Error::Malformed);
+    }
+    let mut out: Vec<Vec<u8>> = Vec::new();
     while !r.is_empty() {
-        let (tag, v) = r.read_tlv().ok()?;
-        if tag == 0x06 {
-            out.push(v.to_vec());
+        let (tag, v) = r.read_tlv()?;
+        if tag != 0x06 || !valid_oid(v) {
+            return Err(X509Error::Malformed);
+        }
+        if out.iter().any(|o| o == v) {
+            return Err(X509Error::Malformed);
+        }
+        out.push(v.to_vec());
+    }
+    Ok(out)
+}
+
+/// Parse keyUsage value: BIT STRING, DER-minimal (unused bits
+/// zero, final byte non-zero). Returns the usage bitmask.
+fn parse_key_usage(ext_value: &[u8]) -> Result<u16, X509Error> {
+    let mut r = Der::new(ext_value);
+    let v = r.expect(0x03)?;
+    if !r.is_empty() || v.len() < 2 || v.len() > 3 {
+        return Err(X509Error::Malformed);
+    }
+    let unused = v[0];
+    if unused > 7 {
+        return Err(X509Error::Malformed);
+    }
+    let bytes = &v[1..];
+    if bytes[bytes.len() - 1] == 0 {
+        return Err(X509Error::Malformed); // non-minimal
+    }
+    if unused > 0 && bytes[bytes.len() - 1] & ((1u8 << unused) - 1) != 0 {
+        return Err(X509Error::Malformed); // unused bits must be zero
+    }
+    let mut mask = 0u16;
+    for (i, &byte) in bytes.iter().enumerate() {
+        for bit in 0..8 {
+            if byte & (0x80 >> bit) != 0 {
+                mask |= 1u16 << (i * 8 + bit);
+            }
         }
     }
-    Some(out)
+    if mask == 0 {
+        return Err(X509Error::Malformed);
+    }
+    Ok(mask)
+}
+
+/// Parse basicConstraints value: SEQUENCE { BOOLEAN cA DEFAULT
+/// FALSE, INTEGER pathLenConstraint OPTIONAL }. Proper DER walk —
+/// the previous byte-pattern match misread long-form lengths and
+/// never extracted pathLen at all. pathLen is only meaningful
+/// (and only legal) when cA is TRUE.
+fn parse_basic_constraints(ext_value: &[u8]) -> Result<(bool, Option<u32>), X509Error> {
+    let mut r = Der::new(ext_value).seq()?;
+    let mut is_ca = false;
+    let mut path_len = None;
+    if !r.is_empty() && r.buf[r.pos] == 0x01 {
+        let v = r.expect(0x01)?;
+        // BOOLEAN TRUE is 0xFF in DER. Explicit FALSE (0x00)
+        // should be omitted as the default, but some CAs encode
+        // it anyway — accept it as FALSE; any other value is
+        // malformed.
+        match v {
+            [0xff] => is_ca = true,
+            [0x00] => is_ca = false,
+            _ => return Err(X509Error::Malformed),
+        }
+    }
+    if !r.is_empty() {
+        let v = r.expect(0x02)?;
+        if !is_ca {
+            return Err(X509Error::Malformed);
+        }
+        path_len = Some(parse_uint32(v)?);
+    }
+    if !r.is_empty() {
+        return Err(X509Error::Malformed);
+    }
+    Ok((is_ca, path_len))
 }
 
 /// Parse authorityInfoAccess: SEQUENCE OF AccessDescription
@@ -536,23 +775,50 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate, X509Error> {
     let signature_scheme = parse_sig_scheme(sig_alg_value)?;
     let sig_bitstring = cert.expect(0x03)?;
     let signature = bit_string_contents(sig_bitstring)?.to_vec();
+    if !cert.is_empty() {
+        return Err(X509Error::Malformed);
+    }
 
     // TBSCertificate fields, in order.
     let mut tbs_r = Der::new(tbs_value);
-    // Optional [0] EXPLICIT version.
+    // Optional [0] EXPLICIT version (0=v1, 1=v2, 2=v3).
+    let mut version = 0u32;
     if !tbs_r.is_empty() && tbs_r.buf[tbs_r.pos] == 0xa0 {
-        let (_, _) = tbs_r.read_tlv()?;
+        let (_, v) = tbs_r.read_tlv()?;
+        let mut inner = Der::new(v);
+        version = parse_uint32(inner.expect(0x02)?)?;
+        if version > 2 || !inner.is_empty() {
+            return Err(X509Error::Malformed);
+        }
     }
     let serial = tbs_r.expect(0x02)?.to_vec();
-    let _sig_alg2 = tbs_r.expect(0x30)?;
+    if serial.is_empty() || serial.len() > 20 || serial[0] & 0x80 != 0
+        || serial.iter().all(|&b| b == 0)
+    {
+        return Err(X509Error::Malformed);
+    }
+    // The TBS signature AlgorithmIdentifier MUST be identical to
+    // the outer one (RFC 5280 §4.1.1.2) — compare the exact DER
+    // contents. The previous parser discarded the TBS copy, so a
+    // cert could claim one algorithm inside the signed bytes and
+    // another outside.
+    let tbs_sig_alg = tbs_r.expect(0x30)?;
+    if tbs_sig_alg != sig_alg_value {
+        return Err(X509Error::Malformed);
+    }
     let issuer = tbs_r.expect(0x30)?.to_vec();
+    if issuer.is_empty() {
+        return Err(X509Error::Malformed);
+    }
     // validity SEQUENCE { notBefore, notAfter }
-    let validity = tbs_r.seq()?;
-    let mut validity = validity;
+    let mut validity = tbs_r.seq()?;
     let (nb_tag, nb_val) = validity.read_tlv()?;
     let not_before = parse_time(nb_tag, nb_val)?;
     let (na_tag, na_val) = validity.read_tlv()?;
     let not_after = parse_time(na_tag, na_val)?;
+    if !validity.is_empty() || not_after < not_before {
+        return Err(X509Error::Malformed);
+    }
     let subject = tbs_r.expect(0x30)?.to_vec();
     // subjectPublicKeyInfo SEQUENCE { algorithm, subjectPublicKey }
     let spki_value = tbs_r.expect(0x30)?;
@@ -560,14 +826,26 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate, X509Error> {
     let spki_alg_value = spki.expect(0x30)?;
     let (spki_oid, spki_params) = parse_alg_id(spki_alg_value)?;
     let spki_bitstring = spki.expect(0x03)?;
+    if !spki.is_empty() {
+        return Err(X509Error::Malformed);
+    }
     let spki_bits = bit_string_contents(spki_bitstring)?;
     let spki_bits_owned = spki_bits.to_vec();
     let public_key = if spki_oid == oid::RSA_ENCRYPTION {
+        if !params_absent_or_null(spki_alg_value)? {
+            return Err(X509Error::Malformed);
+        }
         let mut rsa_r = Der::new(spki_bits);
         let rsa_value = rsa_r.expect(0x30)?;
+        if !rsa_r.is_empty() {
+            return Err(X509Error::Malformed);
+        }
         let mut rsa = Der::new(rsa_value);
         let n_bytes = rsa.expect(0x02)?.to_vec();
         let e_bytes = rsa.expect(0x02)?.to_vec();
+        if !rsa.is_empty() {
+            return Err(X509Error::Malformed);
+        }
         PublicKey::Rsa(RsaPublicKey::from_be_bytes(&n_bytes, &e_bytes))
     } else if spki_oid == oid::EC_PUBLIC_KEY {
         let curve = match spki_params {
@@ -588,51 +866,86 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate, X509Error> {
         PublicKey::Unsupported
     };
 
-    // Extensions [3] EXPLICIT — may be absent, and other optional
-    // fields (issuerUniqueID / subjectUniqueID / extensions) follow
-    // the SPKI in order; only [3] matters here.
+    // Optional TBS tail, in order: issuerUniqueID [1],
+    // subjectUniqueID [2], extensions [3] (v3 only). Anything
+    // else, out of order, or repeated is malformed.
     let mut san_dns = Vec::new();
     let mut san_ip = Vec::new();
+    let mut has_san = false;
     let mut is_ca: Option<bool> = None;
+    let mut path_len: Option<u32> = None;
+    let mut key_usage: Option<u16> = None;
     let mut ext_key_usage: Option<Vec<Vec<u8>>> = None;
     let mut ocsp_urls: Vec<String> = Vec::new();
     let mut crl_urls: Vec<String> = Vec::new();
+    let mut last_tail_tag = 0xa0u8;
     while !tbs_r.is_empty() {
         let (tag, v) = tbs_r.read_tlv()?;
+        if !(0xa1..=0xa3).contains(&tag) || tag <= last_tail_tag {
+            return Err(X509Error::Malformed);
+        }
+        last_tail_tag = tag;
         if tag != 0xa3 {
+            if version == 0 {
+                return Err(X509Error::Malformed); // unique IDs are v2+
+            }
             continue;
+        }
+        if version != 2 {
+            return Err(X509Error::Malformed); // extensions are v3 only
         }
         let mut exts_outer = Der::new(v);
         let exts_value = exts_outer.expect(0x30)?;
+        if !exts_outer.is_empty() {
+            return Err(X509Error::Malformed);
+        }
         let mut exts = Der::new(exts_value);
+        if exts.is_empty() {
+            return Err(X509Error::Malformed);
+        }
+        // RFC 5280: a certificate MUST NOT contain more than one
+        // instance of any extension. The previous parser let a
+        // later duplicate silently override an earlier one.
+        let mut seen_oids: Vec<Vec<u8>> = Vec::new();
         while !exts.is_empty() {
             let mut ext = exts.seq()?;
             let ext_oid = ext.expect(0x06)?;
-            // Optional BOOLEAN critical.
+            if !valid_oid(ext_oid) {
+                return Err(X509Error::Malformed);
+            }
+            if seen_oids.iter().any(|o| o == ext_oid) {
+                return Err(X509Error::Malformed);
+            }
+            seen_oids.push(ext_oid.to_vec());
+            // Optional BOOLEAN critical (explicit FALSE accepted
+            // as non-critical, as some encoders emit it).
             if !ext.is_empty() && ext.buf[ext.pos] == 0x01 {
-                let _ = ext.read_tlv()?;
+                let critical = ext.expect(0x01)?;
+                if critical != [0xff] && critical != [0x00] {
+                    return Err(X509Error::Malformed);
+                }
             }
             let ext_value = ext.expect(0x04)?;
+            if !ext.is_empty() {
+                return Err(X509Error::Malformed);
+            }
             if ext_oid == oid::SAN {
-                let (d, i) = parse_san(ext_value);
+                has_san = true;
+                let (d, i) = parse_san(ext_value)?;
                 san_dns = d;
                 san_ip = i;
             } else if ext_oid == oid::EXT_KEY_USAGE {
-                ext_key_usage = parse_eku(ext_value);
+                ext_key_usage = Some(parse_eku(ext_value)?);
+            } else if ext_oid == oid::KEY_USAGE {
+                key_usage = Some(parse_key_usage(ext_value)?);
             } else if ext_oid == oid::AIA {
                 ocsp_urls = parse_aia_ocsp(ext_value);
             } else if ext_oid == oid::CDP {
                 crl_urls = parse_cdp_uris(ext_value);
             } else if ext_oid == oid::BASIC_CONSTRAINTS {
-                // value: SEQUENCE { BOOLEAN cA DEFAULT FALSE, ... }
-                // cA TRUE is encoded 01 01 FF.
-                is_ca = Some(
-                    ext_value.len() >= 5
-                        && ext_value[0] == 0x30
-                        && ext_value[2] == 0x01
-                        && ext_value[3] == 0x01
-                        && ext_value[4] == 0xff,
-                );
+                let (ca, pl) = parse_basic_constraints(ext_value)?;
+                is_ca = Some(ca);
+                path_len = pl;
             }
         }
     }
@@ -651,8 +964,11 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate, X509Error> {
         public_key,
         san_dns,
         san_ip,
+        has_san,
         common_name,
         is_ca,
+        path_len,
+        key_usage,
         ext_key_usage,
         ocsp_urls,
         crl_urls,
@@ -694,23 +1010,34 @@ fn ascii_eq_ignore_case(a: &str, b: &str) -> bool {
 }
 
 /// Does `pattern` (a SAN dNSName, possibly `*.example.com`) match
-/// `host`? A wildcard matches exactly one left-most label.
+/// `host`? A wildcard matches exactly one left-most label, the
+/// suffix must itself contain a dot, and a literal "*" host or a
+/// pattern with "*" anywhere else never matches.
 pub fn hostname_matches(pattern: &str, host: &str) -> bool {
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.')
+        || host.contains("..") || host.contains('*')
+    {
+        return false;
+    }
     if let Some(suffix) = pattern.strip_prefix("*.") {
-        if ascii_eq_ignore_case(pattern, host) {
-            return true;
+        if !suffix.contains('.') || suffix.contains('*') {
+            return false;
         }
         let Some((first, rest)) = host.split_once('.') else {
             return false;
         };
         !first.is_empty() && ascii_eq_ignore_case(rest, suffix)
     } else {
-        ascii_eq_ignore_case(pattern, host)
+        !pattern.contains('*') && ascii_eq_ignore_case(pattern, host)
     }
 }
 
 /// Check the leaf certificate against `host` (DNS name or IPv4
-/// literal "a.b.c.d"). SAN first, CN fallback for DNS names only.
+/// literal "a.b.c.d"). When a SAN extension is present it is the
+/// only source of names — CN fallback applies solely to certs
+/// with no SAN at all (RFC 5280 / CABF deprecate CN; the previous
+/// code fell back whenever SAN yielded no DNS names, including
+/// malformed or IP-only SANs).
 fn check_hostname(cert: &Certificate, host: &str) -> Result<(), X509Error> {
     let ip = parse_ipv4(host);
     match ip {
@@ -727,10 +1054,9 @@ fn check_hostname(cert: &Certificate, host: &str) -> Result<(), X509Error> {
                     return Ok(());
                 }
             }
-            if !cert.san_dns.is_empty() {
+            if cert.has_san {
                 return Err(X509Error::HostnameMismatch);
             }
-            // No SAN: fall back to the most-specific CN.
             if !cert.common_name.is_empty() && hostname_matches(&cert.common_name, host) {
                 Ok(())
             } else {
@@ -793,12 +1119,14 @@ pub fn verify_chain(
     let leaf = parse_certificate(&chain_der[0])?;
     check_hostname(&leaf, host)?;
     check_validity(&leaf, now_unix)?;
-    // Stage 76 EKU: a leaf whose extKeyUsage excludes serverAuth
-    // (e.g. a clientAuth-only cert presented by a server) is
-    // rejected. Absent EKU = unrestricted (RFC 5280). Intermediate
-    // EKU constraints are not enforced — documented limit.
-    if !leaf.eku_allows(eku::SERVER_AUTH) {
-        crate::println!("[x509] leaf EKU does not permit serverAuth — rejecting");
+    // Leaf EKU/keyUsage: a leaf whose extKeyUsage excludes
+    // serverAuth (e.g. a clientAuth-only cert presented by a
+    // server), or whose keyUsage excludes digitalSignature (it
+    // must sign CertificateVerify), is rejected. Absent
+    // extensions are unrestricted (RFC 5280). Intermediate
+    // constraints are enforced in build_path.
+    if !leaf.eku_allows(eku::SERVER_AUTH) || !leaf.ku_allows(ku::DIGITAL_SIGNATURE) {
+        crate::println!("[x509] leaf EKU/keyUsage does not permit serverAuth — rejecting");
         return Err(X509Error::WrongKeyUsage);
     }
     let mut certs: Vec<Certificate> = alloc::vec![leaf];
@@ -819,12 +1147,24 @@ pub fn verify_chain(
         crate::println!("[x509] WARNING: chain does not terminate at a Mozilla root; trying TEST-ONLY anchor");
         let anchor = parse_certificate(crate::tls::test_ca::TEST_CA_DER)?;
         let mut visited: Vec<usize> = alloc::vec![0];
-        if build_path_test(&certs, 0, &mut visited, now_unix, &anchor) {
+        if build_path_test(&certs, 0, &mut visited, now_unix, &anchor, 0) {
             crate::println!("[x509] WARNING: accepted via TEST-ONLY anchor");
             return Ok(certs[0].clone());
         }
     }
     Err(X509Error::ChainDoesNotTerminateAtAnchor)
+}
+
+/// Constraints on a presented intermediate CA certifying the
+/// cert below it: basicConstraints cA, EKU permitting serverAuth,
+/// keyUsage permitting keyCertSign, and pathLenConstraint (at
+/// most that many CA certs may sit below it). Absent EKU/keyUsage
+/// are unrestricted; absent basicConstraints is not a CA.
+fn intermediate_allows(cand: &Certificate, ca_below: usize) -> bool {
+    cand.is_ca == Some(true)
+        && cand.eku_allows(eku::SERVER_AUTH)
+        && cand.ku_allows(ku::KEY_CERT_SIGN)
+        && cand.path_len.map(|pl| ca_below <= pl as usize).unwrap_or(true)
 }
 
 fn build_path(
@@ -866,7 +1206,7 @@ fn build_path(
         if visited.contains(&j) || cand.subject != cert.issuer {
             continue;
         }
-        if cand.is_ca != Some(true) {
+        if !intermediate_allows(cand, ca_below) {
             continue;
         }
         if check_validity(cand, now).is_err() {
@@ -891,6 +1231,7 @@ fn build_path_test(
     visited: &mut Vec<usize>,
     now: Option<u64>,
     anchor: &Certificate,
+    ca_below: usize,
 ) -> bool {
     if visited.len() > 6 {
         return false;
@@ -905,7 +1246,9 @@ fn build_path_test(
         return true;
     }
     for (j, cand) in certs.iter().enumerate() {
-        if visited.contains(&j) || cand.subject != cert.issuer || cand.is_ca != Some(true) {
+        if visited.contains(&j) || cand.subject != cert.issuer
+            || !intermediate_allows(cand, ca_below)
+        {
             continue;
         }
         if check_validity(cand, now).is_err() {
@@ -915,7 +1258,7 @@ fn build_path_test(
             continue;
         }
         visited.push(j);
-        if build_path_test(certs, j, visited, now, anchor) {
+        if build_path_test(certs, j, visited, now, anchor, ca_below + 1) {
             return true;
         }
         visited.pop();
@@ -987,14 +1330,18 @@ pub struct RootAnchor {
 /// contents, as stored by the parser). Hash is a lookup index
 /// only; signature verification decides trust.
 pub fn find_roots(issuer: &[u8]) -> Vec<RootAnchor> {
-    let blob = crate::tls::roots::ROOTS_LRS1;
+    let blob: &[u8] = &crate::tls::roots::ROOTS_LRS1;
     let mut out = Vec::new();
     if blob.len() < 16 || &blob[0..4] != b"LRS1" {
         return out;
     }
     let want = crate::crypto::sha256::hash(issuer);
     let mut pos = 16usize;
-    while pos + 32 <= blob.len() {
+    // Every record is bounds-checked before slicing: a truncated
+    // or corrupt store yields fewer anchors, never a panic (the
+    // previous code sliced pos+32+klen unchecked and split kind-5
+    // keys at klen-4 without checking klen >= 4).
+    while blob.len() - pos >= 32 {
         let hash = &blob[pos..pos + 16];
         let nb = u32::from_le_bytes(blob[pos+16..pos+20].try_into().unwrap()) as u64;
         let na = u32::from_le_bytes(blob[pos+20..pos+24].try_into().unwrap()) as u64;
@@ -1002,27 +1349,41 @@ pub fn find_roots(issuer: &[u8]) -> Vec<RootAnchor> {
         let kind = blob[pos + 28];
         let path_len_raw = blob[pos + 29];
         let klen = u16::from_le_bytes(blob[pos+30..pos+32].try_into().unwrap()) as usize;
+        if blob.len() - pos - 32 < klen {
+            break; // truncated final record
+        }
         let key_bytes = &blob[pos + 32..pos + 32 + klen];
         if hash == &want[..16] {
             let key = match kind {
-                1 => PublicKey::Rsa(RsaPublicKey::from_be_bytes(key_bytes, &[0x01, 0x00, 0x01])),
-                5 => {
+                1 if klen >= 128 => Some(PublicKey::Rsa(
+                    RsaPublicKey::from_be_bytes(key_bytes, &[0x01, 0x00, 0x01]))),
+                5 if klen > 4 => {
                     let (m, e) = key_bytes.split_at(klen - 4);
                     let exp = u32::from_le_bytes(e.try_into().unwrap());
-                    PublicKey::Rsa(RsaPublicKey::from_be_bytes(m, &exp.to_be_bytes()))
+                    if exp >= 3 && exp % 2 == 1 {
+                        Some(PublicKey::Rsa(
+                            RsaPublicKey::from_be_bytes(m, &exp.to_be_bytes())))
+                    } else {
+                        None
+                    }
                 }
-                2 => PublicKey::Ec(crate::crypto::ecdsa::Curve::P256, key_bytes.to_vec()),
-                3 => PublicKey::Ec(crate::crypto::ecdsa::Curve::P384, key_bytes.to_vec()),
-                4 => PublicKey::Ec(crate::crypto::ecdsa::Curve::P521, key_bytes.to_vec()),
-                _ => PublicKey::Unsupported,
+                2 if klen == 65 => Some(PublicKey::Ec(
+                    crate::crypto::ecdsa::Curve::P256, key_bytes.to_vec())),
+                3 if klen == 97 => Some(PublicKey::Ec(
+                    crate::crypto::ecdsa::Curve::P384, key_bytes.to_vec())),
+                4 if klen == 133 => Some(PublicKey::Ec(
+                    crate::crypto::ecdsa::Curve::P521, key_bytes.to_vec())),
+                _ => None,
             };
-            out.push(RootAnchor {
-                not_before: nb,
-                not_after: na,
-                distrust_after: da,
-                path_len: if path_len_raw == 0xFF { None } else { Some(path_len_raw) },
-                key,
-            });
+            if let Some(key) = key {
+                out.push(RootAnchor {
+                    not_before: nb,
+                    not_after: na,
+                    distrust_after: da,
+                    path_len: if path_len_raw == 0xFF { None } else { Some(path_len_raw) },
+                    key,
+                });
+            }
         }
         pos += 32 + klen;
     }

@@ -23,7 +23,10 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{record_header, u24_len, ContentType, TlsError, MAX_RECORD_LEN};
+use super::{
+    alert_description, record_header, u24_len, ContentType, TlsError,
+    MAX_CIPHERTEXT_RECORD_LEN, MAX_HANDSHAKE_MSG_LEN, MAX_PLAINTEXT_RECORD_LEN,
+};
 use crate::crypto::chacha20::{ChaCha20Poly1305, KEY_SIZE as CHACHA_KEY_SIZE, NONCE_SIZE};
 use crate::crypto::{ecdsa, hkdf, rng, sha256, x25519};
 use crate::println;
@@ -354,11 +357,11 @@ impl TlsServerSession {
     }
 
     /// Feed raw TCP bytes. Returns (wire bytes to send, decrypted
-    /// application plaintext). On error the session is dead; any
-    /// alert to send is in the wire bytes of the Ok path taken
-    /// just before the error surfaced... in practice: when this
-    /// returns Err, `take_alert` holds the alert record to flush
-    /// before closing, if one was generated.
+    /// application plaintext). On error the session is dead and
+    /// `take_pending_alert` holds the fatal alert record (plus
+    /// any wire bytes queued before the error) to flush before
+    /// closing. Previously only ClientHello failures generated
+    /// an alert; every later fatal error silently dropped.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>), TlsError> {
         if self.phase == Phase::Closed {
             return Err(TlsError::IoError);
@@ -366,16 +369,60 @@ impl TlsServerSession {
         self.rx_buf.extend_from_slice(bytes);
         let mut wire = Vec::new();
         let mut plain = Vec::new();
+        match self.feed_inner(&mut wire, &mut plain) {
+            Ok(()) => Ok((wire, plain)),
+            Err(e) => {
+                if e != TlsError::AlertReceived && self.pending_alert.is_empty() {
+                    let mut pending = wire;
+                    pending.extend_from_slice(&self.fatal_alert_record(e));
+                    self.pending_alert = pending;
+                }
+                self.phase = Phase::Closed;
+                Err(e)
+            }
+        }
+    }
+
+    /// Fatal alert record with the keys current for the phase:
+    /// plaintext before the server flight, handshake keys while
+    /// awaiting client Finished, application keys once established.
+    fn fatal_alert_record(&mut self, error: TlsError) -> Vec<u8> {
+        let description = alert_description(error);
+        match self.phase {
+            Phase::ClientFinished => self.encrypt_record(true, 21, &[2, description]),
+            Phase::Established => self.encrypt_record(false, 21, &[2, description]),
+            _ => self.alert_record(2, description),
+        }
+    }
+
+    fn feed_inner(
+        &mut self,
+        wire: &mut Vec<u8>,
+        plain: &mut Vec<u8>,
+    ) -> Result<(), TlsError> {
         loop {
-            // Need a complete record.
             if self.rx_buf.len() < 5 {
                 break;
             }
             let ct = self.rx_buf[0];
-            let len = u16::from_be_bytes([self.rx_buf[3], self.rx_buf[4]]) as usize;
-            if len > MAX_RECORD_LEN {
-                self.phase = Phase::Closed;
+            // Legacy record version: 0x0303, except an initial
+            // ClientHello record may carry 0x0301 (RFC 8446 §5.1).
+            let version_ok = (self.rx_buf[1] == 0x03 && self.rx_buf[2] == 0x03)
+                || (ct == 22
+                    && self.phase == Phase::ClientHello
+                    && self.rx_buf[1] == 0x03
+                    && self.rx_buf[2] == 0x01);
+            if !version_ok {
                 return Err(TlsError::InvalidMessage);
+            }
+            let len = u16::from_be_bytes([self.rx_buf[3], self.rx_buf[4]]) as usize;
+            let limit = match ct {
+                23 => MAX_CIPHERTEXT_RECORD_LEN,
+                20 | 21 | 22 => MAX_PLAINTEXT_RECORD_LEN,
+                _ => return Err(TlsError::InvalidMessage),
+            };
+            if len > limit {
+                return Err(TlsError::RecordOverflow);
             }
             if self.rx_buf.len() < 5 + len {
                 break;
@@ -385,88 +432,80 @@ impl TlsServerSession {
             self.rx_buf.drain(..5 + len);
 
             match ct {
-                20 => continue, // ChangeCipherSpec: skip (middlebox compat)
+                20 => {
+                    // ChangeCipherSpec: exactly [1], handshake only.
+                    if fragment != [1] || self.phase == Phase::Established {
+                        return Err(TlsError::InvalidMessage);
+                    }
+                    continue;
+                }
                 21 => {
-                    // Plaintext alert: only valid pre-handshake;
-                    // either way the peer is done.
-                    self.phase = Phase::Closed;
+                    if fragment.len() != 2 {
+                        return Err(TlsError::InvalidMessage);
+                    }
                     return Err(TlsError::AlertReceived);
                 }
                 22 => {
                     // Plaintext handshake: only the ClientHello.
                     if self.phase != Phase::ClientHello {
-                        self.phase = Phase::Closed;
                         return Err(TlsError::InvalidMessage);
                     }
                     self.hs_buf.extend_from_slice(&fragment);
+                    if self.hs_buf.len() > MAX_HANDSHAKE_MSG_LEN {
+                        return Err(TlsError::RecordOverflow);
+                    }
                     if let Some((msg_type, body, raw)) = self.take_handshake_message()? {
                         if msg_type != 1 {
-                            self.phase = Phase::Closed;
+                            return Err(TlsError::InvalidMessage);
+                        }
+                        if !self.hs_buf.is_empty() {
+                            // Bundled extra plaintext handshake bytes.
                             return Err(TlsError::InvalidMessage);
                         }
                         self.transcript.extend_from_slice(&raw);
-                        match self.process_client_hello(&body) {
-                            Ok(flight) => wire.extend_from_slice(&flight),
-                            Err(e) => {
-                                wire.extend_from_slice(&self.alert_record(2, alert_for(e)));
-                                self.phase = Phase::Closed;
-                                // Hand the caller the alert to flush
-                                // by returning it as wire bytes with
-                                // an empty plaintext, then erroring
-                                // on the next feed. Simpler: stash
-                                // and report via a dedicated path.
-                                self.pending_alert = wire;
-                                return Err(e);
-                            }
-                        }
+                        let flight = self.process_client_hello(&body)?;
+                        wire.extend_from_slice(&flight);
                     }
                 }
                 23 => {
-                    // Encrypted record: handshake keys before the
-                    // client Finished, application keys after.
                     let (inner_type, content) = self.decrypt_record(&header, &mut fragment)?;
                     match inner_type {
                         22 => {
                             self.hs_buf.extend_from_slice(&content);
+                            if self.hs_buf.len() > MAX_HANDSHAKE_MSG_LEN {
+                                return Err(TlsError::RecordOverflow);
+                            }
                             while let Some((msg_type, body, raw)) =
                                 self.take_handshake_message()?
                             {
                                 self.handle_encrypted_handshake(
-                                    msg_type, &body, &raw, &mut wire,
+                                    msg_type, &body, &raw, wire,
                                 )?;
                             }
                         }
                         23 => {
                             if self.phase != Phase::Established {
-                                self.phase = Phase::Closed;
                                 return Err(TlsError::InvalidMessage);
                             }
                             plain.extend_from_slice(&content);
                         }
                         21 => {
-                            // Alert: close_notify or fatal; either
-                            // way the peer is done. Plaintext
-                            // already collected is still delivered
-                            // on the next feed... no: deliver now
-                            // by returning Ok with what we have and
-                            // marking closed; the caller checks
-                            // is_closed after draining plaintext.
+                            if content.len() != 2 {
+                                return Err(TlsError::InvalidMessage);
+                            }
+                            // close_notify or fatal alert: peer is
+                            // done; deliver plaintext collected so
+                            // far, caller checks is_closed.
                             self.phase = Phase::Closed;
-                            return Ok((wire, plain));
+                            return Ok(());
                         }
-                        _ => {
-                            self.phase = Phase::Closed;
-                            return Err(TlsError::InvalidMessage);
-                        }
+                        _ => return Err(TlsError::InvalidMessage),
                     }
                 }
-                _ => {
-                    self.phase = Phase::Closed;
-                    return Err(TlsError::InvalidMessage);
-                }
+                _ => return Err(TlsError::InvalidMessage),
             }
         }
-        Ok((wire, plain))
+        Ok(())
     }
 
     /// Alert record generated by the last failed `feed`, to flush
@@ -482,9 +521,8 @@ impl TlsServerSession {
         let len = ((self.hs_buf[1] as usize) << 16)
             | ((self.hs_buf[2] as usize) << 8)
             | self.hs_buf[3] as usize;
-        if len > 64 * 1024 {
-            self.phase = Phase::Closed;
-            return Err(TlsError::InvalidMessage);
+        if len > MAX_HANDSHAKE_MSG_LEN {
+            return Err(TlsError::RecordOverflow);
         }
         if self.hs_buf.len() < 4 + len {
             return Ok(None);
@@ -510,8 +548,7 @@ impl TlsServerSession {
         header: &[u8; 5],
         fragment: &mut [u8],
     ) -> Result<(u8, Vec<u8>), TlsError> {
-        if fragment.len() < 16 {
-            self.phase = Phase::Closed;
+        if fragment.len() < 17 {
             return Err(TlsError::DecryptError);
         }
         let (key, iv, seq) = match self.phase {
@@ -525,11 +562,11 @@ impl TlsServerSession {
                 self.client_app_iv,
                 self.client_app_seq,
             ),
-            _ => {
-                self.phase = Phase::Closed;
-                return Err(TlsError::InvalidMessage);
-            }
+            _ => return Err(TlsError::InvalidMessage),
         };
+        if seq == u64::MAX {
+            return Err(TlsError::RecordOverflow);
+        }
         let (ct, tag) = fragment.split_at_mut(fragment.len() - 16);
         let mut tag_arr = [0u8; 16];
         tag_arr.copy_from_slice(tag);
@@ -541,68 +578,107 @@ impl TlsServerSession {
             &tag_arr,
         );
         if !ok {
-            self.phase = Phase::Closed;
             return Err(TlsError::BadRecordMac);
         }
         match self.phase {
             Phase::ClientFinished => self.client_hs_seq += 1,
             _ => self.client_app_seq += 1,
         }
+        if ct.len() > MAX_PLAINTEXT_RECORD_LEN + 1 {
+            return Err(TlsError::RecordOverflow);
+        }
         let mut end = ct.len();
         while end > 0 && ct[end - 1] == 0 {
             end -= 1;
         }
         if end == 0 {
-            self.phase = Phase::Closed;
             return Err(TlsError::InvalidMessage);
         }
         Ok((ct[end - 1], ct[..end - 1].to_vec()))
     }
 
+    /// Encrypt into one or more records (plaintext chunked at
+    /// the 2^14 record limit; handshake messages may span
+    /// records, application data is simply split).
     fn encrypt_record(
         &mut self,
         handshake_keys: bool,
         inner_type: u8,
         plaintext: &[u8],
     ) -> Vec<u8> {
-        let mut inner = plaintext.to_vec();
-        inner.push(inner_type);
-        let (key, iv, seq) = if handshake_keys {
-            let seq = self.server_hs_seq;
-            self.server_hs_seq += 1;
-            (self.server_hs_key, self.server_hs_iv, seq)
+        let mut out = Vec::with_capacity(plaintext.len() + 64);
+        let chunks: Vec<&[u8]> = if plaintext.is_empty() {
+            alloc::vec![&[]]
         } else {
-            let seq = self.server_app_seq;
-            self.server_app_seq += 1;
-            (self.server_app_key, self.server_app_iv, seq)
+            plaintext.chunks(MAX_PLAINTEXT_RECORD_LEN).collect()
         };
-        let aad = record_header(
-            ContentType::ApplicationData,
-            (inner.len() + 16) as u16,
-        );
-        let tag = ChaCha20Poly1305::encrypt_in_place(
-            &key,
-            &nonce(&iv, seq),
-            &aad,
-            &mut inner,
-        );
-        let mut out = Vec::with_capacity(5 + inner.len() + 16);
-        out.extend_from_slice(&aad);
-        out.extend_from_slice(&inner);
-        out.extend_from_slice(&tag);
+        for chunk in chunks {
+            let mut inner = chunk.to_vec();
+            inner.push(inner_type);
+            let (key, iv, seq) = if handshake_keys {
+                let seq = self.server_hs_seq;
+                self.server_hs_seq = seq.saturating_add(1);
+                (self.server_hs_key, self.server_hs_iv, seq)
+            } else {
+                let seq = self.server_app_seq;
+                self.server_app_seq = seq.saturating_add(1);
+                (self.server_app_key, self.server_app_iv, seq)
+            };
+            let aad = record_header(
+                ContentType::ApplicationData,
+                (inner.len() + 16) as u16,
+            );
+            let tag = ChaCha20Poly1305::encrypt_in_place(
+                &key,
+                &nonce(&iv, seq),
+                &aad,
+                &mut inner,
+            );
+            out.extend_from_slice(&aad);
+            out.extend_from_slice(&inner);
+            out.extend_from_slice(&tag);
+        }
         out
     }
 
     /// Encrypt application data into TLS records (≤16 KiB each).
+    /// Phase-guarded: outside Established this emits nothing
+    /// instead of sealing with zero/uninitialised application
+    /// keys (the previous behaviour before the handshake or
+    /// after close).
     pub fn encrypt_app(&mut self, plaintext: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(plaintext.len() + 64);
-        for chunk in plaintext.chunks(16384) {
-            out.extend_from_slice(&self.encrypt_record(false, 23, chunk));
+        if self.phase != Phase::Established {
+            println!("[tls-server] encrypt_app outside Established phase — dropping");
+            return Vec::new();
         }
-        if plaintext.is_empty() {
-            out.extend_from_slice(&self.encrypt_record(false, 23, &[]));
+        self.encrypt_record(false, 23, plaintext)
+    }
+
+    /// Send a KeyUpdate and roll our sending keys.
+    pub fn key_update(&mut self, request_peer_update: bool) -> Vec<u8> {
+        if self.phase != Phase::Established {
+            return Vec::new();
         }
-        out
+        let msg = handshake_message(24, &[request_peer_update as u8]);
+        let wire = self.encrypt_record(false, 22, &msg);
+        self.roll_server_app_secret();
+        wire
+    }
+
+    fn roll_client_app_secret(&mut self) {
+        let next = hkdf::expand_label(&self.client_app_secret, b"traffic upd", &[], 32);
+        self.client_app_secret.copy_from_slice(&next);
+        self.client_app_key = expand_key(&self.client_app_secret);
+        self.client_app_iv = expand_iv(&self.client_app_secret);
+        self.client_app_seq = 0;
+    }
+
+    fn roll_server_app_secret(&mut self) {
+        let next = hkdf::expand_label(&self.server_app_secret, b"traffic upd", &[], 32);
+        self.server_app_secret.copy_from_slice(&next);
+        self.server_app_key = expand_key(&self.server_app_secret);
+        self.server_app_iv = expand_iv(&self.server_app_secret);
+        self.server_app_seq = 0;
     }
 
     /// Encrypted close_notify record, for a clean shutdown.
@@ -621,17 +697,19 @@ impl TlsServerSession {
         msg_type: u8,
         body: &[u8],
         raw: &[u8],
-        _wire: &mut Vec<u8>,
+        wire: &mut Vec<u8>,
     ) -> Result<(), TlsError> {
         match (self.phase, msg_type) {
             (Phase::ClientFinished, 20) => {
+                if body.len() != 32 {
+                    return Err(TlsError::InvalidMessage);
+                }
                 // Verify client Finished over CH..server Finished
                 // (the transcript as it stands, before this msg).
                 let key = finished_key(&self.client_hs_secret);
                 let expected = sha256::hmac(&key, &sha256::hash(&self.transcript));
                 if !crate::crypto::constant_time_eq(&expected, body) {
                     println!("[tls-server] client Finished MAC mismatch");
-                    self.phase = Phase::Closed;
                     return Err(TlsError::BadFinished);
                 }
                 self.transcript.extend_from_slice(raw);
@@ -640,20 +718,19 @@ impl TlsServerSession {
                 Ok(())
             }
             (Phase::Established, 24) => {
-                // KeyUpdate: roll the client application secret.
-                // body[0]: 0 = not requested, 1 = update requested
-                // (we do not send our own KeyUpdate; our sending
-                // keys stay valid, which the RFC permits).
-                let next = hkdf::expand_label(
-                    &self.client_app_secret,
-                    b"traffic upd",
-                    &[],
-                    32,
-                );
-                self.client_app_secret.copy_from_slice(&next);
-                self.client_app_key = expand_key(&self.client_app_secret);
-                self.client_app_iv = expand_iv(&self.client_app_secret);
-                self.client_app_seq = 0;
+                // KeyUpdate: body is exactly update_requested.
+                // Roll the client secret; if update was requested
+                // we MUST answer with our own KeyUpdate (and roll
+                // our sending keys) before further application
+                // data — the previous code ignored the request.
+                if body.len() != 1 || body[0] > 1 {
+                    return Err(TlsError::IllegalParameter);
+                }
+                self.roll_client_app_secret();
+                if body[0] == 1 {
+                    let response = self.key_update(false);
+                    wire.extend_from_slice(&response);
+                }
                 Ok(())
             }
             _ => {
@@ -661,7 +738,6 @@ impl TlsServerSession {
                     "[tls-server] unexpected encrypted handshake message {} in phase {:?}",
                     msg_type, self.phase
                 );
-                self.phase = Phase::Closed;
                 Err(TlsError::InvalidMessage)
             }
         }
@@ -715,11 +791,11 @@ impl TlsServerSession {
         self.transcript.extend_from_slice(&server_hello);
 
         // Handshake secrets from the transcript CH..SH.
-        let shared = x25519::shared_secret(&server_private, &client_share);
-        if shared.iter().all(|&b| b == 0) {
+        let Some(shared) = x25519::shared_secret_checked(&server_private, &client_share)
+        else {
             println!("[tls-server] X25519 shared secret is all zero (small-order point)");
-            return Err(TlsError::HandshakeFailure);
-        }
+            return Err(TlsError::IllegalParameter);
+        };
         let early_secret = hkdf::extract(&[0u8; 32], &[0u8; 32]);
         let derived = hkdf::derive_secret(&early_secret, hkdf::labels::DERIVED, &[]);
         self.handshake_secret = hkdf::extract(&derived, &shared);
@@ -831,13 +907,6 @@ fn finished_key(secret: &[u8; 32]) -> [u8; 32] {
     out
 }
 
-fn alert_for(error: TlsError) -> u8 {
-    match error {
-        TlsError::UnsupportedVersion => 70, // protocol_version
-        TlsError::UnsupportedCipherSuite | TlsError::UnsupportedSignatureScheme => 40,
-        _ => 40, // handshake_failure
-    }
-}
 
 struct ClientHelloInfo {
     session_id: Vec<u8>,
@@ -847,6 +916,12 @@ struct ClientHelloInfo {
     offers_ecdsa_p256: bool,
 }
 
+/// Strict ClientHello parse. The previous parser ignored
+/// legacy_version, accepted oversized session IDs, odd/empty
+/// cipher-suite lists, any compression methods, trailing bytes,
+/// duplicate extensions, and inner length fields that disagreed
+/// with the enclosing extension — all of which a TLS 1.3 server
+/// must reject (RFC 8446 §4.1.2, §4.2).
 fn parse_client_hello(body: &[u8]) -> Result<ClientHelloInfo, TlsError> {
     let mut pos = 0usize;
     let need = |pos: usize, n: usize| -> Result<(), TlsError> {
@@ -857,10 +932,15 @@ fn parse_client_hello(body: &[u8]) -> Result<ClientHelloInfo, TlsError> {
         }
     };
     need(pos, 2 + 32)?;
-    pos += 2; // legacy_version
-    pos += 32; // random
+    if u16::from_be_bytes([body[pos], body[pos + 1]]) != 0x0303 {
+        return Err(TlsError::InvalidMessage); // legacy_version
+    }
+    pos += 2 + 32; // legacy_version + random
     need(pos, 1)?;
     let session_id_len = body[pos] as usize;
+    if session_id_len > 32 {
+        return Err(TlsError::IllegalParameter);
+    }
     pos += 1;
     need(pos, session_id_len)?;
     let session_id = body[pos..pos + session_id_len].to_vec();
@@ -868,23 +948,32 @@ fn parse_client_hello(body: &[u8]) -> Result<ClientHelloInfo, TlsError> {
     need(pos, 2)?;
     let suites_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
     pos += 2;
+    if suites_len < 2 || suites_len % 2 != 0 {
+        return Err(TlsError::InvalidMessage);
+    }
     need(pos, suites_len)?;
     let mut offers_chacha = false;
     for i in (0..suites_len).step_by(2) {
-        if pos + i + 1 < body.len()
-            && u16::from_be_bytes([body[pos + i], body[pos + i + 1]]) == 0x1303
-        {
+        if u16::from_be_bytes([body[pos + i], body[pos + i + 1]]) == 0x1303 {
             offers_chacha = true;
         }
     }
     pos += suites_len;
     need(pos, 1)?;
     let compression_len = body[pos] as usize;
-    pos += 1 + compression_len;
+    pos += 1;
+    need(pos, compression_len)?;
+    // legacy_compression_methods must be exactly [null].
+    if compression_len != 1 || body[pos] != 0 {
+        return Err(TlsError::IllegalParameter);
+    }
+    pos += compression_len;
     need(pos, 2)?;
     let exts_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
     pos += 2;
-    need(pos, exts_len)?;
+    if pos + exts_len != body.len() {
+        return Err(TlsError::InvalidMessage);
+    }
     let exts_end = pos + exts_len;
 
     let mut info = ClientHelloInfo {
@@ -894,73 +983,110 @@ fn parse_client_hello(body: &[u8]) -> Result<ClientHelloInfo, TlsError> {
         x25519_share: None,
         offers_ecdsa_p256: false,
     };
-    while pos + 4 <= exts_end {
+    let mut supported_groups: Vec<u16> = Vec::new();
+    let mut seen: Vec<u16> = Vec::new();
+    while pos < exts_end {
+        if pos + 4 > exts_end {
+            return Err(TlsError::InvalidMessage);
+        }
         let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
         let ext_len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
         pos += 4;
-        if pos + ext_len > exts_end {
+        if pos + ext_len > exts_end || seen.contains(&ext_type) {
             return Err(TlsError::InvalidMessage);
         }
+        seen.push(ext_type);
         let data = &body[pos..pos + ext_len];
         match ext_type {
             0x002B => {
-                // supported_versions: list length byte + versions.
-                if !data.is_empty() {
-                    let list_len = data[0] as usize;
-                    for i in (0..list_len).step_by(2) {
-                        if 1 + i + 1 < data.len()
-                            && u16::from_be_bytes([data[1 + i], data[2 + i]]) == 0x0304
-                        {
-                            info.offers_tls13 = true;
-                        }
+                // supported_versions: list length byte + versions,
+                // exactly consuming the extension.
+                if data.is_empty()
+                    || data[0] as usize != data.len() - 1
+                    || data[0] < 2
+                    || data[0] % 2 != 0
+                {
+                    return Err(TlsError::InvalidMessage);
+                }
+                for i in (0..data[0] as usize).step_by(2) {
+                    if u16::from_be_bytes([data[1 + i], data[2 + i]]) == 0x0304 {
+                        info.offers_tls13 = true;
                     }
                 }
             }
             0x0033 => {
-                // key_share: shares length u16, then entries of
-                // group u16 + key length u16 + key.
-                if data.len() >= 2 {
-                    let shares_len =
-                        u16::from_be_bytes([data[0], data[1]]) as usize;
-                    let mut spos = 2usize;
-                    let send = (2 + shares_len).min(data.len());
-                    while spos + 4 <= send {
-                        let group =
-                            u16::from_be_bytes([data[spos], data[spos + 1]]);
-                        let key_len =
-                            u16::from_be_bytes([data[spos + 2], data[spos + 3]])
-                                as usize;
-                        spos += 4;
-                        if spos + key_len > send {
-                            break;
-                        }
-                        if group == 0x001D && key_len == 32 {
-                            let mut share = [0u8; 32];
-                            share.copy_from_slice(&data[spos..spos + 32]);
-                            info.x25519_share = Some(share);
-                        }
-                        spos += key_len;
+                // key_share: shares length u16 exactly consuming
+                // the rest, entries exactly consuming that, no
+                // duplicate groups, X25519 share exactly 32 bytes.
+                if data.len() < 2 {
+                    return Err(TlsError::InvalidMessage);
+                }
+                let shares_len = u16::from_be_bytes([data[0], data[1]]) as usize;
+                if 2 + shares_len != data.len() || shares_len == 0 {
+                    return Err(TlsError::InvalidMessage);
+                }
+                let mut spos = 2usize;
+                let mut groups: Vec<u16> = Vec::new();
+                while spos < data.len() {
+                    if spos + 4 > data.len() {
+                        return Err(TlsError::InvalidMessage);
                     }
+                    let group = u16::from_be_bytes([data[spos], data[spos + 1]]);
+                    let key_len =
+                        u16::from_be_bytes([data[spos + 2], data[spos + 3]]) as usize;
+                    spos += 4;
+                    if key_len == 0 || spos + key_len > data.len()
+                        || groups.contains(&group)
+                    {
+                        return Err(TlsError::InvalidMessage);
+                    }
+                    groups.push(group);
+                    if group == 0x001D {
+                        if key_len != 32 {
+                            return Err(TlsError::IllegalParameter);
+                        }
+                        let mut share = [0u8; 32];
+                        share.copy_from_slice(&data[spos..spos + 32]);
+                        info.x25519_share = Some(share);
+                    }
+                    spos += key_len;
+                }
+            }
+            0x000A => {
+                // supported_groups: list length + even group list.
+                if data.len() < 4
+                    || u16::from_be_bytes([data[0], data[1]]) as usize != data.len() - 2
+                    || (data.len() - 2) % 2 != 0
+                {
+                    return Err(TlsError::InvalidMessage);
+                }
+                for i in (0..data.len() - 2).step_by(2) {
+                    supported_groups
+                        .push(u16::from_be_bytes([data[2 + i], data[3 + i]]));
                 }
             }
             0x000D => {
-                // signature_algorithms: list length u16 + schemes.
-                if data.len() >= 2 {
-                    let list_len =
-                        u16::from_be_bytes([data[0], data[1]]) as usize;
-                    for i in (0..list_len).step_by(2) {
-                        if 2 + i + 1 < data.len()
-                            && u16::from_be_bytes([data[2 + i], data[3 + i]])
-                                == 0x0403
-                        {
-                            info.offers_ecdsa_p256 = true;
-                        }
+                // signature_algorithms: list length + even schemes.
+                if data.len() < 4
+                    || u16::from_be_bytes([data[0], data[1]]) as usize != data.len() - 2
+                    || (data.len() - 2) % 2 != 0
+                {
+                    return Err(TlsError::InvalidMessage);
+                }
+                for i in (0..data.len() - 2).step_by(2) {
+                    if u16::from_be_bytes([data[2 + i], data[3 + i]]) == 0x0403 {
+                        info.offers_ecdsa_p256 = true;
                     }
                 }
             }
             _ => {}
         }
         pos += ext_len;
+    }
+    // A key share for a group not in supported_groups (or with
+    // supported_groups absent) is illegal (RFC 8446 §4.2.8).
+    if info.x25519_share.is_some() && !supported_groups.contains(&0x001D) {
+        return Err(TlsError::IllegalParameter);
     }
     Ok(info)
 }

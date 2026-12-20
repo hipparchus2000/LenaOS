@@ -180,6 +180,8 @@ pub enum TlsError {
     BadFinished = 11,
     UnsupportedSignatureScheme = 12,
     HelloRetryRequest = 13,
+    RecordOverflow = 14,
+    IllegalParameter = 15,
     Unknown = 255,
 }
 
@@ -196,8 +198,29 @@ const HRR_RANDOM: [u8; 32] = [
     0xC8, 0xA8, 0x33, 0x9C,
 ];
 
-/// Maximum TLS record fragment we accept (2^14 + a little slack).
-const MAX_RECORD_LEN: usize = 16384 + 1024;
+/// RFC 8446 §5.1 record limits: TLSPlaintext fragment <= 2^14,
+/// TLSCiphertext fragment <= 2^14 + 256. The previous single
+/// 17408 cap accepted records larger than either limit.
+pub(crate) const MAX_PLAINTEXT_RECORD_LEN: usize = 16384;
+pub(crate) const MAX_CIPHERTEXT_RECORD_LEN: usize = 16384 + 256;
+/// Cap on one handshake message (certificate chains included).
+pub(crate) const MAX_HANDSHAKE_MSG_LEN: usize = 128 * 1024;
+
+/// Alert description for a fatal error (RFC 8446 §6.2).
+pub(crate) fn alert_description(error: TlsError) -> u8 {
+    match error {
+        TlsError::BadRecordMac | TlsError::DecryptError => 20, // bad_record_mac
+        TlsError::RecordOverflow => 22,                        // record_overflow
+        TlsError::HandshakeFailure => 40,                      // handshake_failure
+        TlsError::CertificateError => 42,                      // bad_certificate
+        TlsError::IllegalParameter | TlsError::UnsupportedCipherSuite
+        | TlsError::UnsupportedSignatureScheme => 47,          // illegal_parameter
+        TlsError::InvalidMessage => 50,                        // decode_error
+        TlsError::BadFinished => 51,                           // decrypt_error
+        TlsError::UnsupportedVersion => 70,                    // protocol_version
+        _ => 80,                                               // internal_error
+    }
+}
 
 /// Overall handshake deadline (ms from TCP connect).
 const HANDSHAKE_DEADLINE_MS: u64 = 30_000;
@@ -335,7 +358,7 @@ impl TlsConnection {
         exts.extend_from_slice(&0x0002u16.to_be_bytes());
         exts.extend_from_slice(&0x001du16.to_be_bytes());
         // signature_algorithms.
-        let sig_algs: [u16; 7] = [0x0804, 0x0403, 0x0401, 0x0805, 0x0503, 0x0501, 0x0603]; // RSA-PSS/PKCS1 + ECDSA P-256/384/521 (Stage 69)
+        let sig_algs: [u16; 9] = [0x0804, 0x0403, 0x0401, 0x0805, 0x0503, 0x0501, 0x0806, 0x0603, 0x0601]; // RSA-PSS/PKCS1 + ECDSA P-256/384/521
         exts.extend_from_slice(&0x000du16.to_be_bytes());
         exts.extend_from_slice(&((sig_algs.len() * 2 + 2) as u16).to_be_bytes());
         exts.extend_from_slice(&((sig_algs.len() * 2) as u16).to_be_bytes());
@@ -365,7 +388,10 @@ impl TlsConnection {
     }
 
     /// Parse a ServerHello handshake message body. Returns the
-    /// server's X25519 share.
+    /// server's X25519 share. Strict: legacy_version 0x0303,
+    /// session_id echoing ours (empty), null compression,
+    /// extensions exactly consuming the body with no duplicates
+    /// and only supported_versions + key_share present.
     pub fn process_server_hello(&mut self, body: &[u8]) -> Result<[u8; 32], TlsError> {
         let mut pos = 0usize;
         let need = |pos: usize, n: usize| -> Result<(), TlsError> {
@@ -376,7 +402,9 @@ impl TlsConnection {
             }
         };
         need(pos, 2)?;
-        let _legacy_version = u16::from_be_bytes([body[pos], body[pos + 1]]);
+        if u16::from_be_bytes([body[pos], body[pos + 1]]) != 0x0303 {
+            return Err(TlsError::InvalidMessage);
+        }
         pos += 2;
         need(pos, 32)?;
         let mut server_random = [0u8; 32];
@@ -388,7 +416,14 @@ impl TlsConnection {
         }
         need(pos, 1)?;
         let session_id_len = body[pos] as usize;
-        pos += 1 + session_id_len;
+        pos += 1;
+        need(pos, session_id_len)?;
+        if session_id_len != 0 {
+            // We sent an empty legacy_session_id; the server must
+            // echo it exactly (RFC 8446 §4.1.3).
+            return Err(TlsError::IllegalParameter);
+        }
+        pos += session_id_len;
         need(pos, 2)?;
         let suite = u16::from_be_bytes([body[pos], body[pos + 1]]);
         pos += 2;
@@ -398,43 +433,54 @@ impl TlsConnection {
         }
         self.cipher_suite = Some(CipherSuite::Chacha20Poly1305Sha256);
         need(pos, 1)?;
-        let _compression = body[pos];
+        if body[pos] != 0 {
+            return Err(TlsError::IllegalParameter); // legacy_compression_method
+        }
         pos += 1;
-        // Extensions.
         need(pos, 2)?;
         let exts_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
         pos += 2;
-        need(pos, exts_len)?;
+        if pos + exts_len != body.len() {
+            return Err(TlsError::InvalidMessage);
+        }
         let exts_end = pos + exts_len;
         let mut key_share: Option<[u8; 32]> = None;
         let mut version_ok = false;
-        while pos + 4 <= exts_end {
+        let mut seen: Vec<u16> = Vec::new();
+        while pos < exts_end {
+            if pos + 4 > exts_end {
+                return Err(TlsError::InvalidMessage);
+            }
             let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
             let ext_len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
             pos += 4;
-            if pos + ext_len > exts_end {
+            if pos + ext_len > exts_end || seen.contains(&ext_type) {
                 return Err(TlsError::InvalidMessage);
             }
+            seen.push(ext_type);
             let data = &body[pos..pos + ext_len];
             match ext_type {
                 0x002b => {
-                    // supported_versions
-                    if data.len() >= 2 && u16::from_be_bytes([data[0], data[1]]) == 0x0304 {
-                        version_ok = true;
+                    if data.len() != 2
+                        || u16::from_be_bytes([data[0], data[1]]) != 0x0304
+                    {
+                        println!("[tls] server did not negotiate TLS 1.3");
+                        return Err(TlsError::UnsupportedVersion);
                     }
+                    version_ok = true;
                 }
                 0x0033 => {
-                    // key_share: group(2) + key_exchange_len(2) + key
-                    if data.len() == 36
-                        && u16::from_be_bytes([data[0], data[1]]) == 0x001d
-                        && u16::from_be_bytes([data[2], data[3]]) == 32
+                    if data.len() != 36
+                        || u16::from_be_bytes([data[0], data[1]]) != 0x001d
+                        || u16::from_be_bytes([data[2], data[3]]) != 32
                     {
-                        let mut share = [0u8; 32];
-                        share.copy_from_slice(&data[4..36]);
-                        key_share = Some(share);
+                        return Err(TlsError::IllegalParameter);
                     }
+                    let mut share = [0u8; 32];
+                    share.copy_from_slice(&data[4..36]);
+                    key_share = Some(share);
                 }
-                _ => {}
+                _ => return Err(TlsError::IllegalParameter),
             }
             pos += ext_len;
         }
@@ -545,22 +591,28 @@ impl TlsConnection {
     /// Encrypt one handshake record's fragment with the handshake
     /// keys (client direction): the full handshake message
     /// (header + body) plus the inner content type 22, AEAD-sealed.
-    /// Used for the client Finished message.
-    fn encrypt_hs_record(&mut self, msg: &[u8]) -> Vec<u8> {
+    /// Used for the client Finished message; phase-guarded so it
+    /// cannot be used with uninitialised keys.
+    fn encrypt_hs_record(&mut self, msg: &[u8]) -> Result<Vec<u8>, TlsError> {
+        if self.state != TlsState::FinishedReceived {
+            return Err(TlsError::HandshakeFailure);
+        }
+        if msg.len() > MAX_PLAINTEXT_RECORD_LEN - 1 || self.client_hs_seq == u64::MAX {
+            return Err(TlsError::RecordOverflow);
+        }
         let mut inner = msg.to_vec();
         inner.push(ContentType::Handshake as u8);
         let nonce = Self::nonce(&self.client_hs_iv, self.client_hs_seq);
         self.client_hs_seq += 1;
-        // AAD is the record header, with the ciphertext length.
         let aad = record_header(ContentType::ApplicationData, (inner.len() + 16) as u16);
         let tag = ChaCha20Poly1305::encrypt_in_place(&self.client_hs_key, &nonce, &aad, &mut inner);
         inner.extend_from_slice(&tag);
-        inner
+        Ok(inner)
     }
 
     /// Decrypt one handshake record fragment (server direction).
     fn decrypt_hs_record(&mut self, header: &[u8; 5], fragment: &mut [u8]) -> Result<Vec<u8>, TlsError> {
-        if fragment.len() < 16 {
+        if fragment.len() < 16 || self.server_hs_seq == u64::MAX {
             return Err(TlsError::DecryptError);
         }
         let (ct, tag) = fragment.split_at_mut(fragment.len() - 16);
@@ -572,7 +624,9 @@ impl TlsConnection {
         if !ok {
             return Err(TlsError::BadRecordMac);
         }
-        // Strip padding zeros + inner content type.
+        if ct.len() > MAX_PLAINTEXT_RECORD_LEN + 1 {
+            return Err(TlsError::RecordOverflow);
+        }
         let mut end = ct.len();
         while end > 0 && ct[end - 1] == 0 {
             end -= 1;
@@ -580,17 +634,22 @@ impl TlsConnection {
         if end == 0 {
             return Err(TlsError::InvalidMessage);
         }
-        let inner_type = ct[end - 1];
-        if inner_type != ContentType::Handshake as u8 {
-            // Only handshake messages are expected here.
+        if ct[end - 1] != ContentType::Handshake as u8 {
             return Err(TlsError::InvalidMessage);
         }
         Ok(ct[..end - 1].to_vec())
     }
 
-    /// Encrypt application data (client direction). `inner_type` is
-    /// 23 for data, 21 for alerts (close_notify).
-    fn encrypt_app_record(&mut self, inner_type: u8, plaintext: &[u8]) -> Vec<u8> {
+    /// Encrypt application data (client direction). Phase-guarded:
+    /// before Connected (or after Closed) this fails instead of
+    /// sealing with zero/uninitialised application keys.
+    fn encrypt_app_record(&mut self, inner_type: u8, plaintext: &[u8]) -> Result<Vec<u8>, TlsError> {
+        if self.state != TlsState::Connected {
+            return Err(TlsError::HandshakeFailure);
+        }
+        if plaintext.len() > MAX_PLAINTEXT_RECORD_LEN || self.client_app_seq == u64::MAX {
+            return Err(TlsError::RecordOverflow);
+        }
         let mut inner = plaintext.to_vec();
         inner.push(inner_type);
         let nonce = Self::nonce(&self.client_app_iv, self.client_app_seq);
@@ -598,7 +657,7 @@ impl TlsConnection {
         let aad = record_header(ContentType::ApplicationData, (inner.len() + 16) as u16);
         let tag = ChaCha20Poly1305::encrypt_in_place(&self.client_app_key, &nonce, &aad, &mut inner);
         inner.extend_from_slice(&tag);
-        inner
+        Ok(inner)
     }
 
     /// Decrypt an application-data record (server direction).
@@ -608,7 +667,10 @@ impl TlsConnection {
         header: &[u8; 5],
         fragment: &mut [u8],
     ) -> Result<(u8, Vec<u8>), TlsError> {
-        if fragment.len() < 16 {
+        if self.state != TlsState::Connected {
+            return Err(TlsError::HandshakeFailure);
+        }
+        if fragment.len() < 16 || self.server_app_seq == u64::MAX {
             return Err(TlsError::DecryptError);
         }
         let (ct, tag) = fragment.split_at_mut(fragment.len() - 16);
@@ -620,6 +682,9 @@ impl TlsConnection {
         if !ok {
             return Err(TlsError::BadRecordMac);
         }
+        if ct.len() > MAX_PLAINTEXT_RECORD_LEN + 1 {
+            return Err(TlsError::RecordOverflow);
+        }
         let mut end = ct.len();
         while end > 0 && ct[end - 1] == 0 {
             end -= 1;
@@ -628,6 +693,65 @@ impl TlsConnection {
             return Err(TlsError::InvalidMessage);
         }
         Ok((ct[end - 1], ct[..end - 1].to_vec()))
+    }
+
+    /// Roll the server application secret (peer KeyUpdate,
+    /// RFC 8446 §4.6.3 / §7.2 "traffic upd").
+    fn roll_server_app_secret(&mut self) {
+        let next = hkdf::expand_label(&self.server_application_secret, b"traffic upd", &[], 32);
+        self.server_application_secret.copy_from_slice(&next);
+        self.server_app_key = expand_key(&self.server_application_secret);
+        self.server_app_iv = expand_iv(&self.server_application_secret);
+        self.server_app_seq = 0;
+    }
+
+    /// Roll our application secret after sending a KeyUpdate.
+    fn roll_client_app_secret(&mut self) {
+        let next = hkdf::expand_label(&self.client_application_secret, b"traffic upd", &[], 32);
+        self.client_application_secret.copy_from_slice(&next);
+        self.client_app_key = expand_key(&self.client_application_secret);
+        self.client_app_iv = expand_iv(&self.client_application_secret);
+        self.client_app_seq = 0;
+    }
+
+    /// Build a full alert record with whatever keys are current:
+    /// plaintext before handshake keys exist, handshake keys
+    /// mid-handshake, application keys once Connected. Fatal
+    /// errors previously just dropped the connection with no
+    /// alert at all.
+    fn alert_record(&mut self, level: u8, description: u8) -> Vec<u8> {
+        let alert = [level, description];
+        let encrypted = |key: &[u8; CHACHA_KEY_SIZE], iv: &[u8; NONCE_SIZE], seq: u64| {
+            let mut inner = alert.to_vec();
+            inner.push(ContentType::Alert as u8);
+            let nonce = Self::nonce(iv, seq);
+            let aad = record_header(ContentType::ApplicationData, (inner.len() + 16) as u16);
+            let tag = ChaCha20Poly1305::encrypt_in_place(key, &nonce, &aad, &mut inner);
+            inner.extend_from_slice(&tag);
+            let mut out = aad.to_vec();
+            out.extend_from_slice(&inner);
+            out
+        };
+        match self.state {
+            TlsState::Connected => {
+                let seq = self.client_app_seq;
+                self.client_app_seq = seq.saturating_add(1);
+                encrypted(&self.client_app_key, &self.client_app_iv, seq)
+            }
+            TlsState::EncryptedExtensionsReceived
+            | TlsState::CertificateReceived
+            | TlsState::CertificateVerifyReceived
+            | TlsState::FinishedReceived => {
+                let seq = self.client_hs_seq;
+                self.client_hs_seq = seq.saturating_add(1);
+                encrypted(&self.client_hs_key, &self.client_hs_iv, seq)
+            }
+            _ => {
+                let mut out = record_header(ContentType::Alert, 2).to_vec();
+                out.extend_from_slice(&alert);
+                out
+            }
+        }
     }
 }
 
@@ -660,6 +784,9 @@ pub struct TlsStream {
     hs_buf: Vec<u8>,
     /// Leftover decrypted application bytes not yet read.
     app_buf: Vec<u8>,
+    /// Leftover decrypted post-handshake handshake bytes
+    /// (NewSessionTicket / KeyUpdate may span records).
+    app_hs_buf: Vec<u8>,
     /// Partial record bytes (header/fragment) not yet consumed.
     rx_buf: Vec<u8>,
     closed: bool,
@@ -688,6 +815,7 @@ impl TlsStream {
             conn: TlsConnection::new(),
             hs_buf: Vec::new(),
             app_buf: Vec::new(),
+            app_hs_buf: Vec::new(),
             rx_buf: Vec::new(),
             closed: false,
         };
@@ -723,36 +851,67 @@ impl TlsStream {
         Ok(())
     }
 
-    /// Read one raw record. ChangeCipherSpec records are skipped
-    /// (middlebox compat, RFC 8446 §5). Alerts raise `AlertReceived`
-    /// (or `IoError` on close_notify during the handshake).
+    /// Read one raw record, enforcing RFC 8446 §5.1 limits:
+    /// legacy version 0x0303, plaintext fragment <= 16384,
+    /// ciphertext fragment <= 16640, ChangeCipherSpec exactly
+    /// [1] and only before Connected, alerts exactly 2 bytes.
+    /// Alerts raise `AlertReceived`.
     fn read_record(&mut self, deadline: u64) -> Result<(u8, [u8; 5], Vec<u8>), TlsError> {
         loop {
             let mut header = [0u8; 5];
             self.read_exact(&mut header, deadline)?;
             let ct = header[0];
-            let len = u16::from_be_bytes([header[3], header[4]]) as usize;
-            if len > MAX_RECORD_LEN {
+            if header[1] != 0x03 || header[2] != 0x03 {
                 return Err(TlsError::InvalidMessage);
+            }
+            let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+            let limit = match ct {
+                23 => MAX_CIPHERTEXT_RECORD_LEN,
+                20 | 21 | 22 => MAX_PLAINTEXT_RECORD_LEN,
+                _ => return Err(TlsError::InvalidMessage),
+            };
+            if len > limit {
+                return Err(TlsError::RecordOverflow);
             }
             let mut fragment = alloc::vec![0u8; len];
             self.read_exact(&mut fragment, deadline)?;
             match ct {
-                20 => continue, // ChangeCipherSpec: skip
-                21 => {
-                    // Alert: [level, description]
-                    if fragment.len() >= 2 {
-                        println!(
-                            "[tls] alert from server: level {} description {}",
-                            fragment[0], fragment[1]
-                        );
+                20 => {
+                    if fragment != [1] || self.conn.state == TlsState::Connected {
+                        return Err(TlsError::InvalidMessage);
                     }
+                    continue; // ChangeCipherSpec: skip (middlebox compat)
+                }
+                21 => {
+                    if fragment.len() != 2 {
+                        return Err(TlsError::InvalidMessage);
+                    }
+                    println!(
+                        "[tls] alert from server: level {} description {}",
+                        fragment[0], fragment[1]
+                    );
                     return Err(TlsError::AlertReceived);
                 }
                 22 | 23 => return Ok((ct, header, fragment)),
                 _ => return Err(TlsError::InvalidMessage),
             }
         }
+    }
+
+    /// Best-effort fatal alert for `error`, then mark closed.
+    /// Never sent in reply to an alert, a transport failure, or a
+    /// timeout (the peer is gone or not at fault).
+    fn send_fatal_alert(&mut self, error: TlsError) {
+        if matches!(error, TlsError::AlertReceived | TlsError::IoError | TlsError::Timeout) {
+            return;
+        }
+        if self.closed {
+            return;
+        }
+        let record = self.conn.alert_record(2, alert_description(error));
+        let _ = socket::send(self.fd, &record, 0);
+        self.closed = true;
+        self.conn.state = TlsState::Closed;
     }
 
     /// Send one record (plaintext handshake or already-encrypted).
@@ -778,6 +937,9 @@ impl TlsStream {
                 let len = ((self.hs_buf[1] as usize) << 16)
                     | ((self.hs_buf[2] as usize) << 8)
                     | (self.hs_buf[3] as usize);
+                if len > MAX_HANDSHAKE_MSG_LEN {
+                    return Err(TlsError::RecordOverflow);
+                }
                 if self.hs_buf.len() >= 4 + len {
                     let body = self.hs_buf[4..4 + len].to_vec();
                     self.hs_buf.drain(..4 + len);
@@ -816,6 +978,14 @@ impl TlsStream {
     }
 
     fn handshake(&mut self, server_name: &str, deadline: u64) -> Result<(), TlsError> {
+        let result = self.handshake_inner(server_name, deadline);
+        if let Err(e) = result {
+            self.send_fatal_alert(e);
+        }
+        result
+    }
+
+    fn handshake_inner(&mut self, server_name: &str, deadline: u64) -> Result<(), TlsError> {
         println!("[tls] handshake with {} (TLS 1.3, ChaCha20-Poly1305, X25519)", server_name);
         if rng::last_source() == rng::RngSource::Fallback {
             println!("[tls] WARNING: RNG is the non-CSPRNG fallback mixer (no RDRAND)");
@@ -842,7 +1012,12 @@ impl TlsStream {
         let Some(priv_key) = self.conn.private_key else {
             return Err(TlsError::HandshakeFailure);
         };
-        let shared = x25519::shared_secret(&priv_key, &server_share);
+        // Contributory check (RFC 8446 §7.4.2): a low-order
+        // server share forces an all-zero secret — abort.
+        let Some(shared) = x25519::shared_secret_checked(&priv_key, &server_share) else {
+            println!("[tls] X25519 shared secret is all zero (low-order share)");
+            return Err(TlsError::IllegalParameter);
+        };
         self.conn.derive_handshake_secrets(&shared);
         println!("[tls] ServerHello OK (cipher 0x1303, X25519 share received)");
 
@@ -851,10 +1026,31 @@ impl TlsStream {
         let mut cert_der: Vec<Vec<u8>> = Vec::new();
         let mut stapled_ocsp: Option<Vec<u8>> = None;
         let mut cert_verify: Option<(x509::SigScheme, Vec<u8>)> = None;
+        // Strict flight order (RFC 8446 §4): EncryptedExtensions,
+        // Certificate, CertificateVerify, Finished — no repeats,
+        // no reordering, nothing else.
+        let mut flight_stage = 0u8;
         loop {
             let (ht, body) = self.next_handshake_message(true, deadline)?;
+            let expected = match flight_stage {
+                0 => HandshakeType::EncryptedExtensions,
+                1 => HandshakeType::Certificate,
+                2 => HandshakeType::CertificateVerify,
+                _ => HandshakeType::Finished,
+            };
+            if ht == HandshakeType::CertificateRequest {
+                println!("[tls] server requested a client certificate — not supported");
+                return Err(TlsError::HandshakeFailure);
+            }
+            if ht != expected {
+                println!("[tls] unexpected handshake message {:?}, expected {:?}",
+                    ht as u8, expected as u8);
+                return Err(TlsError::InvalidMessage);
+            }
+            flight_stage += 1;
             match ht {
                 HandshakeType::EncryptedExtensions => {
+                    validate_encrypted_extensions(&body)?;
                     self.conn.transcript.extend_from_slice(&{
                         let mut m = Vec::with_capacity(4 + body.len());
                         m.push(ht as u8);
@@ -863,10 +1059,6 @@ impl TlsStream {
                         m
                     });
                     self.conn.state = TlsState::EncryptedExtensionsReceived;
-                }
-                HandshakeType::CertificateRequest => {
-                    println!("[tls] server requested a client certificate — not supported");
-                    return Err(TlsError::HandshakeFailure);
                 }
                 HandshakeType::Certificate => {
                     let (certs, ocsp) = parse_certificate_message(&body)?;
@@ -967,6 +1159,9 @@ impl TlsStream {
                     self.conn.state = TlsState::CertificateVerifyReceived;
                 }
                 HandshakeType::Finished => {
+                    if body.len() != 32 {
+                        return Err(TlsError::InvalidMessage);
+                    }
                     self.conn.verify_server_finished(&body)?;
                     self.conn.transcript.extend_from_slice(&{
                         let mut m = Vec::with_capacity(4 + body.len());
@@ -988,13 +1183,17 @@ impl TlsStream {
             println!("[tls] handshake completed without Certificate/CertificateVerify");
             return Err(TlsError::HandshakeFailure);
         }
+        if !self.hs_buf.is_empty() {
+            // Extra handshake bytes bundled into the server flight.
+            return Err(TlsError::InvalidMessage);
+        }
 
         // 4. Application secrets + our Finished (encrypted with the
         //    client handshake keys).
         self.conn.derive_application_secrets();
         let finished = self.conn.build_client_finished();
         self.conn.transcript.extend_from_slice(&finished);
-        let frag = self.conn.encrypt_hs_record(&finished);
+        let frag = self.conn.encrypt_hs_record(&finished)?;
         self.send_record(ContentType::ApplicationData, &frag)?;
         self.conn.state = TlsState::Connected;
         println!("[tls] handshake complete: TLS 1.3 / TLS_CHACHA20_POLY1305_SHA256");
@@ -1012,16 +1211,120 @@ impl TlsStream {
         if self.closed || self.conn.state != TlsState::Connected {
             return Err(TlsError::IoError);
         }
-        for chunk in data.chunks(16384) {
-            let frag = self.conn.encrypt_app_record(ContentType::ApplicationData as u8, chunk);
+        for chunk in data.chunks(MAX_PLAINTEXT_RECORD_LEN) {
+            let frag = self.conn.encrypt_app_record(ContentType::ApplicationData as u8, chunk)?;
             self.send_record(ContentType::ApplicationData, &frag)?;
         }
         Ok(())
     }
 
+    /// Send a KeyUpdate and roll our sending keys
+    /// (RFC 8446 §4.6.3). `request_peer_update` asks the server
+    /// to roll its sending keys too.
+    pub fn key_update(&mut self, request_peer_update: bool) -> Result<(), TlsError> {
+        if self.closed || self.conn.state != TlsState::Connected {
+            return Err(TlsError::IoError);
+        }
+        let msg = TlsConnection::handshake_message(
+            HandshakeType::KeyUpdate,
+            &[request_peer_update as u8],
+        );
+        let frag = self.conn.encrypt_app_record(ContentType::Handshake as u8, &msg)?;
+        self.send_record(ContentType::ApplicationData, &frag)?;
+        self.conn.roll_client_app_secret();
+        Ok(())
+    }
+
+    /// Process decrypted post-handshake handshake bytes: buffer
+    /// until whole messages arrive, skip NewSessionTicket, and
+    /// actually apply KeyUpdate (roll the server secret; answer
+    /// update_requested with our own KeyUpdate before any further
+    /// application data). Previously every post-handshake message
+    /// was skipped unread, so a server KeyUpdate desynchronised
+    /// the record keys and the next record failed its MAC.
+    fn process_post_handshake(&mut self, plain: &[u8]) -> Result<(), TlsError> {
+        self.app_hs_buf.extend_from_slice(plain);
+        if self.app_hs_buf.len() > MAX_HANDSHAKE_MSG_LEN {
+            return Err(TlsError::RecordOverflow);
+        }
+        while self.app_hs_buf.len() >= 4 {
+            let msg_type = self.app_hs_buf[0];
+            let len = ((self.app_hs_buf[1] as usize) << 16)
+                | ((self.app_hs_buf[2] as usize) << 8)
+                | self.app_hs_buf[3] as usize;
+            if len > MAX_HANDSHAKE_MSG_LEN {
+                return Err(TlsError::RecordOverflow);
+            }
+            if self.app_hs_buf.len() < 4 + len {
+                break;
+            }
+            let body: Vec<u8> = self.app_hs_buf[4..4 + len].to_vec();
+            self.app_hs_buf.drain(..4 + len);
+            match msg_type {
+                4 => validate_new_session_ticket(&body)?,
+                24 => {
+                    // KeyUpdate: body is exactly update_requested.
+                    if body.len() != 1 || body[0] > 1 {
+                        return Err(TlsError::IllegalParameter);
+                    }
+                    self.conn.roll_server_app_secret();
+                    if body[0] == 1 {
+                        self.key_update(false)?;
+                    }
+                }
+                _ => return Err(TlsError::InvalidMessage),
+            }
+        }
+        Ok(())
+    }
+
+    /// Handle one decrypted application-phase record. Returns
+    /// Some(bytes copied) for application data, None to keep
+    /// reading (post-handshake message consumed), Err on fatal
+    /// alert / protocol error. close_notify is Ok(Some(0))-EOF
+    /// signalled via `closed`.
+    fn handle_app_record(
+        &mut self,
+        header: &[u8; 5],
+        fragment: &mut [u8],
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, TlsError> {
+        let (inner_type, plain) = self.conn.decrypt_app_record(header, fragment)?;
+        match inner_type {
+            23 => {
+                let n = core::cmp::min(plain.len(), buf.len());
+                buf[..n].copy_from_slice(&plain[..n]);
+                if plain.len() > n {
+                    self.app_buf.extend_from_slice(&plain[n..]);
+                }
+                Ok(Some(n))
+            }
+            22 => {
+                self.process_post_handshake(&plain)?;
+                Ok(None)
+            }
+            21 => {
+                // Alert: exactly [level, description];
+                // close_notify (0) is clean EOF.
+                if plain.len() != 2 {
+                    return Err(TlsError::InvalidMessage);
+                }
+                self.closed = true;
+                if plain[1] == 0 {
+                    Ok(Some(0))
+                } else {
+                    println!("[tls] alert from server: level {} description {}",
+                        plain[0], plain[1]);
+                    Err(TlsError::AlertReceived)
+                }
+            }
+            _ => Err(TlsError::InvalidMessage),
+        }
+    }
+
     /// Read decrypted application data. Returns 0 on clean EOF
-    /// (close_notify or TCP close). Post-handshake handshake
-    /// messages (e.g. NewSessionTicket) are skipped.
+    /// (close_notify or TCP close). NewSessionTicket is skipped,
+    /// KeyUpdate is applied. Fatal errors send a fatal alert.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
         if !self.app_buf.is_empty() {
             let n = core::cmp::min(self.app_buf.len(), buf.len());
@@ -1040,31 +1343,23 @@ impl TlsStream {
                     self.closed = true;
                     return Ok(0);
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.send_fatal_alert(e);
+                    return Err(e);
+                }
             };
             if ct != 23 {
-                return Err(TlsError::InvalidMessage);
+                let e = TlsError::InvalidMessage;
+                self.send_fatal_alert(e);
+                return Err(e);
             }
-            let (inner_type, plain) = self.conn.decrypt_app_record(&header, &mut fragment)?;
-            match inner_type {
-                23 => {
-                    let n = core::cmp::min(plain.len(), buf.len());
-                    buf[..n].copy_from_slice(&plain[..n]);
-                    if plain.len() > n {
-                        self.app_buf.extend_from_slice(&plain[n..]);
-                    }
-                    return Ok(n);
+            match self.handle_app_record(&header, &mut fragment, buf) {
+                Ok(Some(n)) => return Ok(n),
+                Ok(None) => continue,
+                Err(e) => {
+                    self.send_fatal_alert(e);
+                    return Err(e);
                 }
-                22 => continue, // post-handshake handshake message: skip
-                21 => {
-                    // Alert inside app data: close_notify (0) = EOF.
-                    if plain.first() == Some(&0) {
-                        self.closed = true;
-                        return Ok(0);
-                    }
-                    return Err(TlsError::AlertReceived);
-                }
-                _ => return Err(TlsError::InvalidMessage),
             }
         }
     }
@@ -1073,7 +1368,8 @@ impl TlsStream {
     /// returns Ok(0) when no complete record is available yet,
     /// Ok(n) with decrypted bytes, Err on alert/transport death.
     /// Never waits on the socket; raw bytes are buffered in
-    /// `rx_buf` until a whole record has arrived.
+    /// `rx_buf` until a whole record has arrived. Post-handshake
+    /// messages are processed exactly as in `read`.
     pub fn try_read(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
         if !self.app_buf.is_empty() {
             let n = core::cmp::min(self.app_buf.len(), buf.len());
@@ -1094,7 +1390,6 @@ impl TlsStream {
                     Err(_) => return Err(TlsError::IoError),
                 }
             }
-            // Peer closed and nothing buffered: EOF.
             if self.rx_buf.is_empty()
                 && matches!(
                     crate::net::tcp::state(conn),
@@ -1109,46 +1404,67 @@ impl TlsStream {
                 return Err(TlsError::IoError);
             }
         }
-        // Need a complete record in rx_buf to decrypt.
-        if self.rx_buf.len() < 5 {
-            return Ok(0);
-        }
-        let ct = self.rx_buf[0];
-        let len = u16::from_be_bytes([self.rx_buf[3], self.rx_buf[4]]) as usize;
-        if len > MAX_RECORD_LEN {
-            return Err(TlsError::InvalidMessage);
-        }
-        if self.rx_buf.len() < 5 + len {
-            return Ok(0);
-        }
-        let header: [u8; 5] = self.rx_buf[..5].try_into().unwrap();
-        let mut fragment: Vec<u8> = self.rx_buf[5..5 + len].to_vec();
-        self.rx_buf.drain(..5 + len);
-        match ct {
-            20 => return self.try_read(buf), // ChangeCipherSpec: skip
-            21 => {
-                self.closed = true;
-                return Err(TlsError::AlertReceived);
+        loop {
+            if self.rx_buf.len() < 5 {
+                return Ok(0);
             }
-            23 => {}
-            _ => return Err(TlsError::InvalidMessage),
-        }
-        let (inner_type, plain) = self.conn.decrypt_app_record(&header, &mut fragment)?;
-        match inner_type {
-            23 => {
-                let n = core::cmp::min(plain.len(), buf.len());
-                buf[..n].copy_from_slice(&plain[..n]);
-                if plain.len() > n {
-                    self.app_buf.extend_from_slice(&plain[n..]);
+            let ct = self.rx_buf[0];
+            if self.rx_buf[1] != 0x03 || self.rx_buf[2] != 0x03 {
+                let e = TlsError::InvalidMessage;
+                self.send_fatal_alert(e);
+                return Err(e);
+            }
+            let len = u16::from_be_bytes([self.rx_buf[3], self.rx_buf[4]]) as usize;
+            let limit = match ct {
+                23 => MAX_CIPHERTEXT_RECORD_LEN,
+                20 | 21 | 22 => MAX_PLAINTEXT_RECORD_LEN,
+                _ => {
+                    let e = TlsError::InvalidMessage;
+                    self.send_fatal_alert(e);
+                    return Err(e);
                 }
-                Ok(n)
+            };
+            if len > limit {
+                let e = TlsError::RecordOverflow;
+                self.send_fatal_alert(e);
+                return Err(e);
             }
-            22 => self.try_read(buf), // post-handshake message: skip
-            21 => {
-                self.closed = true;
-                Err(TlsError::AlertReceived)
+            if self.rx_buf.len() < 5 + len {
+                return Ok(0);
             }
-            _ => Err(TlsError::InvalidMessage),
+            let header: [u8; 5] = self.rx_buf[..5].try_into().unwrap();
+            let mut fragment: Vec<u8> = self.rx_buf[5..5 + len].to_vec();
+            self.rx_buf.drain(..5 + len);
+            match ct {
+                20 => {
+                    // CCS is not valid once Connected.
+                    let e = TlsError::InvalidMessage;
+                    self.send_fatal_alert(e);
+                    return Err(e);
+                }
+                21 => {
+                    self.closed = true;
+                    return Err(TlsError::AlertReceived);
+                }
+                23 => match self.handle_app_record(&header, &mut fragment, buf) {
+                    Ok(Some(n)) => {
+                        if n == 0 && self.closed {
+                            return Err(TlsError::IoError); // close_notify
+                        }
+                        return Ok(n);
+                    }
+                    Ok(None) => continue,
+                    Err(e) => {
+                        self.send_fatal_alert(e);
+                        return Err(e);
+                    }
+                },
+                _ => {
+                    let e = TlsError::InvalidMessage;
+                    self.send_fatal_alert(e);
+                    return Err(e);
+                }
+            }
         }
     }
 
@@ -1157,13 +1473,13 @@ impl TlsStream {
         if !self.closed {
             self.closed = true;
             if self.conn.state == TlsState::Connected {
-                // close_notify: alert level warning (1), description 0,
-                // inner content type 21.
-                let frag = self
-                    .conn
-                    .encrypt_app_record(ContentType::Alert as u8, &[1, 0]);
-                let _ = self.send_record(ContentType::ApplicationData, &frag);
+                if let Ok(frag) = self.conn
+                    .encrypt_app_record(ContentType::Alert as u8, &[1, 0])
+                {
+                    let _ = self.send_record(ContentType::ApplicationData, &frag);
+                }
             }
+            self.conn.state = TlsState::Closed;
             let _ = socket::close(self.fd);
         }
     }
@@ -1179,6 +1495,87 @@ impl Drop for TlsStream {
     }
 }
 
+/// Validate EncryptedExtensions: extension list exactly
+/// consuming the body, no duplicates, only extensions we can
+/// make sense of (SNI acknowledgement must be empty;
+/// supported_groups list well-formed). Anything else — ALPN we
+/// never offered, early-data acceptance, etc. — is fatal rather
+/// than silently ignored.
+fn validate_encrypted_extensions(body: &[u8]) -> Result<(), TlsError> {
+    if body.len() < 2 {
+        return Err(TlsError::InvalidMessage);
+    }
+    let exts_len = u16::from_be_bytes([body[0], body[1]]) as usize;
+    if 2 + exts_len != body.len() {
+        return Err(TlsError::InvalidMessage);
+    }
+    let mut pos = 2usize;
+    let end = body.len();
+    let mut seen: Vec<u16> = Vec::new();
+    while pos < end {
+        if pos + 4 > end {
+            return Err(TlsError::InvalidMessage);
+        }
+        let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
+        let ext_len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
+        pos += 4;
+        if pos + ext_len > end || seen.contains(&ext_type) {
+            return Err(TlsError::InvalidMessage);
+        }
+        seen.push(ext_type);
+        let data = &body[pos..pos + ext_len];
+        match ext_type {
+            0x0000 => {
+                if !data.is_empty() {
+                    return Err(TlsError::IllegalParameter);
+                }
+            }
+            0x000a => {
+                // supported_groups: list length + even group list
+                if data.len() < 4
+                    || u16::from_be_bytes([data[0], data[1]]) as usize != data.len() - 2
+                    || (data.len() - 2) % 2 != 0
+                {
+                    return Err(TlsError::InvalidMessage);
+                }
+            }
+            _ => return Err(TlsError::IllegalParameter),
+        }
+        pos += ext_len;
+    }
+    Ok(())
+}
+
+/// Validate a NewSessionTicket body structure (we do not use
+/// resumption, but a malformed ticket is still a protocol error,
+/// not something to skip blindly):
+/// lifetime(4) age_add(4) nonce<1..255> ticket<1..2^16-1>
+/// extensions<0..2^16-2>, exactly consuming the body.
+fn validate_new_session_ticket(body: &[u8]) -> Result<(), TlsError> {
+    if body.len() < 4 + 4 + 1 + 2 + 2 {
+        return Err(TlsError::InvalidMessage);
+    }
+    let mut pos = 8usize;
+    let nonce_len = body[pos] as usize;
+    pos += 1;
+    if nonce_len == 0 || pos + nonce_len + 2 > body.len() {
+        return Err(TlsError::InvalidMessage);
+    }
+    pos += nonce_len;
+    let ticket_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+    pos += 2;
+    if ticket_len == 0 || pos + ticket_len + 2 > body.len() {
+        return Err(TlsError::InvalidMessage);
+    }
+    pos += ticket_len;
+    let exts_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+    pos += 2;
+    if pos + exts_len != body.len() {
+        return Err(TlsError::InvalidMessage);
+    }
+    Ok(())
+}
+
 /// Parse a Certificate handshake message body into DER blobs.
 /// Returns (certificates, stapled OCSP response if the leaf
 /// entry carried a status_request extension — Stage 75).
@@ -1188,9 +1585,14 @@ fn parse_certificate_message(body: &[u8]) -> Result<(Vec<Vec<u8>>, Option<Vec<u8
         return Err(TlsError::InvalidMessage);
     }
     let ctx_len = body[pos] as usize;
+    if ctx_len != 0 {
+        // certificate_request_context must be empty when we did
+        // not send a CertificateRequest (we never do).
+        return Err(TlsError::IllegalParameter);
+    }
     pos += 1 + ctx_len;
     let list_len = read_u24(body, &mut pos)?;
-    if body.len() < pos + list_len {
+    if pos + list_len != body.len() {
         return Err(TlsError::InvalidMessage);
     }
     let list_end = pos + list_len;
@@ -1199,6 +1601,9 @@ fn parse_certificate_message(body: &[u8]) -> Result<(Vec<Vec<u8>>, Option<Vec<u8
     while pos < list_end {
         let cert_len = read_u24(body, &mut pos)?;
         if pos + cert_len > list_end {
+            return Err(TlsError::InvalidMessage);
+        }
+        if cert_len == 0 || cert_len > 16 * 1024 || certs.len() >= 8 {
             return Err(TlsError::InvalidMessage);
         }
         certs.push(body[pos..pos + cert_len].to_vec());
@@ -1237,6 +1642,9 @@ fn parse_certificate_message(body: &[u8]) -> Result<(Vec<Vec<u8>>, Option<Vec<u8
             }
         }
         pos = ext_start + ext_len;
+    }
+    if pos != list_end {
+        return Err(TlsError::InvalidMessage);
     }
     if certs.is_empty() {
         return Err(TlsError::InvalidMessage);

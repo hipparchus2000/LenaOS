@@ -335,11 +335,8 @@ pub fn handshake_respond(
     // e
     chaining = kdf(&chaining, &peer_ephemeral, 1)[0];
     hash = hash2(&hash, &peer_ephemeral);
-    // es
-    let shared_es = x25519::shared_secret(private_key, &peer_ephemeral);
-    if shared_es == [0u8; 32] {
-        return None;
-    }
+    // es (contributory check: low-order peer ephemeral aborts)
+    let shared_es = x25519::shared_secret_checked(private_key, &peer_ephemeral)?;
     let keys = kdf(&chaining, &shared_es, 2);
     chaining = keys[0];
     let key = keys[1];
@@ -350,10 +347,7 @@ pub fn handshake_respond(
     }
     hash = hash2(&hash, &msg[40..88]);
     // ss
-    let shared_ss = x25519::shared_secret(private_key, peer_public);
-    if shared_ss == [0u8; 32] {
-        return None;
-    }
+    let shared_ss = x25519::shared_secret_checked(private_key, peer_public)?;
     let keys = kdf(&chaining, &shared_ss, 2);
     chaining = keys[0];
     let key = keys[1];
@@ -370,9 +364,9 @@ pub fn handshake_respond(
     let _ = &mut eph_private;
     chaining = kdf(&chaining, &eph_public, 1)[0];
     hash = hash2(&hash, &eph_public);
-    let shared_ee = x25519::shared_secret(&eph_private, &peer_ephemeral);
+    let shared_ee = x25519::shared_secret_checked(&eph_private, &peer_ephemeral)?;
     chaining = kdf(&chaining, &shared_ee, 1)[0];
-    let shared_se = x25519::shared_secret(&eph_private, peer_public);
+    let shared_se = x25519::shared_secret_checked(&eph_private, peer_public)?;
     chaining = kdf(&chaining, &shared_se, 1)[0];
     let keys = kdf(&chaining, preshared, 3);
     chaining = keys[0];

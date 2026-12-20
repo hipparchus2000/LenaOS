@@ -1638,6 +1638,10 @@ fn service_framebuffer(conn: &mut Conn, now_ms: u64) {
         conn.dead = true;
         return;
     };
+    if !session.is_established() {
+        conn.dead = true;
+        return;
+    }
     let wire = session.encrypt_app(&msg);
     // One send call for the whole update: the TCP layer
     // segments it and paces itself.
