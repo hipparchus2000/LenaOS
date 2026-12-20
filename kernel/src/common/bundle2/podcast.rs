@@ -1,3 +1,4 @@
+// LENAOS-LINK: 8eddff50-6dba-566f-b881-1d2bc90c8ac2 component=bundle2-podcast area=bundle2-podcast
 //! Podcast player: RSS/Atom subscriptions, episode download,
 //! playback with resume position, OPML import/export.
 //!

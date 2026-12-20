@@ -1,3 +1,4 @@
+// LENAOS-LINK: 6acee907-2e66-57be-bbad-89becd5f6931 component=blake2s area=blake2s
 //! BLAKE2s-256 (RFC 7693), in-tree, no external crates.
 //!
 //! Needed by WireGuard (Noise IKpsk2 uses BLAKE2s for its hash,

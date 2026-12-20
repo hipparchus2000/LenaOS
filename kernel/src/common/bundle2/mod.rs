@@ -1,3 +1,4 @@
+// LENAOS-LINK: c0b1641e-fab4-5d0c-bd2b-fe2199fa6e05 component=bundle2 area=bundle2
 //! Bundle 2 (15 Dec 2026, Jeff's go-ahead): phone-companion
 //! notifications, setup-wizard welcome phase, wallpaper,
 //! face+PIN unlock, voice music, SMB2/3 share, Google Drive

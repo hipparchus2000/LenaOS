@@ -1,3 +1,4 @@
+// LENAOS-LINK: 993508d4-42ac-5bf9-9661-1f4028f3e73c component=vorbis area=vorbis
 //! Vorbis audio decoder (Vorbis I spec), in-tree, no
 //! crates. Slice 14 of the WebM audio programme: the
 //! codec that was inventoried-only and silent while

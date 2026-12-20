@@ -1,3 +1,4 @@
+// LENAOS-LINK: 29bfccbc-12bf-51ad-824d-a622a42e5de7 component=bundle2-wireguard area=bundle2-wireguard
 //! WireGuard inbound VPN (responder), off by default.
 //!
 //! Implements the WireGuard protocol (Noise IKpsk2 over

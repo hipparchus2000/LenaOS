@@ -1,3 +1,4 @@
+// LENAOS-LINK: 1874c015-d874-5bf4-8278-880e0de4443b component=bundle2-selftest area=bundle2-selftest
 //! `bundle2test`: in-guest verification for bundle 2.
 //!
 //! Pure decision cores and parsers are exercised with fixtures;

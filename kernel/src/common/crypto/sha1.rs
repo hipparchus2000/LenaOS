@@ -1,3 +1,4 @@
+// LENAOS-LINK: bd54bd36-ba0d-5258-a24f-a87e24559557 component=sha1 area=sha1
 //! SHA-1 (FIPS 180-1), added Stage 76 for OCSP CertID issuer
 //! hashes (RFC 6960 still defaults to SHA-1 for the issuer name/key
 //! hash — it is an identifier there, not a signature). Do NOT use

@@ -1,3 +1,4 @@
+// LENAOS-LINK: 4fbe157b-02ce-5c3d-be40-5a9f4de38597 component=vp8 area=vp8
 //! VP8 decoding (RFC 6386), in-tree, no external crates:
 //! key frames (lossy WebP, Stage 76) and inter frames
 //! (WebM video). Boolean entropy decoder, segmentation /

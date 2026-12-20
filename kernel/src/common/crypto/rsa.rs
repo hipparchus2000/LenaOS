@@ -1,3 +1,4 @@
+// LENAOS-LINK: 29348cbc-4391-57e7-a1f2-b5cb9360d56c component=rsa area=rsa
 //! RSA signature verification (PKCS#1 v1.5 and RSASSA-PSS).
 //!
 //! Verification only — the kernel never signs with RSA. Public keys

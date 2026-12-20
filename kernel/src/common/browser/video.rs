@@ -1,3 +1,4 @@
+// LENAOS-LINK: 60a11320-94d2-55df-8254-3f4bed46a428 component=video area=video
 //! <video> playback: WebM/VP8 player state machine.
 //!
 //! The in-tree VP8 decoder (vp8.rs) decodes key frames and

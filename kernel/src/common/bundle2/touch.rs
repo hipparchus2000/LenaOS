@@ -1,3 +1,4 @@
+// LENAOS-LINK: 95b4a1bf-a13d-5bb5-8f79-301b8af2381f component=bundle2-touch area=bundle2-touch
 //! Touchscreen + on-screen keyboard.
 //!
 //! Touch: USB HID digitizer support. The xHCI driver claims HID

@@ -1,3 +1,4 @@
+// LENAOS-LINK: 4cfd77ad-f3f9-53c2-9c21-3d916a0c6696 component=regex area=regex
 //! Stage 61 (V8 compatability): a small backtracking regular
 //! expression engine (`no_std`, `alloc` only).
 //!

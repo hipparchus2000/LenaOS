@@ -1,3 +1,4 @@
+// LENAOS-LINK: 4051e8a6-80f6-53dd-a748-d93da67bf57f component=bundle2-vnc area=bundle2-vnc
 //! VNC (RFB) remote-desktop server, encrypted only, off by default.
 //!
 //! A small RFB 3.8 server on TCP/5900 speaking VeNCrypt

@@ -1,3 +1,4 @@
+// LENAOS-LINK: d56415dd-ddc2-5d0e-a497-1b61ffc0fd68 component=bundle2-wallpaper area=bundle2-wallpaper
 //! Wallpaper + dock icon theme: procedural presets + custom image.
 //!
 //! Appearance choices persist together in /BUNDLE2.TXT: the

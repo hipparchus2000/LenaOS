@@ -1,3 +1,4 @@
+// LENAOS-LINK: 73e4de1a-35f1-5423-9bd4-4cac698ed0c4 component=bundle2-facepin area=bundle2-facepin
 //! Face + PIN unlock — BOTH required, with a liveness challenge.
 //!
 //! Policy (the point of the feature): unlock succeeds only when

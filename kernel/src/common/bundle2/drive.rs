@@ -1,3 +1,4 @@
+// LENAOS-LINK: 8fcc8596-3c07-52e0-a67e-fc01d225a077 component=bundle2-drive area=bundle2-drive
 //! Google Drive encrypted mirror — OFF by default.
 //!
 //! Only files explicitly added with `drive add` are mirrored, each

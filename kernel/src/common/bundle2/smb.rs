@@ -1,3 +1,4 @@
+// LENAOS-LINK: 2893322d-361a-5996-b55f-e5d6b308de0d component=bundle2-smb area=bundle2-smb
 //! SMB2/3 file share (server), off by default.
 //!
 //! A bounded SMB2 server over TCP/445 serving one share (default

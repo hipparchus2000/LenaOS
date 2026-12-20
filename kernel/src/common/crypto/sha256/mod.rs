@@ -1,3 +1,4 @@
+// LENAOS-LINK: f8c1505e-33aa-52b9-9459-ac571b3ae7b7 component=sha256 area=sha256
 //! SHA-256 Hash Function
 //!
 //! Implementation of the SHA-256 cryptographic hash function (FIPS 180-4).

@@ -1,3 +1,4 @@
+// LENAOS-LINK: b2093f56-8f31-5404-9335-fba7350383a9 component=bundle2-music area=bundle2-music
 //! Voice music: play by artist / album / song / playlist.
 //!
 //! Library: scans /MUSIC (then /) for .MP3 files, reading ID3v2

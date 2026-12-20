@@ -1,3 +1,4 @@
+// LENAOS-LINK: 3b4cd244-7934-51f6-8465-b8e9442d1d75 component=rng area=rng
 //! Random number generation for TLS and key exchange.
 //!
 //! x86_64: RDRAND (CPUID leaf 1, ECX bit 30), retried up to 10 times

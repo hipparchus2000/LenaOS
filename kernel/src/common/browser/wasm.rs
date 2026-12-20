@@ -1,3 +1,4 @@
+// LENAOS-LINK: 1f56b675-d8b6-5335-b206-5d40d1448ed6 component=wasm area=wasm
 //! WebAssembly engine: binary parser + interpreter for the
 //! core spec (numeric i32/i64/f32/f64, structured control,
 //! tables, memories, globals, imports/exports, data/elem

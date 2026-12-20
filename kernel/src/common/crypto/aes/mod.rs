@@ -1,3 +1,4 @@
+// LENAOS-LINK: 592705f0-dde3-557a-822e-adca05938ee3 component=aes area=aes
 //! AES-GCM AEAD (FIPS 197 AES-128/256 + NIST SP 800-38D GCM).
 //!
 //! Real implementation replacing the previous XOR placeholder, which

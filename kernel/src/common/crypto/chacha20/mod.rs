@@ -1,3 +1,4 @@
+// LENAOS-LINK: 91624cbf-1f4f-50d6-af30-e7d8445ca784 component=chacha20-poly1305 area=chacha20-poly1305
 //! ChaCha20-Poly1305 AEAD
 //!
 //! Implementation of ChaCha20 stream cipher and Poly1305 authenticator (RFC 8439).

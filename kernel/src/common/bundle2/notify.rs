@@ -1,3 +1,4 @@
+// LENAOS-LINK: 9b8cf857-bf3c-5192-8bf0-e194ab8cee8d component=bundle2-notify area=bundle2-notify
 //! Phone-companion notifications.
 //!
 //! Pairing: `notify pair` mints a 128-bit token shown once on the

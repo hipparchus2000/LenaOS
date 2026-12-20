@@ -1,3 +1,4 @@
+// LENAOS-LINK: 0b7d1908-b39f-59da-ac15-b77c49d2ca50 component=bignum area=bignum
 //! Minimal big unsigned integers for RSA verification.
 //!
 //! Little-endian `u32` limbs, heap-allocated. Only the operations RSA

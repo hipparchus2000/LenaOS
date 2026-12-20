@@ -1,3 +1,4 @@
+// LENAOS-LINK: 12254bbc-4c1e-5fb4-8edd-9ad4762077c4 component=hkdf area=hkdf
 //! HKDF (HMAC-based Extract-and-Expand Key Derivation Function)
 //!
 //! Implementation of HKDF as defined in RFC 5869.

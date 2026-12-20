@@ -1,3 +1,4 @@
+// LENAOS-LINK: 0899c5f7-b4be-5369-998a-952be9a7826c component=opus-silk-synth area=opus-silk-synth
 //! SILK reconstruction to PCM (RFC 6716 §4.2.7.5.2-
 //! §4.2.9), in-tree, no crates. Slice 10 toward WebM
 //! audio playback: slice 9 (`opus_silk.rs`) parses the

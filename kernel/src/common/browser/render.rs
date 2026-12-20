@@ -1,3 +1,4 @@
+// LENAOS-LINK: ca6a186d-f755-5ce5-8f23-bf868ea05581 component=browser-render area=browser-render
 //! Rendering Engine
 //!
 //! Renders the layout tree to a framebuffer.
