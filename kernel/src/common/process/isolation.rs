@@ -2620,6 +2620,83 @@ pub unsafe fn vtd_read_fault(base_virt: u64, cap: u64) -> VtdFaultRecord {
     { let _ = (base_virt, cap); VtdFaultRecord::default() }
 }
 
+// ---- Slice 9: per-tab runtime switching + permanent VT-d ----
+// Runtime tab switching: each browser tab owns a certified domain
+// root; focusing a tab is a CR3 switch decision (flush on root or
+// generation change), closing/crashing the active tab returns to
+// the kernel root. Stale generations never switch.
+pub const MAX_RUNTIME_TABS: usize = 16;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabSwitch { pub from_tab: u32, pub to_tab: u32, pub root_phys: u64, pub generation: u32, pub flush_tlb: bool }
+#[derive(Debug, Clone, Copy)]
+struct RuntimeTab { tab: u32, root_phys: u64, generation: u32, live: bool }
+pub struct TabRuntime {
+    tabs: [RuntimeTab; MAX_RUNTIME_TABS], pub active_tab: u32,
+    pub switches: u32, pub refused_stale: u32, pub kernel_returns: u32,
+}
+impl TabRuntime {
+    pub const fn new() -> Self { Self { tabs: [RuntimeTab{tab:0,root_phys:0,generation:0,live:false}; MAX_RUNTIME_TABS], active_tab: 0, switches: 0, refused_stale: 0, kernel_returns: 0 } }
+    pub fn register(&mut self, tab: u32, root_phys: u64, generation: u32) -> bool {
+        if tab == 0 || root_phys == 0 || root_phys & 0xFFF != 0 || generation == 0 { return false; }
+        if self.tabs.iter().any(|t| t.live && t.tab == tab) { return false; }
+        match self.tabs.iter_mut().find(|t| !t.live) {
+            Some(slot) => { *slot = RuntimeTab{tab, root_phys, generation, live:true}; true }
+            None => false,
+        }
+    }
+    pub fn focus(&mut self, tab: u32, generation: u32) -> Option<TabSwitch> {
+        let entry = self.tabs.iter().find(|t| t.live && t.tab == tab).copied()?;
+        if entry.generation != generation { self.refused_stale += 1; return None; }
+        let from = self.active_tab;
+        self.active_tab = tab; self.switches += 1;
+        Some(TabSwitch{from_tab:from, to_tab:tab, root_phys:entry.root_phys, generation, flush_tlb: from != tab})
+    }
+    pub fn reload(&mut self, tab: u32, root_phys: u64) -> Option<u32> {
+        let slot = self.tabs.iter_mut().find(|t| t.live && t.tab == tab)?;
+        if root_phys == 0 || root_phys & 0xFFF != 0 { return None; }
+        slot.root_phys = root_phys; slot.generation = slot.generation.wrapping_add(1).max(1);
+        Some(slot.generation)
+    }
+    /// Close/crash: if it was active the caller must load kernel CR3.
+    pub fn close(&mut self, tab: u32) -> bool {
+        let mut was_active = false;
+        for slot in self.tabs.iter_mut() {
+            if slot.live && slot.tab == tab { slot.live = false; was_active = self.active_tab == tab; }
+        }
+        if was_active { self.active_tab = 0; self.kernel_returns += 1; }
+        was_active
+    }
+    pub fn live_tabs(&self) -> u32 { self.tabs.iter().filter(|t| t.live).count() as u32 }
+}
+
+// Permanent VT-d enable gate: translation may stay on past driver
+// start only when every present DMA-capable device is assigned to
+// a driver domain with mappings. Otherwise enabling permanently
+// would fault unassigned drivers, so roll back after the proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VtdPermanent { KeepEnabled, RollbackUnassigned, RollbackNoMappings, RollbackFaultStorm }
+pub fn vtd_permanent_decision(present_dma: u32, assigned_dma: u32, mappings: u32, faults: u32, fault_limit: u32) -> VtdPermanent {
+    if fault_limit > 0 && faults >= fault_limit { return VtdPermanent::RollbackFaultStorm; }
+    if assigned_dma < present_dma { return VtdPermanent::RollbackUnassigned; }
+    if present_dma > 0 && mappings == 0 { return VtdPermanent::RollbackNoMappings; }
+    VtdPermanent::KeepEnabled
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmaFaultAction { Ignore, ClearAndIsolate, ClearAndQuarantineDomain, DisableTranslation }
+pub struct DmaFaultLog { pub total: u32, pub isolated: u32, pub quarantined: u32, pub last_source: u16, pub last_reason: u8 }
+impl DmaFaultLog {
+    pub const fn new() -> Self { Self{total:0,isolated:0,quarantined:0,last_source:0,last_reason:0} }
+    pub fn on_fault(&mut self, present: bool, source_id: u16, reason: u8, assigned_domain: Option<u32>, fault_limit: u32) -> DmaFaultAction {
+        if !present { return DmaFaultAction::Ignore; }
+        self.total += 1; self.last_source = source_id; self.last_reason = reason;
+        if fault_limit > 0 && self.total >= fault_limit { return DmaFaultAction::DisableTranslation; }
+        match assigned_domain {
+            Some(_) => { self.quarantined += 1; DmaFaultAction::ClearAndQuarantineDomain }
+            None => { self.isolated += 1; DmaFaultAction::ClearAndIsolate }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3236,5 +3313,26 @@ mod tests {
         assert_eq!(vtd_fault_record_index(0x300), 3);
         assert!(!unsafe { vtd_disable_translation(0xFED9_0000, 10) });
         assert!(!unsafe { vtd_read_fault(0xFED9_0000, cap) }.present);
+    }
+    #[test]
+    fn slice9_tab_runtime_and_vtd_permanent() {
+        let mut tr = TabRuntime::new();
+        assert!(tr.register(1, 0x10_0000, 1)); assert!(tr.register(2, 0x11_0000, 1));
+        assert!(!tr.register(1, 0x12_0000, 1)); assert!(!tr.register(3, 0x1234, 1));
+        assert_eq!(tr.focus(1, 1).unwrap().root_phys, 0x10_0000);
+        assert!(tr.focus(2, 1).unwrap().flush_tlb);
+        assert!(tr.focus(1, 99).is_none()); assert_eq!(tr.refused_stale, 1);
+        assert_eq!(tr.reload(1, 0x13_0000), Some(2));
+        assert!(tr.focus(1, 1).is_none()); assert!(tr.focus(1, 2).is_some());
+        assert!(tr.close(1)); assert_eq!(tr.active_tab, 0); assert_eq!(tr.kernel_returns, 1);
+        assert_eq!(vtd_permanent_decision(2,2,3,0,16), VtdPermanent::KeepEnabled);
+        assert_eq!(vtd_permanent_decision(3,2,3,0,16), VtdPermanent::RollbackUnassigned);
+        assert_eq!(vtd_permanent_decision(2,2,0,0,16), VtdPermanent::RollbackNoMappings);
+        assert_eq!(vtd_permanent_decision(2,2,3,16,16), VtdPermanent::RollbackFaultStorm);
+        let mut log = DmaFaultLog::new();
+        assert_eq!(log.on_fault(false,0,0,None,16), DmaFaultAction::Ignore);
+        assert_eq!(log.on_fault(true,0x18,5,None,16), DmaFaultAction::ClearAndIsolate);
+        assert_eq!(log.on_fault(true,0xF8,6,Some(3),16), DmaFaultAction::ClearAndQuarantineDomain);
+        assert_eq!((log.total,log.isolated,log.quarantined), (2,1,1));
     }
 }

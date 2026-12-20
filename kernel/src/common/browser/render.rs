@@ -2735,6 +2735,24 @@ fn render_text_dir(
     };
     let char_width = (font_size * 0.6) as i32;
     let char_height = (font_size * 1.2) as i32;
+    // Mahjong tile face (slice 9): ivory tile, border and suit
+    // stripe behind the label, so tiles read as tiles not codes.
+    // Suit colours: chars red, bams green, dots blue, honours dark.
+    for (i, ch) in text.chars().enumerate() {
+        let cp = ch as u32;
+        if (0x1F000..=0x1F02F).contains(&cp) {
+            let tx = x as i32 + (i as i32) * char_width * 2 - 2;
+            let suit = match cp {
+                0x1F007..=0x1F00F => 0xFFB03030,
+                0x1F010..=0x1F018 => 0xFF2E7D32,
+                0x1F019..=0x1F021 => 0xFF2456A6,
+                _ => 0xFF333333,
+            };
+            fill_rect_clip(fb, clip, tx, y - 2, char_width * 2 + 4, char_height + 4, 0xFFFFF8E7, alpha);
+            fill_rect_clip(fb, clip, tx, y - 2, char_width * 2 + 4, 3, suit, alpha);
+            fill_rect_clip(fb, clip, tx, y + char_height + 1, char_width * 2 + 4, 1, 0xFF8A7D5A, alpha);
+        }
+    }
     let unit = font_size * 0.6 / 8.0;
     let mut char_x = x + x_frac;
     // Mahjong tile codepoints (U+1F000..) have no glyph in the

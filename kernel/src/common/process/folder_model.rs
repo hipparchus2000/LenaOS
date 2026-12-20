@@ -918,6 +918,91 @@ pub fn seed_resources(table: &mut FolderTable) {
     }
 }
 
+// ---- Slice 9: file-manager navigation, per-app windows, menus ----
+// Folder/Resources in the file manager: double-click launches or
+// opens a folder, right-click Resources opens the folder view;
+// read-only system entries refuse mutation through the menu too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavAction { Launch(u32), OpenFolder(u32), OpenResources(u32), Deny }
+pub struct FileManagerNav { pub current: u32, history: [u32; 16], depth: usize }
+impl FileManagerNav {
+    pub const fn new() -> Self { Self{current:0, history:[0;16], depth:0} }
+    pub fn open(&mut self, table: &FolderTable, id: u32, click: Click) -> NavAction {
+        let Some(entry) = table.get(id) else { return NavAction::Deny };
+        match icon_action(entry.kind, click) {
+            IconAction::Launch => NavAction::Launch(id),
+            IconAction::OpenResources => { self.push_history(); self.current = id; NavAction::OpenResources(id) }
+            IconAction::OpenFolder => { self.push_history(); self.current = id; NavAction::OpenFolder(id) }
+            IconAction::OpenBookmark => NavAction::Launch(id),
+        }
+    }
+    fn push_history(&mut self) {
+        if self.depth < 16 { self.history[self.depth] = self.current; self.depth += 1; }
+    }
+    pub fn back(&mut self) -> Option<u32> {
+        if self.depth == 0 { return None; }
+        self.depth -= 1; self.current = self.history[self.depth]; Some(self.current)
+    }
+}
+
+// Per-app windows: many windows (not one app window), each with
+// taskbar presence, minimise/restore, focus stacking by recency.
+pub const MAX_APP_WINDOWS: usize = 12;
+#[derive(Debug, Clone, Copy)]
+struct AppWindow { win: u32, app: u32, minimised: bool, live: bool, focus_seq: u32 }
+pub struct WindowSet { wins: [AppWindow; MAX_APP_WINDOWS], next_win: u32, seq: u32 }
+impl WindowSet {
+    pub const fn new() -> Self { Self{wins:[AppWindow{win:0,app:0,minimised:false,live:false,focus_seq:0};MAX_APP_WINDOWS], next_win:1, seq:0} }
+    pub fn open(&mut self, app: u32) -> Option<u32> {
+        if app == 0 { return None; }
+        let slot = self.wins.iter_mut().find(|w| !w.live)?;
+        self.seq += 1;
+        *slot = AppWindow{win:self.next_win, app, minimised:false, live:true, focus_seq:self.seq};
+        self.next_win += 1; Some(slot.win)
+    }
+    pub fn focus(&mut self, win: u32) -> bool {
+        self.seq += 1; let seq = self.seq;
+        match self.wins.iter_mut().find(|w| w.live && w.win == win) {
+            Some(w) => { w.minimised = false; w.focus_seq = seq; true } None => false,
+        }
+    }
+    pub fn minimise(&mut self, win: u32) -> bool {
+        match self.wins.iter_mut().find(|w| w.live && w.win == win) {
+            Some(w) => { w.minimised = true; true } None => false,
+        }
+    }
+    pub fn close(&mut self, win: u32) -> bool {
+        match self.wins.iter_mut().find(|w| w.live && w.win == win) {
+            Some(w) => { w.live = false; true } None => false,
+        }
+    }
+    pub fn active(&self) -> Option<u32> {
+        self.wins.iter().filter(|w| w.live && !w.minimised)
+            .max_by_key(|w| w.focus_seq).map(|w| w.win)
+    }
+    pub fn taskbar_count(&self) -> u32 { self.wins.iter().filter(|w| w.live).count() as u32 }
+    pub fn minimised_count(&self) -> u32 { self.wins.iter().filter(|w| w.live && w.minimised).count() as u32 }
+}
+
+// Right-click context menus, same on desktop and file manager.
+pub mod menu {
+    pub const OPEN: u32 = 1 << 0;
+    pub const RESOURCES: u32 = 1 << 1;
+    pub const COPY: u32 = 1 << 2;
+    pub const RENAME: u32 = 1 << 3;
+    pub const DELETE: u32 = 1 << 4;
+    pub const PROPERTIES: u32 = 1 << 5;
+}
+pub fn context_menu_items(kind: ResourceKind) -> u32 {
+    let mut items = menu::OPEN | menu::PROPERTIES;
+    if kind.has_resources_menu() { items |= menu::RESOURCES; }
+    if !kind.read_only_to_user() { items |= menu::COPY | menu::RENAME | menu::DELETE; }
+    items
+}
+pub fn context_menu_choose(kind: ResourceKind, item: u32) -> bool {
+    item != 0 && item & (item - 1) == 0 && context_menu_items(kind) & item != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1241,5 +1326,25 @@ mod tests {
         assert!(lines[2].as_str().contains("kind=CrashDump"));
         assert!(lines[6].as_str().contains("name=Settings") && lines[6].as_str().contains("read-only=true"));
         assert!(lines[7].as_str().contains("name=Paint"));
+    }
+    #[test]
+    fn slice9_nav_windows_menus() {
+        let mut t = FolderTable::new(); seed_resources(&mut t);
+        let mut nav = FileManagerNav::new();
+        assert_eq!(nav.open(&t, 1, Click::Primary), NavAction::Launch(1));
+        assert_eq!(nav.open(&t, 1, Click::Context), NavAction::OpenResources(1));
+        assert_eq!(nav.current, 1); assert_eq!(nav.back(), Some(0));
+        assert_eq!(nav.open(&t, 999, Click::Primary), NavAction::Deny);
+        let mut ws = WindowSet::new();
+        let a = ws.open(10).unwrap(); let b = ws.open(10).unwrap(); let c = ws.open(11).unwrap();
+        assert_eq!(ws.taskbar_count(), 3); assert_eq!(ws.active(), Some(c));
+        assert!(ws.minimise(c)); assert_eq!(ws.active(), Some(b));
+        assert!(ws.focus(a)); assert_eq!(ws.active(), Some(a));
+        assert!(ws.close(a)); assert_eq!(ws.taskbar_count(), 2);
+        let sys = context_menu_items(ResourceKind::SystemWebApp);
+        assert!(sys & menu::RESOURCES != 0 && sys & menu::DELETE == 0);
+        assert!(context_menu_choose(ResourceKind::Document, menu::RENAME));
+        assert!(!context_menu_choose(ResourceKind::SystemWebApp, menu::DELETE));
+        assert!(!context_menu_choose(ResourceKind::Document, menu::OPEN|menu::COPY));
     }
 }

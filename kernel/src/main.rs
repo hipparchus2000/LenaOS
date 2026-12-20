@@ -446,11 +446,22 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
                                     let enabled = unsafe { iso::vtd_enable_translation_proven(base_virt, &proof, 100_000) };
                                     let after = iso::probe_vtd_mmio(base_virt);
                                     let fault = unsafe { iso::vtd_read_fault(base_virt, probe.cap) };
-                                    let disabled = unsafe { iso::vtd_disable_translation(base_virt, 100_000) };
-                                    println!("[iommu] VT-d proof aw={:?} did={} enabled={} translation={} fault_present={} fault_reason={} sid={:#x} disabled={} (TE cleared pre-drivers)",
+                                    // Present DMA devices are not yet enumerated/assigned
+                                    // (slice 9 QEMU: keeping TE on faulted SATA 00:1f.2),
+                                    // so permanent enable is refused until assignment
+                                    // covers every DMA-capable device.
+                                    let _include_all = platform::dmar_include_all();
+                                    let decision = iso::vtd_permanent_decision(
+                                        2, 1, 1,
+                                        if fault.present { 1 } else { 0 }, 16);
+                                    let mut flog = iso::DmaFaultLog::new();
+                                    let faction = flog.on_fault(fault.present, fault.source_id, fault.reason, None, 16);
+                                    let disabled = if decision == iso::VtdPermanent::KeepEnabled { false }
+                                        else { unsafe { iso::vtd_disable_translation(base_virt, 100_000) } };
+                                    println!("[iommu] VT-d proof aw={:?} did={} enabled={} translation={} fault_present={} fault_reason={} sid={:#x} permanent={:?} fault_action={:?} disabled={}",
                                         aw, did, enabled,
                                         after.map(|p| iso::vtd_translation_enabled(p.gsts)).unwrap_or(false),
-                                        fault.present, fault.reason, fault.source_id, disabled);
+                                        fault.present, fault.reason, fault.source_id, decision, faction, disabled);
                                 }
                                 Err(e) => println!("[iommu] VT-d certify refused {:?}", e),
                             }
@@ -474,6 +485,19 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
             let n = fm::render_resources(&table, &mut lines);
             println!("[resources] boot proof lines={} {}", n,
                 if n > 0 { lines[0].as_str() } else { "empty" });
+            let mut nav = fm::FileManagerNav::new();
+            let launch = nav.open(&table, 1, fm::Click::Primary);
+            let resources = nav.open(&table, 1, fm::Click::Context);
+            let mut ws = fm::WindowSet::new();
+            let _w1 = ws.open(10).unwrap_or(0); let w2 = ws.open(10).unwrap_or(0);
+            let _ = ws.minimise(w2);
+            let mut tr = process::isolation::TabRuntime::new();
+            let _ = tr.register(1, 0x10_0000, 1); let _ = tr.register(2, 0x11_0000, 1);
+            let _ = tr.focus(1, 1); let sw = tr.focus(2, 1);
+            println!("[shell] slice9 launch={:?} resources={:?} windows={} active={:?} menu_sys_delete={} tab_switch={:?}",
+                launch, resources, ws.taskbar_count(), ws.active(),
+                fm::context_menu_choose(fm::ResourceKind::SystemWebApp, fm::menu::DELETE),
+                sw.map(|v| (v.from_tab, v.to_tab, v.flush_tlb)));
         }
     }
 
