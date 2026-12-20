@@ -2833,6 +2833,87 @@ pub fn desktop_tab_focus(rt: &mut TabRuntime, tab: u32,
 }
 
 
+// ---- Slice 11: per-driver DMA windows ----
+// Each DMA device gets its own domain id and a bounded window
+// (IOVA range + permissions) instead of one shared identity
+// domain. Windows are allocated from a pool, never overlap,
+// translate only inside their range, and revoke on quarantine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PerDriverWindow { pub did: u16, pub bus: u8, pub devfn: u8,
+    pub iova_base: u64, pub size: u64, pub read: bool, pub write: bool,
+    pub generation: u32, pub live: bool }
+pub struct DmaWindowTable { windows: [PerDriverWindow; MAX_DMA_DEVICES],
+    pub count: u32, next_iova: u64, pool_end: u64 }
+impl DmaWindowTable {
+    pub fn new(pool_base: u64, pool_size: u64) -> Self {
+        Self { windows: [PerDriverWindow{did:0,bus:0,devfn:0,iova_base:0,
+            size:0,read:false,write:false,generation:0,live:false};
+            MAX_DMA_DEVICES], count: 0,
+            next_iova: pool_base, pool_end: pool_base.saturating_add(pool_size) }
+    }
+    /// Window size by class: storage/network get 256 MiB,
+    /// display/multimedia 64 MiB, serial-bus/other 16 MiB.
+    pub fn window_size(class: u8) -> u64 {
+        match class { 0x01 | 0x02 => 256 << 20,
+                      0x03 | 0x04 => 64 << 20, _ => 16 << 20 }
+    }
+    pub fn allocate(&mut self, d: DmaDevice, did: u16,
+                    generation: u32) -> Option<PerDriverWindow> {
+        if self.count as usize >= MAX_DMA_DEVICES { return None; }
+        if self.windows[..self.count as usize].iter()
+            .any(|w| w.live && w.bus == d.bus && w.devfn == d.devfn) {
+            return None;
+        }
+        let size = Self::window_size(d.class);
+        let base = self.next_iova;
+        if base.checked_add(size).map_or(true, |e| e > self.pool_end) {
+            return None;
+        }
+        self.next_iova += size;
+        let w = PerDriverWindow { did, bus: d.bus, devfn: d.devfn,
+            iova_base: base, size, read: true, write: true,
+            generation, live: true };
+        self.windows[self.count as usize] = w; self.count += 1;
+        Some(w)
+    }
+    pub fn get(&self, i: u32) -> Option<PerDriverWindow> {
+        self.windows.get(i as usize).copied().filter(|_| i < self.count)
+    }
+    /// Translate an IOVA inside a live window; None outside it,
+    /// after revoke, or for a write to a read-only window.
+    pub fn translate(&self, did: u16, iova: u64, write: bool)
+                     -> Option<u64> {
+        let w = self.windows[..self.count as usize].iter()
+            .find(|w| w.live && w.did == did)?;
+        if write && !w.write { return None; }
+        if iova < w.iova_base || iova >= w.iova_base + w.size {
+            return None;
+        }
+        Some(iova - w.iova_base)
+    }
+    pub fn revoke(&mut self, did: u16) -> bool {
+        for w in &mut self.windows[..self.count as usize] {
+            if w.live && w.did == did { w.live = false; return true; }
+        } false
+    }
+    pub fn live_count(&self) -> u32 {
+        self.windows[..self.count as usize].iter()
+            .filter(|w| w.live).count() as u32
+    }
+    /// Allocate a window + unique DID (first_did + index) for
+    /// every inventoried device. Returns windows allocated.
+    pub fn allocate_all(&mut self, inv: &DmaInventory,
+                        first_did: u16, generation: u32) -> u32 {
+        let mut n = 0;
+        for i in 0..inv.count {
+            if let Some(d) = inv.get(i) {
+                if self.allocate(d, first_did + i as u16, generation)
+                    .is_some() { n += 1; }
+            }
+        } n
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3516,5 +3597,30 @@ mod tests {
         assert_eq!(desktop_tab_focus(&mut rt,1,1),FocusOutcome::AlreadyActive);
         assert_eq!(desktop_tab_focus(&mut rt,2,9),FocusOutcome::StaleRefused);
         assert_eq!(desktop_tab_focus(&mut rt,7,1),FocusOutcome::UnknownTab);
+    }
+
+    #[test]
+    fn slice11_per_driver_dma_windows() {
+        let mut inv = DmaInventory::new();
+        assert!(inv.add(0, 0xF8, 0x01, 0x06, 0x4));
+        assert!(inv.add(0, 0x10, 0x02, 0x00, 0));
+        assert!(inv.add(0, 0x18, 0x0C, 0x03, 0));
+        let mut wt = DmaWindowTable::new(0x1_0000_0000, 1 << 30);
+        assert_eq!(wt.allocate_all(&inv, 4, 1), 3);
+        assert_eq!(wt.live_count(), 3);
+        let w0 = wt.get(0).unwrap(); let w1 = wt.get(1).unwrap();
+        assert_ne!(w0.did, w1.did);
+        assert!(w1.iova_base >= w0.iova_base + w0.size); // no overlap
+        assert_eq!(wt.translate(w0.did, w0.iova_base + 0x1000, true),
+                   Some(0x1000));
+        assert_eq!(wt.translate(w0.did, w0.iova_base + w0.size, false),
+                   None); // outside window
+        assert_eq!(wt.translate(99, w0.iova_base, false), None);
+        assert!(wt.revoke(w0.did));
+        assert_eq!(wt.translate(w0.did, w0.iova_base, false), None);
+        assert_eq!(wt.live_count(), 2);
+        // Pool exhaustion refused, not wrapped.
+        let mut small = DmaWindowTable::new(0, 32 << 20);
+        assert_eq!(small.allocate_all(&inv, 4, 1), 0);
     }
 }

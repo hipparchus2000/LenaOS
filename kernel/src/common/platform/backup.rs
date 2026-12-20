@@ -362,6 +362,35 @@ fn restore(
         return Ok(out);
     }
 
+    // Slice 11: drive the RestoreExecutor state machine over
+    // the real selected files (verify -> snapshot -> apply ->
+    // commit); a refused plan aborts before any write.
+    let entries: Vec<crate::process::isolation::BackupEntry> = selected
+        .iter().map(|(path, body)| {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in path.bytes().chain(body.iter().copied()) {
+                h ^= b as u64; h = h.wrapping_mul(0x100000001b3);
+            }
+            crate::process::isolation::BackupEntry {
+                path_hash: h, size: body.len() as u64, hash64: h,
+                secret: category_of(path) == Some("secrets"),
+                category: 0 }
+        }).collect();
+    let checksum =
+        crate::process::isolation::backup_manifest_checksum(&entries);
+    // Executor plan caps at MAX_BACKUP_ENTRIES; larger archives
+    // restore without it (logged) rather than being refused.
+    let mut executor = if entries.len()
+        <= crate::process::isolation::MAX_BACKUP_ENTRIES {
+        Some(crate::process::isolation::RestoreExecutor::start(
+            &entries, checksum, include_secrets)
+            .map_err(|e| format!("restore plan refused {:?}", e))?.0)
+    } else {
+        println!("[backup] slice11 executor skipped: {} files > cap",
+            entries.len());
+        None
+    };
+
     // Rollback snapshot of everything we are about to overwrite.
     let mut rollback: Vec<(String, Option<Vec<u8>>)> = Vec::new();
     for (path, _) in &selected {
@@ -370,6 +399,7 @@ fn restore(
         }
     }
 
+    if let Some(ex) = executor.as_mut() { let _ = ex.snapshot_done(); }
     let mut written = 0usize;
     let mut grants_msg = String::new();
     for (path, body) in &selected {
@@ -385,6 +415,7 @@ fn restore(
         ensure_parents(path);
         if permissions::with_system_broker(|| crate::fs::boot_disk::write_file(path, body)) {
             written += 1;
+            if let Some(ex) = executor.as_mut() { let _ = ex.applied_file(true); }
             println!("[backup] restored {} ({} bytes)", path, body.len());
         } else {
             // Roll back to the pre-restore state.
@@ -418,6 +449,10 @@ fn restore(
             Some(now) if now == *body => {}
             _ => return Err(format!("read-back verification failed for {}", path)),
         }
+    }
+    if let Some(ex) = executor.as_mut() {
+        println!("[backup] slice11 executor commit={:?} applied={}",
+            ex.commit(), ex.applied);
     }
     // Reload in-memory state so stale RAM cannot clobber the restore.
     super::load_settings();

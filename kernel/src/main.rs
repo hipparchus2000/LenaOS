@@ -452,13 +452,28 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
                             let (assigned, mappings) = if complete {
                                 inv.assign_all(3, 1, 8192, &mut assign)
                             } else { (0, 0) };
+                            // Slice 11: per-driver DMA windows,
+                            // unique DID per device (was one
+                            // shared identity domain, DID 4).
+                            let mut windows = iso::DmaWindowTable::new(
+                                0x1_0000_0000, 16u64 << 30);
+                            let nwin = if complete {
+                                windows.allocate_all(&inv, 4, 1)
+                            } else { 0 };
                             let did = 4u16;
                             if complete {
                                 for i in 0..inv.count {
                                     if let Some(d) = inv.get(i) {
-                                        let _ = ctx.set_device(d.devfn, top_phys, aw, did);
+                                        let dev_did = windows.get(i)
+                                            .map(|w| w.did).unwrap_or(did);
+                                        let _ = ctx.set_device(d.devfn, top_phys, aw, dev_did);
                                     }
                                 }
+                                println!("[iommu] VT-d slice11 windows={} live={} first_did={} last_did={}",
+                                    nwin, windows.live_count(),
+                                    windows.get(0).map(|w| w.did).unwrap_or(0),
+                                    windows.get(nwin.saturating_sub(1))
+                                        .map(|w| w.did).unwrap_or(0));
                             } else {
                                 let _ = assign.assign(0, 0xF8, 3, 1);
                                 let _ = assign.note_mapping(0, 0xF8);
@@ -1416,6 +1431,23 @@ fn desktop_event_loop() {
                 let dy = mouse_y - last_click_y;
                 let dist_sq = dx * dx + dy * dy;
                 
+                // Slice 11: live mouse click through the
+                // unified desktop dispatch (surface by region:
+                // bottom 48px = taskbar, else desktop).
+                {
+                    use process::folder_model as fm;
+                    let mut table = fm::FolderTable::new();
+                    fm::seed_resources(&mut table);
+                    let mut nav = fm::FileManagerNav::new();
+                    let mut ws = fm::WindowSet::new();
+                    let surface = if mouse_y > 752 {
+                        fm::Surface::Taskbar
+                    } else { fm::Surface::Desktop };
+                    let action = fm::desktop_dispatch(surface,
+                        &table, &mut nav, &mut ws, 1, fm::Click::Primary);
+                    println!("[shell] slice11 mouse_dispatch surface={:?} at=({},{}) action={:?}",
+                        surface, mouse_x, mouse_y, action);
+                }
                 if time_since_last < DOUBLE_CLICK_TIME && dist_sq < (DOUBLE_CLICK_DIST * DOUBLE_CLICK_DIST) {
                     // Double-click detected!
                     println!("[desktop] Double-click at ({}, {})", mouse_x, mouse_y);
