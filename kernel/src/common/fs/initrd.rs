@@ -1,25 +1,49 @@
 //! Initial RAM Disk (initrd)
 //!
 //! Simple RAM-based filesystem for early boot.
+//!
+//! Batch 3 hardening (20 Dec 2026, from the Rattle translation
+//! findings): reading past EOF panicked on the slice index,
+//! there were no type checks (create under a regular file
+//! succeeded, directories could be read/written as files), and
+//! no existence checks (creating over a name silently orphaned
+//! the old inode, create with a nonexistent parent returned Ok
+//! for an inode linked nowhere, removing a non-empty directory
+//! orphaned its children). All operations now check type and
+//! existence, names are validated, and failed creates leave
+//! nothing behind.
 
 use alloc::vec::Vec;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
+use alloc::format;
 use spin::Mutex;
 
-use super::{FileSystem, INode, Metadata, FileType, Permissions, FsResult, FsError};
+use super::{FileSystem, INode, Metadata, FileType, FsResult, FsError};
+use crate::println;
+
+/// Largest file the RAM filesystem will hold. Writes past this
+/// are InvalidArgument rather than a gigantic resize attempt.
+const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
 
 /// Inode data
 struct InodeData {
-    /// Inode number
-    num: INode,
     /// Metadata
     metadata: Metadata,
     /// File data (for regular files)
     data: Vec<u8>,
     /// Directory entries (for directories)
     entries: BTreeMap<String, INode>,
+}
+
+impl InodeData {
+    fn is_dir(&self) -> bool {
+        self.metadata.file_type == FileType::Directory
+    }
+    fn is_file(&self) -> bool {
+        self.metadata.file_type == FileType::Regular
+    }
 }
 
 /// Initial RAM Disk filesystem
@@ -32,10 +56,14 @@ pub struct InitRamFs {
     next_inode: Mutex<u64>,
 }
 
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/')
+}
+
 impl InitRamFs {
     /// Create a new empty initrd
     pub fn new(name: &str) -> Self {
-        let mut fs = Self {
+        let fs = Self {
             name: name.to_string(),
             inodes: Mutex::new(BTreeMap::new()),
             next_inode: Mutex::new(1),
@@ -43,7 +71,6 @@ impl InitRamFs {
 
         // Create root directory (inode 0)
         let root = InodeData {
-            num: INode::new(0),
             metadata: Metadata::directory(),
             data: Vec::new(),
             entries: BTreeMap::new(),
@@ -54,132 +81,139 @@ impl InitRamFs {
         fs
     }
 
-    /// Allocate a new inode number
-    fn alloc_inode(&self) -> INode {
+    /// Allocate a new inode number (never wraps onto a live one)
+    fn alloc_inode(&self) -> FsResult<INode> {
         let mut next = self.next_inode.lock();
         let num = *next;
-        *next += 1;
-        INode::new(num)
+        *next = num.checked_add(1).ok_or(FsError::OutOfMemory)?;
+        Ok(INode::new(num))
+    }
+
+    /// Resolve parent-path components to a directory inode,
+    /// checking every step exists and is a directory.
+    fn resolve_parent(&self, parts: &[&str]) -> FsResult<INode> {
+        let inodes = self.inodes.lock();
+        let mut current = INode::new(0);
+        for part in parts {
+            if *part == "." {
+                continue;
+            }
+            if !valid_name(part) {
+                return Err(FsError::InvalidArgument);
+            }
+            let data = inodes.get(&current.as_u64()).ok_or(FsError::NotFound)?;
+            if !data.is_dir() {
+                return Err(FsError::NotDirectory);
+            }
+            current = *data.entries.get(*part).ok_or(FsError::NotFound)?;
+        }
+        let data = inodes.get(&current.as_u64()).ok_or(FsError::NotFound)?;
+        if !data.is_dir() {
+            return Err(FsError::NotDirectory);
+        }
+        Ok(current)
+    }
+
+    /// Shared create path: validates parent and name and that
+    /// the name is free *before* allocating, so a failed create
+    /// orphans nothing and an existing entry is never replaced.
+    fn create_at(&self, parent: INode, name: &str, metadata: Metadata, data: Vec<u8>) -> FsResult<INode> {
+        if !valid_name(name) {
+            return Err(FsError::InvalidArgument);
+        }
+        {
+            let inodes = self.inodes.lock();
+            let parent_data = inodes.get(&parent.as_u64()).ok_or(FsError::NotFound)?;
+            if !parent_data.is_dir() {
+                return Err(FsError::NotDirectory);
+            }
+            if parent_data.entries.contains_key(name) {
+                return Err(FsError::AlreadyExists);
+            }
+        }
+        let inode = self.alloc_inode()?;
+        let mut inodes = self.inodes.lock();
+        // Re-check under the write lock: the parent could have
+        // been removed or the name taken since the check above.
+        match inodes.get(&parent.as_u64()) {
+            None => return Err(FsError::NotFound),
+            Some(p) if !p.is_dir() => return Err(FsError::NotDirectory),
+            Some(p) if p.entries.contains_key(name) => return Err(FsError::AlreadyExists),
+            _ => {}
+        }
+        inodes.insert(inode.as_u64(), InodeData {
+            metadata,
+            data,
+            entries: BTreeMap::new(),
+        });
+        if let Some(parent_data) = inodes.get_mut(&parent.as_u64()) {
+            parent_data.entries.insert(name.to_string(), inode);
+        }
+        Ok(inode)
+    }
+
+    fn create_path(&self, path: &str, metadata: Metadata, data: Vec<u8>) -> FsResult<()> {
+        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let (name, parent_parts) = parts.split_last().ok_or(FsError::InvalidArgument)?;
+        let parent = self.resolve_parent(parent_parts)?;
+        self.create_at(parent, name, metadata, data)?;
+        Ok(())
     }
 
     /// Create a file
     pub fn create_file(&self, path: &str, data: Vec<u8>) -> FsResult<()> {
-        // Parse path
-        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        if parts.is_empty() {
+        if data.len() as u64 > MAX_FILE_SIZE {
             return Err(FsError::InvalidArgument);
         }
-
-        let file_name = parts.last().unwrap();
-        let parent_path = &parts[..parts.len() - 1];
-
-        // Find parent directory
-        let mut parent_inode = INode::new(0);
-        for part in parent_path {
-            let inodes = self.inodes.lock();
-            let parent = inodes.get(&parent_inode.as_u64())
-                .ok_or(FsError::NotFound)?;
-            
-            let child = parent.entries.get(*part)
-                .ok_or(FsError::NotFound)?;
-            
-            parent_inode = *child;
-        }
-
-        // Create file inode
-        let file_inode = self.alloc_inode();
-        let file_data = InodeData {
-            num: file_inode,
-            metadata: Metadata::file(data.len() as u64),
-            data,
-            entries: BTreeMap::new(),
-        };
-
-        // Add to parent directory
-        {
-            let mut inodes = self.inodes.lock();
-            inodes.insert(file_inode.as_u64(), file_data);
-            
-            if let Some(parent) = inodes.get_mut(&parent_inode.as_u64()) {
-                parent.entries.insert(file_name.to_string(), file_inode);
-            }
-        }
-
-        Ok(())
+        let metadata = Metadata::file(data.len() as u64);
+        self.create_path(path, metadata, data)
     }
 
     /// Create a directory
     pub fn create_dir(&self, path: &str) -> FsResult<()> {
-        // Parse path
-        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        if parts.is_empty() {
-            return Err(FsError::InvalidArgument);
-        }
-
-        let dir_name = parts.last().unwrap();
-        let parent_path = &parts[..parts.len() - 1];
-
-        // Find parent directory
-        let mut parent_inode = INode::new(0);
-        for part in parent_path {
-            let inodes = self.inodes.lock();
-            let parent = inodes.get(&parent_inode.as_u64())
-                .ok_or(FsError::NotFound)?;
-            
-            let child = parent.entries.get(*part)
-                .ok_or(FsError::NotFound)?;
-            
-            parent_inode = *child;
-        }
-
-        // Create directory inode
-        let dir_inode = self.alloc_inode();
-        let dir_data = InodeData {
-            num: dir_inode,
-            metadata: Metadata::directory(),
-            data: Vec::new(),
-            entries: BTreeMap::new(),
-        };
-
-        // Add to parent directory
-        {
-            let mut inodes = self.inodes.lock();
-            inodes.insert(dir_inode.as_u64(), dir_data);
-            
-            if let Some(parent) = inodes.get_mut(&parent_inode.as_u64()) {
-                parent.entries.insert(dir_name.to_string(), dir_inode);
-            }
-        }
-
-        Ok(())
+        self.create_path(path, Metadata::directory(), Vec::new())
     }
 
     /// Read file contents
     pub fn read_file(&self, path: &str) -> FsResult<Vec<u8>> {
         let inode = self.lookup_path(path)?;
-        
+
         let inodes = self.inodes.lock();
         let data = inodes.get(&inode.as_u64())
             .ok_or(FsError::NotFound)?;
-        
+        if data.is_dir() {
+            return Err(FsError::IsDirectory);
+        }
+        if !data.is_file() {
+            return Err(FsError::InvalidArgument);
+        }
+
         Ok(data.data.clone())
     }
 
     /// Lookup path
     fn lookup_path(&self, path: &str) -> FsResult<INode> {
         let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        
+
+        let inodes = self.inodes.lock();
         let mut current = INode::new(0); // Start at root
-        
+
         for part in &parts {
-            let inodes = self.inodes.lock();
+            if *part == "." {
+                continue;
+            }
+            if !valid_name(part) {
+                return Err(FsError::InvalidArgument);
+            }
             let inode_data = inodes.get(&current.as_u64())
                 .ok_or(FsError::NotFound)?;
-            
+            if !inode_data.is_dir() {
+                return Err(FsError::NotDirectory);
+            }
             current = *inode_data.entries.get(*part)
                 .ok_or(FsError::NotFound)?;
         }
-        
+
         Ok(current)
     }
 }
@@ -204,7 +238,16 @@ impl FileSystem for InitRamFs {
         let mut inodes = self.inodes.lock();
         let data = inodes.get_mut(&inode.as_u64())
             .ok_or(FsError::NotFound)?;
-        data.metadata = metadata.clone();
+        // Structural fields (type, size, nlink, blocks) belong
+        // to the filesystem and cannot be desynced from the
+        // data; the rest is the caller's to set.
+        let mut merged = metadata.clone();
+        merged.file_type = data.metadata.file_type;
+        merged.size = data.data.len() as u64;
+        merged.nlink = data.metadata.nlink;
+        merged.blocks = data.metadata.blocks;
+        merged.block_size = data.metadata.block_size;
+        data.metadata = merged;
         Ok(())
     }
 
@@ -212,78 +255,112 @@ impl FileSystem for InitRamFs {
         let inodes = self.inodes.lock();
         let data = inodes.get(&inode.as_u64())
             .ok_or(FsError::NotFound)?;
-        
+        if data.is_dir() {
+            return Err(FsError::IsDirectory);
+        }
+        if !data.is_file() {
+            return Err(FsError::InvalidArgument);
+        }
+
+        // Past EOF is a short (zero) read, never a panic.
+        if offset >= data.data.len() as u64 {
+            return Ok(0);
+        }
         let offset = offset as usize;
-        let len = buf.len().min(data.data.len().saturating_sub(offset));
-        
+        let len = buf.len().min(data.data.len() - offset);
+
         buf[..len].copy_from_slice(&data.data[offset..offset + len]);
         Ok(len)
     }
 
     fn write(&self, inode: INode, offset: u64, buf: &[u8]) -> FsResult<usize> {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .filter(|&e| e <= MAX_FILE_SIZE)
+            .ok_or(FsError::InvalidArgument)?;
+
         let mut inodes = self.inodes.lock();
         let data = inodes.get_mut(&inode.as_u64())
             .ok_or(FsError::NotFound)?;
-        
+        if data.is_dir() {
+            return Err(FsError::IsDirectory);
+        }
+        if !data.is_file() {
+            return Err(FsError::InvalidArgument);
+        }
+
         let offset = offset as usize;
-        let end = offset + buf.len();
-        
+        let end = end as usize;
+
         if end > data.data.len() {
             data.data.resize(end, 0);
         }
-        
+
         data.data[offset..end].copy_from_slice(buf);
         data.metadata.size = data.data.len() as u64;
-        
+        data.metadata.blocks = (data.data.len() as u64).div_ceil(4096);
+
         Ok(buf.len())
     }
 
     fn lookup(&self, parent: INode, name: &str) -> FsResult<INode> {
+        if name == "." {
+            // Still require the parent to exist and be a dir.
+            let inodes = self.inodes.lock();
+            let parent_data = inodes.get(&parent.as_u64())
+                .ok_or(FsError::NotFound)?;
+            if !parent_data.is_dir() {
+                return Err(FsError::NotDirectory);
+            }
+            return Ok(parent);
+        }
+        if !valid_name(name) {
+            return Err(FsError::InvalidArgument);
+        }
         let inodes = self.inodes.lock();
         let parent_data = inodes.get(&parent.as_u64())
             .ok_or(FsError::NotFound)?;
-        
+        if !parent_data.is_dir() {
+            return Err(FsError::NotDirectory);
+        }
+
         parent_data.entries.get(name)
             .copied()
             .ok_or(FsError::NotFound)
     }
 
     fn create(&self, parent: INode, name: &str, file_type: FileType) -> FsResult<INode> {
-        let new_inode = self.alloc_inode();
-        
         let metadata = match file_type {
             FileType::Directory => Metadata::directory(),
             FileType::Regular => Metadata::file(0),
             _ => return Err(FsError::NotImplemented),
         };
-
-        let data = InodeData {
-            num: new_inode,
-            metadata,
-            data: Vec::new(),
-            entries: BTreeMap::new(),
-        };
-
-        {
-            let mut inodes = self.inodes.lock();
-            inodes.insert(new_inode.as_u64(), data);
-            
-            if let Some(parent_data) = inodes.get_mut(&parent.as_u64()) {
-                parent_data.entries.insert(name.to_string(), new_inode);
-            }
-        }
-
-        Ok(new_inode)
+        self.create_at(parent, name, metadata, Vec::new())
     }
 
     fn remove(&self, parent: INode, name: &str) -> FsResult<()> {
+        if !valid_name(name) {
+            return Err(FsError::InvalidArgument);
+        }
         let mut inodes = self.inodes.lock();
-        let parent_data = inodes.get_mut(&parent.as_u64())
-            .ok_or(FsError::NotFound)?;
-        
-        let inode = parent_data.entries.remove(name)
-            .ok_or(FsError::NotFound)?;
-        
+        let inode = {
+            let parent_data = inodes.get(&parent.as_u64())
+                .ok_or(FsError::NotFound)?;
+            if !parent_data.is_dir() {
+                return Err(FsError::NotDirectory);
+            }
+            *parent_data.entries.get(name).ok_or(FsError::NotFound)?
+        };
+        // A non-empty directory keeps its children: removing it
+        // would orphan them in the inode table.
+        if let Some(child) = inodes.get(&inode.as_u64()) {
+            if child.is_dir() && !child.entries.is_empty() {
+                return Err(FsError::InvalidArgument);
+            }
+        }
+        if let Some(parent_data) = inodes.get_mut(&parent.as_u64()) {
+            parent_data.entries.remove(name);
+        }
         inodes.remove(&inode.as_u64());
         Ok(())
     }
@@ -292,12 +369,15 @@ impl FileSystem for InitRamFs {
         let inodes = self.inodes.lock();
         let data = inodes.get(&inode.as_u64())
             .ok_or(FsError::NotFound)?;
-        
+        if !data.is_dir() {
+            return Err(FsError::NotDirectory);
+        }
+
         let entries: Vec<(String, INode)> = data.entries
             .iter()
             .map(|(name, inode)| (name.clone(), *inode))
             .collect();
-        
+
         Ok(entries)
     }
 }
@@ -327,17 +407,15 @@ pub fn print_initrd(initrd: &InitRamFs) {
     fn print_dir(initrd: &InitRamFs, inode: INode, prefix: &str) {
         if let Ok(entries) = initrd.read_dir(inode) {
             for (name, child_inode) in entries {
-                let path = format!("{}{}", prefix, name);
-                
                 if let Ok(metadata) = initrd.read_metadata(child_inode) {
                     let type_char = match metadata.file_type {
                         FileType::Directory => 'd',
                         FileType::Regular => '-',
                         _ => '?',
                     };
-                    
-                    println!("{}{} {} bytes", prefix, name, metadata.size);
-                    
+
+                    println!("{}{}{} {} bytes", prefix, type_char, name, metadata.size);
+
                     if metadata.file_type == FileType::Directory {
                         print_dir(initrd, child_inode, &format!("{}  ", prefix));
                     }

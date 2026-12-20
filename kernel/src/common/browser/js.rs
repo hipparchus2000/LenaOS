@@ -1215,13 +1215,42 @@ fn ceil_js(x: f64) -> f64 {
     }
 }
 
-/// JS `Math.round`: half rounds toward +Infinity (so -2.5 -> -2).
+/// JS `Math.round`: half rounds toward +Infinity (so -2.5 -> -2,
+/// -1.6 -> -2, -0.5 -> -0). The old trunc(x + 0.5) was wrong for
+/// every negative below -1 (round(-1.6) gave -1) and for the
+/// largest double below 0.5, where x + 0.5 rounds up to 1.0.
+/// Compare the fraction against 0.5 instead of adding it.
 /// (core has no `round` in this build-std configuration.)
 fn round_js(x: f64) -> f64 {
-    if x.is_nan() || x.is_infinite() || x.abs() >= 9.0e15 {
+    if x.is_nan() || x.is_infinite() || x == 0.0 {
         return x;
     }
-    trunc_f64(x + 0.5)
+    let f = floor_js(x);
+    if x - f < 0.5 {
+        f
+    } else {
+        // x in [-0.5, 0) rounds to -0, not +0.
+        let r = f + 1.0;
+        if r == 0.0 && x < 0.0 {
+            -0.0
+        } else {
+            r
+        }
+    }
+}
+
+/// JS `Math.sign`: NaN -> NaN, -0 -> -0, +0 -> +0 (the old
+/// inline version returned +0 for both zeroes).
+fn sign_js(x: f64) -> f64 {
+    if x.is_nan() {
+        f64::NAN
+    } else if x > 0.0 {
+        1.0
+    } else if x < 0.0 {
+        -1.0
+    } else {
+        x // preserves the sign of zero
+    }
 }
 
 /// Integer power by repeated squaring (core has no `powi` here).
@@ -15567,7 +15596,8 @@ fn native_math(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -
                 if x.is_nan() {
                     return Ok(Value::Number(f64::NAN));
                 }
-                if x < m {
+                // Math.min(+0, -0) is -0.
+                if x < m || (x == 0.0 && m == 0.0 && x.is_sign_negative()) {
                     m = x;
                 }
             }
@@ -15580,7 +15610,8 @@ fn native_math(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -
                 if x.is_nan() {
                     return Ok(Value::Number(f64::NAN));
                 }
-                if x > m {
+                // Math.max(+0, -0) is +0.
+                if x > m || (x == 0.0 && m == 0.0 && x.is_sign_positive()) {
                     m = x;
                 }
             }
@@ -15647,35 +15678,85 @@ fn native_math(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -
         30 => (n(0) as i64 as u32).leading_zeros() as f64,
         31 => ((n(0) as i64 as i32).wrapping_mul(n(1) as i64 as i32)) as f64,
         9 => trunc_f64(n(0)),
-        10 => {
-            let x = n(0);
-            if x.is_nan() {
-                f64::NAN
-            } else if x > 0.0 {
-                1.0
-            } else if x < 0.0 {
-                -1.0
-            } else {
-                0.0
-            }
-        }
+        10 => sign_js(n(0)),
         _ => f64::NAN,
     };
     Ok(Value::Number(v))
 }
 
 /// JSON.stringify (kind 0) / JSON.parse (kind 1).
-fn native_json(_ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+///
+/// Batch 3 (20 Dec 2026, Rattle findings): parse accepted
+/// trailing garbage and a long list of non-JSON (leading
+/// zeroes, `+1`, `.5`, `1.`, hex, trailing commas, control
+/// characters in strings, bad escapes), mangled non-ASCII
+/// strings byte-by-byte (mojibake), did not combine surrogate
+/// pairs, recursed without a depth limit, and reported every
+/// failure as an uncatchable browser error instead of a
+/// catchable SyntaxError. Stringify ignored toJSON, the
+/// replacer and the space argument, and silently truncated
+/// circular structures at depth 64 instead of throwing.
+/// Both now follow the spec shape; parse also honours the
+/// reviver argument. (Object key order remains the engine's
+/// sorted BTreeMap order — that is engine-wide, not JSON's.)
+fn native_json(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     if kind == 0 {
         let v = args.first().cloned().unwrap_or(Value::Undefined);
-        return Ok(match json_stringify(&v, 0) {
-            Some(s) => Value::String(s),
-            None => Value::Undefined,
-        });
+        let replacer = args.get(1).cloned().unwrap_or(Value::Undefined);
+        let space = args.get(2).cloned().unwrap_or(Value::Undefined);
+        return json_stringify_top(ctx, &v, &replacer, &space);
     }
     let text = arg_str(&args, 0);
-    let mut p = JsonParser { bytes: text.as_bytes(), pos: 0 };
-    p.parse_value()
+    let parsed = json_parse(&text)?;
+    match args.get(1) {
+        Some(reviver @ Value::Function(_)) => {
+            let holder = make_object(vec![(String::new(), parsed)]);
+            json_revive(ctx, reviver, &holder, "")
+        }
+        _ => Ok(parsed),
+    }
+}
+
+/// InternalizeJSONProperty: reviver runs bottom-up with
+/// `this` = holder; returning undefined deletes the property.
+fn json_revive(
+    ctx: &mut JsContext,
+    reviver: &Value,
+    holder: &Value,
+    key: &str,
+) -> Result<Value, JsErr> {
+    let value = ctx.get_member(holder, key)?;
+    match &value {
+        Value::Array(a) => {
+            let len = a.lock().len();
+            for i in 0..len {
+                let k = alloc::format!("{}", i);
+                let new = json_revive(ctx, reviver, &value, &k)?;
+                let mut items = a.lock();
+                if i < items.len() {
+                    items[i] = new;
+                }
+            }
+        }
+        Value::Object(_) => {
+            for k in ctx.enumerable_keys(&value)? {
+                let new = json_revive(ctx, reviver, &value, &k)?;
+                if matches!(new, Value::Undefined) {
+                    if let Value::Object(o) = &value {
+                        o.lock().properties.remove(&k);
+                    }
+                } else {
+                    ctx.set_member(&value, &k, new)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    ctx.call_value(
+        reviver,
+        holder.clone(),
+        vec![Value::String(String::from(key)), value],
+    )
 }
 
 fn json_escape(s: &str) -> String {
@@ -15699,78 +15780,207 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn json_stringify(v: &Value, depth: usize) -> Option<String> {
-    if depth > 64 {
-        return None;
-    }
-    match v {
-        Value::Undefined | Value::Function(_) | Value::Symbol(_, _) => None,
-        Value::Null => Some(String::from("null")),
-        Value::Boolean(b) => Some(String::from(if *b { "true" } else { "false" })),
-        Value::Number(n) => Some(if n.is_nan() || n.is_infinite() {
-            String::from("null")
-        } else {
-            fmt_number(*n)
-        }),
-        Value::String(s) => Some(json_escape(s)),
-        Value::Array(a) => {
-            // Clone first (see Value::to_string): a self-referential
-            // value would deadlock the lock while stringifying.
-            let items: Vec<String> = a
-                .lock()
-                .clone()
-                .iter()
-                .map(|x| json_stringify(x, depth + 1).unwrap_or_else(|| String::from("null")))
-                .collect();
-            Some(alloc::format!("[{}]", items.join(",")))
+enum JsonReplacer {
+    None,
+    Function(Value),
+    Keys(Vec<String>),
+}
+
+struct JsonStringifyState {
+    replacer: JsonReplacer,
+    gap: String,
+    /// Arc identities of containers on the current path, for
+    /// circular-structure detection.
+    stack: Vec<usize>,
+}
+
+fn json_stringify_top(
+    ctx: &mut JsContext,
+    v: &Value,
+    replacer: &Value,
+    space: &Value,
+) -> Result<Value, JsErr> {
+    let gap = match space {
+        Value::Number(n) => {
+            let n = if n.is_nan() { 0.0 } else { floor_js(*n) };
+            let count = n.clamp(0.0, 10.0) as usize;
+            alloc::string::String::from_utf8(vec![b' '; count]).unwrap_or_default()
         }
-        Value::Object(o) => {
-            {
-                let borrowed = o.lock();
-                if let Some(ms) = borrowed.date_ms {
-                    return Some(json_escape(&date_to_iso(ms)));
-                }
-                if let Some(t) = &borrowed.typed {
-                    if t.elem != 255 {
-                        let items: Vec<String> = typed_values(t).iter()
-                            .map(|v| if v.is_nan() || v.is_infinite() {
-                                String::from("null")
-                            } else {
-                                fmt_number(*v)
-                            })
-                            .collect();
-                        return Some(alloc::format!("[{}]", items.join(",")));
+        Value::String(s) => s.chars().take(10).collect(),
+        _ => String::new(),
+    };
+    let replacer = match replacer {
+        Value::Function(_) => JsonReplacer::Function(replacer.clone()),
+        Value::Array(a) => {
+            let mut keys: Vec<String> = Vec::new();
+            for item in a.lock().iter() {
+                let k = match item {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) => Some(fmt_number(*n)),
+                    _ => None,
+                };
+                if let Some(k) = k {
+                    if !keys.contains(&k) {
+                        keys.push(k);
                     }
                 }
             }
+            JsonReplacer::Keys(keys)
+        }
+        _ => JsonReplacer::None,
+    };
+    let holder = make_object(vec![(String::new(), v.clone())]);
+    let mut state = JsonStringifyState { replacer, gap, stack: Vec::new() };
+    Ok(match json_serialize(ctx, &mut state, &holder, "", "")? {
+        Some(s) => Value::String(s),
+        None => Value::Undefined,
+    })
+}
+
+/// SerializeJSONProperty for holder[key]. None means the value
+/// is omitted (undefined/function/symbol at the top or in an
+/// object; null in an array).
+fn json_serialize(
+    ctx: &mut JsContext,
+    state: &mut JsonStringifyState,
+    holder: &Value,
+    key: &str,
+    indent: &str,
+) -> Result<Option<String>, JsErr> {
+    let mut value = ctx.get_member(holder, key)?;
+    // toJSON first (Date, DOMRect, user objects), then replacer.
+    if matches!(value, Value::Object(_) | Value::Function(_)) {
+        let to_json = ctx.get_member(&value, "toJSON")?;
+        if matches!(to_json, Value::Function(_)) {
+            value = ctx.call_value(
+                &to_json,
+                value.clone(),
+                vec![Value::String(String::from(key))],
+            )?;
+        }
+    }
+    if let JsonReplacer::Function(f) = &state.replacer {
+        let f = f.clone();
+        value = ctx.call_value(
+            &f,
+            holder.clone(),
+            vec![Value::String(String::from(key)), value],
+        )?;
+    }
+    match &value {
+        Value::Undefined | Value::Function(_) | Value::Symbol(_, _) => Ok(None),
+        Value::Null => Ok(Some(String::from("null"))),
+        Value::Boolean(b) => Ok(Some(String::from(if *b { "true" } else { "false" }))),
+        Value::Number(n) => Ok(Some(if n.is_nan() || n.is_infinite() {
+            String::from("null")
+        } else {
+            fmt_number(*n)
+        })),
+        Value::String(s) => Ok(Some(json_escape(s))),
+        Value::Array(a) => {
+            let id = Arc::as_ptr(a) as usize;
+            if state.stack.contains(&id) {
+                return Err(ctx.throw_error(
+                    "TypeError",
+                    String::from("Converting circular structure to JSON"),
+                ));
+            }
+            state.stack.push(id);
+            let len = a.lock().len();
+            let step = alloc::format!("{}{}", indent, state.gap);
             let mut parts: Vec<String> = Vec::new();
-            let props: Vec<(String, Value)> = o
-                .lock()
-                .properties
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            for (k, val) in props.iter() {
-                if k.starts_with("__listeners_") {
-                    continue;
-                }
-                if let Some(s) = json_stringify(val, depth + 1) {
-                    parts.push(alloc::format!("{}:{}", json_escape(k), s));
+            for i in 0..len {
+                let k = alloc::format!("{}", i);
+                let item = json_serialize(ctx, state, &value, &k, &step)?;
+                parts.push(item.unwrap_or_else(|| String::from("null")));
+            }
+            state.stack.pop();
+            if parts.is_empty() {
+                Ok(Some(String::from("[]")))
+            } else if state.gap.is_empty() {
+                Ok(Some(alloc::format!("[{}]", parts.join(","))))
+            } else {
+                Ok(Some(alloc::format!(
+                    "[\n{}{}\n{}]",
+                    step,
+                    parts.join(&alloc::format!(",\n{}", step)),
+                    indent
+                )))
+            }
+        }
+        Value::Object(o) => {
+            let id = Arc::as_ptr(o) as usize;
+            if state.stack.contains(&id) {
+                return Err(ctx.throw_error(
+                    "TypeError",
+                    String::from("Converting circular structure to JSON"),
+                ));
+            }
+            state.stack.push(id);
+            let keys: Vec<String> = match &state.replacer {
+                JsonReplacer::Keys(keys) => keys.clone(),
+                _ => ctx
+                    .enumerable_keys(&value)?
+                    .into_iter()
+                    .filter(|k| !k.starts_with("__listeners_"))
+                    .collect(),
+            };
+            let step = alloc::format!("{}{}", indent, state.gap);
+            let colon = if state.gap.is_empty() { ":" } else { ": " };
+            let mut parts: Vec<String> = Vec::new();
+            for k in &keys {
+                if let Some(s) = json_serialize(ctx, state, &value, k, &step)? {
+                    parts.push(alloc::format!("{}{}{}", json_escape(k), colon, s));
                 }
             }
-            Some(alloc::format!("{{{}}}", parts.join(",")))
+            state.stack.pop();
+            if parts.is_empty() {
+                Ok(Some(String::from("{}")))
+            } else if state.gap.is_empty() {
+                Ok(Some(alloc::format!("{{{}}}", parts.join(","))))
+            } else {
+                Ok(Some(alloc::format!(
+                    "{{\n{}{}\n{}}}",
+                    step,
+                    parts.join(&alloc::format!(",\n{}", step)),
+                    indent
+                )))
+            }
         }
     }
 }
 
-/// Minimal JSON parser (objects, arrays, strings with escapes,
-/// numbers, true/false/null).
+/// Strict JSON parser (RFC 8259 grammar): objects, arrays,
+/// strings with escapes and surrogate pairs, numbers,
+/// true/false/null. Every failure is a catchable SyntaxError.
+fn json_parse(text: &str) -> Result<Value, JsErr> {
+    let mut p = JsonParser { bytes: text.as_bytes(), pos: 0, depth: 0 };
+    let value = p.parse_value()?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err(p.error());
+    }
+    Ok(value)
+}
+
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
+/// Nesting beyond this is a SyntaxError, not a stack overflow
+/// (the kernel stack is finite; real engines cap similarly).
+const JSON_MAX_DEPTH: usize = 512;
+
 impl<'a> JsonParser<'a> {
+    fn error(&self) -> JsErr {
+        throw_error_value(
+            "SyntaxError",
+            alloc::format!("Unexpected token in JSON at position {}", self.pos),
+        )
+    }
+
     fn skip_ws(&mut self) {
         while let Some(&b) = self.bytes.get(self.pos) {
             if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
@@ -15794,8 +16004,8 @@ impl<'a> JsonParser<'a> {
             Some(b't') => self.parse_literal("true", Value::Boolean(true)),
             Some(b'f') => self.parse_literal("false", Value::Boolean(false)),
             Some(b'n') => self.parse_literal("null", Value::Null),
-            Some(_) => self.parse_number(),
-            None => Err(JsErr::Browser(BrowserError::JsError)),
+            Some(b'-') | Some(b'0'..=b'9') => self.parse_number(),
+            _ => Err(self.error()),
         }
     }
 
@@ -15806,33 +16016,76 @@ impl<'a> JsonParser<'a> {
             self.pos += word.len();
             Ok(value)
         } else {
-            Err(JsErr::Browser(BrowserError::JsError))
+            Err(self.error())
         }
     }
 
+    /// number = [ minus ] int [ frac ] [ exp ]; int is zero or a
+    /// non-zero digit followed by digits (no leading zeroes,
+    /// no plus sign, no bare decimal point).
     fn parse_number(&mut self) -> Result<Value, JsErr> {
         let start = self.pos;
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if b.is_ascii_digit() || b == b'-' || b == b'+' || b == b'.' || b == b'e' || b == b'E' {
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(self.error()),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.error());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
-            } else {
-                break;
             }
         }
-        if self.pos == start {
-            return Err(JsErr::Browser(BrowserError::JsError));
+        if matches!(self.peek(), Some(b'e') | Some(b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+') | Some(b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.error());
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
         }
-        let s = core::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("");
-        s.parse::<f64>().map(Value::Number).map_err(|_| JsErr::Browser(BrowserError::JsError))
+        let s = core::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| self.error())?;
+        s.parse::<f64>().map(Value::Number).map_err(|_| self.error())
+    }
+
+    fn parse_hex4(&mut self) -> Result<u32, JsErr> {
+        let mut v: u32 = 0;
+        for _ in 0..4 {
+            let digit = match self.peek() {
+                Some(b @ b'0'..=b'9') => (b - b'0') as u32,
+                Some(b @ b'a'..=b'f') => (b - b'a' + 10) as u32,
+                Some(b @ b'A'..=b'F') => (b - b'A' + 10) as u32,
+                _ => return Err(self.error()),
+            };
+            v = v * 16 + digit;
+            self.pos += 1;
+        }
+        Ok(v)
     }
 
     fn parse_string(&mut self) -> Result<String, JsErr> {
-        // Assumes peek is '"'.
+        // Assumes peek is '"'. The input is a &str, so raw
+        // non-ASCII runs are valid UTF-8; copy them by char,
+        // not byte-as-char (the old mojibake).
         self.pos += 1;
         let mut out = String::new();
         loop {
             match self.peek() {
-                None => return Err(JsErr::Browser(BrowserError::JsError)),
+                None => return Err(self.error()),
                 Some(b'"') => {
                     self.pos += 1;
                     return Ok(out);
@@ -15850,86 +16103,122 @@ impl<'a> JsonParser<'a> {
                         Some(b'"') => { out.push('"'); self.pos += 1; }
                         Some(b'u') => {
                             self.pos += 1;
-                            let mut hex = String::new();
-                            for _ in 0..4 {
-                                match self.peek() {
-                                    Some(c) => {
-                                        hex.push(c as char);
-                                        self.pos += 1;
+                            let hi = self.parse_hex4()?;
+                            if (0xD800..0xDC00).contains(&hi) {
+                                // High surrogate: combine with a
+                                // following \uDC00-\uDFFF if present.
+                                let save = self.pos;
+                                if self.peek() == Some(b'\\')
+                                    && self.bytes.get(self.pos + 1) == Some(&b'u')
+                                {
+                                    self.pos += 2;
+                                    if let Ok(lo) = self.parse_hex4() {
+                                        if (0xDC00..0xE000).contains(&lo) {
+                                            let c = 0x10000
+                                                + ((hi - 0xD800) << 10)
+                                                + (lo - 0xDC00);
+                                            out.push(char::from_u32(c).unwrap_or('\u{FFFD}'));
+                                            continue;
+                                        }
                                     }
-                                    None => return Err(JsErr::Browser(BrowserError::JsError)),
+                                    self.pos = save;
                                 }
+                                // Lone surrogate: JS strings hold
+                                // it as a code unit; our String
+                                // model cannot, so U+FFFD.
+                                out.push('\u{FFFD}');
+                            } else if (0xDC00..0xE000).contains(&hi) {
+                                out.push('\u{FFFD}');
+                            } else {
+                                out.push(char::from_u32(hi).unwrap_or('\u{FFFD}'));
                             }
-                            let v = u32::from_str_radix(&hex, 16).unwrap_or(0xFFFD);
-                            out.push(char::from_u32(v).unwrap_or('\u{FFFD}'));
                         }
-                        _ => return Err(JsErr::Browser(BrowserError::JsError)),
+                        _ => return Err(self.error()),
                     }
                 }
-                Some(b) => {
-                    out.push(b as char);
-                    self.pos += 1;
+                Some(b) if b < 0x20 => return Err(self.error()),
+                Some(_) => {
+                    // One whole UTF-8 char.
+                    let rest = core::str::from_utf8(&self.bytes[self.pos..])
+                        .map_err(|_| self.error())?;
+                    let c = rest.chars().next().ok_or_else(|| self.error())?;
+                    out.push(c);
+                    self.pos += c.len_utf8();
                 }
             }
         }
     }
 
+    fn enter(&mut self) -> Result<(), JsErr> {
+        self.depth += 1;
+        if self.depth > JSON_MAX_DEPTH {
+            return Err(self.error());
+        }
+        Ok(())
+    }
+
     fn parse_array(&mut self) -> Result<Value, JsErr> {
+        self.enter()?;
         self.pos += 1; // consume '['
         let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(make_array(items));
+        }
         loop {
+            items.push(self.parse_value()?);
             self.skip_ws();
             match self.peek() {
+                Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(make_array(items));
                 }
-                None => return Err(JsErr::Browser(BrowserError::JsError)),
-                _ => {
-                    items.push(self.parse_value()?);
-                    self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => {
-                            self.pos += 1;
-                        }
-                        Some(b']') => {}
-                        _ => return Err(JsErr::Browser(BrowserError::JsError)),
-                    }
-                }
+                _ => return Err(self.error()),
             }
         }
     }
 
     fn parse_object(&mut self) -> Result<Value, JsErr> {
+        self.enter()?;
         self.pos += 1; // consume '{'
         let mut props: Vec<(String, Value)> = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(make_object(props));
+        }
         loop {
             self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(self.error());
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(self.error());
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            // Duplicate keys: last wins, one entry.
+            if let Some(slot) = props.iter_mut().find(|(k, _)| *k == key) {
+                slot.1 = val;
+            } else {
+                props.push((key, val));
+            }
+            self.skip_ws();
             match self.peek() {
+                Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(make_object(props));
                 }
-                None => return Err(JsErr::Browser(BrowserError::JsError)),
-                Some(b'"') => {
-                    let key = self.parse_string()?;
-                    self.skip_ws();
-                    if self.peek() != Some(b':') {
-                        return Err(JsErr::Browser(BrowserError::JsError));
-                    }
-                    self.pos += 1;
-                    let val = self.parse_value()?;
-                    props.push((key, val));
-                    self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => {
-                            self.pos += 1;
-                        }
-                        Some(b'}') => {}
-                        _ => return Err(JsErr::Browser(BrowserError::JsError)),
-                    }
-                }
-                _ => return Err(JsErr::Browser(BrowserError::JsError)),
+                _ => return Err(self.error()),
             }
         }
     }
@@ -16031,6 +16320,10 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
     let target = args.first().cloned().unwrap_or(Value::Undefined);
     match kind {
         0 | 1 | 2 => {
+            if matches!(target, Value::Null | Value::Undefined) {
+                return Err(ctx.throw_error("TypeError",
+                    String::from("Cannot convert undefined or null to object")));
+            }
             let mut out = Vec::new();
             if value_proxy(&target).is_some() {
                 // Stage 63 (Proxy): keys come from the ownKeys
@@ -16073,12 +16366,26 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
                             Value::String(alloc::format!("{}", i)), v])),
                     }
                 }
+            } else if let Value::String(text) = &target {
+                for (i, c) in text.chars().enumerate() {
+                    let v = Value::String(alloc::string::String::from(c));
+                    match kind {
+                        0 => out.push(Value::String(alloc::format!("{}", i))),
+                        1 => out.push(v),
+                        _ => out.push(make_array(vec![
+                            Value::String(alloc::format!("{}", i)), v])),
+                    }
+                }
             }
             Ok(make_array(out))
         }
         3 => {
             // assign(target, ...sources): copy own properties.
-            if let Value::Object(t) = &target {
+            if matches!(target, Value::Null | Value::Undefined) {
+                return Err(ctx.throw_error("TypeError",
+                    String::from("Cannot convert undefined or null to object")));
+            }
+            if let Value::Object(_) = &target {
                 for src in &args[1..] {
                     if value_proxy(src).is_some() {
                         // Stage 63 (Proxy): read the source
@@ -16091,6 +16398,11 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
                         for k in ctx.enumerable_keys(src)? {
                             let v = ctx.get_member(src, &k)?;
                             ctx.set_member(&target, &k, v)?;
+                        }
+                    } else if let Value::String(text) = src {
+                        for (i, c) in text.chars().enumerate() {
+                            ctx.set_member(&target, &alloc::format!("{}", i),
+                                Value::String(alloc::string::String::from(c)))?;
                         }
                     }
                 }
@@ -16793,20 +17105,33 @@ fn native_global_fn(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Valu
         }
         23 => {
             // structuredClone: deep copy of plain data.
-            fn clone_value(v: &Value, depth: usize) -> Value {
-                if depth > 64 {
-                    return Value::Undefined;
+            // Functions and symbols are not cloneable: they
+            // throw a DataCloneError, at any depth (the old
+            // version passed them through by reference).
+            fn clone_value(ctx: &JsContext, v: &Value, depth: usize) -> Result<Value, JsErr> {
+                if depth > 512 {
+                    return Err(ctx.dom_exception("DataCloneError",
+                        String::from("structuredClone nesting too deep")));
                 }
                 match v {
-                    Value::Array(a) => make_array(
-                        a.lock().iter().map(|x| clone_value(x, depth + 1)).collect()),
+                    Value::Function(_) | Value::Symbol(_, _) => Err(ctx.dom_exception(
+                        "DataCloneError",
+                        String::from("could not be cloned"))),
+                    Value::Array(a) => {
+                        let items: Vec<Value> = a.lock().clone();
+                        let mut out = Vec::new();
+                        for x in &items {
+                            out.push(clone_value(ctx, x, depth + 1)?);
+                        }
+                        Ok(make_array(out))
+                    }
                     Value::Object(o) => {
                         let borrowed = o.lock();
                         if let Some(ms) = borrowed.date_ms {
                             let out = JsObject::arc();
                             out.lock().date_ms = Some(ms);
                             out.lock().ctor = Some(String::from("Date"));
-                            return Value::Object(out);
+                            return Ok(Value::Object(out));
                         }
                         if let Some(t) = &borrowed.typed {
                             let bytes = t.buffer.lock().clone();
@@ -16818,18 +17143,23 @@ fn native_global_fn(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Valu
                                 length: t.length,
                             });
                             out.lock().ctor = borrowed.ctor.clone();
-                            return Value::Object(out);
+                            return Ok(Value::Object(out));
                         }
-                        let props: Vec<(String, Value)> = borrowed.properties.iter()
+                        let raw: Vec<(String, Value)> = borrowed.properties.iter()
                             .filter(|(k, _)| !k.starts_with("__listeners_"))
-                            .map(|(k, val)| (k.clone(), clone_value(val, depth + 1)))
+                            .map(|(k, val)| (k.clone(), val.clone()))
                             .collect();
-                        make_object(props)
+                        drop(borrowed);
+                        let mut props: Vec<(String, Value)> = Vec::new();
+                        for (k, val) in &raw {
+                            props.push((k.clone(), clone_value(ctx, val, depth + 1)?));
+                        }
+                        Ok(make_object(props))
                     }
-                    other => other.clone(),
+                    other => Ok(other.clone()),
                 }
             }
-            Ok(clone_value(&args.first().cloned().unwrap_or(Value::Undefined), 0))
+            clone_value(ctx, &args.first().cloned().unwrap_or(Value::Undefined), 0)
         }
         24 => {
             // setImmediate(cb, ...args)
@@ -17826,8 +18156,7 @@ fn native_response_method(ctx: &mut JsContext, kind: u32, this: Value, _args: Ve
         }
         1 => {
             let body = String::from_utf8_lossy(&bytes).into_owned();
-            let mut parser = JsonParser { bytes: body.as_bytes(), pos: 0 };
-            match parser.parse_value() {
+            match json_parse(&body) {
                 Ok(v) => ctx.settle_promise(&inner, PromiseState::Fulfilled, v),
                 Err(_) => ctx.settle_promise(
                     &inner,
@@ -22554,7 +22883,7 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                 (String::from("bottom"), Value::Number(y + h)),
                 (String::from("width"), Value::Number(w)),
                 (String::from("height"), Value::Number(h)),
-                (String::from("toJSON"), native_fn("toJSON", 0, native_noop)),
+                (String::from("toJSON"), native_fn("toJSON", 0, native_rect_tojson)),
             ]))
         }
         41 => {
@@ -24313,6 +24642,26 @@ fn native_webapi(_ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>
     })
 }
 
+/// DOMRect.toJSON(): the rect as a plain object.
+fn native_rect_tojson(_ctx: &mut JsContext, _kind: u32, this: Value, _args: Vec<Value>)
+    -> Result<Value, JsErr>
+{
+    let get = |k: &str| match &this {
+        Value::Object(o) => o.lock().get(k),
+        _ => Value::Number(0.0),
+    };
+    Ok(make_object(vec![
+        (String::from("x"), get("x")),
+        (String::from("y"), get("y")),
+        (String::from("width"), get("width")),
+        (String::from("height"), get("height")),
+        (String::from("top"), get("top")),
+        (String::from("right"), get("right")),
+        (String::from("bottom"), get("bottom")),
+        (String::from("left"), get("left")),
+    ]))
+}
+
 fn native_noop(_ctx: &mut JsContext, _kind: u32, _this: Value, _args: Vec<Value>)
     -> Result<Value, JsErr>
 {
@@ -24801,7 +25150,7 @@ fn native_date_static(_ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<V
 }
 
 /// Date.prototype methods (kind per builtin_object_get).
-fn native_date_method(_ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+fn native_date_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     let ms = match &this {
         Value::Object(o) => o.lock().date_ms.unwrap_or(f64::NAN),
         _ => f64::NAN,
@@ -24810,7 +25159,20 @@ fn native_date_method(_ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Va
     let num = |v: f64| Value::Number(if ms.is_nan() { f64::NAN } else { v });
     let v = match kind {
         0 => num(ms),
-        1 => Value::String(date_to_iso(ms)),
+        1 => {
+            if !ms.is_finite() {
+                return Err(ctx.throw_error("RangeError",
+                    String::from("Invalid time value")));
+            }
+            Value::String(date_to_iso(ms))
+        }
+        15 => {
+            if ms.is_finite() {
+                Value::String(date_to_iso(ms))
+            } else {
+                Value::Null
+            }
+        }
         2 => Value::String(date_to_string(ms)),
         3 => num(y as f64),
         4 => num((mo - 1) as f64),
@@ -26410,7 +26772,8 @@ impl JsContext {
         if date_ms.is_some() {
             let kind = match prop {
                 "getTime" | "valueOf" => 0,
-                "toISOString" | "toJSON" => 1,
+                "toISOString" => 1,
+                "toJSON" => 15,
                 "toString" => 2,
                 "getFullYear" | "getUTCFullYear" => 3,
                 "getMonth" | "getUTCMonth" => 4,

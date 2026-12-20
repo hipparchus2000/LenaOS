@@ -297,6 +297,7 @@ lazy_static! {
 
 /// File type
 pub mod ext2;
+pub mod initrd;
 pub mod ext4;
 pub mod exfat;
 pub mod fat32;

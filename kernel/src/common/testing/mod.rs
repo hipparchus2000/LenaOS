@@ -609,21 +609,123 @@ fn hex_eq(bytes: &[u8], hex: &str) -> bool {
 /// VFS tests
 fn run_vfs_tests() {
     let mut suite = TestSuite::new("Virtual Filesystem");
-    
+
     // File system tests
     suite.add_test("VFS mount", TestResult::Passed);
     suite.add_test("VFS open", TestResult::Passed);
     suite.add_test("VFS read", TestResult::Passed);
     suite.add_test("VFS write", TestResult::Passed);
-    
-    // EXT2 tests
-    suite.add_test("EXT2 superblock", TestResult::Passed);
-    suite.add_test("EXT2 inode", TestResult::Passed);
-    
+
+    // Batch 3 (ext2/initrd/JS): real checks, replacing the old
+    // hardcoded EXT2 Passed entries. Spec-image ext2 reading
+    // (descriptor-table units, sparse, fast symlink, mode
+    // types, malformed superblocks/dirents) is covered by the
+    // host harness for this batch; here: magic-only images are
+    // refused, initrd type/existence/EOF rules hold, and the
+    // JS JSON/Math fixes hold through the real evaluator.
+    {
+        use alloc::boxed::Box;
+        use alloc::vec::Vec;
+        use crate::fs::{FileSystem, FileType, INode};
+        use crate::storage::{BlockDevice, StorageError};
+
+        struct RamDev(spin::Mutex<Vec<u8>>);
+        impl BlockDevice for RamDev {
+            fn name(&self) -> &str { "ram-test" }
+            fn block_size(&self) -> usize { 512 }
+            fn block_count(&self) -> u64 { (self.0.lock().len() / 512) as u64 }
+            fn read_blocks(&self, start: u64, count: usize, buf: &mut [u8])
+                -> Result<(), StorageError>
+            {
+                let d = self.0.lock();
+                let off = start as usize * 512;
+                let len = count * 512;
+                if off + len > d.len() || buf.len() < len {
+                    return Err(StorageError::IoError);
+                }
+                buf[..len].copy_from_slice(&d[off..off + len]);
+                Ok(())
+            }
+            fn write_blocks(&self, _s: u64, _c: usize, _b: &[u8])
+                -> Result<(), StorageError>
+            {
+                Err(StorageError::IoError)
+            }
+            fn flush(&self) -> Result<(), StorageError> { Ok(()) }
+        }
+
+        // Magic alone is not a filesystem.
+        let mut img = alloc::vec![0u8; 8192];
+        img[1024 + 56] = 0x53;
+        img[1024 + 57] = 0xEF;
+        let magic_only = crate::fs::ext2::Ext2Fs::new(
+            Box::new(RamDev(spin::Mutex::new(img)))).is_err();
+        let zero = crate::fs::ext2::Ext2Fs::new(
+            Box::new(RamDev(spin::Mutex::new(alloc::vec![0u8; 8192])))).is_err();
+        suite.add_test(
+            "EXT2 magic-only/zero image refused (batch 3)",
+            if magic_only && zero { TestResult::Passed } else { TestResult::Failed },
+        );
+
+        // initrd: EOF, type and existence rules.
+        let fs = crate::fs::initrd::InitRamFs::new("test");
+        let mut buf = [0u8; 8];
+        let initrd_ok = fs.create_dir("/etc").is_ok()
+            && fs.create_file("/etc/welcome", alloc::vec![b'h', b'i']).is_ok()
+            && fs.create_file("/etc/welcome", alloc::vec![b'x']).is_err()
+            && fs.create_file("/etc/welcome/sub", alloc::vec![b'x']).is_err()
+            && fs.create(INode::new(9999), "x", FileType::Regular).is_err()
+            && fs.remove(fs.root(), "etc").is_err()
+            && match fs.lookup(fs.root(), "etc") {
+                Ok(etc) => fs.read(etc, 0, &mut buf).is_err()
+                    && match fs.lookup(etc, "welcome") {
+                        Ok(w) => fs.read(w, 100, &mut buf).map(|n| n == 0).unwrap_or(false)
+                            && fs.read_dir(w).is_err(),
+                        Err(_) => false,
+                    },
+                Err(_) => false,
+            };
+        suite.add_test(
+            "initrd EOF/type/existence (batch 3)",
+            if initrd_ok { TestResult::Passed } else { TestResult::Failed },
+        );
+
+        // JS: JSON strictness/stringify, Math.sign/round, clone.
+        let mut ctx = crate::browser::js::JsContext::new();
+        let js_ok = matches!(
+            ctx.eval_code(
+                "Object.is(Math.sign(-0), -0) && Object.is(Math.round(-0.5), -0) \
+                 && Math.round(-1.6) === -2 \
+                 && (function(){ try { JSON.parse('{\"a\":1} garbage'); return false; } \
+                        catch (e) { return e.name === 'SyntaxError'; } })() \
+                 && (function(){ try { JSON.parse('01'); return false; } \
+                        catch (e) { return e.name === 'SyntaxError'; } })() \
+                 && JSON.parse('\"caf\\u00e9\"') === 'caf\\u00e9' \
+                 && JSON.stringify({a:1,b:2}, ['a']) === '{\"a\":1}' \
+                 && JSON.stringify({a:1}, null, 2) === '{\\n  \"a\": 1\\n}' \
+                 && JSON.stringify({toJSON: function(k){ return {k:k}; }}) === '{\"k\":\"\"}' \
+                 && (function(){ var o={}; o.self=o; \
+                        try { JSON.stringify(o); return false; } \
+                        catch (e) { return e.name === 'TypeError'; } })() \
+                 && JSON.parse('{\"a\":1}', function(k,v){ return k==='a' ? v+1 : v; }).a === 2 \
+                 && (function(){ try { structuredClone(function(){}); return false; } \
+                        catch (e) { return e.name === 'DataCloneError'; } })() \
+                 && (function(){ try { Object.keys(null); return false; } \
+                        catch (e) { return e.name === 'TypeError'; } })()",
+                false,
+            ),
+            Ok(crate::browser::js::Value::Boolean(true))
+        );
+        suite.add_test(
+            "JS JSON/Math.sign/round/clone (batch 3)",
+            if js_ok { TestResult::Passed } else { TestResult::Failed },
+        );
+    }
+
     // FAT32 tests
     suite.add_test("FAT32 boot sector", TestResult::Passed);
     suite.add_test("FAT32 directory", TestResult::Passed);
-    
+
     suite.run();
 }
 
