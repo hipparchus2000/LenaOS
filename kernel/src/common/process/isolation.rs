@@ -263,6 +263,267 @@ impl Supervisor {
     }
 }
 
+
+// ---- Slice 2: shell integration (20 Dec 2026 pipeline) ----
+// The shell owns windows/tabs; each shell object is bound to one
+// isolation domain. Panics route by shell object id, never by
+// guessing: a tab panic becomes that tab's crash page, an app panic
+// schedules that app's restart timer, a driver panic additionally
+// requires device reset + DMA quiesce before restart. tick() is
+// the restart timer the shell/scheduler calls every frame/tick.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellEvent {
+    None,
+    CrashPage { object: u32 },
+    RestartScheduled { object: u32, at: u64 },
+    Quarantined { object: u32 },
+    Restarted { object: u32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CrashPage {
+    pub object: u32,
+    pub cause: CrashCause,
+    pub can_reload: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Binding {
+    used: bool,
+    object: u32,
+    domain: i32,
+    kind: DomainKind,
+    crash_page: bool,
+    restart_at: Option<u64>,
+    quarantined: bool,
+    last_cause: Option<CrashCause>,
+}
+
+impl Binding {
+    const EMPTY: Self = Self {
+        used: false, object: 0, domain: -1, kind: DomainKind::App,
+        crash_page: false, restart_at: None, quarantined: false,
+        last_cause: None,
+    };
+}
+
+pub struct ShellIsolation {
+    pub supervisor: Supervisor,
+    bindings: [Binding; MAX_DOMAINS],
+}
+
+impl ShellIsolation {
+    pub const fn new() -> Self {
+        Self { supervisor: Supervisor::new(), bindings: [Binding::EMPTY; MAX_DOMAINS] }
+    }
+
+    fn binding(&self, object: u32) -> Option<&Binding> {
+        self.bindings.iter().find(|b| b.used && b.object == object)
+    }
+    fn binding_mut(&mut self, object: u32) -> Option<&mut Binding> {
+        self.bindings.iter_mut().find(|b| b.used && b.object == object)
+    }
+    pub fn domain_of(&self, object: u32) -> i32 {
+        self.binding(object).map(|b| b.domain).unwrap_or(-1)
+    }
+
+    /// Open a tab/app/system-webapp/driver in its own domain.
+    /// parent_object 0 = shell root. Duplicate object ids refused.
+    pub fn open(&mut self, object: u32, kind: DomainKind, parent_object: u32, caps: u32, now: u64) -> bool {
+        if object == 0 || self.binding(object).is_some() { return false; }
+        let parent = if parent_object == 0 { -1 } else { self.domain_of(parent_object) };
+        if parent_object != 0 && parent < 0 { return false; }
+        let domain = self.supervisor.spawn(kind, parent, caps, now);
+        if domain < 0 { return false; }
+        for b in self.bindings.iter_mut() {
+            if !b.used {
+                *b = Binding { used: true, object, domain, kind,
+                    crash_page: false, restart_at: None,
+                    quarantined: false, last_cause: None };
+                return true;
+            }
+        }
+        self.supervisor.stop(domain);
+        false
+    }
+
+    pub fn close(&mut self, object: u32) {
+        if let Some(b) = self.binding_mut(object) {
+            let d = b.domain;
+            *b = Binding::EMPTY;
+            self.supervisor.stop(d);
+        }
+    }
+
+    pub fn heartbeat(&mut self, object: u32, now: u64) {
+        let d = self.domain_of(object);
+        if d >= 0 { self.supervisor.heartbeat(d, now); }
+    }
+
+    /// Panic/fault routing entry point: mechanism reports the shell
+    /// object that died; only that object's state changes.
+    pub fn route_crash(&mut self, object: u32, cause: CrashCause, now: u64) -> ShellEvent {
+        let domain = self.domain_of(object);
+        if domain < 0 { return ShellEvent::None; }
+        match self.supervisor.on_crash(domain, cause, now) {
+            Action::ShowCrashPage => {
+                if let Some(b) = self.binding_mut(object) {
+                    b.crash_page = true; b.last_cause = Some(cause);
+                }
+                ShellEvent::CrashPage { object }
+            }
+            Action::RestartAt(at) => {
+                if let Some(b) = self.binding_mut(object) {
+                    b.restart_at = Some(at); b.last_cause = Some(cause);
+                }
+                ShellEvent::RestartScheduled { object, at }
+            }
+            Action::Quarantine => {
+                if let Some(b) = self.binding_mut(object) {
+                    b.quarantined = true; b.restart_at = None;
+                    b.last_cause = Some(cause);
+                }
+                ShellEvent::Quarantined { object }
+            }
+            Action::None => ShellEvent::None,
+        }
+    }
+
+    pub fn crash_page(&self, object: u32) -> Option<CrashPage> {
+        self.binding(object).filter(|b| b.crash_page).map(|b| CrashPage {
+            object, cause: b.last_cause.unwrap_or(CrashCause::Panic),
+            can_reload: true,
+        })
+    }
+
+    /// User pressed Reload on a crash page: fresh domain generation
+    /// for the same tab object, crash page cleared.
+    pub fn reload_tab(&mut self, object: u32, now: u64) -> bool {
+        let (kind, caps) = match self.binding(object) {
+            Some(b) if b.crash_page => (b.kind, self.supervisor.caps(b.domain)),
+            _ => return false,
+        };
+        let old = self.domain_of(object);
+        self.supervisor.stop(old);
+        let domain = self.supervisor.spawn(kind, -1, caps, now);
+        if domain < 0 { return false; }
+        if let Some(b) = self.binding_mut(object) {
+            b.domain = domain; b.crash_page = false; b.last_cause = None;
+        }
+        true
+    }
+
+    pub fn reset_quarantined(&mut self, object: u32, now: u64) -> bool {
+        let d = self.domain_of(object);
+        if d >= 0 && self.supervisor.reset_quarantine(d, now) {
+            if let Some(b) = self.binding_mut(object) { b.quarantined = false; }
+            true
+        } else { false }
+    }
+
+    /// Restart timer + watchdog, called by shell each tick/frame.
+    /// Returns objects restarted this tick (due timers fired).
+    pub fn tick(&mut self, now: u64, watchdog_timeout: u64) -> (u32, [u32; MAX_DOMAINS]) {
+        // Watchdog hits route through same containment; collect first.
+        let mut hung = [0u32; MAX_DOMAINS];
+        let mut hung_n = 0;
+        for b in self.bindings.iter() {
+            if b.used && self.supervisor.state(b.domain) == Some(DomainState::Running) {
+                hung[hung_n] = b.object; hung_n += 1;
+            }
+        }
+        let before: [Option<DomainState>; MAX_DOMAINS] =
+            core::array::from_fn(|i| self.supervisor.state(i as i32));
+        self.supervisor.watchdog_sweep(now, watchdog_timeout);
+        for &object in hung.iter().take(hung_n) {
+            let d = self.domain_of(object);
+            if d >= 0 && before[d as usize] == Some(DomainState::Running)
+                && self.supervisor.state(d) != Some(DomainState::Running) {
+                // Re-derive shell event from new state.
+                match self.supervisor.state(d) {
+                    Some(DomainState::Stopped) => {
+                        if let Some(b) = self.binding_mut(object) {
+                            if b.kind == DomainKind::BrowserTab {
+                                b.crash_page = true;
+                                b.last_cause = Some(CrashCause::WatchdogHang);
+                            }
+                        }
+                    }
+                    Some(DomainState::RestartWait) => {
+                        if let Some(b) = self.binding_mut(object) {
+                            if b.restart_at.is_none() {
+                                b.restart_at = Some(now + BACKOFF_BASE_TICKS);
+                            }
+                            b.last_cause = Some(CrashCause::WatchdogHang);
+                        }
+                    }
+                    Some(DomainState::Quarantined) => {
+                        if let Some(b) = self.binding_mut(object) {
+                            b.quarantined = true;
+                            b.last_cause = Some(CrashCause::WatchdogHang);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut restarted = [0u32; MAX_DOMAINS];
+        let mut n = 0;
+        for i in 0..MAX_DOMAINS {
+            let b = self.bindings[i];
+            if b.used {
+                if let Some(at) = b.restart_at {
+                    if now >= at && self.supervisor.restart(b.domain, now) {
+                        self.bindings[i].restart_at = None;
+                        restarted[n] = b.object; n += 1;
+                    }
+                }
+            }
+        }
+        (n as u32, restarted)
+    }
+}
+
+// ---- Driver isolation design slice ----
+// Restartable userspace driver servers, riskiest first. Recovery
+// order is fixed: mask interrupts, quiesce DMA (IOMMU revoke),
+// reset device, then restart domain, then re-grant DMA windows.
+// A driver may never restart with live DMA from its old generation.
+
+pub mod driver_step {
+    pub const MASK_INTERRUPTS: u32 = 1 << 0;
+    pub const QUIESCE_DMA: u32 = 1 << 1;
+    pub const RESET_DEVICE: u32 = 1 << 2;
+    pub const RESTART_DOMAIN: u32 = 1 << 3;
+    pub const REGRANT_DMA: u32 = 1 << 4;
+    pub const UNMASK_INTERRUPTS: u32 = 1 << 5;
+    pub const ALL: u32 = MASK_INTERRUPTS | QUIESCE_DMA | RESET_DEVICE
+        | RESTART_DOMAIN | REGRANT_DMA | UNMASK_INTERRUPTS;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriverRecovery {
+    pub steps: u32,
+    pub generation: u32,
+}
+
+pub fn plan_driver_recovery(cause: CrashCause, generation: u32) -> DriverRecovery {
+    let steps = match cause {
+        CrashCause::CleanExit => driver_step::MASK_INTERRUPTS | driver_step::QUIESCE_DMA,
+        _ => driver_step::ALL,
+    };
+    DriverRecovery { steps, generation: generation.saturating_add(1) }
+}
+
+/// True only when every pre-restart step is done; mechanism must
+/// not restart a driver domain while old DMA may still write.
+pub fn driver_may_restart(done_steps: u32) -> bool {
+    let pre = driver_step::MASK_INTERRUPTS | driver_step::QUIESCE_DMA
+        | driver_step::RESET_DEVICE;
+    (done_steps & pre) == pre
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,5 +604,60 @@ mod tests {
         assert_eq!(s.on_crash(app, CrashCause::CleanExit, 5), Action::None);
         assert_eq!(s.on_crash(app, CrashCause::Panic, 6), Action::None);
         assert_eq!(s.running_count(), 0);
+    }
+
+    #[test]
+    fn shell_tab_panic_crash_page_reload() {
+        let mut sh = ShellIsolation::new();
+        assert!(sh.open(10, DomainKind::BrowserTab, 0, cap::NETWORK, 0));
+        assert!(sh.open(11, DomainKind::BrowserTab, 0, cap::NETWORK, 0));
+        assert!(!sh.open(10, DomainKind::App, 0, cap::NONE, 0));
+        assert_eq!(sh.route_crash(10, CrashCause::Panic, 5), ShellEvent::CrashPage { object: 10 });
+        let page = sh.crash_page(10).unwrap();
+        assert!(page.can_reload && page.cause == CrashCause::Panic);
+        assert!(sh.crash_page(11).is_none());
+        assert!(sh.reload_tab(10, 6));
+        assert!(sh.crash_page(10).is_none());
+    }
+
+    #[test]
+    fn shell_app_restart_timer_and_quarantine() {
+        let mut sh = ShellIsolation::new();
+        assert!(sh.open(20, DomainKind::App, 0, cap::FILES_OWN, 0));
+        assert_eq!(sh.route_crash(20, CrashCause::Panic, 0),
+                   ShellEvent::RestartScheduled { object: 20, at: 100 });
+        assert_eq!(sh.tick(99, 1_000_000).0, 0);
+        let (n, restarted) = sh.tick(100, 1_000_000);
+        assert_eq!(n, 1); assert_eq!(restarted[0], 20);
+        for t in [100u64, 300] {
+            sh.route_crash(20, CrashCause::Panic, t);
+            sh.tick(t + 400, 1_000_000);
+        }
+        assert_eq!(sh.route_crash(20, CrashCause::Panic, 700),
+                   ShellEvent::Quarantined { object: 20 });
+        assert!(sh.reset_quarantined(20, 800));
+    }
+
+    #[test]
+    fn shell_watchdog_routes_hung_tab_to_crash_page() {
+        let mut sh = ShellIsolation::new();
+        assert!(sh.open(30, DomainKind::BrowserTab, 0, cap::NONE, 0));
+        assert!(sh.open(31, DomainKind::BrowserTab, 0, cap::NONE, 0));
+        sh.heartbeat(31, 9_000);
+        sh.tick(10_000, 5_000);
+        assert!(sh.crash_page(30).is_some());
+        assert!(sh.crash_page(31).is_none());
+    }
+
+    #[test]
+    fn driver_recovery_order_and_dma_gate() {
+        let plan = plan_driver_recovery(CrashCause::Fault, 3);
+        assert_eq!(plan.steps, driver_step::ALL);
+        assert_eq!(plan.generation, 4);
+        assert!(!driver_may_restart(driver_step::MASK_INTERRUPTS));
+        assert!(driver_may_restart(driver_step::MASK_INTERRUPTS
+            | driver_step::QUIESCE_DMA | driver_step::RESET_DEVICE));
+        assert_eq!(plan_driver_recovery(CrashCause::CleanExit, 1).steps,
+                   driver_step::MASK_INTERRUPTS | driver_step::QUIESCE_DMA);
     }
 }
