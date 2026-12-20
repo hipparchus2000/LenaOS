@@ -52,7 +52,16 @@ impl BigUint {
     }
 
     /// Big-endian bytes, exactly `len` bytes (left-padded with zeros).
+    /// Panics if the value does not fit in `len` bytes — silently
+    /// truncating a signature/coordinate to its low bytes (the old
+    /// behaviour) can turn an out-of-range value into a valid-looking
+    /// one. Callers size `len` from the modulus/coordinate length,
+    /// which the value is already checked to be below.
     pub fn to_be_bytes(&self, len: usize) -> Vec<u8> {
+        assert!(
+            self.bit_len() <= len * 8,
+            "bignum to_be_bytes: value does not fit in {len} bytes"
+        );
         let mut out = alloc::vec![0u8; len];
         for (i, &limb) in self.limbs.iter().enumerate() {
             for b in 0..4 {
@@ -118,11 +127,28 @@ impl BigUint {
         v
     }
 
-    /// self - other; caller guarantees self >= other.
-    pub fn sub(&self, other: &Self) -> Self {
+    /// self - other, or None if self < other.
+    pub fn checked_sub(&self, other: &Self) -> Option<Self> {
+        if self.cmp_abs(other) == core::cmp::Ordering::Less {
+            return None;
+        }
         let mut v = self.clone();
         v.sub_assign(other);
-        v
+        Some(v)
+    }
+
+    /// self - other; panics if self < other. The old version only
+    /// debug_asserted the precondition, so in the kernel profile
+    /// (debug-assertions and overflow-checks off) 3 - 5 silently
+    /// wrapped to 0xfffffffe. Use checked_sub where the ordering is
+    /// not already proven.
+    pub fn sub(&self, other: &Self) -> Self {
+        self.checked_sub(other)
+            .expect("bignum subtraction underflow")
+    }
+
+    pub fn is_odd(&self) -> bool {
+        self.bit(0)
     }
 
     /// self * other (schoolbook, u64 intermediates — cannot overflow).
@@ -189,9 +215,15 @@ impl BigUint {
         self.limbs[idx] |= 1 << (i % 32);
     }
 
-    /// self -= other, in place; caller must guarantee self >= other.
+    /// self -= other, in place; panics if self < other (a real
+    /// assert, not debug_assert: the kernel profile disables debug
+    /// assertions, and a wrapping subtraction here corrupts every
+    /// modular reduction built on it).
     fn sub_assign(&mut self, other: &Self) {
-        debug_assert!(self.cmp_abs(other) != core::cmp::Ordering::Less);
+        assert!(
+            self.cmp_abs(other) != core::cmp::Ordering::Less,
+            "bignum subtraction underflow"
+        );
         let mut borrow: i64 = 0;
         for i in 0..self.limbs.len() {
             let b = other.limbs.get(i).copied().unwrap_or(0) as i64;

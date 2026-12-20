@@ -212,10 +212,17 @@ pub fn verify(
     {
         return false;
     }
-    // e = leftmost bits of digest, truncated to order length.
+    // e = leftmost bits of digest, truncated to order length
+    // (FIPS 186-4: truncate only when the digest is longer than the
+    // order; a shorter digest — SHA-256 with P-384, SHA-512 with
+    // P-521 — is used whole). The old code computed
+    // `digest.len() * 8 - n.bit_len()` unconditionally, which
+    // underflowed for those valid combinations (panic with overflow
+    // checks on; accidentally correct in the kernel profile only
+    // because the wrapped value then failed the second condition).
     let mut e = BigUint::from_be_bytes(digest);
-    let excess = digest.len() * 8 - n.bit_len();
-    if excess > 0 && digest.len() * 8 > n.bit_len() {
+    let excess = (digest.len() * 8).saturating_sub(n.bit_len());
+    if excess > 0 {
         // shift right by excess bits via division by 2^excess
         let mut d = BigUint::one();
         for _ in 0..excess {

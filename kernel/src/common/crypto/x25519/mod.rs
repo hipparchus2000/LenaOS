@@ -70,23 +70,20 @@ fn sub_words(a: &Fe, b: &Fe) -> (Fe, bool) {
     (r, borrow != 0)
 }
 
-/// True if `a >= p` (both sides already < 2^256, so a plain compare works).
-fn is_ge_p(a: &Fe) -> bool {
-    for i in (0..4).rev() {
-        if a[i] != P[i] {
-            return a[i] > P[i];
-        }
-    }
-    true
-}
-
-/// Reduce a value known to be < 2p to the range [0, p).
+/// Reduce a value known to be < 2p to the range [0, p), branchless:
+/// a >= p iff a - p does not borrow, and the borrow bit becomes the
+/// select mask. (The old is_ge_p early-exited on the first differing
+/// word and cond_sub_p branched on it — secret-dependent timing in
+/// every field operation.)
 fn cond_sub_p(a: &Fe) -> Fe {
-    if is_ge_p(a) {
-        sub_words(a, &P).0
-    } else {
-        *a
+    let (diff, borrow) = sub_words(a, &P);
+    // borrow = 1 (a < p) -> mask 0, keep a; borrow = 0 -> mask all-ones.
+    let mask = (borrow as u64).wrapping_sub(1);
+    let mut r = [0u64; 4];
+    for i in 0..4 {
+        r[i] = a[i] ^ (mask & (a[i] ^ diff[i]));
     }
+    r
 }
 
 /// Add two field elements mod p. Inputs are < p, so the sum is < 2p and
@@ -102,11 +99,14 @@ fn fe_add(a: &Fe, b: &Fe) -> Fe {
 /// so adding p once when it borrows lands back in [0, p).
 fn fe_sub(a: &Fe, b: &Fe) -> Fe {
     let (d, borrow) = sub_words(a, b);
-    if borrow {
-        add_words(&d, &P).0
-    } else {
-        d
+    let (d_plus_p, _) = add_words(&d, &P);
+    // borrow = 1 -> mask all-ones, select d + p; else keep d.
+    let mask = 0u64.wrapping_sub(borrow as u64);
+    let mut r = [0u64; 4];
+    for i in 0..4 {
+        r[i] = d[i] ^ (mask & (d[i] ^ d_plus_p[i]));
     }
+    r
 }
 
 /// Reduce a 512-bit product mod p = 2^255 - 19, using 2^255 == 19 (mod p).
@@ -172,14 +172,15 @@ fn fe_mul(a: &Fe, b: &Fe) -> Fe {
             p8[i + j] = t as u64;
             carry = (t >> 64) as u64;
         }
-        let mut k = i + 4;
+        // Fixed-trip carry propagation (the old `while c != 0` loop
+        // count depended on the secret operands).
         let mut c = carry;
-        while c != 0 {
+        for k in (i + 4)..8 {
             let t = p8[k] as u128 + c as u128;
             p8[k] = t as u64;
             c = (t >> 64) as u64;
-            k += 1;
         }
+        debug_assert_eq!(c, 0, "fe_mul product must fit in 8 words");
     }
     fe_reduce_512(&p8)
 }
@@ -282,6 +283,18 @@ fn fe_to_bytes(a: &Fe) -> [u8; 32] {
     result
 }
 
+/// Branchless conditional swap of two field elements (swap is 0/1).
+/// The ladder previously used `if swap == 1 { mem::swap }`, branching
+/// directly on secret scalar bits.
+fn fe_cswap(a: &mut Fe, b: &mut Fe, swap: u8) {
+    let mask = 0u64.wrapping_sub(swap as u64);
+    for i in 0..4 {
+        let t = mask & (a[i] ^ b[i]);
+        a[i] ^= t;
+        b[i] ^= t;
+    }
+}
+
 /// Montgomery ladder for X25519
 fn x25519_ladder(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
     let x1 = fe_from_bytes(point);
@@ -298,11 +311,8 @@ fn x25519_ladder(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
         let bit = (scalar[pos / 8] >> (pos % 8)) & 1;
         swap ^= bit;
 
-        // Conditional swap
-        if swap == 1 {
-            core::mem::swap(&mut x2, &mut x3);
-            core::mem::swap(&mut z2, &mut z3);
-        }
+        fe_cswap(&mut x2, &mut x3, swap);
+        fe_cswap(&mut z2, &mut z3, swap);
         swap = bit;
 
         // Montgomery ladder step
@@ -328,11 +338,8 @@ fn x25519_ladder(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
         z2 = fe_mul(&e, &aa_plus);
     }
 
-    // Conditional swap
-    if swap == 1 {
-        core::mem::swap(&mut x2, &mut x3);
-        core::mem::swap(&mut z2, &mut z3);
-    }
+    fe_cswap(&mut x2, &mut x3, swap);
+    fe_cswap(&mut z2, &mut z3, swap);
 
     // Recover x
     let z2_inv = fe_inv(&z2);
@@ -366,7 +373,35 @@ pub fn generate_keypair() -> (PrivateKey, PublicKey) {
     (private_key, public_key)
 }
 
-/// Compute shared secret
+/// Compute shared secret, rejecting non-contributory results.
+///
+/// A low-order peer public key (u = 0, 1, p-1, and the other small-
+/// order points) forces the shared secret to all zeros regardless of
+/// our private key — an attacker who can substitute such a share
+/// knows the "secret" (RFC 7748 §6.1 contributory behaviour;
+/// TLS 1.3 RFC 8446 §7.4.2 requires aborting). Returns None for an
+/// all-zero result, checked in constant time. Callers in TLS and
+/// WireGuard must migrate to this and abort the handshake on None;
+/// shared_secret below is kept only until they do.
+pub fn shared_secret_checked(
+    private_key: &PrivateKey,
+    public_key: &PublicKey,
+) -> Option<SharedSecret> {
+    let secret = shared_secret(private_key, public_key);
+    let mut acc = 0u8;
+    for &b in secret.iter() {
+        acc |= b;
+    }
+    if acc == 0 {
+        None
+    } else {
+        Some(secret)
+    }
+}
+
+/// Compute shared secret WITHOUT the all-zero/contributory check.
+/// Prefer shared_secret_checked; this remains only for existing
+/// callers that have not migrated yet.
 pub fn shared_secret(private_key: &PrivateKey, public_key: &PublicKey) -> SharedSecret {
     let mut clamped = *private_key;
     clamp_private_key(&mut clamped);

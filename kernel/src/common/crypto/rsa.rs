@@ -77,8 +77,34 @@ impl RsaPublicKey {
         (self.n.bit_len() + 7) / 8
     }
 
+    /// Structural key validation. Without it, a certificate carrying
+    /// e = 1 verifies any forged EM verbatim (s^1 mod n = s), an even
+    /// modulus/exponent is not an RSA key at all, and an attacker
+    /// chosen huge exponent or modulus is a modpow denial of service.
+    /// Bounds: modulus odd, 1024..=8192 bits (1024 floor keeps the
+    /// in-kernel self-test key working; real CAs are >= 2048);
+    /// exponent odd, 3 <= e < n, at most 256 bits.
+    pub fn is_valid(&self) -> bool {
+        let n_bits = self.n.bit_len();
+        if !self.n.is_odd() || !(1024..=8192).contains(&n_bits) {
+            return false;
+        }
+        if !self.e.is_odd()
+            || self.e.cmp_abs(&BigUint::from_u32(3)) == core::cmp::Ordering::Less
+            || self.e.cmp_abs(&self.n) != core::cmp::Ordering::Less
+            || self.e.bit_len() > 256
+        {
+            return false;
+        }
+        true
+    }
+
     /// Raw RSA operation: m = s^e mod n, as exactly key_len() bytes.
+    /// None for a structurally invalid key (see is_valid).
     pub fn raw_verify(&self, sig: &[u8]) -> Option<Vec<u8>> {
+        if !self.is_valid() {
+            return None;
+        }
         let k = self.key_len();
         if sig.len() != k || k == 0 {
             return None;
@@ -158,24 +184,37 @@ pub fn pss_verify(
     if digest.len() != hash.digest_len() {
         return false;
     }
-    let Some(em) = key.raw_verify(sig) else {
+    let Some(em_full) = key.raw_verify(sig) else {
         return false;
     };
     let h_len = hash.digest_len();
-    let k = em.len();
     let salt_len = salt_len.unwrap_or(h_len);
-    // emLen = ceil((modBits - 1) / 8); the low (8*emLen - (modBits-1))
-    // bits of the first byte must be zero.
+    // emLen = ceil((modBits - 1) / 8) (RFC 8017 §9.1.2). When
+    // modBits % 8 == 1, emLen is one byte shorter than the modulus
+    // length k that raw_verify returns: the encoded message is the
+    // low emLen bytes and the leading byte(s) must be zero. The old
+    // code indexed the k-byte buffer with emLen-derived offsets, so
+    // every valid signature under such a modulus was rejected (and
+    // its length check `em.len() != em_len && em.len() != k` could
+    // never fire).
     let mod_bits = key.n.bit_len();
     let em_len = (mod_bits - 1 + 7) / 8;
-    if em.len() != em_len && em.len() != k {
+    if em_len > em_full.len() || em_full[..em_full.len() - em_len].iter().any(|&b| b != 0) {
         return false;
     }
+    let em = &em_full[em_full.len() - em_len..];
     if em[em.len() - 1] != 0xbc {
         return false;
     }
-    let masked_db_len = em_len - h_len - 1;
-    if masked_db_len < salt_len {
+    // DB = PS || 0x01 || salt needs masked_db_len >= salt_len + 1;
+    // the old `< salt_len` check let salt_len == masked_db_len
+    // through to `masked_db_len - salt_len - 1`, which underflowed
+    // (panic / wrapped slice index). Checked arithmetic throughout:
+    // salt_len here can come from a certificate's PSS parameters.
+    let Some(masked_db_len) = em_len.checked_sub(h_len + 1) else {
+        return false;
+    };
+    if salt_len >= masked_db_len {
         return false;
     }
     let masked_db = &em[..masked_db_len];

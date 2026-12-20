@@ -2,12 +2,12 @@
 //!
 //! Implements cryptographic algorithms needed for TLS 1.3:
 //! - SHA-256, SHA-384/SHA-512 hash functions
-//! - AES block cipher (no GCM mode — AES-GCM suites unsupported)
+//! - AES-128/256-GCM (implemented; not yet offered by TLS)
 //! - ChaCha20-Poly1305 AEAD cipher
 //! - HKDF key derivation
 //! - X25519 key exchange
 //! - RDRAND-based RNG (with a loud non-CSPRNG fallback)
-//! - Minimal bignum + RSA verification (PKCS#1 v1.5, PSS)
+//! - Minimal bignum + RSA verification (PKCS#1 v1.5, PSS), ECDSA P-256/384/521
 
 pub mod blake2s;
 pub mod sha1;
