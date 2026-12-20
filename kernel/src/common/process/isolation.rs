@@ -891,6 +891,398 @@ impl CrashDumpRing {
     }
 }
 
+// ---- Slice 5: arch wiring, tab channel, IOMMU, telemetry, fuzz ----
+// Pure mechanism models the arch code drives (20 Dec 2026 pipeline):
+// per-domain page-table roots/ASIDs + PTE flag translation, browser
+// tab shared-memory rings carrying broker intents and frames, driver
+// IOMMU DMA windows revoked by generation, crash-dump UI/telemetry
+// rows, and a deterministic seeded fuzzer for the untrusted intent
+// frame parser. No allocation; identical Rust/Rattle.
+
+pub mod pte {
+    pub const PRESENT: u64 = 1 << 0;
+    pub const WRITABLE: u64 = 1 << 1;
+    pub const USER: u64 = 1 << 2;
+    pub const NO_EXECUTE: u64 = 1 << 63;
+}
+
+/// Translate region perms to x86-64 PTE flags. Guard -> not present.
+/// W^X violations and unknown perm bits are refused (None), so arch
+/// code can never install a writable+executable user page from here.
+pub fn pte_flags(perms: u32, user: bool) -> Option<u64> {
+    if perms & !(perm::READ | perm::WRITE | perm::EXEC | perm::GUARD) != 0 {
+        return None;
+    }
+    if perms & perm::GUARD != 0 { return Some(0); }
+    if perms & perm::WRITE != 0 && perms & perm::EXEC != 0 { return None; }
+    if perms & perm::READ == 0 && perms & perm::EXEC == 0 { return None; }
+    let mut f = pte::PRESENT;
+    if perms & perm::WRITE != 0 { f |= pte::WRITABLE; }
+    if user { f |= pte::USER; }
+    if perms & perm::EXEC == 0 { f |= pte::NO_EXECUTE; }
+    Some(f)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitchPlan {
+    pub cr3: u64,
+    pub asid: u32,
+    pub flush_tlb: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DomainRoot {
+    used: bool,
+    domain: i32,
+    root_phys: u64,
+    asid: u32,
+    generation: u32,
+}
+impl DomainRoot {
+    const EMPTY: Self = Self { used: false, domain: -1, root_phys: 0, asid: 0, generation: 0 };
+}
+
+/// Per-domain page tables: one root + ASID per live domain. Arch
+/// code allocates the root frame, registers it here, maps regions
+/// with pte_flags, and on switch loads CR3 (ASID in low bits where
+/// PCID exists); generation change forces a TLB flush.
+pub struct ArchPageTables {
+    roots: [DomainRoot; MAX_DOMAINS],
+    pub switches: u64,
+    pub flushes: u64,
+}
+impl ArchPageTables {
+    pub const fn new() -> Self {
+        Self { roots: [DomainRoot::EMPTY; MAX_DOMAINS], switches: 0, flushes: 0 }
+    }
+    pub fn register(&mut self, domain: i32, root_phys: u64, generation: u32) -> bool {
+        if domain < 0 || domain as usize >= MAX_DOMAINS { return false; }
+        if root_phys == 0 || root_phys % PAGE != 0 { return false; }
+        let slot = &mut self.roots[domain as usize];
+        if slot.used && slot.generation == generation { return false; }
+        *slot = DomainRoot { used: true, domain, root_phys,
+                             asid: domain as u32 + 1, generation };
+        true
+    }
+    pub fn root_of(&self, domain: i32) -> Option<(u64, u32, u32)> {
+        self.roots.get(domain as usize).filter(|r| r.used)
+            .map(|r| (r.root_phys, r.asid, r.generation))
+    }
+    /// Plan a domain switch; flush when ASID/generation differs from
+    /// the outgoing domain (stale translations never survive).
+    pub fn switch_plan(&mut self, from: i32, to: i32) -> Option<SwitchPlan> {
+        let (root, asid, gen) = self.root_of(to)?;
+        let flush = match self.root_of(from) {
+            Some((_, f_asid, f_gen)) => f_asid != asid || f_gen != gen,
+            None => true,
+        };
+        self.switches = self.switches.saturating_add(1);
+        if flush { self.flushes = self.flushes.saturating_add(1); }
+        Some(SwitchPlan { cr3: root | (asid as u64 & 0xFFF), asid, flush_tlb: flush })
+    }
+    /// Teardown on crash/stop: returns root frame for arch to free
+    /// after TLB shootdown; domain can no longer be switched to.
+    pub fn teardown(&mut self, domain: i32) -> Option<u64> {
+        let slot = self.roots.get_mut(domain as usize)?;
+        if !slot.used { return None; }
+        let root = slot.root_phys;
+        *slot = DomainRoot::EMPTY;
+        Some(root)
+    }
+    pub fn live_roots(&self) -> u32 {
+        self.roots.iter().filter(|r| r.used).count() as u32
+    }
+}
+
+pub mod msg_kind {
+    pub const INTENT: u32 = 1;
+    pub const FRAME: u32 = 2;
+    pub const INPUT: u32 = 3;
+    pub const HEARTBEAT: u32 = 4;
+}
+
+pub fn intent_code(intent: Intent) -> u32 {
+    match intent {
+        Intent::SettingsGet => 1, Intent::SettingsSet => 2,
+        Intent::FilesOpenOwn => 3, Intent::FilesOpenGranted => 4,
+        Intent::NetworkFetch => 5, Intent::CameraUse => 6,
+        Intent::MicrophoneUse => 7, Intent::Notify => 8,
+        Intent::DeviceControl => 9, Intent::WidenCaps => 10,
+    }
+}
+pub fn intent_from_code(code: u32) -> Option<Intent> {
+    Some(match code {
+        1 => Intent::SettingsGet, 2 => Intent::SettingsSet,
+        3 => Intent::FilesOpenOwn, 4 => Intent::FilesOpenGranted,
+        5 => Intent::NetworkFetch, 6 => Intent::CameraUse,
+        7 => Intent::MicrophoneUse, 8 => Intent::Notify,
+        9 => Intent::DeviceControl, 10 => Intent::WidenCaps,
+        _ => return None,
+    })
+}
+
+/// Browser tab shared-memory channel: tab->shell ring carries broker
+/// intents + frames, shell->tab ring carries input. Intents are
+/// broker-decided before queueing; a crashed tab's generation bump
+/// drops every stale queued message on both rings.
+pub struct BrowserTabChannel {
+    pub object: u32,
+    pub domain: i32,
+    pub generation: u32,
+    pub to_shell: IpcRing,
+    pub to_tab: IpcRing,
+    pub frame_seq: u64,
+    pub last_frame: Option<(u32, u32, u64)>,
+}
+impl BrowserTabChannel {
+    pub fn new(object: u32, domain: i32, generation: u32) -> Self {
+        Self { object, domain, generation,
+               to_shell: IpcRing::new(generation),
+               to_tab: IpcRing::new(generation),
+               frame_seq: 0, last_frame: None }
+    }
+    pub fn send_intent(&mut self, broker: &mut CapabilityBroker,
+                       sup: &Supervisor, intent: Intent, arg: u64,
+                       confirmed: bool) -> BrokerDecision {
+        let d = broker.decide(sup, self.domain, intent, confirmed);
+        if d == BrokerDecision::Allow {
+            let ok = self.to_shell.push(IpcMsg {
+                kind: msg_kind::INTENT, generation: self.generation,
+                words: [intent_code(intent) as u64, arg, 0, 0] });
+            if !ok { return BrokerDecision::DenyNotRunning; }
+        }
+        d
+    }
+    pub fn poll_intent(&mut self) -> Option<(Intent, u64)> {
+        loop {
+            let m = self.to_shell.pop()?;
+            if m.kind == msg_kind::INTENT {
+                return intent_from_code(m.words[0] as u32).map(|i| (i, m.words[1]));
+            }
+            if m.kind == msg_kind::FRAME {
+                self.last_frame = Some((m.words[0] as u32, m.words[1] as u32, m.words[2]));
+                self.frame_seq = self.frame_seq.saturating_add(1);
+            }
+        }
+    }
+    pub fn send_frame(&mut self, width: u32, height: u32, addr: u64) -> bool {
+        self.to_shell.push(IpcMsg { kind: msg_kind::FRAME,
+            generation: self.generation,
+            words: [width as u64, height as u64, addr, 0] })
+    }
+    pub fn send_input(&mut self, code: u64, a: u64, b: u64) -> bool {
+        self.to_tab.push(IpcMsg { kind: msg_kind::INPUT,
+            generation: self.generation, words: [code, a, b, 0] })
+    }
+    /// Tab crashed/reloaded: new generation, stale messages drop,
+    /// last frame cleared so shell never composites a dead tab.
+    pub fn tab_restarted(&mut self, generation: u32) {
+        self.generation = generation;
+        self.to_shell.peer_restarted(generation);
+        self.to_tab.peer_restarted(generation);
+        self.last_frame = None;
+    }
+}
+
+pub const MAX_DMA_WINDOWS: usize = 16;
+
+#[derive(Debug, Clone, Copy)]
+struct DmaWindow {
+    used: bool, device: u32, domain: i32, iova: u64, phys: u64,
+    pages: u64, write: bool, generation: u32,
+}
+impl DmaWindow {
+    const EMPTY: Self = Self { used: false, device: 0, domain: -1,
+        iova: 0, phys: 0, pages: 0, write: false, generation: 0 };
+}
+
+/// Driver IOMMU mechanism model: DMA windows per device/domain/
+/// generation. Revoke-by-domain is the quiesce step; translate
+/// faults (None, counted) outside windows or on write to read-only.
+pub struct Iommu {
+    windows: [DmaWindow; MAX_DMA_WINDOWS],
+    pub faults: u64,
+    pub revocations: u64,
+}
+impl Iommu {
+    pub const fn new() -> Self {
+        Self { windows: [DmaWindow::EMPTY; MAX_DMA_WINDOWS], faults: 0, revocations: 0 }
+    }
+    pub fn map_dma(&mut self, device: u32, domain: i32, iova: u64,
+                   phys: u64, pages: u64, write: bool, generation: u32) -> bool {
+        if domain < 0 || pages == 0 || iova % PAGE != 0 || phys % PAGE != 0 {
+            return false;
+        }
+        let end = match iova.checked_add(pages.saturating_mul(PAGE)) {
+            Some(e) => e, None => return false,
+        };
+        for w in self.windows.iter().filter(|w| w.used && w.device == device) {
+            let w_end = w.iova.saturating_add(w.pages.saturating_mul(PAGE));
+            if iova < w_end && w.iova < end { return false; }
+        }
+        for w in self.windows.iter_mut() {
+            if !w.used {
+                *w = DmaWindow { used: true, device, domain, iova, phys,
+                                 pages, write, generation };
+                return true;
+            }
+        }
+        false
+    }
+    pub fn translate(&mut self, device: u32, iova: u64, write: bool) -> Option<u64> {
+        for w in self.windows.iter().filter(|w| w.used && w.device == device) {
+            let end = w.iova.saturating_add(w.pages.saturating_mul(PAGE));
+            if iova >= w.iova && iova < end {
+                if write && !w.write { break; }
+                return Some(w.phys + (iova - w.iova));
+            }
+        }
+        self.faults = self.faults.saturating_add(1);
+        None
+    }
+    /// Quiesce: revoke every window of a domain (all generations).
+    /// Returns windows revoked; driver restart is gated on this.
+    pub fn revoke_domain(&mut self, domain: i32) -> u32 {
+        let mut n = 0;
+        for w in self.windows.iter_mut() {
+            if w.used && w.domain == domain {
+                *w = DmaWindow::EMPTY; n += 1;
+            }
+        }
+        self.revocations = self.revocations.saturating_add(n as u64);
+        n
+    }
+    pub fn windows_for(&self, domain: i32) -> u32 {
+        self.windows.iter().filter(|w| w.used && w.domain == domain).count() as u32
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrashUiRow {
+    pub seq: u64,
+    pub object: u32,
+    pub kind: DomainKind,
+    pub cause: CrashCause,
+    pub generation: u32,
+    pub can_reload: bool,
+    pub can_restart: bool,
+    pub quarantined: bool,
+}
+
+pub fn crash_ui_row(dump: &CrashDump) -> CrashUiRow {
+    CrashUiRow {
+        seq: dump.seq, object: dump.object, kind: dump.kind,
+        cause: dump.cause, generation: dump.generation,
+        can_reload: dump.action == Action::ShowCrashPage,
+        can_restart: matches!(dump.action, Action::RestartAt(_)),
+        quarantined: dump.action == Action::Quarantine,
+    }
+}
+
+/// Telemetry counters for Tasks/crash UI: by cause and kind, plus
+/// broker and dump-ring totals. Bounded, saturating, no allocation.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CrashTelemetry {
+    pub by_cause: [u64; 4],
+    pub by_kind: [u64; 4],
+    pub broker_allowed: u64,
+    pub broker_denied: u64,
+    pub dumps_total: u64,
+    pub dumps_overwritten: u64,
+}
+impl CrashTelemetry {
+    pub const fn new() -> Self {
+        Self { by_cause: [0; 4], by_kind: [0; 4], broker_allowed: 0,
+               broker_denied: 0, dumps_total: 0, dumps_overwritten: 0 }
+    }
+    pub fn observe(&mut self, dump: &CrashDump) {
+        let c = match dump.cause {
+            CrashCause::Panic => 0, CrashCause::Fault => 1,
+            CrashCause::WatchdogHang => 2, CrashCause::CleanExit => 3,
+        };
+        let k = match dump.kind {
+            DomainKind::BrowserTab => 0, DomainKind::App => 1,
+            DomainKind::SystemWebApp => 2, DomainKind::Driver => 3,
+        };
+        self.by_cause[c] = self.by_cause[c].saturating_add(1);
+        self.by_kind[k] = self.by_kind[k].saturating_add(1);
+    }
+    pub fn sync(&mut self, broker: &CapabilityBroker, dumps: &CrashDumpRing) {
+        self.broker_allowed = broker.allowed as u64;
+        self.broker_denied = broker.denied as u64;
+        self.dumps_total = dumps.total();
+        self.dumps_overwritten = dumps.overwritten;
+    }
+    pub fn total_crashes(&self) -> u64 {
+        self.by_cause.iter().fold(0u64, |a, b| a.saturating_add(*b))
+    }
+}
+
+/// Untrusted intent frame: magic "LI", version, intent code,
+/// confirmed flag, arg (LE u64), checksum. Parser is total: any
+/// malformed input is None, never a panic, never a widened cap.
+pub const INTENT_FRAME_LEN: usize = 16;
+pub fn encode_intent_frame(intent: Intent, arg: u64, confirmed: bool,
+                           out: &mut [u8; INTENT_FRAME_LEN]) {
+    *out = [0; INTENT_FRAME_LEN];
+    out[0] = b'L'; out[1] = b'I'; out[2] = 1;
+    out[3] = intent_code(intent) as u8;
+    out[4] = if confirmed { 1 } else { 0 };
+    out[5..13].copy_from_slice(&arg.to_le_bytes());
+    out[15] = out[..15].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+}
+pub fn decode_intent_frame(bytes: &[u8]) -> Option<(Intent, u64, bool)> {
+    if bytes.len() != INTENT_FRAME_LEN { return None; }
+    if bytes[0] != b'L' || bytes[1] != b'I' || bytes[2] != 1 { return None; }
+    if bytes[4] > 1 || bytes[13] != 0 || bytes[14] != 0 { return None; }
+    let sum = bytes[..15].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+    if sum != bytes[15] { return None; }
+    let intent = intent_from_code(bytes[3] as u32)?;
+    if intent == Intent::WidenCaps { return None; }
+    let mut arg = [0u8; 8];
+    arg.copy_from_slice(&bytes[5..13]);
+    Some((intent, u64::from_le_bytes(arg), bytes[4] == 1))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FuzzReport {
+    pub iterations: u32,
+    pub accepted: u32,
+    pub rejected: u32,
+}
+
+/// Deterministic seeded mutation fuzz of the intent-frame parser:
+/// same seed, same report, on Rust and Rattle. Accepted frames must
+/// re-encode/decode identically (round-trip invariant).
+pub fn fuzz_intent_frames(seed: u64, iterations: u32) -> FuzzReport {
+    let mut state = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
+    let mut next = move || {
+        state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+        state
+    };
+    let mut report = FuzzReport { iterations, accepted: 0, rejected: 0 };
+    let mut frame = [0u8; INTENT_FRAME_LEN];
+    encode_intent_frame(Intent::NetworkFetch, 42, false, &mut frame);
+    for _ in 0..iterations {
+        let mut mutated = frame;
+        let mutations = (next() % 4) + 1;
+        for _ in 0..mutations {
+            let idx = (next() % INTENT_FRAME_LEN as u64) as usize;
+            mutated[idx] = next() as u8;
+        }
+        match decode_intent_frame(&mutated) {
+            Some((intent, arg, confirmed)) => {
+                let mut re = [0u8; INTENT_FRAME_LEN];
+                encode_intent_frame(intent, arg, confirmed, &mut re);
+                if re == mutated { report.accepted += 1; }
+                else { report.rejected += 1; }
+            }
+            None => report.rejected += 1,
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1103,6 +1495,101 @@ mod tests {
         assert_eq!(dumps.stored(),MAX_DUMPS);
         assert!(dumps.overwritten>0);
         assert!(dumps.count_for_object(20)>0);
+    }
+
+    #[test]
+    fn arch_page_tables_pte_switch_teardown() {
+        assert_eq!(pte_flags(perm::READ|perm::EXEC, true),
+                   Some(pte::PRESENT|pte::USER));
+        assert_eq!(pte_flags(perm::READ|perm::WRITE, true),
+                   Some(pte::PRESENT|pte::WRITABLE|pte::USER|pte::NO_EXECUTE));
+        assert_eq!(pte_flags(perm::WRITE|perm::EXEC, true), None);
+        assert_eq!(pte_flags(perm::GUARD, true), Some(0));
+        assert_eq!(pte_flags(0x8000, true), None);
+        let mut pt = ArchPageTables::new();
+        assert!(pt.register(1, 0x10_0000, 1));
+        assert!(pt.register(2, 0x20_0000, 1));
+        assert!(!pt.register(1, 0x30_0000, 1));
+        assert!(!pt.register(3, 0x1234, 1));
+        let plan = pt.switch_plan(1, 2).unwrap();
+        assert_eq!(plan.asid, 3);
+        assert!(plan.flush_tlb);
+        assert_eq!(plan.cr3 & !0xFFF, 0x20_0000);
+        assert_eq!(pt.teardown(2), Some(0x20_0000));
+        assert!(pt.switch_plan(1, 2).is_none());
+        assert_eq!(pt.live_roots(), 1);
+    }
+
+    #[test]
+    fn browser_tab_channel_intents_frames_stale() {
+        let mut s = Supervisor::new();
+        let tab = s.spawn(DomainKind::BrowserTab, -1, cap::NETWORK, 0);
+        let mut broker = CapabilityBroker::new();
+        let mut ch = BrowserTabChannel::new(10, tab, 1);
+        assert_eq!(ch.send_intent(&mut broker, &s, Intent::NetworkFetch, 7, false),
+                   BrokerDecision::Allow);
+        assert_eq!(ch.send_intent(&mut broker, &s, Intent::CameraUse, 0, true),
+                   BrokerDecision::DenyNoCap);
+        assert!(ch.send_frame(800, 600, 0x4000));
+        assert_eq!(ch.poll_intent(), Some((Intent::NetworkFetch, 7)));
+        assert_eq!(ch.poll_intent(), None);
+        assert_eq!(ch.last_frame, Some((800, 600, 0x4000)));
+        assert!(ch.send_input(1, 2, 3));
+        ch.tab_restarted(2);
+        assert_eq!(ch.last_frame, None);
+        assert_eq!(ch.to_tab.pop(), None);
+        assert_eq!(ch.to_tab.dropped_stale, 1);
+    }
+
+    #[test]
+    fn iommu_windows_translate_revoke_fault() {
+        let mut io = Iommu::new();
+        assert!(io.map_dma(5, 3, 0x1_0000, 0x80_0000, 4, true, 1));
+        assert!(!io.map_dma(5, 3, 0x1_2000, 0x90_0000, 1, true, 1));
+        assert!(io.map_dma(5, 3, 0x2_0000, 0xA0_0000, 1, false, 1));
+        assert_eq!(io.translate(5, 0x1_1234, true), Some(0x80_1234));
+        assert_eq!(io.translate(5, 0x2_0000, true), None);
+        assert_eq!(io.translate(5, 0x9_0000, false), None);
+        assert_eq!(io.faults, 2);
+        assert_eq!(io.revoke_domain(3), 2);
+        assert_eq!(io.windows_for(3), 0);
+        assert_eq!(io.translate(5, 0x1_0000, false), None);
+    }
+
+    #[test]
+    fn crash_telemetry_ui_rows() {
+        let mut dumps = CrashDumpRing::new();
+        dumps.record(1, 10, DomainKind::BrowserTab, CrashCause::Panic, 1, 5, 0,
+                     Action::ShowCrashPage);
+        dumps.record(2, 20, DomainKind::Driver, CrashCause::Fault, 2, 6, 3,
+                     Action::Quarantine);
+        let mut t = CrashTelemetry::new();
+        t.observe(&dumps.latest_for_object(10).unwrap());
+        t.observe(&dumps.latest_for_object(20).unwrap());
+        let broker = CapabilityBroker::new();
+        t.sync(&broker, &dumps);
+        assert_eq!(t.total_crashes(), 2);
+        assert_eq!(t.by_kind[0], 1);
+        assert_eq!(t.by_kind[3], 1);
+        assert_eq!(t.dumps_total, 2);
+        let row = crash_ui_row(&dumps.latest_for_object(10).unwrap());
+        assert!(row.can_reload && !row.quarantined);
+        assert!(crash_ui_row(&dumps.latest_for_object(20).unwrap()).quarantined);
+    }
+
+    #[test]
+    fn intent_frame_fuzz_deterministic_total() {
+        let mut f = [0u8; INTENT_FRAME_LEN];
+        encode_intent_frame(Intent::SettingsSet, 99, true, &mut f);
+        assert_eq!(decode_intent_frame(&f), Some((Intent::SettingsSet, 99, true)));
+        assert_eq!(decode_intent_frame(&f[..8]), None);
+        let mut bad = f; bad[3] = 10;
+        bad[15] = bad[..15].iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        assert_eq!(decode_intent_frame(&bad), None);
+        let r1 = fuzz_intent_frames(0xC0FFEE, 2000);
+        let r2 = fuzz_intent_frames(0xC0FFEE, 2000);
+        assert_eq!(r1, r2);
+        assert_eq!(r1.accepted + r1.rejected, 2000);
     }
 
 }
