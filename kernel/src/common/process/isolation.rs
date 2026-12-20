@@ -524,6 +524,373 @@ pub fn driver_may_restart(done_steps: u32) -> bool {
     (done_steps & pre) == pre
 }
 
+// ---- Slice 3: address spaces, IPC rings, capability broker ----
+// Mechanism core (20 Dec 2026 pipeline). Still pure/no-alloc so
+// Rust and Rattle stay identical and differential-testable; arch
+// page-table/IPC code calls in. Invariants pinned:
+// - W^X: a region is never writable+executable; overlaps and
+//   unaligned/zero regions refused; access checked per region.
+// - IPC rings are bounded, generation-tagged: after a peer crash/
+//   restart, stale-generation messages are dropped, never delivered
+//   to the new generation. Full ring refuses (backpressure), the
+//   sender batches/retries; no unbounded queue anywhere.
+// - Capability broker: privileged intents only with the matching
+//   cap; dangerous intents also need user confirmation; a domain
+//   can never widen its own mask through the broker.
+
+pub mod perm {
+    pub const READ: u32 = 1 << 0;
+    pub const WRITE: u32 = 1 << 1;
+    pub const EXEC: u32 = 1 << 2;
+    pub const GUARD: u32 = 1 << 3;
+}
+
+pub const PAGE: u64 = 4096;
+pub const MAX_REGIONS: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Region {
+    pub base: u64,
+    pub pages: u64,
+    pub perms: u32,
+}
+
+impl Region {
+    const EMPTY: Self = Self { base: 0, pages: 0, perms: 0 };
+    pub fn end(&self) -> u64 { self.base.saturating_add(self.pages.saturating_mul(PAGE)) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapError { Unaligned, ZeroPages, WriteExec, Overlap, Full, Overflow }
+
+pub struct AddressSpace {
+    pub domain: i32,
+    pub generation: u32,
+    regions: [Region; MAX_REGIONS],
+    count: usize,
+}
+
+impl AddressSpace {
+    pub const fn new(domain: i32, generation: u32) -> Self {
+        Self { domain, generation, regions: [Region::EMPTY; MAX_REGIONS], count: 0 }
+    }
+    pub fn region_count(&self) -> usize { self.count }
+
+    pub fn map(&mut self, base: u64, pages: u64, perms: u32) -> Result<(), MapError> {
+        if base % PAGE != 0 { return Err(MapError::Unaligned); }
+        if pages == 0 { return Err(MapError::ZeroPages); }
+        if perms & perm::WRITE != 0 && perms & perm::EXEC != 0 {
+            return Err(MapError::WriteExec);
+        }
+        let end = base.checked_add(pages.checked_mul(PAGE).ok_or(MapError::Overflow)?)
+            .ok_or(MapError::Overflow)?;
+        for r in self.regions.iter().take(self.count) {
+            if base < r.end() && r.base < end { return Err(MapError::Overlap); }
+        }
+        if self.count >= MAX_REGIONS { return Err(MapError::Full); }
+        self.regions[self.count] = Region { base, pages, perms };
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Guard page: mapped, no access; touching it faults to the
+    /// supervisor as that domain's crash, nobody else's.
+    pub fn map_guard(&mut self, base: u64) -> Result<(), MapError> {
+        self.map(base, 1, perm::GUARD)
+    }
+
+    pub fn unmap(&mut self, base: u64) -> bool {
+        for i in 0..self.count {
+            if self.regions[i].base == base {
+                self.count -= 1;
+                self.regions[i] = self.regions[self.count];
+                self.regions[self.count] = Region::EMPTY;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Access check the fault handler uses: true only inside a
+    /// region granting every requested perm; guard never grants.
+    pub fn may_access(&self, addr: u64, want: u32) -> bool {
+        if want & perm::GUARD != 0 { return false; }
+        self.regions.iter().take(self.count).any(|r| {
+            r.perms & perm::GUARD == 0 && addr >= r.base && addr < r.end()
+                && (r.perms & want) == want
+        })
+    }
+
+    /// New generation after restart: old mappings are gone, the
+    /// mechanism rebuilds from the domain image. Nothing leaks
+    /// across generations.
+    pub fn reset_for_generation(&mut self, generation: u32) {
+        self.generation = generation;
+        self.count = 0;
+        self.regions = [Region::EMPTY; MAX_REGIONS];
+    }
+}
+
+pub const RING_SLOTS: usize = 16;
+pub const MSG_WORDS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpcMsg {
+    pub kind: u32,
+    pub generation: u32,
+    pub words: [u64; MSG_WORDS],
+}
+
+impl IpcMsg {
+    pub const EMPTY: Self = Self { kind: 0, generation: 0, words: [0; MSG_WORDS] };
+}
+
+/// Bounded single-producer/single-consumer ring between two domains
+/// (frame/input/intent batching). Generation is the peer domain's;
+/// bump it on peer restart and stale messages drop on pop.
+pub struct IpcRing {
+    slots: [IpcMsg; RING_SLOTS],
+    head: usize,
+    tail: usize,
+    len: usize,
+    pub generation: u32,
+    pub dropped_stale: u32,
+}
+
+impl IpcRing {
+    pub const fn new(generation: u32) -> Self {
+        Self { slots: [IpcMsg::EMPTY; RING_SLOTS], head: 0, tail: 0,
+               len: 0, generation, dropped_stale: 0 }
+    }
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_full(&self) -> bool { self.len >= RING_SLOTS }
+
+    /// False = full (backpressure) or wrong generation. Never blocks,
+    /// never grows.
+    pub fn push(&mut self, msg: IpcMsg) -> bool {
+        if msg.generation != self.generation || self.is_full() { return false; }
+        self.slots[self.tail] = msg;
+        self.tail = (self.tail + 1) % RING_SLOTS;
+        self.len += 1;
+        true
+    }
+
+    pub fn pop(&mut self) -> Option<IpcMsg> {
+        while self.len > 0 {
+            let msg = self.slots[self.head];
+            self.head = (self.head + 1) % RING_SLOTS;
+            self.len -= 1;
+            if msg.generation != self.generation {
+                self.dropped_stale = self.dropped_stale.saturating_add(1);
+                continue;
+            }
+            return Some(msg);
+        }
+        None
+    }
+
+    /// Peer restarted: adopt its new generation. Queued old messages
+    /// stay queued only to be counted/dropped on pop.
+    pub fn peer_restarted(&mut self, generation: u32) {
+        self.generation = generation;
+    }
+
+    /// Drain up to `max` messages into `out` (batching); returns count.
+    pub fn drain(&mut self, out: &mut [IpcMsg], max: usize) -> usize {
+        let mut n = 0;
+        while n < max && n < out.len() {
+            match self.pop() {
+                Some(m) => { out[n] = m; n += 1; }
+                None => break,
+            }
+        }
+        n
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intent {
+    SettingsGet,
+    SettingsSet,
+    FilesOpenOwn,
+    FilesOpenGranted,
+    NetworkFetch,
+    CameraUse,
+    MicrophoneUse,
+    Notify,
+    DeviceControl,
+    /// Asking the broker to widen own caps: always refused.
+    WidenCaps,
+}
+
+impl Intent {
+    pub fn required_cap(&self) -> u32 {
+        match self {
+            Intent::SettingsGet | Intent::SettingsSet => cap::SETTINGS,
+            Intent::FilesOpenOwn => cap::FILES_OWN,
+            Intent::FilesOpenGranted => cap::FILES_GRANTED,
+            Intent::NetworkFetch => cap::NETWORK,
+            Intent::CameraUse => cap::CAMERA,
+            Intent::MicrophoneUse => cap::MICROPHONE,
+            Intent::Notify => cap::NOTIFY,
+            Intent::DeviceControl => cap::DEVICE,
+            Intent::WidenCaps => u32::MAX,
+        }
+    }
+    /// Dangerous intents need explicit user confirmation (PIN/prompt)
+    /// on top of the capability.
+    pub fn dangerous(&self) -> bool {
+        matches!(self, Intent::SettingsSet | Intent::DeviceControl
+                 | Intent::CameraUse | Intent::MicrophoneUse)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerDecision {
+    Allow,
+    DenyNoCap,
+    DenyNeedsConfirm,
+    DenySelfWiden,
+    DenyNotRunning,
+}
+
+pub struct CapabilityBroker {
+    pub allowed: u32,
+    pub denied: u32,
+}
+
+impl CapabilityBroker {
+    pub const fn new() -> Self { Self { allowed: 0, denied: 0 } }
+
+    /// The only door to privileged operations. `confirmed` is the
+    /// shell's user-confirmation result for dangerous intents.
+    pub fn decide(&mut self, sup: &Supervisor, domain: i32,
+                  intent: Intent, confirmed: bool) -> BrokerDecision {
+        let d = if intent == Intent::WidenCaps {
+            BrokerDecision::DenySelfWiden
+        } else if sup.state(domain) != Some(DomainState::Running) {
+            BrokerDecision::DenyNotRunning
+        } else if !sup.may(domain, intent.required_cap()) {
+            BrokerDecision::DenyNoCap
+        } else if intent.dangerous() && !confirmed {
+            BrokerDecision::DenyNeedsConfirm
+        } else {
+            BrokerDecision::Allow
+        };
+        if d == BrokerDecision::Allow {
+            self.allowed = self.allowed.saturating_add(1);
+        } else {
+            self.denied = self.denied.saturating_add(1);
+        }
+        d
+    }
+}
+
+// ---- Slice 4: supervisor crash dumps ----
+// Bounded dump ring the supervisor fills on every non-clean crash:
+// enough to diagnose (domain/kind/cause/generation/tick/restarts)
+// with GUID linkage, never unbounded, oldest overwritten and the
+// overwrite counted. Dumps are data for the shell/Tasks UI and the
+// folder-model crash-dump folders; collecting one never restarts
+// or otherwise touches the crashed domain.
+
+pub const MAX_DUMPS: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrashDump {
+    pub seq: u64,
+    pub domain: i32,
+    pub object: u32,
+    pub kind: DomainKind,
+    pub cause: CrashCause,
+    pub generation: u32,
+    pub tick: u64,
+    pub restarts_in_window: u32,
+    pub action: Action,
+}
+
+impl CrashDump {
+    const EMPTY: Self = Self {
+        seq: 0, domain: -1, object: 0, kind: DomainKind::App,
+        cause: CrashCause::CleanExit, generation: 0, tick: 0,
+        restarts_in_window: 0, action: Action::None,
+    };
+}
+
+pub struct CrashDumpRing {
+    dumps: [CrashDump; MAX_DUMPS],
+    next: usize,
+    total: u64,
+    pub overwritten: u64,
+}
+
+impl CrashDumpRing {
+    pub const fn new() -> Self {
+        Self { dumps: [CrashDump::EMPTY; MAX_DUMPS], next: 0,
+               total: 0, overwritten: 0 }
+    }
+    pub fn total(&self) -> u64 { self.total }
+    pub fn stored(&self) -> usize {
+        if self.total >= MAX_DUMPS as u64 { MAX_DUMPS } else { self.total as usize }
+    }
+
+    /// Record a crash. Clean exits are not dumps. Returns seq, or
+    /// 0 when not recorded.
+    pub fn record(&mut self, domain: i32, object: u32, kind: DomainKind,
+                  cause: CrashCause, generation: u32, tick: u64,
+                  restarts_in_window: u32, action: Action) -> u64 {
+        if cause == CrashCause::CleanExit { return 0; }
+        self.total = self.total.saturating_add(1);
+        if self.total > MAX_DUMPS as u64 {
+            self.overwritten = self.overwritten.saturating_add(1);
+        }
+        let seq = self.total;
+        self.dumps[self.next] = CrashDump {
+            seq, domain, object, kind, cause, generation, tick,
+            restarts_in_window, action,
+        };
+        self.next = (self.next + 1) % MAX_DUMPS;
+        seq
+    }
+
+    /// Newest dump for a shell object, if any.
+    pub fn latest_for_object(&self, object: u32) -> Option<CrashDump> {
+        self.dumps.iter().take(self.stored())
+            .filter(|d| d.object == object && d.seq > 0)
+            .max_by_key(|d| d.seq).copied()
+    }
+
+    pub fn count_for_object(&self, object: u32) -> u32 {
+        self.dumps.iter().take(self.stored())
+            .filter(|d| d.object == object && d.seq > 0).count() as u32
+    }
+
+    /// Supervisor hook: route a shell crash and dump it in one step,
+    /// so no crash path can skip the dump.
+    pub fn route_and_dump(&mut self, shell: &mut ShellIsolation,
+                          object: u32, cause: CrashCause, now: u64) -> ShellEvent {
+        let domain = shell.domain_of(object);
+        let (kind, generation, restarts) = if domain >= 0 {
+            let d = shell.supervisor.domains[domain as usize];
+            (d.kind, d.generation, d.restarts_in_window)
+        } else {
+            (DomainKind::App, 0, 0)
+        };
+        let event = shell.route_crash(object, cause, now);
+        let action = match event {
+            ShellEvent::CrashPage { .. } => Action::ShowCrashPage,
+            ShellEvent::RestartScheduled { at, .. } => Action::RestartAt(at),
+            ShellEvent::Quarantined { .. } => Action::Quarantine,
+            _ => Action::None,
+        };
+        if domain >= 0 && event != ShellEvent::None {
+            self.record(domain, object, kind, cause, generation, now,
+                        restarts, action);
+        }
+        event
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,4 +1027,82 @@ mod tests {
         assert_eq!(plan_driver_recovery(CrashCause::CleanExit, 1).steps,
                    driver_step::MASK_INTERRUPTS | driver_step::QUIESCE_DMA);
     }
+    #[test]
+    fn address_space_wx_overlap_guard_generation() {
+        let mut a = AddressSpace::new(1, 1);
+        assert_eq!(a.map(0x1000, 4, perm::READ|perm::EXEC), Ok(()));
+        assert_eq!(a.map(0x5000, 4, perm::READ|perm::WRITE), Ok(()));
+        assert_eq!(a.map(0x9000, 1, perm::WRITE|perm::EXEC), Err(MapError::WriteExec));
+        assert_eq!(a.map(0x2000, 1, perm::READ), Err(MapError::Overlap));
+        assert_eq!(a.map(0x1234, 1, perm::READ), Err(MapError::Unaligned));
+        assert_eq!(a.map(0x9000, 0, perm::READ), Err(MapError::ZeroPages));
+        assert!(a.may_access(0x1000, perm::EXEC));
+        assert!(!a.may_access(0x1000, perm::WRITE));
+        assert!(a.map_guard(0x9000).is_ok());
+        assert!(!a.may_access(0x9000, perm::READ));
+        assert!(a.unmap(0x5000));
+        assert!(!a.may_access(0x5000, perm::READ));
+        a.reset_for_generation(2);
+        assert_eq!(a.region_count(), 0);
+        assert!(!a.may_access(0x1000, perm::READ));
+    }
+
+    #[test]
+    fn ipc_ring_bounds_batch_stale_generation() {
+        let mut r = IpcRing::new(1);
+        for i in 0..RING_SLOTS as u64 {
+            assert!(r.push(IpcMsg{kind:1,generation:1,words:[i,0,0,0]}));
+        }
+        assert!(r.is_full());
+        assert!(!r.push(IpcMsg{kind:1,generation:1,words:[99,0,0,0]}));
+        assert!(!r.push(IpcMsg{kind:1,generation:2,words:[0,0,0,0]}));
+        let mut out=[IpcMsg::EMPTY;4];
+        assert_eq!(r.drain(&mut out,4),4);
+        assert_eq!(out[3].words[0],3);
+        r.peer_restarted(2);
+        assert!(r.push(IpcMsg{kind:2,generation:2,words:[7,0,0,0]}));
+        // stale gen-1 messages drop, gen-2 delivered
+        assert_eq!(r.pop().unwrap().words[0],7);
+        assert_eq!(r.dropped_stale,12);
+        assert!(r.pop().is_none());
+    }
+
+    #[test]
+    fn broker_caps_confirm_never_widen() {
+        let mut s=Supervisor::new();
+        let app=s.spawn(DomainKind::App,-1,cap::SETTINGS|cap::FILES_OWN,0);
+        let mut b=CapabilityBroker::new();
+        assert_eq!(b.decide(&s,app,Intent::SettingsGet,false),BrokerDecision::Allow);
+        assert_eq!(b.decide(&s,app,Intent::SettingsSet,false),BrokerDecision::DenyNeedsConfirm);
+        assert_eq!(b.decide(&s,app,Intent::SettingsSet,true),BrokerDecision::Allow);
+        assert_eq!(b.decide(&s,app,Intent::CameraUse,true),BrokerDecision::DenyNoCap);
+        assert_eq!(b.decide(&s,app,Intent::WidenCaps,true),BrokerDecision::DenySelfWiden);
+        s.stop(app);
+        assert_eq!(b.decide(&s,app,Intent::SettingsGet,true),BrokerDecision::DenyNotRunning);
+        assert_eq!((b.allowed,b.denied),(2,4));
+    }
+
+    #[test]
+    fn crash_dumps_bounded_and_routed() {
+        let mut sh=ShellIsolation::new();
+        assert!(sh.open(10,DomainKind::BrowserTab,0,cap::NETWORK,0));
+        assert!(sh.open(20,DomainKind::App,0,cap::FILES_OWN,0));
+        let mut dumps=CrashDumpRing::new();
+        assert_eq!(dumps.route_and_dump(&mut sh,10,CrashCause::Panic,5),
+                   ShellEvent::CrashPage{object:10});
+        assert_eq!(dumps.route_and_dump(&mut sh,20,CrashCause::Fault,6),
+                   ShellEvent::RestartScheduled{object:20,at:106});
+        assert_eq!(dumps.total(),2);
+        let d=dumps.latest_for_object(10).unwrap();
+        assert_eq!(d.cause,CrashCause::Panic);
+        assert_eq!(d.action,Action::ShowCrashPage);
+        assert_eq!(dumps.record(0,99,DomainKind::App,CrashCause::CleanExit,1,7,0,Action::None),0);
+        for i in 0..40u64 {
+            dumps.record(1,20,DomainKind::App,CrashCause::Panic,1,100+i,0,Action::None);
+        }
+        assert_eq!(dumps.stored(),MAX_DUMPS);
+        assert!(dumps.overwritten>0);
+        assert!(dumps.count_for_object(20)>0);
+    }
+
 }
