@@ -1,3 +1,4 @@
+// LENAOS-LINK: 7ce6bdcc-ac2a-5c26-b2e4-6580bc0be455 component=ai-eval area=ai-eval
 //! AI evaluation framework (`ai eval`) — in-tree, no external libs.
 //!
 //! The LenaOS answer to LangSmith/Ragas/promptfoo, sized for an

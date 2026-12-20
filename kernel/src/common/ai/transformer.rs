@@ -1,3 +1,4 @@
+// LENAOS-LINK: b6989a62-7acb-53af-9c55-bde6e08d1ddb component=transformer area=transformer
 //! Qwen2 transformer forward pass, scalar f32 (LenaOS M3/M4).
 //!
 //! Written for the toy model first (hidden 256, 2 layers, vocab 16)

@@ -1,3 +1,4 @@
+// LENAOS-LINK: c11e4c84-dab2-54d9-a982-7abe93c9a140 component=gguf area=gguf
 //! GGUF v3 model-file reader (header + metadata + tensor table).
 //!
 //! Format reference: the GGUF specification (`docs/gguf.md` in ggml,

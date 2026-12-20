@@ -1,3 +1,4 @@
+// LENAOS-LINK: f872de76-ccc7-5853-99b4-9729de7106be component=opus-celt-synth area=opus-celt-synth
 //! CELT synthesis to PCM (RFC 6716 §4.3.2.3, §4.3.5,
 //! §4.3.6, §4.3.7), in-tree, no crates. Slice 7 toward
 //! WebM audio: slices 1-6 parse packets and decode the

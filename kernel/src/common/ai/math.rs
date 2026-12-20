@@ -1,3 +1,4 @@
+// LENAOS-LINK: a81fd3bc-7328-525b-a756-222116449245 component=ai-math area=ai-math
 //! Small float helpers for the no-std inference engine (LenaOS M3).
 //!
 //! The kernel has no `std` and no libm, so `f32::sin` / `exp` are not

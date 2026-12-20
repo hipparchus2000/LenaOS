@@ -1,3 +1,4 @@
+// LENAOS-LINK: e11253f0-838a-526d-96a0-79f5926869bb component=js area=js
 //! JavaScript Engine — tree-walking interpreter (TK-22, full JS).
 //!
 //! Language: comments, && || ?? === !== **, ternary, for / for-in /

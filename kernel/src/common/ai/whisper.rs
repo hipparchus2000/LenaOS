@@ -1,3 +1,4 @@
+// LENAOS-LINK: ebb0aebd-9ea9-5eae-9c49-711c5b0490d6 component=whisper area=whisper
 //! Whisper speech-in (Stage 73 slice 1, VOICE_TOOLS_DESIGN §5a).
 //!
 //! In-tree encoder-decoder inference for the handy-computer GGUF

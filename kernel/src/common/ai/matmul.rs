@@ -1,3 +1,4 @@
+// LENAOS-LINK: 0de41a08-feaf-5b47-a8ce-eaf8b179eae2 component=matmul area=matmul
 //! Streaming matrix-vector products over GGUF tensors (LenaOS M3).
 //!
 //! `y = W x` where `W` is a GGUF tensor stored row-major (each row is

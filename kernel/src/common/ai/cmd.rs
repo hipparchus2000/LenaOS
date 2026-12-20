@@ -1,3 +1,4 @@
+// LENAOS-LINK: 751c3a7e-c6bd-52a2-9800-666b1db4618e component=ai-cmd area=ai-cmd
 //! Serial commands for the LenaOS inference slice (M3).
 //!
 //! Dispatched from `main.rs` as `ai <subcommand>` — one hook line

@@ -1,3 +1,4 @@
+// LENAOS-LINK: 641bb45d-3f5d-5b0c-9f07-ba859d4ccd15 component=html area=html
 //! HTML Parser
 //!
 //! Parses HTML documents into a DOM tree.

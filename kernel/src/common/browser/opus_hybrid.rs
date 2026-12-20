@@ -1,3 +1,4 @@
+// LENAOS-LINK: 9ce8f784-a34f-538d-9dd6-565ed085bd5d component=opus-hybrid area=opus-hybrid
 //! Unified Opus PCM decoder (RFC 6716 §4.5 mode
 //! handling, hybrid crossover), in-tree, no crates.
 //! Slice 11 toward WebM audio playback: slices 7 and

@@ -1,3 +1,4 @@
+// LENAOS-LINK: 32b0ba48-4eb4-5bc1-877d-5d80c01b2799 component=dequant area=dequant
 //! GGML block dequantisation to f32 (LenaOS M3).
 //!
 //! Scalar first, no SIMD: the QEMU test CPU is `qemu64` (SSE2 only,

@@ -1,3 +1,4 @@
+// LENAOS-LINK: 8547cd84-eaef-5f14-ac98-0d7205c8f9f7 component=ai-stream area=ai-stream
 //! Streaming/paged GGUF weight access (LenaOS M2).
 //!
 //! The M1 parser (`gguf::parse`) works on a whole-file slice and the

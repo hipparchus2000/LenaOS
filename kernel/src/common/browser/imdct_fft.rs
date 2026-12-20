@@ -1,3 +1,4 @@
+// LENAOS-LINK: 70822226-3d03-5e72-8756-a5283af45b48 component=imdct-fft area=imdct-fft
 //! Hand-rolled FFT core for the CELT and Vorbis
 //! IMDCTs (WebM audio slice 17), in-tree, no crates,
 //! `no_std` + alloc.

@@ -1,3 +1,4 @@
+// LENAOS-LINK: 69ee3d1a-eb8d-5216-ba35-65075a34e81a component=tokenizer area=tokenizer
 //! BPE tokenizer over a precomputed token table (LenaOS M4, partial).
 //!
 //! The real Qwen tokenizer lives in the GGUF metadata

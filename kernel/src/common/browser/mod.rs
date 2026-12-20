@@ -1,3 +1,4 @@
+// LENAOS-LINK: 0b083e74-45df-57eb-9379-8efd53dba33b component=browser-session area=browser-session
 //! WebbOS Browser Engine
 //!
 //! A lightweight web browser engine for WebbOS.

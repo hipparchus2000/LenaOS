@@ -1,3 +1,4 @@
+// LENAOS-LINK: 39326562-b892-5ab2-b507-d3b36fafe1e0 component=opus-celt-alloc area=opus-celt-alloc
 //! CELT time-frequency resolution, spreading, dynamic
 //! allocation boosts and allocation trim (RFC 6716
 //! §4.3, Table 56 order, and §4.3.3), in-tree, no

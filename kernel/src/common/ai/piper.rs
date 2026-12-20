@@ -1,3 +1,4 @@
+// LENAOS-LINK: bee63ae2-9e14-52a8-b0fc-7fb9a6a92388 component=piper area=piper
 //! Piper speech-out (Stage 74 slice A, VOICE_TOOLS_DESIGN §4b).
 //!
 //! In-tree VITS inference for the cstr/CrispASR GGUF conversion of

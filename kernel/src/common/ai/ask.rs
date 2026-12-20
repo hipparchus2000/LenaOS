@@ -1,3 +1,4 @@
+// LENAOS-LINK: 1c2cbe4d-bec1-5750-a583-14eae65de31f component=ai-ask area=ai-ask
 //! `ai ask` — the LLM tool loop end-to-end (Stage 72), plus the
 //! scripted `ai asktoy` legs and the `ai dotbench` speed/correctness
 //! bench for the SIMD dot + batched prefill.

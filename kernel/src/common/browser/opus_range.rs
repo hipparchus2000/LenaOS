@@ -1,3 +1,4 @@
+// LENAOS-LINK: 1d5fd1ce-c7f5-5553-8786-c264b9453b91 component=opus-range area=opus-range
 //! Opus range (entropy) decoder, RFC 6716 §4.1, in-tree,
 //! no crates. This is slice 2 toward WebM audio playback:
 //! the entropy layer both sub-codecs share. Every SILK

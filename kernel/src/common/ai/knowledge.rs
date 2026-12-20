@@ -1,3 +1,4 @@
+// LENAOS-LINK: 31232cd5-55ee-5f67-aa03-735f137881a2 component=ai-knowledge area=ai-knowledge
 //! Entropy-triggered local knowledge lookup.
 //!
 //! Idea (Jeff, 14 Dec 2026): a small quantised model hallucinates

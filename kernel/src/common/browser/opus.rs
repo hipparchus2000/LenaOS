@@ -1,3 +1,4 @@
+// LENAOS-LINK: 575d3adc-16e8-5458-a54a-1b0c0bf7ed58 component=opus area=opus
 //! Opus packet layer (RFC 6716 §3, RFC 7845 §5.1), in-tree,
 //! no crates. This is the first slice toward WebM audio
 //! playback, and it is deliberately only the foundation:

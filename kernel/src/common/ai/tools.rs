@@ -1,3 +1,4 @@
+// LENAOS-LINK: 1b211878-c24d-52ed-8c1a-4094fb7ac73c component=ai-tools area=ai-tools
 //! Tools layer for the LenaOS LLM loop (Stage 68).
 //!
 //! Qwen-native tool calling: the model emits

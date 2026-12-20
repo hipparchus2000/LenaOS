@@ -1,3 +1,4 @@
+// LENAOS-LINK: 06894888-c884-5475-9277-67e6bc50941b component=opus-celt-pvq area=opus-celt-pvq
 //! CELT PVQ band-shape decoding (RFC 6716 §4.3.4),
 //! in-tree, no crates. Slice 6 toward WebM audio:
 //! slices 1–5 parse packets, run the range decoder,

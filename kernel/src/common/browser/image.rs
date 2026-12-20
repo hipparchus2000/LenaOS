@@ -1,3 +1,4 @@
+// LENAOS-LINK: 939b13de-cdf7-5689-a3de-b9c147025f2f component=image area=image
 //! Image decoding (Stage 72, browser leftovers): DEFLATE inflate,
 //! PNG and baseline JPEG, from scratch, no external crates.
 //! Stage 73 adds gzip/deflate body decoding (for HTTP

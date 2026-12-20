@@ -1,3 +1,4 @@
+// LENAOS-LINK: 5964d6aa-2483-572c-a9b5-946d5b1a1cb8 component=opus-celt-energy area=opus-celt-energy
 //! CELT frame header + coarse-energy decoding
 //! (RFC 6716 §4.3, Table 56 order, and §4.3.2.1),
 //! in-tree, no crates. Slice 3 toward WebM audio:

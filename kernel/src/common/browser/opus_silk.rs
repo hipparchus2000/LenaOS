@@ -1,3 +1,4 @@
+// LENAOS-LINK: 29d4da61-1b89-553e-8819-de1e107c8421 component=opus-silk area=opus-silk
 //! SILK layer decoding (RFC 6716 §4.2), in-tree, no
 //! crates. Slice 9 toward WebM audio playback: the
 //! complete SILK *bitstream* — header bits, every

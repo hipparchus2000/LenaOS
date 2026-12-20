@@ -1,3 +1,4 @@
+// LENAOS-LINK: 24be7a64-2e45-584e-a17a-e3bf7abcc473 component=opus-celt-rate area=opus-celt-rate
 //! CELT bit-allocation computation and fine-energy
 //! decoding (RFC 6716 §4.3.3 and §4.3.2.2), in-tree,
 //! no crates. Slice 5 toward WebM audio: slice 1
