@@ -2536,6 +2536,90 @@ pub unsafe fn vtd_enable_translation_proven(
     { let _ = (base_virt, proof, max_polls); false }
 }
 
+
+// Slice 8 runtime helpers: pick second-level width from CAP.SAGAW,
+// decode fault records, and disable translation (rollback /
+// pre-driver boot proof). FRCD records start at CAP.FRO << 4;
+// each is 16 B: low = fault address info (F bit63, T bit62,
+// AT bits 61..60, reason bits 47..40, SID bits 15..0), high =
+// faulting IOVA. FSTS bits 0..7 = fault record index pending.
+pub fn vtd_aw_from_cap(cap: u64) -> Option<VtdAddressWidth> {
+    let sagaw = (cap >> 8) & 0x1F;
+    // Prefer 39-bit (3 levels, QEMU intel-iommu), then 48/30/57.
+    if sagaw & 0b00010 != 0 { return Some(VtdAddressWidth::Aw39); }
+    if sagaw & 0b00100 != 0 { return Some(VtdAddressWidth::Aw48); }
+    if sagaw & 0b00001 != 0 { return Some(VtdAddressWidth::Aw30); }
+    if sagaw & 0b01000 != 0 { return Some(VtdAddressWidth::Aw57); }
+    None
+}
+pub fn vtd_fault_record_offset(cap: u64) -> u64 { ((cap >> 24) & 0x3FF) << 4 }
+pub fn vtd_num_fault_records(cap: u64) -> u32 { (((cap >> 40) & 0xFF) as u32) + 1 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VtdFaultRecord {
+    pub present: bool,
+    pub write: bool,
+    pub reason: u8,
+    pub source_id: u16,
+    pub iova: u64,
+}
+pub fn decode_vtd_fault_record(lo: u64, hi: u64) -> VtdFaultRecord {
+    VtdFaultRecord {
+        present: lo >> 63 != 0,
+        write: (lo >> 62) & 1 != 0,
+        reason: ((lo >> 40) & 0xFF) as u8,
+        source_id: (lo & 0xFFFF) as u16,
+        iova: hi,
+    }
+}
+/// FSTS: PPF bit7, PFO bit6, APF bit5, IQE bit4, ICE bit3,
+/// ITE bit2, PRO bit1, FRI bits 15..8 (first pending record).
+pub fn vtd_fault_record_index(fsts: u32) -> u32 { (fsts >> 8) & 0xFF }
+
+/// Clear TE and poll TES low (bounded). Used to roll back the
+/// boot proof before drivers start DMA, and on driver-domain
+/// teardown. Host stub refuses.
+///
+/// # Safety
+/// base_virt must be the mapped VT-d register block.
+pub unsafe fn vtd_disable_translation(base_virt: u64, max_polls: u32) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        if base_virt == 0 || max_polls == 0 { return false; }
+        let w32 = |off: u64, v: u32| core::ptr::write_volatile((base_virt + off) as *mut u32, v);
+        let r32 = |off: u64| core::ptr::read_volatile((base_virt + off) as *const u32);
+        w32(vtd::GCMD, vtd_gcmd(false, false, false));
+        for _ in 0..max_polls {
+            if !vtd_translation_enabled(r32(vtd::GSTS)) { return true; }
+            core::hint::spin_loop();
+        }
+        false
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    { let _ = (base_virt, max_polls); false }
+}
+
+/// Read pending fault record (if any) from hardware. Returns the
+/// decoded record; present=false when FSTS shows none pending.
+///
+/// # Safety
+/// base_virt must be the mapped VT-d register block.
+pub unsafe fn vtd_read_fault(base_virt: u64, cap: u64) -> VtdFaultRecord {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        if base_virt == 0 { return VtdFaultRecord::default(); }
+        let fsts = core::ptr::read_volatile((base_virt + vtd::FSTS) as *const u32);
+        if !vtd_fault_pending(fsts) { return VtdFaultRecord::default(); }
+        let idx = vtd_fault_record_index(fsts) % vtd_num_fault_records(cap).max(1);
+        let off = base_virt + vtd_fault_record_offset(cap) + idx as u64 * 16;
+        let lo = core::ptr::read_volatile(off as *const u64);
+        let hi = core::ptr::read_volatile((off + 8) as *const u64);
+        decode_vtd_fault_record(lo, hi)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    { let _ = (base_virt, cap); VtdFaultRecord::default() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3140,4 +3224,17 @@ mod tests {
         assert_eq!(vtd_ccmd_domain_invalidate(4) & 0xFFFF, 4);
     }
 
+    #[test]
+    fn vtd_aw_fault_decode_and_disable_stub() {
+        // QEMU intel-iommu CAP from slice 6 probe.
+        let cap = 0xd200_8c22_2602_06u64;
+        assert_eq!(vtd_aw_from_cap(cap), Some(VtdAddressWidth::Aw39));
+        assert_eq!(vtd_aw_from_cap(0), None);
+        let lo = (1u64<<63)|(1u64<<62)|(5u64<<40)|0x0018;
+        let r = decode_vtd_fault_record(lo, 0xDEAD_0000);
+        assert!(r.present && r.write && r.reason==5 && r.source_id==0x18 && r.iova==0xDEAD_0000);
+        assert_eq!(vtd_fault_record_index(0x300), 3);
+        assert!(!unsafe { vtd_disable_translation(0xFED9_0000, 10) });
+        assert!(!unsafe { vtd_read_fault(0xFED9_0000, cap) }.present);
+    }
 }

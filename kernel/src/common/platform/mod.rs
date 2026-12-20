@@ -663,6 +663,10 @@ static DMAR_BASE: AtomicU64 = AtomicU64::new(0);
 pub fn dmar_register_base() -> u64 {
     DMAR_BASE.load(Ordering::Relaxed)
 }
+static DMAR_INCLUDE_ALL: AtomicU64 = AtomicU64::new(0);
+pub fn dmar_include_all() -> bool {
+    DMAR_INCLUDE_ALL.load(Ordering::Relaxed) != 0
+}
 
 /// Read `len` bytes of physical memory through the identity /
 /// offset map. x86: phys+KERNEL_BASE. aarch64: identity.
@@ -773,6 +777,7 @@ pub fn init_acpi(rsdp_addr: u64) {
                     if let Some(info) =
                         crate::process::isolation::parse_dmar(&dmar) {
                         DMAR_BASE.store(info.register_base, Ordering::Relaxed);
+                        DMAR_INCLUDE_ALL.store(info.include_all as u64, Ordering::Relaxed);
                         println!(
                             "[iommu] DMAR: {} DRHD unit(s), VT-d regs {:#x}, segment {}, include_all={}",
                             info.drhd_count, info.register_base,

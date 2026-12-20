@@ -19,7 +19,7 @@
 //! if a manifest asks for them.
 //!
 //! This module is the pure policy core: no allocation, no arch
-//! code, no IPC, no rendering. The shell/file manager mechanism
+//! code, no IPC, fixed-line rendering only. The shell/file manager mechanism
 //! calls into it; the differential tests pin it, mirrored in
 //! LenaOS-Rattle `components/folder-model` under the standing
 //! both-sides rule. GUID above is deterministic UUIDv5
@@ -328,7 +328,7 @@ pub struct FolderTable {
 }
 
 impl FolderTable {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             entries: [FolderEntry::EMPTY; MAX_ENTRIES],
             next_id: 1,
@@ -862,6 +862,62 @@ pub fn validate_bookmark(
     Ok(())
 }
 
+
+// Shell rendering (slice 8): fixed lines, no allocation, mirroring
+// isolation::render_isolation_status. Caller array is
+// MAX_RESOURCE_LINES x ~136 B on the stack.
+pub const RESOURCE_LINE_LEN: usize = 128;
+pub const MAX_RESOURCE_LINES: usize = MAX_ENTRIES + 1;
+#[derive(Debug, Clone, Copy)]
+pub struct ResourceLine { pub buf: [u8; RESOURCE_LINE_LEN], pub len: usize }
+impl ResourceLine {
+    pub const EMPTY: Self = Self { buf: [0; RESOURCE_LINE_LEN], len: 0 };
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+impl core::fmt::Write for ResourceLine {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for &b in s.as_bytes() {
+            if self.len >= RESOURCE_LINE_LEN { break; }
+            self.buf[self.len] = b; self.len += 1;
+        }
+        Ok(())
+    }
+}
+pub fn render_resources(table: &FolderTable, out: &mut [ResourceLine; MAX_RESOURCE_LINES]) -> usize {
+    use core::fmt::Write as _;
+    for l in out.iter_mut() { *l = ResourceLine::EMPTY; }
+    let _ = write!(out[0], "resources: {} entries guid=4f1bacd2-7512-51ed-b4a5-00bbadb07275", table.count());
+    let mut n = 1usize;
+    for id in 1..table.next_id {
+        if n >= MAX_RESOURCE_LINES { break; }
+        if let Some(e) = table.get(id) {
+            let _ = write!(out[n], "  #{} parent={} kind={:?} name={} launchable={} read-only={}",
+                e.id, e.parent, e.kind, e.name.as_str(), e.kind.launchable(), e.kind.read_only_to_user());
+            n += 1;
+        }
+    }
+    n
+}
+pub fn seed_resources(table: &mut FolderTable) {
+    if let Ok(app) = table.add(0, ResourceKind::InstalledApp, "Notes", Actor::User) {
+        let mut buf = [0u8; 64];
+        if let Some(n) = crash_dump_name(app, 1, 0, crash_cause::PANIC, &mut buf) {
+            let name = core::str::from_utf8(&buf[..n]).unwrap_or("");
+            let _ = table.add(app, ResourceKind::CrashDump, name, Actor::Supervisor);
+        }
+    }
+    let _ = table.add(0, ResourceKind::Document, "Documents", Actor::User);
+    let _ = table.add(0, ResourceKind::Trash, "Trash Bin", Actor::User);
+    let _ = table.add(0, ResourceKind::Backup, "Backups", Actor::SignedUpdate);
+    for m in [settings_manifest(), paint_manifest()] {
+        if validate_manifest(&m).is_ok() {
+            let _ = table.add(0, ResourceKind::SystemWebApp, m.name.as_str(), Actor::SignedUpdate);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1174,5 +1230,16 @@ mod tests {
             validate_bookmark("x", "https://example.com/", BookmarkPlacement::Folder(0)),
             Err(BookmarkError::BadPlacement)
         );
+    }
+    #[test]
+    fn render_seeded_resources() {
+        let mut t = FolderTable::new(); seed_resources(&mut t);
+        let mut lines = [ResourceLine::EMPTY; MAX_RESOURCE_LINES];
+        let n = render_resources(&t, &mut lines);
+        assert_eq!(n, 8);
+        assert!(lines[0].as_str().starts_with("resources: 7 entries guid=4f1bacd2"));
+        assert!(lines[2].as_str().contains("kind=CrashDump"));
+        assert!(lines[6].as_str().contains("name=Settings") && lines[6].as_str().contains("read-only=true"));
+        assert!(lines[7].as_str().contains("name=Paint"));
     }
 }

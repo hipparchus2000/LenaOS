@@ -341,6 +341,128 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
         } else {
             println!("[iommu] no DMAR from firmware; DMA policy core only");
         }
+
+        // Slice 8: live browser-tab CR3 switch + VT-d enable proof.
+        // Frames are leaked heap pages (page-aligned, phys via table
+        // walk); they stay allocated for the whole boot.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let alloc_frame = || -> Option<(*mut u64, u64)> {
+                let layout = core::alloc::Layout::from_size_align(4096, 4096).ok()?;
+                let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) } as *mut u64;
+                if ptr.is_null() { return None; }
+                let phys = mm::virt_to_phys(webbos_shared::types::VirtAddr::new(ptr as u64))?.as_u64();
+                if phys & 0xFFF != 0 { return None; }
+                Some((ptr, phys))
+            };
+            // --- Browser tab domain root, live switch and back ---
+            if cr3 != 0 {
+                if let (Some((root_ptr, root_phys)), Some((_pdpt_ptr, pdpt_phys))) =
+                    (alloc_frame(), alloc_frame())
+                {
+                    let kernel_root_ptr =
+                        (cr3 & iso::CR3_ADDR_MASK).wrapping_add(0xFFFF_8000_0000_0000) as *const u64;
+                    let mut kernel_root = [0u64; iso::PML4_ENTRIES];
+                    for i in 0..iso::PML4_ENTRIES {
+                        kernel_root[i] = unsafe { core::ptr::read_volatile(kernel_root_ptr.add(i)) };
+                    }
+                    let user_half = [0u64; iso::KERNEL_HALF_START];
+                    match iso::build_domain_root(&kernel_root, &user_half) {
+                        Ok(mut root) => {
+                            let _ = iso::install_user_pml4(&mut root, 0x4000_0000, pdpt_phys, true, false);
+                            for i in 0..iso::PML4_ENTRIES {
+                                unsafe { core::ptr::write_volatile(root_ptr.add(i), root[i]) };
+                            }
+                            match iso::certify_domain_root(0, iso::DomainKind::BrowserTab, 1, root_phys, &root, &kernel_root) {
+                                Ok(built) => {
+                                    let mut gate = iso::LiveSwitchGate::new();
+                                    match iso::live_switch_plan(&built, cr3, false, &mut gate) {
+                                        Ok(plan) => {
+                                            let mut marker = alloc::boxed::Box::new(0x4C45_4E41u32);
+                                            let switched = unsafe { iso::execute_live_switch(&plan, &mut gate) };
+                                            // Kernel half shared: heap + stack must work here.
+                                            *marker = marker.wrapping_add(1);
+                                            let heap_ok = *marker == 0x4C45_4E42;
+                                            let returned = unsafe { iso::return_from_domain(&plan, &mut gate) };
+                                            println!("[isolation] live tab CR3 root={:#x} switch={:?} heap_ok={} return={:?} tab_proven={} switches={}",
+                                                root_phys, switched.map(|v| v & iso::CR3_ADDR_MASK), heap_ok,
+                                                returned.map(|v| v & iso::CR3_ADDR_MASK), gate.tab_proven, gate.live_switches);
+                                        }
+                                        Err(e) => println!("[isolation] live tab plan refused {:?}", e),
+                                    }
+                                }
+                                Err(e) => println!("[isolation] tab root certify refused {:?}", e),
+                            }
+                        }
+                        Err(e) => println!("[isolation] tab root build refused {:?}", e),
+                    }
+                } else {
+                    println!("[isolation] live tab CR3 skipped: frame alloc failed");
+                }
+            }
+            // --- VT-d tables + enable proof, rolled back pre-drivers ---
+            let dmar = platform::dmar_register_base();
+            if dmar != 0 {
+                let base_virt = dmar.wrapping_add(0xFFFF_8000_0000_0000);
+                if let Some(probe) = iso::probe_vtd_mmio(base_virt) {
+                    if let Some(aw) = iso::vtd_aw_from_cap(probe.cap) {
+                        // Assigned driver domain: bus0 devfn 0xF8 (no such
+                        // function in QEMU; assignment is the policy slot a
+                        // real driver domain will own). Unassigned devices
+                        // fault-isolated only for this proof, then TE is
+                        // cleared before any driver starts DMA.
+                        let frames = (alloc_frame(), alloc_frame(), alloc_frame(), alloc_frame(), alloc_frame());
+                        if let (Some((root_ptr, root_phys)), Some((ctx_ptr, ctx_phys)),
+                                Some((sl3_ptr, sl3_phys)), Some((sl2_ptr, sl2_phys)),
+                                Some((_sl1_ptr, sl1_phys))) = frames {
+                            let dma_phys = sl1_phys; // mapped page itself as DMA window target
+                            let mut root = iso::VtdRootTable::new();
+                            let mut ctx = iso::VtdContextTable::new();
+                            let mut assign = iso::DriverDomainAssignments::new();
+                            let did = assign.assign(0, 0xF8, 3, 1).unwrap_or(0);
+                            let mut sl3 = [0u64; iso::PML4_ENTRIES];
+                            let mut sl2 = [0u64; iso::PML4_ENTRIES];
+                            let iova = 0x10_0000u64;
+                            let _ = iso::install_sl_entry(&mut sl3, iova, 3, sl2_phys, true, true, false);
+                            let _ = iso::install_sl_entry(&mut sl2, iova, 2, dma_phys, true, false, true);
+                            for i in 0..iso::PML4_ENTRIES {
+                                unsafe {
+                                    core::ptr::write_volatile(sl3_ptr.add(i), sl3[i]);
+                                    core::ptr::write_volatile(sl2_ptr.add(i), sl2[i]);
+                                }
+                            }
+                            let _ = root.set_bus(0, ctx_phys);
+                            let _ = ctx.set_device(0xF8, sl3_phys, aw, did);
+                            let _ = assign.note_mapping(0, 0xF8);
+                            for i in 0..iso::VTD_ROOT_ENTRIES * 2 {
+                                unsafe {
+                                    core::ptr::write_volatile(root_ptr.add(i), root.entries[i]);
+                                    core::ptr::write_volatile(ctx_ptr.add(i), ctx.entries[i]);
+                                }
+                            }
+                            match iso::certify_vtd_tables(root_phys, &root, &[ctx], &assign,
+                                platform::dmar_include_all(), true) {
+                                Ok(proof) => {
+                                    let enabled = unsafe { iso::vtd_enable_translation_proven(base_virt, &proof, 100_000) };
+                                    let after = iso::probe_vtd_mmio(base_virt);
+                                    let fault = unsafe { iso::vtd_read_fault(base_virt, probe.cap) };
+                                    let disabled = unsafe { iso::vtd_disable_translation(base_virt, 100_000) };
+                                    println!("[iommu] VT-d proof aw={:?} did={} enabled={} translation={} fault_present={} fault_reason={} sid={:#x} disabled={} (TE cleared pre-drivers)",
+                                        aw, did, enabled,
+                                        after.map(|p| iso::vtd_translation_enabled(p.gsts)).unwrap_or(false),
+                                        fault.present, fault.reason, fault.source_id, disabled);
+                                }
+                                Err(e) => println!("[iommu] VT-d certify refused {:?}", e),
+                            }
+                        } else {
+                            println!("[iommu] VT-d proof skipped: frame alloc failed");
+                        }
+                    } else {
+                        println!("[iommu] VT-d CAP SAGAW unsupported cap={:#x}", probe.cap);
+                    }
+                }
+            }
+        }
     }
 
     // Initialize interrupt handling (x86 IDT; aarch64 vectors +
@@ -1353,6 +1475,23 @@ fn isolation_command(rest: &str) {
             println!("Usage: isolation [crash <object>|reload <object>|tick]");
         }
     }
+}
+
+
+/// Folder-model Resources shell state (slice 8): seeded folder
+/// table rendered by `resources`. GUID 4f1bacd2-7512-51ed-b4a5-00bbadb07275.
+static RESOURCES_SHELL: spin::Mutex<(process::folder_model::FolderTable, bool)> =
+    spin::Mutex::new((process::folder_model::FolderTable::new(), false));
+
+fn resources_command(rest: &str) {
+    use process::folder_model as fm;
+    if !rest.is_empty() { println!("Usage: resources"); return; }
+    let mut g = RESOURCES_SHELL.lock();
+    let (table, seeded) = &mut *g;
+    if !*seeded { fm::seed_resources(table); *seeded = true; }
+    let mut lines = [fm::ResourceLine::EMPTY; fm::MAX_RESOURCE_LINES];
+    let n = fm::render_resources(table, &mut lines);
+    for line in &lines[..n] { println!("{}", line.as_str()); }
 }
 
 /// Main kernel loop
@@ -3087,6 +3226,11 @@ fn process_command(cmd: &[u8]) {
         isolation_command(cmd_str.strip_prefix("isolation").unwrap_or("").trim());
         return;
     }
+    if cmd_str == "resources" || cmd_str.starts_with("resources ") {
+        resources_command(cmd_str.strip_prefix("resources").unwrap_or("").trim());
+        return;
+    }
+
 
     match cmd_str {
         "" => {}
@@ -3096,6 +3240,8 @@ fn process_command(cmd: &[u8]) {
             println!("  info       - Show system information");
             println!("  memory     - Show memory statistics");
             println!("  processes  - Show process list");
+            println!("  resources  - List folder-model Resources");
+            println!("  isolation  - Isolation domains/dumps/broker");
             println!("  scheduler  - Show scheduler statistics");
             println!("  vfs        - Show VFS statistics");
             println!("  pci        - Show PCI devices");

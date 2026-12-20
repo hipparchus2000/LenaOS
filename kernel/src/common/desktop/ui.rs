@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use alloc::vec;
 use spin::Mutex;
 use lazy_static::lazy_static;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::drivers::vesa::{self, VesaDriver};
 use crate::println;
 
@@ -53,6 +53,9 @@ static FRAME_WIN_MS: AtomicU64 = AtomicU64::new(0);
 static FRAME_OVER_MS: AtomicU64 = AtomicU64::new(0);
 static FRAME_PRESENT_MS: AtomicU64 = AtomicU64::new(0);
 static FRAME_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
+/// Set by LenaOS-menu logout; the global click wrapper shows
+/// the login screen once it has dropped the driver lock.
+static LOGOUT_PENDING: AtomicBool = AtomicBool::new(false);
 
 fn frame_timing_record(
     screen_w: u32,
@@ -192,6 +195,7 @@ fn icon_label(label: &str) -> &str {
         "Tasks" => "tasks",
         "Users" => "users",
         "Paint" => "paint",
+        "Calendar" => "calendar",
         "Settings" => "settings",
         "App Store" => "app_store",
         "Apps" => "apps",
@@ -264,6 +268,12 @@ const LAUNCHER_APPS: &[LauncherItem] = &[
     LauncherItem { name: "Photos", url: "file:///APPS/photos.html", glyph: "P", colour: 0xFF7D3C98 },
     LauncherItem { name: "Music", url: "file:///APPS/music.html", glyph: "M", colour: 0xFF1E8449 },
     LauncherItem { name: "Email", url: "file:///APPS/email.html", glyph: "@", colour: 0xFF2471A3 },
+    // Jeff (20 Dec 2026): Paint and Users move off the dock into
+    // Apps. They are native app windows, not pages: the
+    // "native:<app>" url is intercepted by launch_item and opens
+    // the hosted app instead of navigating the browser.
+    LauncherItem { name: "Paint", url: "native:paint", glyph: "P", colour: 0xFF8E44AD },
+    LauncherItem { name: "Users", url: "native:usermanager", glyph: "U", colour: 0xFF6C5CE7 },
 ];
 
 const LAUNCHER_GAMES: &[LauncherItem] = &[
@@ -428,6 +438,14 @@ pub struct DesktopUI {
     /// Open Apps/Games launcher panel + keyboard selection.
     launcher: Option<LauncherKind>,
     launcher_sel: usize,
+    /// LenaOS menu (menu-bar label) power/session menu open, and
+    /// a pending restart/shutdown confirmation (1 = restart,
+    /// 2 = shut down). Logout sets `logged_out`: the desktop
+    /// stops drawing/handling input and keys route to the login
+    /// screen until a successful login clears it.
+    power_menu: bool,
+    power_confirm: Option<u8>,
+    logged_out: bool,
     /// Screen snipping: mode armed (dock Snip / F12), drag
     /// start + current rectangle, and the pixels saved under
     /// the directly-drawn selection border so it can be erased
@@ -676,6 +694,19 @@ fn glyph_shapes(
             push(sdf_seg(px, py, 36.0, 36.0, 82.0, 78.0, 7.0), ac, out, &mut n);
             push(sdf_disc(px, py, 50.0, 50.0, 5.0), fg, out, &mut n);
         }
+        12 => {
+            // Calendar: page, header band, binder rings, day dots.
+            push(sdf_rrect(px, py, 18.0, 16.0, 64.0, 68.0, 6.0), fg, out, &mut n);
+            push(sdf_rrect(px, py, 18.0, 16.0, 64.0, 20.0, 6.0), ac, out, &mut n);
+            push(sdf_seg(px, py, 34.0, 10.0, 34.0, 24.0, 7.0), ac, out, &mut n);
+            push(sdf_seg(px, py, 66.0, 10.0, 66.0, 24.0, 7.0), ac, out, &mut n);
+            for gy in 0..3 {
+                for gx in 0..4 {
+                    push(sdf_disc(px, py, 32.0 + gx as f32 * 12.0,
+                                  48.0 + gy as f32 * 12.0, 3.5), ac, out, &mut n);
+                }
+            }
+        }
         _ => {
             // App Store: shopping bag, handle, rivets.
             push(sdf_poly(px, py, &[(26.0, 36.0), (74.0, 36.0),
@@ -745,6 +776,9 @@ impl DesktopUI {
             maximised: [false; 3],
             launcher: None,
             launcher_sel: 0,
+            power_menu: false,
+            power_confirm: None,
+            logged_out: false,
             snip_mode: false,
             snip_start: None,
             snip_rect: None,
@@ -938,14 +972,15 @@ impl DesktopUI {
         // with the real framebuffer size) is authoritative, so
         // click hit-testing always matches what was drawn.
         // (label, char, icon path, app name)
-        let defs: [(&str, char, Option<&str>, &str); 12] = [
+        // Jeff (20 Dec 2026): Calendar joins the dock; Terminal
+        // moves to Settings > Advanced, Users and Paint to the
+        // Apps launcher (native: items in LAUNCHER_APPS).
+        let defs: [(&str, char, Option<&str>, &str); 10] = [
             ("Browser", 'B', Some("system/icons/globe_icon_64.png"), "browser"),
             ("Files", 'F', Some("system/icons/filemanager_icon_64.png"), "filemanager"),
             ("Notepad", 'N', Some("system/icons/notepad_icon_64.png"), "notepad"),
-            ("Terminal", 'T', Some("system/icons/terminal_icon_64.png"), "terminal"),
+            ("Calendar", 'C', None, "calendar"),
             ("Tasks", 'K', Some("system/icons/taskmanager_icon_64.png"), "taskmanager"),
-            ("Users", 'U', Some("system/icons/usermanager_icon_64.png"), "usermanager"),
-            ("Paint", 'P', Some("system/icons/paint_icon_64.png"), "paint"),
             ("Settings", 'S', Some("system/icons/settings_gear.png"), "settings"),
             ("App Store", 'A', Some("system/icons/appstore_icon_64.png"), "appstore"),
             // Beta 1.01 slice 2 (Jeff): Apps + Games launcher
@@ -1042,6 +1077,12 @@ impl DesktopUI {
 
     /// Draw the entire desktop
     pub fn draw(&mut self, driver: &mut VesaDriver) {
+        // Logged out via the LenaOS menu: the login screen owns
+        // the display; desktop redraws (clock, timers, mouse)
+        // must not paint over it.
+        if self.logged_out {
+            return;
+        }
         // Resource-monitor history: at most one sample/sec.
         crate::mm::sample_history();
         let frame_t0 = crate::drivers::timer::elapsed_ms();
@@ -1123,6 +1164,8 @@ impl DesktopUI {
         let frame_t_win = crate::drivers::timer::elapsed_ms();
         // Draw dock
         self.draw_dock(driver, screen_w, screen_h);
+        // LenaOS power/session menu + confirm dialog, above windows/dock.
+        self.draw_power_menu(driver);
         self.draw_magnifier(driver, screen_w, screen_h);
         if crate::platform::accessibility::alert_flash_active() {
             // Visual alert: thick border flash (sound alternative).
@@ -2249,7 +2292,17 @@ impl DesktopUI {
                 self.app_toolbar_button(driver, x, y, 3, msg("apps"));
                 self.app_toolbar_button(driver, x, y, 4, msg("backup"));
                 self.app_toolbar_button(driver, x, y, 5, "Access");
-                driver.draw_text_prop(&crate::scheduler::clock_status(), x + 570, y + 44, 0xFF666666, 1);
+                self.app_toolbar_button(driver, x, y, 6, "Advanced");
+                // Clock status right of the tabs, clipped by pixel
+                // width to the window edge (it used to paint over
+                // the tabs, then past the right edge: draw_text_prop
+                // has no clip). Full text is on General + status.
+                {
+                    let mut clock = crate::scheduler::clock_status();
+                    while driver.prop_text_width(&clock, 1) > w as i32 - 654
+                        && clock.pop().is_some() {}
+                    driver.draw_text_prop(&clock, x + 642, y + 44, 0xFF666666, 1);
+                }
                 let btn = |driver: &mut VesaDriver, bx: i32, by: i32, bw: i32, label: &str, active: bool| {
                     let bg = if active { 0xFFCCE5FF } else { 0xFFE0E0E0 };
                     driver.fill_rounded_rect_border(bx, by, bw as u32, 24, BUTTON_RADIUS, 0xFFCCCCCC, bg);
@@ -2526,8 +2579,20 @@ impl DesktopUI {
                         btn(driver, x + 620, ry, 90, "Change", false);
                         ry += 28;
                     }
-                    driver.draw_text_prop("F9 push-to-talk, F10 listen mode, F8 switch select, F7 magnifier, F6 read window. Wake spotter is a template matcher; a11y waketest prints measured false accepts.",
-                        x + 12, ry + 8, 0xFF666666, 1);
+                    // Wrapped to the window width: this was one
+                    // ~180-char line painting past the right edge.
+                    let mut fy = ry + 8;
+                    for line in wrap_lines("F9 push-to-talk, F10 listen mode, F8 switch select, F7 magnifier, F6 read window. Wake spotter is a template matcher; a11y waketest prints measured false accepts.", (w as i32 - 24).max(1) as usize) {
+                        driver.draw_text_prop(&line, x + 12, fy, 0xFF666666, 1);
+                        fy += 16;
+                    }
+                } else if app.set_tab == 6 {
+                    // Advanced tab (Jeff, 20 Dec 2026): Terminal
+                    // lives here, off the dock.
+                    driver.draw_text_prop("Advanced", x + 12, y + 76, palette::text_black(), 1);
+                    driver.draw_text_prop("Terminal: command line for this machine (type 'help' there).",
+                        x + 12, y + 104, 0xFF666666, 1);
+                    btn(driver, x + 12, y + 132, 180, msg("terminal"), false);
                 } else {
                     // Backup tab: status + schedule (create/restore
                     // need a passphrase, so they live on serial).
@@ -2898,6 +2963,113 @@ impl DesktopUI {
         true
     }
 
+    /// LenaOS menu geometry (menu-bar label, top left): panel
+    /// under the label, three 36 px rows. Shared draw/click.
+    fn power_menu_rect() -> (i32, i32, i32, i32) {
+        (8, 28, 220, 16 + 3 * 36)
+    }
+
+    /// Restart/shutdown confirm dialog geometry (centred).
+    /// (panel x,y,w,h, cancel x, confirm x, buttons y)
+    fn power_confirm_rect(&self) -> (i32, i32, i32, i32, i32, i32, i32) {
+        let (w, h) = (380, 140);
+        let x = (self.screen_w.max(640) - w) / 2;
+        let y = (self.screen_h.max(480) - h) / 2;
+        (x, y, w, h, x + 30, x + w - 150, y + h - 48)
+    }
+
+    fn draw_power_menu(&self, driver: &mut VesaDriver) {
+        if let Some(action) = self.power_confirm {
+            let (x, y, w, h, cancel_x, confirm_x, by) = self.power_confirm_rect();
+            driver.fill_rounded_rect_blend(x + 4, y + 4, w as u32, h as u32, 12);
+            driver.fill_rounded_rect_border(x, y, w as u32, h as u32, 12,
+                palette::dock_border(), palette::window_bg());
+            let label = if action == 1 { msg("restart") } else { msg("shutdown") };
+            driver.draw_text_prop(&format!("{}?", label), x + 24, y + 24,
+                palette::text_black(), 2);
+            driver.draw_text_prop("Unsaved work will be lost. Files are synced first.",
+                x + 24, y + 56, 0xFF666666, 1);
+            for (bx, text) in [(cancel_x, msg("cancel")), (confirm_x, label)] {
+                driver.fill_rounded_rect_border(bx, by, 120, 32, BUTTON_RADIUS,
+                    0xFFCCCCCC, 0xFFE0E0E0);
+                driver.draw_text_prop(text, bx + 12, by + 10, palette::text_black(), 1);
+            }
+            return;
+        }
+        if !self.power_menu {
+            return;
+        }
+        let (x, y, w, h) = Self::power_menu_rect();
+        driver.fill_rounded_rect_blend(x + 4, y + 4, w as u32, h as u32, 12);
+        driver.fill_rounded_rect_border(x, y, w as u32, h as u32, 12,
+            palette::dock_border(), palette::dock_bg());
+        for (i, key) in ["logout", "restart", "shutdown"].iter().enumerate() {
+            driver.draw_text_prop(msg(key), x + 16, y + 18 + i as i32 * 36,
+                0xFFFFFFFF, 1);
+        }
+    }
+
+    /// Click while the LenaOS menu / confirm dialog is up.
+    /// Modal: clicks outside close the menu (confirm: ignored).
+    fn power_menu_click(&mut self, x: i32, y: i32) -> bool {
+        if let Some(action) = self.power_confirm {
+            let (_, _, _, _, cancel_x, confirm_x, by) = self.power_confirm_rect();
+            if y >= by && y < by + 32 {
+                if x >= cancel_x && x < cancel_x + 120 {
+                    self.power_confirm = None;
+                    println!("[desktop] Power action cancelled");
+                } else if x >= confirm_x && x < confirm_x + 120 {
+                    // Same sequence as the serial reboot/shutdown
+                    // commands: flush the boot disk, then cpu.
+                    println!("[desktop] {} confirmed from LenaOS menu",
+                        if action == 1 { "Restart" } else { "Shutdown" });
+                    crate::fs::boot_disk::sync_linux();
+                    if action == 1 {
+                        crate::arch::cpu::reboot();
+                    } else {
+                        crate::arch::cpu::shutdown();
+                    }
+                }
+            }
+            return true;
+        }
+        let (mx, my, mw, mh) = Self::power_menu_rect();
+        self.power_menu = false;
+        if x >= mx && x < mx + mw && y >= my + 8 && y < my + mh - 8 {
+            let row = (y - my - 8) / 36;
+            match row {
+                0 => self.logout(),
+                1 => self.power_confirm = Some(1),
+                _ => self.power_confirm = Some(2),
+            }
+        }
+        true
+    }
+
+    /// Log out to the login screen. Closes every window and
+    /// clears the DesktopManager session; `logged_out` stops
+    /// desktop draw/input and routes keys to the login screen
+    /// (global wrappers) until a successful login. The login
+    /// screen itself is shown by the global click wrapper after
+    /// it drops the driver lock (login_screen::show locks the
+    /// driver; showing it here would deadlock).
+    /// Residual: users::logout(session_id) is not called - the
+    /// session id is discarded at login (desktop/mod.rs), so the
+    /// users session/admin flag stays until that is stored.
+    fn logout(&mut self) {
+        println!("[desktop] Logging out from LenaOS menu");
+        crate::desktop::logout();
+        self.browser_open = false;
+        self.filemanager_open = false;
+        self.app_window = None;
+        self.launcher = None;
+        self.power_menu = false;
+        self.power_confirm = None;
+        self.logged_out = true;
+        LOGOUT_PENDING.store(true, Ordering::Relaxed);
+        crate::platform::accessibility::announce("Window", msg("logout"));
+    }
+
     fn draw_dock(&mut self, driver: &mut VesaDriver, screen_w: u32, screen_h: u32) {
         // Issue #3: relayout for the real screen size first, so
         // the bar, icons, labels and click targets all agree.
@@ -2984,6 +3156,7 @@ impl DesktopUI {
             "Apps" => 9,
             "Games" => 10,
             "Snip" => 11,
+            "Calendar" => 12,
             _ => 8, // App Store
         };
         let theme = crate::bundle2::wallpaper::icon_theme();
@@ -2993,7 +3166,7 @@ impl DesktopUI {
         // where white-on-white would vanish). Dark glass: near-black
         // tile, neon glyph + rim, white accent. Warm paper: cream
         // tile, slate glyph, single accent.
-        const COASTAL_TILE: [(u32, u32); 12] = [
+        const COASTAL_TILE: [(u32, u32); 13] = [
             (0xFF0F6FD6, 0xFF38C6E8), (0xFFF2A51A, 0xFFF7C948),
             (0xFFE4572E, 0xFFF28C5A), (0xFF12202E, 0xFF274B63),
             (0xFF0E9F8A, 0xFF35D0B2), (0xFF6C5CE7, 0xFF9A7BFF),
@@ -3002,24 +3175,29 @@ impl DesktopUI {
             // Apps / Games / Snip (Beta 1.01 slice 2)
             (0xFF34495E, 0xFF5D7A94), (0xFF6C3483, 0xFFAF7AC5),
             (0xFFB03A2E, 0xFFE67E6B),
+            // Calendar
+            (0xFF2471A3, 0xFF5DADE2),
         ];
-        const COASTAL_ACCENT: [u32; 12] = [
+        const COASTAL_ACCENT: [u32; 13] = [
             0xFFFFFFFF, 0xFF9A6503, 0xFF8F2F0E, 0xFF3DDC84,
             0xFF065F52, 0xFFFFFFFF, 0xFF4A1E5C, 0xFF2E3B47,
             0xFF0B3D91,
             0xFFF7C948, 0xFFF9E79F, 0xFFFFFFFF,
+            0xFFB03A2E,
         ];
-        const NEON: [u32; 12] = [
+        const NEON: [u32; 13] = [
             0xFF38C6E8, 0xFFF7C948, 0xFFFF8A5C, 0xFF3DDC84,
             0xFF35D0B2, 0xFF9A7BFF, 0xFFFF5AA0, 0xFFC7D3E0,
             0xFF4DA3FF,
             0xFFAED6F1, 0xFFD2B4DE, 0xFFF5B7B1,
+            0xFF5DADE2,
         ];
-        const PAPER_ACCENT: [u32; 12] = [
+        const PAPER_ACCENT: [u32; 13] = [
             0xFF0F6FD6, 0xFFD98A06, 0xFFE4572E, 0xFF1D7A4F,
             0xFF0E9F8A, 0xFF6C5CE7, 0xFFC2187A, 0xFF5B6B7C,
             0xFF1463E6,
             0xFF34495E, 0xFF6C3483, 0xFFB03A2E,
+            0xFF2471A3,
         ];
         let (tile_top, tile_bot, fg, accent, rim) = if hc {
             (0xFF000000, 0xFF000000, 0xFFFFFF00, 0xFFFFFFFF, 0xFFFFFF00)
@@ -3104,6 +3282,14 @@ impl DesktopUI {
         match &icon.action {
             IconAction::LaunchApp(name) => match name.as_str() {
                 "browser" | "appstore" => Some(WinId::Browser),
+                "calendar" => {
+                    if self.browser_open
+                        && self.browser_url == "file:///APPS/calendar.html" {
+                        Some(WinId::Browser)
+                    } else {
+                        None
+                    }
+                }
                 "filemanager" => Some(WinId::FileManager),
                 other => {
                     let kind = crate::desktop::apps::AppKind::from_name(other)?;
@@ -3182,6 +3368,11 @@ impl DesktopUI {
         println!("[desktop] Launcher opening {} ({})", item.name, item.url);
         crate::platform::accessibility::announce("Window", item.name);
         self.launcher = None;
+        // Native hosted apps in the launcher (Paint/Users):
+        // "native:<app>" opens the app window, not a page.
+        if let Some(app) = item.url.strip_prefix("native:") {
+            return self.open_app_window(app);
+        }
         self.browser_open = true;
         self.browser_chrome_shown = false;
         self.browser_url = String::from(item.url);
@@ -3679,6 +3870,10 @@ impl DesktopUI {
                     app.set_tab = 5;
                     app.set_status = String::from("Accessibility (saved immediately)");
                     crate::platform::accessibility::announce("Menu", "Settings, Accessibility");
+                } else if Self::app_button_hit(x, y, 6, ox, oy) {
+                    app.set_tab = 6;
+                    app.set_status = String::from("Advanced");
+                    crate::platform::accessibility::announce("Menu", "Settings, Advanced");
                 } else if app.set_tab == 0 {
                     // Job rows: y+98, 20px each, up to 8.
                     let row = (y - (oy + 98)) / 20;
@@ -3804,6 +3999,14 @@ impl DesktopUI {
                             }
                             println!("[desktop] Settings accessibility row {} changed", row);
                         }
+                    }
+                } else if app.set_tab == 6 {
+                    // Advanced: Terminal button (geometry as drawn).
+                    if x >= ox + 12 && x < ox + 192 && y >= oy + 132 && y < oy + 156 {
+                        println!("[desktop] Opening app window: terminal (Settings > Advanced)");
+                        crate::hanglog::event("app-open", "app=terminal");
+                        crate::platform::accessibility::announce("Window", "Terminal");
+                        *app = crate::desktop::apps::AppWindow::new(AppKind::Terminal);
                     }
                 } else if app.set_tab == 3 {
                     // Apps prompt buttons: y+268, x+12+i*120, 110x24.
@@ -4141,6 +4344,9 @@ impl DesktopUI {
 
     /// Handle mouse click (now launches apps on single click)
     pub fn handle_click(&mut self, x: i32, y: i32) -> bool {
+        if self.logged_out {
+            return false; // login screen owns input
+        }
         // Sandbox permission prompt is modal (Jeff, 17 Dec 2026):
         // while one is pending, clicks go to its buttons only, so
         // a page cannot trick the user into clicking through it.
@@ -4168,6 +4374,15 @@ impl DesktopUI {
                 }
             }
             return true; // modal: swallow the click, redraw
+        }
+        // LenaOS power/session menu + confirm dialog are modal.
+        if self.power_menu || self.power_confirm.is_some() {
+            // Clicking the LenaOS label again closes the menu.
+            if self.power_confirm.is_none() && x < 88 && y < 24 {
+                self.power_menu = false;
+                return true;
+            }
+            return self.power_menu_click(x, y);
         }
         // Taskbar listen switch (menu bar, above windows).
         {
@@ -4210,6 +4425,14 @@ impl DesktopUI {
                 self.launcher = None;
                 return true;
             }
+        }
+        // LenaOS label (menu bar, top left): power/session menu.
+        if x < 88 && y < 24 {
+            self.launcher = None;
+            self.power_menu = true;
+            println!("[desktop] LenaOS menu open");
+            crate::platform::accessibility::announce("Menu", "LenaOS");
+            return true;
         }
         // Taskbar buttons (menu bar): restore/raise, or
         // minimise when the window is already on top.
@@ -4308,6 +4531,9 @@ impl DesktopUI {
                             "appstore" => self.browser_open
                                 && self.browser_url
                                     == crate::platform::appstore::store_url(),
+                            "calendar" => self.browser_open
+                                && self.browser_url
+                                    == "file:///APPS/calendar.html",
                             "filemanager" => self.filemanager_open,
                             other => match (
                                 crate::desktop::apps::AppKind::from_name(other),
@@ -4319,7 +4545,7 @@ impl DesktopUI {
                         };
                         if running {
                             let win = match app_name.as_str() {
-                                "browser" | "appstore" => WinId::Browser,
+                                "browser" | "appstore" | "calendar" => WinId::Browser,
                                 "filemanager" => WinId::FileManager,
                                 _ => WinId::App,
                             };
@@ -4352,6 +4578,17 @@ impl DesktopUI {
                             self.browser_url_focused = true;
                             self.select_all = !self.browser_url.is_empty();
                             self.browser_url_caret = self.browser_url.len();
+                            return true;
+                        } else if app_name == "calendar" {
+                            println!("[desktop] Opening calendar");
+                            crate::hanglog::event("app-open", "app=calendar");
+                            crate::platform::accessibility::announce("Window", "Calendar");
+                            self.browser_open = true;
+                            self.browser_chrome_shown = false;
+                            self.raise(WinId::Browser);
+                            self.browser_url =
+                                String::from("file:///APPS/calendar.html");
+                            self.browser_navigate();
                             return true;
                         } else if app_name == "appstore" {
                             println!("[desktop] Opening app store");
@@ -4742,8 +4979,17 @@ impl DesktopUI {
             }
             return true;
         }
-        if ev.down && ev.ascii == 27 && (self.snip_mode || self.launcher.is_some()) {
-            if self.snip_mode {
+        if ev.down && ev.ascii == 27
+            && (self.snip_mode || self.launcher.is_some()
+                || self.power_menu || self.power_confirm.is_some())
+        {
+            if self.power_confirm.is_some() {
+                self.power_confirm = None;
+                println!("[desktop] Power action cancelled");
+            } else if self.power_menu {
+                self.power_menu = false;
+                println!("[desktop] LenaOS menu closed");
+            } else if self.snip_mode {
                 self.cancel_snip();
             } else {
                 self.launcher = None;
@@ -5098,6 +5344,12 @@ impl DesktopUI {
                 }
                 self.prompt_drawn_id = None;
             }
+            return true;
+        }
+        if ascii == 27 && (self.power_menu || self.power_confirm.is_some()) {
+            self.power_menu = false;
+            self.power_confirm = None;
+            println!("[desktop] LenaOS menu closed");
             return true;
         }
         // Launcher keyboard: arrows move, Enter opens, Esc
@@ -5770,6 +6022,9 @@ lazy_static! {
 /// Note: this can erase the mouse cursor if it happens to sit in
 /// the menu bar; the cursor is redrawn on the next mouse move.
 pub fn refresh_menu_bar_clock() {
+    if DESKTOP_UI.lock().logged_out {
+        return; // login screen owns the display
+    }
     crate::mm::sample_history();
     let mut driver = vesa::driver().lock();
     if !driver.is_initialized() {
@@ -5805,6 +6060,9 @@ pub fn show() {
 
 /// Update mouse position and redraw only the cursor
 pub fn update_mouse(x: i32, y: i32) {
+    if DESKTOP_UI.lock().logged_out {
+        return; // login screen owns the display (no cursor)
+    }
     // Use atomics instead of static mut for thread safety
     static UPDATE_COUNT: AtomicU32 = AtomicU32::new(0);
     static LAST_PRINT: AtomicU64 = AtomicU64::new(0);
@@ -5946,6 +6204,9 @@ pub fn update_mouse(x: i32, y: i32) {
 /// title bar stays below the menu bar); on release the grab ends.
 /// No-op when nothing is being dragged.
 pub fn update_drag(buttons: u8, x: i32, y: i32) {
+    if DESKTOP_UI.lock().logged_out {
+        return;
+    }
     // CRITICAL: Lock ordering must match show() - driver first, then desktop!
     let mut driver = vesa::driver().lock();
     if !driver.is_initialized() {
@@ -6028,6 +6289,9 @@ pub fn update_drag(buttons: u8, x: i32, y: i32) {
 /// Handle a typed key (from the desktop event loop's keyboard poll).
 /// Routes it to the browser URL bar when focused; redraws if consumed.
 pub fn handle_key(ascii: u8) {
+    if DESKTOP_UI.lock().logged_out {
+        return; // keys route to login via handle_key_events
+    }
     // CRITICAL: Lock ordering must match show() - driver first, then desktop!
     let mut driver = vesa::driver().lock();
     if !driver.is_initialized() {
@@ -6047,6 +6311,9 @@ pub fn handle_key(ascii: u8) {
 /// chars/sec and lets the keyboard queue back up. Draining the queue
 /// and drawing once per tick keeps typing responsive.
 pub fn handle_keys(keys: &[char]) {
+    if DESKTOP_UI.lock().logged_out {
+        return;
+    }
     // CRITICAL: Lock ordering must match show() - driver first, then desktop!
     let mut driver = vesa::driver().lock();
     if !driver.is_initialized() {
@@ -6115,6 +6382,13 @@ pub fn handle_click(x: i32, y: i32) {
     if needs_redraw {
         desktop.draw(&mut driver);
     }
+    drop(desktop);
+    drop(driver);
+    // LenaOS-menu logout: show the login screen now the driver
+    // lock is dropped (login_screen::show locks it itself).
+    if LOGOUT_PENDING.swap(false, Ordering::Relaxed) {
+        crate::login_screen::show();
+    }
 }
 
 /// Handle mouse double-click
@@ -6145,6 +6419,8 @@ pub fn handle_double_click(x: i32, y: i32) {
 pub fn overlay_active() -> bool {
     let desktop = DESKTOP_UI.lock();
     desktop.launcher.is_some() || desktop.snip_mode
+        || desktop.power_menu || desktop.power_confirm.is_some()
+        || desktop.logged_out
 }
 
 /// Check if desktop is active
@@ -6155,6 +6431,24 @@ pub fn is_active() -> bool {
 /// Slice C: batch of rich key events (press/release/modifiers)
 /// with a single redraw at the end, like handle_keys.
 pub fn handle_key_events(events: &[KeyEvent]) {
+    // Logged out via the LenaOS menu: keys go to the login
+    // screen (the desktop event loop keeps running; Esc is
+    // held by overlay_active). A successful login clears
+    // logged_out and redraws the desktop.
+    if DESKTOP_UI.lock().logged_out {
+        for ev in events {
+            if ev.down && ev.ascii != 0 {
+                if crate::login_screen::handle_key(ev.ascii)
+                    == crate::login_screen::LoginAction::LoginSuccess
+                {
+                    DESKTOP_UI.lock().logged_out = false;
+                    println!("[desktop] Logged in, back to desktop");
+                    show();
+                }
+            }
+        }
+        return;
+    }
     let mut driver = vesa::driver().lock();
     if !driver.is_initialized() {
         return;
@@ -6173,6 +6467,9 @@ pub fn handle_key_events(events: &[KeyEvent]) {
 
 /// Slice C: pointer release (button: 0 left, 1 middle, 2 right).
 pub fn handle_mouse_release(x: i32, y: i32, button: u8) {
+    if DESKTOP_UI.lock().logged_out {
+        return;
+    }
     let mut driver = vesa::driver().lock();
     if !driver.is_initialized() {
         return;
@@ -6191,6 +6488,9 @@ pub fn handle_mouse_release(x: i32, y: i32, button: u8) {
 
 /// Slice C: right/middle pointer press in the page.
 pub fn handle_mouse_button_press(x: i32, y: i32, button: u8) {
+    if DESKTOP_UI.lock().logged_out {
+        return;
+    }
     let mut driver = vesa::driver().lock();
     if !driver.is_initialized() {
         return;
@@ -6203,6 +6503,9 @@ pub fn handle_mouse_button_press(x: i32, y: i32, button: u8) {
 
 /// Slice C: wheel over the page (delta_y px, positive = down).
 pub fn handle_wheel(x: i32, y: i32, delta_y: i32) {
+    if DESKTOP_UI.lock().logged_out {
+        return;
+    }
     let mut driver = vesa::driver().lock();
     if !driver.is_initialized() {
         return;
@@ -6268,6 +6571,9 @@ pub fn read_current_window() {
 /// Open a named window for voice commands (browser/files/apps).
 pub fn open_named(name: &str) -> bool {
     let mut desktop = DESKTOP_UI.lock();
+    if desktop.logged_out {
+        return false;
+    }
     match name {
         "browser" => {
             crate::hanglog::event("app-open", "app=browser");
