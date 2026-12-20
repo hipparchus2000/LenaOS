@@ -463,6 +463,18 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
                 }
             }
         }
+        // Folder-model shell proof: seed + render the same table
+        // the `resources` command prints (serial shell is not
+        // reachable after desktop launch, so boot is the proof).
+        {
+            use process::folder_model as fm;
+            let mut table = fm::FolderTable::new();
+            fm::seed_resources(&mut table);
+            let mut lines = [fm::ResourceLine::EMPTY; fm::MAX_RESOURCE_LINES];
+            let n = fm::render_resources(&table, &mut lines);
+            println!("[resources] boot proof lines={} {}", n,
+                if n > 0 { lines[0].as_str() } else { "empty" });
+        }
     }
 
     // Initialize interrupt handling (x86 IDT; aarch64 vectors +

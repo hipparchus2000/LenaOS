@@ -3117,7 +3117,7 @@ mod tests {
                                       &root, &kernel).unwrap();
         let driver = certify_domain_root(2, DomainKind::Driver, 1, 0x31_0000,
                                          &root, &kernel).unwrap();
-        let gate = LiveSwitchGate::new();
+        let mut gate = LiveSwitchGate::new();
         // Driver refused until a tab switch is proven.
         assert_eq!(live_switch_plan(&driver, 0x10_0000, false, &mut gate),
                    Err(LiveSwitchError::NotYetAllowed));
