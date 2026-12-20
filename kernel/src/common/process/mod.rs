@@ -25,6 +25,7 @@ pub mod context;
 #[cfg(target_arch = "riscv64")]
 pub use crate::arch::context;
 pub mod scheduler;
+pub mod isolation;
 
 use context::Context;
 use webbos_shared::types::{Pid, Tid};
