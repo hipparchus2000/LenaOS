@@ -1283,6 +1283,523 @@ pub fn fuzz_intent_frames(seed: u64, iterations: u32) -> FuzzReport {
     report
 }
 
+// ---- Slice 6: actual register wiring + rollback/grants/backup ----
+// Same app-isolation GUID area as the file header.
+//
+// CR3: SwitchPlan (slice 5) becomes a real register load on
+// x86_64 bare metal. Validation is pure and differential-tested;
+// the asm is cfg(target_os="none") only, so host/Rattle builds
+// see the same API as a refused stub (host shim boundary).
+pub const CR3_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+pub const CR3_NO_FLUSH: u64 = 1 << 63;
+
+pub fn cr3_value(root_phys: u64, asid: u32, pcid_enabled: bool) -> Option<u64> {
+    if root_phys == 0 || root_phys & !CR3_ADDR_MASK != 0 { return None; }
+    if pcid_enabled {
+        if asid >= 4096 { return None; }
+        Some(root_phys | asid as u64)
+    } else {
+        if asid != 0 { return None; }
+        Some(root_phys)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchError { BadRoot, BadAsid, RootChanged }
+
+pub fn validate_switch(plan: &SwitchPlan, pcid_enabled: bool) -> Result<u64, SwitchError> {
+    let root = plan.cr3 & CR3_ADDR_MASK;
+    if root == 0 || plan.cr3 & !CR3_ADDR_MASK & !0xFFF != 0 {
+        return Err(SwitchError::BadRoot);
+    }
+    cr3_value(root, if pcid_enabled { plan.asid } else { 0 }, pcid_enabled)
+        .ok_or(SwitchError::BadAsid)
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn read_cr3() -> u64 {
+    let v: u64;
+    unsafe { core::arch::asm!("mov {}, cr3", out(reg) v, options(nomem, nostack)); }
+    v
+}
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn read_cr3() -> u64 { 0 }
+
+/// Load CR3 (full TLB flush unless NO_FLUSH/PCID). Caller must
+/// guarantee the new root maps the kernel + current stack, i.e.
+/// it came from ArchPageTables with kernel half shared.
+///
+/// # Safety
+/// `value` must be a validated cr3_value for a live root.
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub unsafe fn load_cr3(value: u64) {
+    core::arch::asm!("mov cr3, {}", in(reg) value, options(nostack));
+}
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub unsafe fn load_cr3(_value: u64) {}
+
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+pub fn invlpg(addr: u64) {
+    unsafe { core::arch::asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags)); }
+}
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+pub fn invlpg(_addr: u64) {}
+
+/// Apply a switch plan to the real register and read it back.
+/// Host stub: validates, then refuses (no register to load).
+pub fn apply_switch_plan(plan: &SwitchPlan, pcid_enabled: bool) -> Result<u64, SwitchError> {
+    let value = validate_switch(plan, pcid_enabled)?;
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        unsafe { load_cr3(value) };
+        let back = read_cr3();
+        if back & CR3_ADDR_MASK != value & CR3_ADDR_MASK {
+            return Err(SwitchError::RootChanged);
+        }
+        Ok(back)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    { let _ = value; Err(SwitchError::RootChanged) }
+}
+
+// VT-d (Intel IOMMU) register wiring. Offsets per VT-d spec:
+// VER 0x00, CAP 0x08, ECAP 0x10, GCMD 0x18, GSTS 0x1C,
+// RTADDR 0x20, CCMD 0x28, FSTS 0x34, FECTL 0x38, FEDATA 0x3C,
+// FEADDR 0x40, IQH 0x80, IQT 0x88, IQA 0x90.
+pub mod vtd {
+    pub const VER: u64 = 0x00;
+    pub const CAP: u64 = 0x08;
+    pub const ECAP: u64 = 0x10;
+    pub const GCMD: u64 = 0x18;
+    pub const GSTS: u64 = 0x1C;
+    pub const RTADDR: u64 = 0x20;
+    pub const CCMD: u64 = 0x28;
+    pub const FSTS: u64 = 0x34;
+    pub const GCMD_TE: u32 = 1 << 31;
+    pub const GCMD_SRTP: u32 = 1 << 30;
+    pub const GCMD_QIE: u32 = 1 << 26;
+    pub const GSTS_TES: u32 = 1 << 31;
+    pub const GSTS_RTPS: u32 = 1 << 30;
+    pub const GSTS_QIES: u32 = 1 << 26;
+    pub const CCMD_ICC: u64 = 1 << 63;
+    pub const CCMD_GLOBAL: u64 = 1 << 61;
+}
+
+pub fn vtd_gcmd(enable_translation: bool, set_root_table: bool, queue_inval: bool) -> u32 {
+    let mut v = 0u32;
+    if enable_translation { v |= vtd::GCMD_TE; }
+    if set_root_table { v |= vtd::GCMD_SRTP; }
+    if queue_inval { v |= vtd::GCMD_QIE; }
+    v
+}
+pub fn vtd_translation_enabled(gsts: u32) -> bool { gsts & vtd::GSTS_TES != 0 }
+pub fn vtd_root_table_set(gsts: u32) -> bool { gsts & vtd::GSTS_RTPS != 0 }
+pub fn vtd_rtaddr(root_phys: u64) -> Option<u64> {
+    if root_phys == 0 || root_phys & !CR3_ADDR_MASK != 0 { None } else { Some(root_phys) }
+}
+pub fn vtd_ccmd_global_invalidate() -> u64 { vtd::CCMD_ICC | vtd::CCMD_GLOBAL }
+pub fn vtd_fault_pending(fsts: u32) -> bool { fsts & 0xFF != 0 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DmarInfo {
+    pub host_address_width: u8,
+    pub flags: u8,
+    pub drhd_count: u32,
+    pub register_base: u64,
+    pub segment: u16,
+    pub include_all: bool,
+}
+
+/// Parse an ACPI DMAR table (pure; bytes from firmware).
+/// DRHD = type 0: len u16@2, flags@4, segment u16@6, base u64@8.
+pub fn parse_dmar(bytes: &[u8]) -> Option<DmarInfo> {
+    if bytes.len() < 48 || &bytes[0..4] != b"DMAR" { return None; }
+    let len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    if len < 48 || len > bytes.len() { return None; }
+    let mut info = DmarInfo {
+        host_address_width: bytes[36], flags: bytes[37],
+        ..Default::default()
+    };
+    let mut off = 48usize;
+    while off + 4 <= len {
+        let ty = u16::from_le_bytes(bytes[off..off + 2].try_into().ok()?);
+        let elen = u16::from_le_bytes(bytes[off + 2..off + 4].try_into().ok()?) as usize;
+        if elen < 4 || off + elen > len { return None; }
+        if ty == 0 && elen >= 16 {
+            info.drhd_count += 1;
+            if info.register_base == 0 {
+                info.include_all = bytes[off + 4] & 1 != 0;
+                info.segment = u16::from_le_bytes(bytes[off + 6..off + 8].try_into().ok()?);
+                info.register_base =
+                    u64::from_le_bytes(bytes[off + 8..off + 16].try_into().ok()?);
+            }
+        }
+        off += elen;
+    }
+    if info.drhd_count == 0 || info.register_base == 0 { None } else { Some(info) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VtdProbe {
+    pub version: u32,
+    pub cap: u64,
+    pub ecap: u64,
+    pub gsts: u32,
+    pub fsts: u32,
+}
+
+/// Read the real VT-d registers at a mapped MMIO base.
+/// Host stub returns None (no MMIO in the differential harness).
+pub fn probe_vtd_mmio(base_virt: u64) -> Option<VtdProbe> {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        if base_virt == 0 { return None; }
+        unsafe {
+            let r32 = |off: u64| core::ptr::read_volatile((base_virt + off) as *const u32);
+            let r64 = |off: u64| core::ptr::read_volatile((base_virt + off) as *const u64);
+            Some(VtdProbe {
+                version: r32(vtd::VER), cap: r64(vtd::CAP),
+                ecap: r64(vtd::ECAP), gsts: r32(vtd::GSTS),
+                fsts: r32(vtd::FSTS),
+            })
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    { let _ = base_virt; None }
+}
+
+/// Set root table + enable translation, polling GSTS. Only call
+/// once root/context tables exist — enabling with no tables
+/// faults all DMA. Bounded polls, never spins forever.
+///
+/// # Safety
+/// base_virt must be the mapped VT-d register block and
+/// root_phys a live, aligned root table.
+pub unsafe fn vtd_enable_translation(base_virt: u64, root_phys: u64, max_polls: u32) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        let Some(rt) = vtd_rtaddr(root_phys) else { return false };
+        if base_virt == 0 { return false; }
+        let w32 = |off: u64, v: u32| core::ptr::write_volatile((base_virt + off) as *mut u32, v);
+        let r32 = |off: u64| core::ptr::read_volatile((base_virt + off) as *const u32);
+        core::ptr::write_volatile((base_virt + vtd::RTADDR) as *mut u64, rt);
+        w32(vtd::GCMD, vtd_gcmd(false, true, false));
+        let mut ok = false;
+        for _ in 0..max_polls {
+            if vtd_root_table_set(r32(vtd::GSTS)) { ok = true; break; }
+            core::hint::spin_loop();
+        }
+        if !ok { return false; }
+        core::ptr::write_volatile((base_virt + vtd::CCMD) as *mut u64,
+                                  vtd_ccmd_global_invalidate());
+        w32(vtd::GCMD, vtd_gcmd(true, false, false));
+        for _ in 0..max_polls {
+            if vtd_translation_enabled(r32(vtd::GSTS)) { return true; }
+            core::hint::spin_loop();
+        }
+        false
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    { let _ = (base_virt, root_phys, max_polls); false }
+}
+
+// Update rollback: A/B slots, pending-boot verification.
+// Mirrors ota/mod.rs state (pending -> mark_boot_good /
+// bootloader attempt count -> rollback) as a pure core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot { A, B }
+impl Slot {
+    pub fn other(self) -> Slot { match self { Slot::A => Slot::B, Slot::B => Slot::A } }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootDecision { BootGood, BootPending { attempt: u32 }, Rollback }
+pub const MAX_BOOT_ATTEMPTS: u32 = 3;
+
+#[derive(Debug, Clone, Copy)]
+pub struct UpdateRollback {
+    pub active: Slot,
+    pub pending: Option<Slot>,
+    pub attempts: u32,
+    pub rollbacks: u32,
+    pub updates_good: u32,
+}
+impl UpdateRollback {
+    pub const fn new() -> Self {
+        Self { active: Slot::A, pending: None, attempts: 0,
+               rollbacks: 0, updates_good: 0 }
+    }
+    pub fn begin_update(&mut self) -> Option<Slot> {
+        if self.pending.is_some() { return None; }
+        let target = self.active.other();
+        self.pending = Some(target);
+        self.attempts = 0;
+        Some(target)
+    }
+    /// Bootloader side: decide what to boot next.
+    pub fn boot_decision(&mut self) -> BootDecision {
+        match self.pending {
+            None => BootDecision::BootGood,
+            Some(_) => {
+                self.attempts += 1;
+                if self.attempts > MAX_BOOT_ATTEMPTS {
+                    self.pending = None;
+                    self.attempts = 0;
+                    self.rollbacks += 1;
+                    BootDecision::Rollback
+                } else {
+                    BootDecision::BootPending { attempt: self.attempts }
+                }
+            }
+        }
+    }
+    /// Kernel reached main loop: pending slot becomes active.
+    pub fn mark_boot_good(&mut self) -> bool {
+        match self.pending.take() {
+            Some(slot) => {
+                self.active = slot;
+                self.attempts = 0;
+                self.updates_good += 1;
+                true
+            }
+            None => false,
+        }
+    }
+    pub fn manual_rollback(&mut self) -> bool {
+        if self.pending.take().is_some() {
+            self.attempts = 0;
+            self.rollbacks += 1;
+            true
+        } else { false }
+    }
+}
+
+// Capability permissions: grant set feeding domain spawn caps.
+// Dangerous caps need explicit user confirmation to grant;
+// grants expire; spawn caps are always requested ∩ granted.
+pub const MAX_GRANTS: usize = 32;
+#[derive(Debug, Clone, Copy)]
+struct Grant { used: bool, principal: u32, caps: u32, expires_tick: u64 }
+impl Grant {
+    const EMPTY: Self = Self { used: false, principal: 0, caps: 0, expires_tick: 0 };
+}
+pub fn cap_is_dangerous(caps: u32) -> bool {
+    caps & (cap::CAMERA | cap::MICROPHONE | cap::DEVICE | cap::SETTINGS) != 0
+}
+#[derive(Debug, Clone, Copy)]
+pub struct GrantSet {
+    grants: [Grant; MAX_GRANTS],
+    pub granted: u32,
+    pub denied: u32,
+    pub revoked: u32,
+}
+impl GrantSet {
+    pub const fn new() -> Self {
+        Self { grants: [Grant::EMPTY; MAX_GRANTS], granted: 0, denied: 0, revoked: 0 }
+    }
+    pub fn grant(&mut self, principal: u32, caps: u32, expires_tick: u64,
+                 user_confirmed: bool) -> bool {
+        if caps == 0 || (cap_is_dangerous(caps) && !user_confirmed) {
+            self.denied += 1;
+            return false;
+        }
+        for g in self.grants.iter_mut() {
+            if g.used && g.principal == principal {
+                g.caps |= caps;
+                g.expires_tick = expires_tick;
+                self.granted += 1;
+                return true;
+            }
+        }
+        for g in self.grants.iter_mut() {
+            if !g.used {
+                *g = Grant { used: true, principal, caps, expires_tick };
+                self.granted += 1;
+                return true;
+            }
+        }
+        self.denied += 1;
+        false
+    }
+    pub fn revoke(&mut self, principal: u32, caps: u32) -> bool {
+        for g in self.grants.iter_mut() {
+            if g.used && g.principal == principal {
+                g.caps &= !caps;
+                if g.caps == 0 { g.used = false; }
+                self.revoked += 1;
+                return true;
+            }
+        }
+        false
+    }
+    pub fn caps_for(&self, principal: u32, now: u64) -> u32 {
+        let mut out = 0u32;
+        for g in self.grants.iter() {
+            if g.used && g.principal == principal
+                && (g.expires_tick == 0 || now < g.expires_tick) {
+                out |= g.caps;
+            }
+        }
+        out
+    }
+    pub fn spawn_caps(&self, principal: u32, requested: u32, now: u64) -> u32 {
+        requested & self.caps_for(principal, now)
+    }
+}
+
+// Backup restore plan: verify-first manifest planning, mirroring
+// platform/backup.rs (per-file hash, secrets excluded unless
+// asked, dry-run, pre-restore rollback snapshot required).
+pub const MAX_BACKUP_ENTRIES: usize = 64;
+#[derive(Debug, Clone, Copy)]
+pub struct BackupEntry {
+    pub path_hash: u64,
+    pub size: u64,
+    pub hash64: u64,
+    pub secret: bool,
+    pub category: u8,
+}
+impl BackupEntry {
+    pub const EMPTY: Self = Self { path_hash: 0, size: 0, hash64: 0,
+                                   secret: false, category: 0 };
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreError { BadManifest, DuplicatePath, Empty }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestorePlan {
+    pub files: u32,
+    pub bytes: u64,
+    pub skipped_secrets: u32,
+    pub dry_run: bool,
+    pub needs_rollback_snapshot: bool,
+}
+pub fn backup_manifest_checksum(entries: &[BackupEntry]) -> u64 {
+    let mut acc = 0xCBF2_9CE4_8422_2325u64;
+    for e in entries {
+        acc ^= e.path_hash.wrapping_add(e.size).rotate_left(13) ^ e.hash64;
+        acc = acc.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    acc
+}
+pub fn plan_restore(entries: &[BackupEntry], checksum: u64,
+                    include_secrets: bool, dry_run: bool)
+                    -> Result<RestorePlan, RestoreError> {
+    if entries.is_empty() { return Err(RestoreError::Empty); }
+    if entries.len() > MAX_BACKUP_ENTRIES
+        || backup_manifest_checksum(entries) != checksum {
+        return Err(RestoreError::BadManifest);
+    }
+    let mut plan = RestorePlan { files: 0, bytes: 0, skipped_secrets: 0,
+                                 dry_run, needs_rollback_snapshot: !dry_run };
+    for (i, e) in entries.iter().enumerate() {
+        if e.path_hash == 0 { return Err(RestoreError::BadManifest); }
+        if entries[..i].iter().any(|p| p.path_hash == e.path_hash) {
+            return Err(RestoreError::DuplicatePath);
+        }
+        if e.secret && !include_secrets {
+            plan.skipped_secrets += 1;
+            continue;
+        }
+        plan.files += 1;
+        plan.bytes = plan.bytes.saturating_add(e.size);
+    }
+    Ok(plan)
+}
+
+// Shell UI status rendering: fixed lines, no allocation, the
+// terminal `isolation` command and Tasks crash UI share this.
+pub const STATUS_LINE_LEN: usize = 72;
+pub const MAX_STATUS_LINES: usize = 16;
+#[derive(Debug, Clone, Copy)]
+pub struct StatusLine { pub buf: [u8; STATUS_LINE_LEN], pub len: usize }
+impl StatusLine {
+    pub const EMPTY: Self = Self { buf: [0; STATUS_LINE_LEN], len: 0 };
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+impl core::fmt::Write for StatusLine {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for b in s.bytes() {
+            if self.len >= STATUS_LINE_LEN { break; }
+            self.buf[self.len] = b;
+            self.len += 1;
+        }
+        Ok(())
+    }
+}
+pub fn render_isolation_status(
+    shell: &ShellIsolation, dumps: &CrashDumpRing, broker: &CapabilityBroker,
+    out: &mut [StatusLine; MAX_STATUS_LINES],
+) -> usize {
+    use core::fmt::Write as _;
+    for l in out.iter_mut() { *l = StatusLine::EMPTY; }
+    let mut n = 0usize;
+    let _ = write!(out[n], "isolation: {} domain(s) running, broker allow={} deny={}",
+                   shell.supervisor.running_count(), broker.allowed, broker.denied);
+    n += 1;
+    let _ = write!(out[n], "crash dumps: {} total, {} overwritten, {} stored",
+                   dumps.total(), dumps.overwritten, dumps.stored());
+    n += 1;
+    // Rows: one per object that has a latest dump, object ids are
+    // shell ids; scan a bounded id space the shell actually uses.
+    for object in 0..64u32 {
+        if n >= MAX_STATUS_LINES { break; }
+        if let Some(d) = dumps.latest_for_object(object) {
+            let row = crash_ui_row(&d);
+            let _ = write!(out[n],
+                "  #{} object={} kind={:?} cause={:?} gen={} reload={} restart={} quarantined={}",
+                row.seq, row.object, row.kind, row.cause, row.generation,
+                row.can_reload, row.can_restart, row.quarantined);
+            n += 1;
+        }
+    }
+    n
+}
+
+// Boot self-test: pure core exercised with the real CR3 value;
+// kernel additionally reloads CR3 (TLB flush) and probes VT-d.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootReport {
+    pub checks: u32,
+    pub passed: u32,
+    pub cr3_root: u64,
+    pub switch_valid: bool,
+}
+pub fn boot_selftest(current_cr3: u64) -> BootReport {
+    let mut checks = 0u32;
+    let mut passed = 0u32;
+    let mut check = |ok: bool| { checks += 1; if ok { passed += 1; } };
+    let root = current_cr3 & CR3_ADDR_MASK;
+    let mut pt = ArchPageTables::new();
+    check(pt.register(0, if root == 0 { 0x10_0000 } else { root }, 1));
+    let plan = pt.switch_plan(0, 0);
+    check(plan.is_some());
+    let switch_valid = plan.map(|p| validate_switch(&p, false).is_ok()).unwrap_or(false);
+    check(switch_valid);
+    check(cr3_value(0x1234, 0, false).is_none());
+    let mut io = Iommu::new();
+    check(io.map_dma(1, 0, 0x1_0000, 0x80_0000, 1, false, 1));
+    check(io.translate(1, 0x1_0000, false) == Some(0x80_0000));
+    check(io.revoke_domain(0) == 1);
+    check(parse_dmar(b"DMAR").is_none());
+    let mut rb = UpdateRollback::new();
+    check(rb.begin_update() == Some(Slot::B));
+    check(rb.boot_decision() == BootDecision::BootPending { attempt: 1 });
+    check(rb.mark_boot_good() && rb.active == Slot::B);
+    let mut grants = GrantSet::new();
+    check(grants.grant(7, cap::NETWORK, 0, false));
+    check(!grants.grant(7, cap::CAMERA, 0, false));
+    check(grants.spawn_caps(7, cap::NETWORK | cap::CAMERA, 0) == cap::NETWORK);
+    let entries = [BackupEntry { path_hash: 11, size: 100, hash64: 22,
+                                 secret: false, category: 1 },
+                   BackupEntry { path_hash: 12, size: 50, hash64: 23,
+                                 secret: true, category: 2 }];
+    let sum = backup_manifest_checksum(&entries);
+    let plan_r = plan_restore(&entries, sum, false, true);
+    check(plan_r.map(|p| p.files == 1 && p.skipped_secrets == 1).unwrap_or(false));
+    BootReport { checks, passed, cr3_root: root, switch_valid }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1590,6 +2107,130 @@ mod tests {
         let r2 = fuzz_intent_frames(0xC0FFEE, 2000);
         assert_eq!(r1, r2);
         assert_eq!(r1.accepted + r1.rejected, 2000);
+    }
+
+    #[test]
+    fn cr3_value_and_switch_validation() {
+        assert_eq!(cr3_value(0x10_0000, 0, false), Some(0x10_0000));
+        assert_eq!(cr3_value(0x10_0000, 3, true), Some(0x10_0003));
+        assert_eq!(cr3_value(0x10_0000, 3, false), None);
+        assert_eq!(cr3_value(0x1234, 0, false), None);
+        assert_eq!(cr3_value(0, 0, false), None);
+        assert_eq!(cr3_value(0x10_0000, 4096, true), None);
+        let plan = SwitchPlan { cr3: 0x20_0000, asid: 0, flush_tlb: true };
+        assert_eq!(validate_switch(&plan, false), Ok(0x20_0000));
+        let bad = SwitchPlan { cr3: 0x20_0123, asid: 0, flush_tlb: true };
+        // low bits are PCID space; root extraction still valid
+        assert_eq!(validate_switch(&bad, false), Ok(0x20_0000));
+        let zero = SwitchPlan { cr3: 0, asid: 0, flush_tlb: true };
+        assert_eq!(validate_switch(&zero, false), Err(SwitchError::BadRoot));
+    }
+
+    #[test]
+    fn vtd_registers_and_dmar_parse() {
+        assert_eq!(vtd_gcmd(true, true, false), vtd::GCMD_TE | vtd::GCMD_SRTP);
+        assert!(vtd_translation_enabled(vtd::GSTS_TES));
+        assert!(!vtd_translation_enabled(0));
+        assert_eq!(vtd_rtaddr(0x30_0000), Some(0x30_0000));
+        assert_eq!(vtd_rtaddr(0x1234), None);
+        assert_eq!(vtd_ccmd_global_invalidate() >> 61, 0b101);
+        assert!(vtd_fault_pending(1));
+        assert!(!vtd_fault_pending(0));
+        // Synthetic DMAR: 48-byte header + one DRHD.
+        let mut b = [0u8; 48 + 16];
+        b[0..4].copy_from_slice(b"DMAR");
+        b[4..8].copy_from_slice(&64u32.to_le_bytes());
+        b[36] = 39; // host address width - 1
+        b[48..50].copy_from_slice(&0u16.to_le_bytes());
+        b[50..52].copy_from_slice(&16u16.to_le_bytes());
+        b[52] = 1; // INCLUDE_PCI_ALL
+        b[56..64].copy_from_slice(&0xFED9_0000u64.to_le_bytes());
+        let info = parse_dmar(&b).unwrap();
+        assert_eq!(info.register_base, 0xFED9_0000);
+        assert_eq!(info.drhd_count, 1);
+        assert!(info.include_all);
+        assert_eq!(parse_dmar(&b[..40]), None);
+        let mut bad = b; bad[0] = b'X';
+        assert_eq!(parse_dmar(&bad), None);
+    }
+
+    #[test]
+    fn update_rollback_attempts_then_rollback() {
+        let mut rb = UpdateRollback::new();
+        assert_eq!(rb.boot_decision(), BootDecision::BootGood);
+        assert_eq!(rb.begin_update(), Some(Slot::B));
+        assert_eq!(rb.begin_update(), None);
+        for a in 1..=MAX_BOOT_ATTEMPTS {
+            assert_eq!(rb.boot_decision(), BootDecision::BootPending { attempt: a });
+        }
+        assert_eq!(rb.boot_decision(), BootDecision::Rollback);
+        assert_eq!(rb.active, Slot::A);
+        assert_eq!(rb.rollbacks, 1);
+        assert_eq!(rb.begin_update(), Some(Slot::B));
+        assert_eq!(rb.boot_decision(), BootDecision::BootPending { attempt: 1 });
+        assert!(rb.mark_boot_good());
+        assert_eq!(rb.active, Slot::B);
+        assert_eq!(rb.boot_decision(), BootDecision::BootGood);
+        assert!(!rb.manual_rollback());
+    }
+
+    #[test]
+    fn grants_dangerous_confirm_expiry_revoke() {
+        let mut g = GrantSet::new();
+        assert!(g.grant(7, cap::NETWORK | cap::FILES_OWN, 0, false));
+        assert!(!g.grant(7, cap::CAMERA, 0, false));
+        assert!(g.grant(7, cap::CAMERA, 1000, true));
+        assert_eq!(g.caps_for(7, 500), cap::NETWORK | cap::FILES_OWN | cap::CAMERA);
+        // Expiry is per-grant-entry: merged entry expires at 1000.
+        assert_eq!(g.caps_for(7, 1000), 0);
+        assert!(g.grant(8, cap::NETWORK, 0, false));
+        assert_eq!(g.spawn_caps(8, cap::NETWORK | cap::DEVICE, 0), cap::NETWORK);
+        assert!(g.revoke(8, cap::NETWORK));
+        assert_eq!(g.caps_for(8, 0), 0);
+        assert!(!g.grant(9, 0, 0, true));
+    }
+
+    #[test]
+    fn backup_restore_plan_verify_secrets_duplicates() {
+        let entries = [
+            BackupEntry { path_hash: 11, size: 100, hash64: 22, secret: false, category: 1 },
+            BackupEntry { path_hash: 12, size: 50, hash64: 23, secret: true, category: 2 },
+            BackupEntry { path_hash: 13, size: 25, hash64: 24, secret: false, category: 1 },
+        ];
+        let sum = backup_manifest_checksum(&entries);
+        let p = plan_restore(&entries, sum, false, false).unwrap();
+        assert_eq!((p.files, p.bytes, p.skipped_secrets), (2, 125, 1));
+        assert!(p.needs_rollback_snapshot && !p.dry_run);
+        let p2 = plan_restore(&entries, sum, true, true).unwrap();
+        assert_eq!((p2.files, p2.skipped_secrets), (3, 0));
+        assert!(!p2.needs_rollback_snapshot);
+        assert_eq!(plan_restore(&entries, sum ^ 1, false, false),
+                   Err(RestoreError::BadManifest));
+        let dup = [entries[0], entries[0]];
+        let dsum = backup_manifest_checksum(&dup);
+        assert_eq!(plan_restore(&dup, dsum, false, false),
+                   Err(RestoreError::DuplicatePath));
+        assert_eq!(plan_restore(&[], 0, false, false), Err(RestoreError::Empty));
+    }
+
+    #[test]
+    fn shell_status_render_and_boot_selftest() {
+        let mut sh = ShellIsolation::new();
+        assert!(sh.open(1, DomainKind::BrowserTab, 0, cap::NETWORK, 0));
+        assert!(sh.open(2, DomainKind::App, 0, cap::FILES_OWN, 0));
+        let mut dumps = CrashDumpRing::new();
+        dumps.route_and_dump(&mut sh, 1, CrashCause::Panic, 5);
+        let broker = CapabilityBroker::new();
+        let mut lines = [StatusLine::EMPTY; MAX_STATUS_LINES];
+        let n = render_isolation_status(&sh, &dumps, &broker, &mut lines);
+        assert!(n >= 3);
+        assert!(lines[0].as_str().starts_with("isolation: 1 domain"));
+        assert!(lines[2].as_str().contains("object=1"));
+        assert!(lines[2].as_str().contains("reload=true"));
+        let report = boot_selftest(0x10_0000);
+        assert_eq!(report.passed, report.checks);
+        assert!(report.switch_valid);
+        assert_eq!(report.cr3_root, 0x10_0000);
     }
 
 }

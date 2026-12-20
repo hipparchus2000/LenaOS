@@ -656,6 +656,14 @@ pub fn acpi_power() -> AcpiPower {
     *ACPI.lock()
 }
 
+/// VT-d register base from the ACPI DMAR table (0 = no IOMMU
+/// described by firmware; QEMU default has none, q35 +
+/// intel-iommu does). Set during init_acpi's table walk.
+static DMAR_BASE: AtomicU64 = AtomicU64::new(0);
+pub fn dmar_register_base() -> u64 {
+    DMAR_BASE.load(Ordering::Relaxed)
+}
+
 /// Read `len` bytes of physical memory through the identity /
 /// offset map. x86: phys+KERNEL_BASE. aarch64: identity.
 /// Caller guarantees the range is a firmware table.
@@ -759,6 +767,21 @@ pub fn init_acpi(rsdp_addr: u64) {
                 u32_at(&table, off) as u64
             };
             let Some(hdr) = phys_read(addr, 36) else { continue };
+            if &hdr[0..4] == b"DMAR" {
+                let dlen = (u32_at(&hdr, 4) as usize).min(64 * 1024);
+                if let Some(dmar) = phys_read(addr, dlen) {
+                    if let Some(info) =
+                        crate::process::isolation::parse_dmar(&dmar) {
+                        DMAR_BASE.store(info.register_base, Ordering::Relaxed);
+                        println!(
+                            "[iommu] DMAR: {} DRHD unit(s), VT-d regs {:#x}, segment {}, include_all={}",
+                            info.drhd_count, info.register_base,
+                            info.segment, info.include_all
+                        );
+                    }
+                }
+                continue;
+            }
             if &hdr[0..4] != b"FACP" {
                 continue;
             }
@@ -849,9 +872,11 @@ pub fn init_acpi(rsdp_addr: u64) {
                 power.sci_en
             );
             *ACPI.lock() = power;
-            return;
+            // Keep walking: DMAR may follow FACP in the XSDT.
         }
-        println!("[power] no FADT in ACPI tables");
+        if !ACPI.lock().fadt_found {
+            println!("[power] no FADT in ACPI tables");
+        }
     }
 }
 

@@ -300,6 +300,49 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
         platform::init_acpi(boot_info.rsdp_addr.map(|a| a.as_u64()).unwrap_or(0));
     }
 
+    // Isolation slice 6: actual CR3 register wiring + boot
+    // self-test. Reloading the current CR3 is a full TLB flush
+    // and proves the load/readback path on real hardware/QEMU;
+    // per-domain roots switch through apply_switch_plan once
+    // domain page tables share the kernel half. VT-d registers
+    // are probed only when firmware described a DMAR — enabling
+    // translation waits for root/context tables (enabling with
+    // none would fault all DMA).
+    {
+        use process::isolation as iso;
+        let cr3 = iso::read_cr3();
+        let report = iso::boot_selftest(cr3);
+        let mut reload_ok = false;
+        #[cfg(target_arch = "x86_64")]
+        if cr3 != 0 {
+            unsafe { iso::load_cr3(cr3) };
+            reload_ok = iso::read_cr3() & iso::CR3_ADDR_MASK
+                == cr3 & iso::CR3_ADDR_MASK;
+        }
+        println!(
+            "[isolation] boot selftest {}/{} cr3={:#x} root={:#x} reload={}",
+            report.passed, report.checks, cr3, report.cr3_root,
+            if reload_ok { "ok" } else { "n/a" }
+        );
+        let dmar = platform::dmar_register_base();
+        if dmar != 0 {
+            // 0-4 GiB is identity+offset mapped; VT-d regs live
+            // below 4 GiB on PC platforms.
+            let base_virt = dmar.wrapping_add(0xFFFF_8000_0000_0000);
+            match iso::probe_vtd_mmio(base_virt) {
+                Some(p) => println!(
+                    "[iommu] VT-d ver={:#x} cap={:#x} ecap={:#x} gsts={:#x} translation={} faults_pending={}",
+                    p.version, p.cap, p.ecap, p.gsts,
+                    iso::vtd_translation_enabled(p.gsts),
+                    iso::vtd_fault_pending(p.fsts)
+                ),
+                None => println!("[iommu] DMAR present but probe unavailable on this arch"),
+            }
+        } else {
+            println!("[iommu] no DMAR from firmware; DMA policy core only");
+        }
+    }
+
     // Initialize interrupt handling (x86 IDT; aarch64 vectors +
     // intc were installed in the early Pi block above, before the
     // MMU — re-running intc::init() here would reset the tick).
@@ -1253,6 +1296,62 @@ fn desktop_event_loop() {
         core::hint::spin_loop();
         #[cfg(target_arch = "x86_64")]
         cpu::halt();
+    }
+}
+
+/// Shell isolation UI state (slice 6): domains for the shell's
+/// browser tab (object 1) and an app window (object 2), crash
+/// dumps and broker counters, rendered by `isolation`.
+static ISOLATION_SHELL: spin::Mutex<(
+    process::isolation::ShellIsolation,
+    process::isolation::CrashDumpRing,
+    process::isolation::CapabilityBroker,
+    bool,
+)> = spin::Mutex::new((
+    process::isolation::ShellIsolation::new(),
+    process::isolation::CrashDumpRing::new(),
+    process::isolation::CapabilityBroker::new(),
+    false,
+));
+
+fn isolation_command(rest: &str) {
+    use process::isolation as iso;
+    let mut g = ISOLATION_SHELL.lock();
+    let (shell, dumps, broker, seeded) = &mut *g;
+    if !*seeded {
+        shell.open(1, iso::DomainKind::BrowserTab, 0, iso::cap::NETWORK, 0);
+        shell.open(2, iso::DomainKind::App, 0, iso::cap::FILES_OWN, 0);
+        *seeded = true;
+    }
+    let mut parts = rest.split_whitespace();
+    match parts.next() {
+        Some("crash") => {
+            let object: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+            let ev = dumps.route_and_dump(shell, object, iso::CrashCause::Panic, 1_000);
+            println!("[isolation] crash object={} -> {:?}", object, ev);
+        }
+        Some("reload") => {
+            let object: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+            println!("[isolation] reload object={} ok={}",
+                     object, shell.reload_tab(object, 1_001));
+        }
+        Some("tick") => {
+            let (n, restarted) = shell.tick(2_000, 1_000_000);
+            println!("[isolation] tick restarted={} {:?}", n, &restarted[..n as usize]);
+        }
+        _ => {
+            let cr3 = iso::read_cr3();
+            let report = iso::boot_selftest(cr3);
+            println!("[isolation] cr3={:#x} selftest {}/{} dmar={:#x}",
+                     cr3, report.passed, report.checks,
+                     platform::dmar_register_base());
+            let mut lines = [iso::StatusLine::EMPTY; iso::MAX_STATUS_LINES];
+            let n = iso::render_isolation_status(shell, dumps, broker, &mut lines);
+            for line in &lines[..n] {
+                println!("{}", line.as_str());
+            }
+            println!("Usage: isolation [crash <object>|reload <object>|tick]");
+        }
     }
 }
 
@@ -2982,6 +3081,10 @@ fn process_command(cmd: &[u8]) {
     }
     if cmd_str == "ota" || cmd_str.starts_with("ota ") {
         ota::handle_command(cmd_str.strip_prefix("ota").unwrap_or("").trim());
+        return;
+    }
+    if cmd_str == "isolation" || cmd_str.starts_with("isolation ") {
+        isolation_command(cmd_str.strip_prefix("isolation").unwrap_or("").trim());
         return;
     }
 
