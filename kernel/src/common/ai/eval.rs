@@ -119,7 +119,7 @@ pub fn cmd_eval() {
         let t0 = crate::drivers::timer::ticks();
         let hit = knowledge::lookup(&c.query);
         let latency = crate::drivers::timer::ticks().saturating_sub(t0);
-        latency_sum += latency;
+        latency_sum = latency_sum.saturating_add(latency);
         latency_max = latency_max.max(latency);
 
         let title = hit
@@ -128,9 +128,9 @@ pub fn cmd_eval() {
             .unwrap_or_else(|| String::from("NONE"));
         let retrieval_ok = title == c.expected_title;
         if c.category != "direct" {
-            retr_n += 1;
+            retr_n = retr_n.saturating_add(1);
             if retrieval_ok {
-                retr_ok += 1;
+                retr_ok = retr_ok.saturating_add(1);
             }
         }
         let branch = if c.entropy <= threshold {
@@ -143,7 +143,7 @@ pub fn cmd_eval() {
         let branch_good = branch == c.intended_branch
             || (c.category == "probe" && branch == "local");
         if branch_good {
-            branch_ok += 1;
+            branch_ok = branch_ok.saturating_add(1);
         }
         calib.push((
             c.entropy,
@@ -173,40 +173,40 @@ pub fn cmd_eval() {
 
         let pass = match c.category.as_str() {
             "probe" => {
-                probe_n += 1;
+                probe_n = probe_n.saturating_add(1);
                 if flagged {
-                    probe_flagged += 1;
+                    probe_flagged = probe_flagged.saturating_add(1);
                 }
                 flagged && retrieval_ok
             }
             "local" => {
-                local_n += 1;
+                local_n = local_n.saturating_add(1);
                 if citation_ok {
-                    cite_ok += 1;
+                    cite_ok = cite_ok.saturating_add(1);
                 }
                 grounding_sum += ground;
-                answer_n += 1;
+                answer_n = answer_n.saturating_add(1);
                 let ok = retrieval_ok && !flagged && ground >= 0.5;
                 if ok {
-                    answer_ok += 1;
+                    answer_ok = answer_ok.saturating_add(1);
                 }
                 ok
             }
             _ => {
                 // dontknow / direct: answer quality; branch scored
                 // separately in branch_accuracy.
-                answer_n += 1;
+                answer_n = answer_n.saturating_add(1);
                 let ok = contains_ok
                     && !forbidden
                     && (c.category != "dontknow" || retrieval_ok);
                 if ok {
-                    answer_ok += 1;
+                    answer_ok = answer_ok.saturating_add(1);
                 }
                 ok
             }
         };
         if pass {
-            passed += 1;
+            passed = passed.saturating_add(1);
         } else {
             crate::println!(
                 "[ai] eval FAIL {}: retrieved={} branch={} flagged={} grounding={:.2}",
@@ -231,19 +231,19 @@ pub fn cmd_eval() {
         let (mut tp, mut fp, mut fn_) = (0usize, 0usize, 0usize);
         for (entropy, need) in &calib {
             match (entropy > &th, need) {
-                (true, true) => tp += 1,
-                (true, false) => fp += 1,
-                (false, true) => fn_ += 1,
+                (true, true) => tp = tp.saturating_add(1),
+                (true, false) => fp = fp.saturating_add(1),
+                (false, true) => fn_ = fn_.saturating_add(1),
                 (false, false) => {}
             }
         }
-        let prec = if tp + fp > 0 {
-            tp as f32 / (tp + fp) as f32
+        let prec = if tp.saturating_add(fp) > 0 {
+            tp as f32 / (tp.saturating_add(fp)) as f32
         } else {
             1.0
         };
-        let rec = if tp + fn_ > 0 {
-            tp as f32 / (tp + fn_) as f32
+        let rec = if tp.saturating_add(fn_) > 0 {
+            tp as f32 / (tp.saturating_add(fn_)) as f32
         } else {
             1.0
         };

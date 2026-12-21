@@ -29,11 +29,24 @@ pub fn sqrt_f32(x: f32) -> f32 {
     if x <= 0.0 {
         return 0.0;
     }
-    let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1FC00000);
-    for _ in 0..5 {
-        y = 0.5 * (y + x / y);
+    if x == f32::INFINITY {
+        // Round 17: was NaN (inf/inf in the Newton step).
+        return f32::INFINITY;
     }
-    y
+    // Subnormal x scaled up by 2^48 first (round 17: unscaled,
+    // the seed sits near 2^-63 and 5 Newton steps cannot reach
+    // sqrt(2^-149), giving up to ~67x error); both scalings
+    // are exact. NaN takes the unscaled path and stays NaN.
+    let (v, scale) = if x < f32::MIN_POSITIVE {
+        (x * 281474976710656.0, 5.960464477539063e-8)
+    } else {
+        (x, 1.0)
+    };
+    let mut y = f32::from_bits((v.to_bits() >> 1) + 0x1FC00000);
+    for _ in 0..5 {
+        y = 0.5 * (y + v / y);
+    }
+    y * scale
 }
 
 /// Convert an IEEE-754 binary16 bit pattern to f32 (exact, including
@@ -76,6 +89,9 @@ pub fn f16_to_f32(h: u16) -> f32 {
 /// `exp(x)` for the range a transformer needs (sigmoid / softmax).
 /// Returns 0 below -80 and +inf above +80. Error ~1e-4 relative.
 pub fn exp_f32(x: f32) -> f32 {
+    if x != x {
+        return x; // NaN in, NaN out (round 17 guard)
+    }
     if x < -80.0 {
         return 0.0;
     }
@@ -123,6 +139,14 @@ pub fn sin_cos_f32(x: f32) -> (f32, f32) {
 pub fn ln_f32(x: f32) -> f32 {
     if x <= 0.0 {
         return f32::NEG_INFINITY;
+    }
+    // Round 17: exponent field 255 was read as e = 128, so
+    // ln(inf) was 88.72 and ln(NaN) was 89.13.
+    if x != x {
+        return x;
+    }
+    if x == f32::INFINITY {
+        return f32::INFINITY;
     }
     // Frexp by hand: extract exponent and mantissa.
     let bits = x.to_bits();

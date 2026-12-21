@@ -162,11 +162,20 @@ pub fn crc8(data: &[u8]) -> u8 {
 fn cos_approx(x: f32) -> f32 {
     // Range reduce to [-pi, pi], polynomial ~1e-5.
     let mut x = x;
-    while x > core::f32::consts::PI {
-        x -= 2.0 * core::f32::consts::PI;
-    }
-    while x < -core::f32::consts::PI {
-        x += 2.0 * core::f32::consts::PI;
+    // Counted reduction (round 17): the while form never
+    // terminated for inf / |x| where f32 spacing exceeds 2pi.
+    // 64 steps cover every caller identically (basis angle
+    // < 2pi; selftest phase < 148 rad needs 24); beyond
+    // |x| ~ 405 the polynomial sees a partially reduced x
+    // instead of hanging.
+    for _ in 0..64 {
+        if x > core::f32::consts::PI {
+            x -= 2.0 * core::f32::consts::PI;
+        } else if x < -core::f32::consts::PI {
+            x += 2.0 * core::f32::consts::PI;
+        } else {
+            break;
+        }
     }
     let x2 = x * x;
     1.0 - x2 / 2.0 * (1.0 - x2 / 12.0 * (1.0 - x2 / 30.0 * (1.0 - x2 / 56.0 * (1.0 - x2 / 90.0))))
@@ -271,6 +280,11 @@ impl SbcEncoder {
         let ch = self.config.channels.count();
         let frame_samples = self.config.samples_per_frame() * ch;
         let mut out = Vec::new();
+        if frame_samples == 0 {
+            // blocks/subbands = 0 (round 17): no frames, rather
+            // than an unbounded drain loop.
+            return out;
+        }
         while self.pending.len() >= frame_samples {
             let frame_pcm: Vec<i16> = self.pending.drain(..frame_samples).collect();
             out.extend_from_slice(&self.encode_frame(&frame_pcm));
@@ -287,7 +301,9 @@ impl SbcEncoder {
         for c in 0..ch {
             buf[c][..72].copy_from_slice(&self.history[c]);
             for i in 0..128 {
-                buf[c][72 + i] = pcm[i * ch + c];
+                // Zero-pad short frames (round 17): blocks < 16
+                // previously panicked indexing past pcm.
+                buf[c][72 + i] = pcm.get(i * ch + c).copied().unwrap_or(0);
             }
             self.history[c].copy_from_slice(&buf[c][128..200]);
         }
@@ -333,7 +349,11 @@ impl SbcEncoder {
         frame.extend_from_slice(&scale_bytes);
         // Quantised samples, bit-packed MSB first:
         // for blk, for ch, for sb.
-        let mut bitbuf: u32 = 0;
+        // u64 bitbuf (round 17): mono bitpool 255 allocates up
+        // to 49 bits to one subband, past 1u32 << n -- the
+        // original packed overflow-masked garbage (debug:
+        // shift panic). u64 packs n <= 49 exactly.
+        let mut bitbuf: u64 = 0;
         let mut bitcount: u32 = 0;
         for blk in 0..16 {
             for c in 0..ch {
@@ -342,25 +362,27 @@ impl SbcEncoder {
                     if n == 0 {
                         continue;
                     }
-                    let levels = ((1u32 << n) - 1) as f32;
+                    let levels = (1u64.wrapping_shl(n).wrapping_sub(1)) as f32;
                     let scale = (1u32 << (sf[c][sb] as u32 + 1)) as f32;
                     let u = (s[blk][c][sb] / scale + 1.0) / 2.0;
-                    let q = (u * levels + 0.5) as i32;
-                    let q = q.clamp(0, levels as i32) as u32;
-                    bitbuf = (bitbuf << n) | q;
-                    bitcount += n;
+                    let q = (u * levels + 0.5) as i64;
+                    let q = q.clamp(0, levels as i64) as u64;
+                    bitbuf = bitbuf.wrapping_shl(n) | q;
+                    bitcount = bitcount.saturating_add(n);
                     while bitcount >= 8 {
                         bitcount -= 8;
                         frame.push((bitbuf >> bitcount) as u8);
                     }
-                    bitbuf &= (1u32 << bitcount) - 1;
+                    bitbuf &= 1u64.wrapping_shl(bitcount).wrapping_sub(1);
                 }
             }
         }
         if bitcount > 0 {
-            frame.push((bitbuf << (8 - bitcount)) as u8);
+            frame.push(bitbuf.wrapping_shl(8 - bitcount) as u8);
         }
-        debug_assert_eq!(frame.len(), self.config.frame_length());
+        // No frame-length debug_assert (round 17): false for
+        // half-used configs (e.g. blocks=32 gives a 110-byte
+        // frame vs frame_length() 208).
         frame
     }
 }

@@ -138,10 +138,12 @@ pub fn decimate48_stereo_to_16k_mono(stereo: &[i16]) -> Vec<i16> {
     let out_len = frames / 3;
     let mut out = Vec::with_capacity(out_len);
     for o in 0..out_len {
-        let centre = (o * 3) as i32;
+        // i64 centre (round 17): (o * 3) as i32 wrapped negative
+        // past 2^31 frames, silently zeroing the tail.
+        let centre = (o as i64) * 3;
         let mut acc = 0f32;
         for i in 0..TAPS {
-            let idx = centre + i as i32 - HALF;
+            let idx = centre + i as i64 - HALF as i64;
             if idx >= 0 && (idx as usize) < frames {
                 acc += coef[i] * mono[idx as usize];
             }
@@ -158,15 +160,19 @@ pub fn decimate48_stereo_to_16k_mono(stereo: &[i16]) -> Vec<i16> {
 /// padded with silence by the caller to keep the sample clock).
 pub fn deinterleave_mono(bytes: &[u8], channels: usize) -> Vec<i16> {
     let channels = channels.max(1);
-    let frames = bytes.len() / (channels * 2);
+    // Saturating (round 17): channels * 2 overflowed (panic in
+    // debug) on absurd channel counts; saturating yields 0 frames.
+    let frames = bytes.len() / channels.saturating_mul(2);
     let mut out = Vec::with_capacity(frames);
     for i in 0..frames {
-        let mut acc: i32 = 0;
+        // i64 accumulator (round 17): i32 overflowed past ~65,538
+        // channels of full-scale samples.
+        let mut acc: i64 = 0;
         for c in 0..channels {
             let o = (i * channels + c) * 2;
-            acc += i16::from_le_bytes([bytes[o], bytes[o + 1]]) as i32;
+            acc += i16::from_le_bytes([bytes[o], bytes[o + 1]]) as i64;
         }
-        out.push((acc / channels as i32) as i16);
+        out.push((acc / channels as i64) as i16);
     }
     out
 }
