@@ -323,13 +323,14 @@ fn main() {
         && dequant_dot(30, &[0; 4], &[1.0, 1.0]) == Err("BF16 weights not supported")
         && dequant_dot_scalar(30, &[0; 4], &[1.0, 1.0]) == Err("BF16 weights not supported")
         && dequant_dot_multiacc(30, &[0; 4], &[1.0, 1.0], &[]) == Err("BF16 weights not supported"));
-    check("block-short-noop", {
+    // Round 31: short block is Err (was round-30 no-op).
+    check("block-short-err", {
         let mut o = [7.0f32; 256];
-        dequant_q4k_block(&[0; 143], &mut o);
-        dequant_q6k_block(&[0; 210], &mut o[..255]);
-        dequant_q4_0_block(&[0; 17], &mut o[..32]);
-        dequant_q8_0_block(&[0; 34], &mut o[..31]);
-        o.iter().all(|&v| v == 7.0)
+        dequant_q4k_block(&[0; 143], &mut o) == Err("block too short")
+            && dequant_q6k_block(&[0; 210], &mut o[..255]) == Err("block too short")
+            && dequant_q4_0_block(&[0; 17], &mut o[..32]) == Err("block too short")
+            && dequant_q8_0_block(&[0; 34], &mut o[..31]) == Err("block too short")
+            && o.iter().all(|&v| v == 7.0)
     });
     check("dequant-seeded-random", {
         let mut s = 0x12345678u32; let mut ok = true;
