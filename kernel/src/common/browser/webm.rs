@@ -496,30 +496,54 @@ impl Demux {
                 }
                 _ => {
                     // EBML lacing: first size unsigned vint,
-                    // then signed-vint deltas.
-                    let Some(first) = read_unsigned_vint(data, &mut pos, end) else {
-                        return;
-                    };
-                    let Ok(first_usize) = usize::try_from(first) else {
-                        return;
-                    };
-                    lace_sizes.push(first_usize);
-                    let mut prev = first as i64;
-                    for _ in 1..n_laces - 1 {
-                        let Some(delta) = read_signed_vint(data, &mut pos, end) else {
+                    // then signed-vint deltas, for every lace
+                    // except the last (whose size is the
+                    // remainder, appended below). With
+                    // n_laces == 1 there is no lace-size
+                    // header at all: the single lace is the
+                    // whole payload. (Round 24 merge-back,
+                    // Rattle round 23 finding: this used to
+                    // read a first size anyway and append a
+                    // final lace, yielding 2 frames from a
+                    // 1-lace block.)
+                    if n_laces > 1 {
+                        let Some(first) = read_unsigned_vint(data, &mut pos, end) else {
                             return;
                         };
-                        let Some(next) = prev.checked_add(delta) else {
+                        let Ok(first_usize) = usize::try_from(first) else {
                             return;
                         };
-                        prev = next;
-                        if prev < 0 {
-                            return;
+                        lace_sizes.push(first_usize);
+                        // i128 (round 24 merge-back, Rattle
+                        // round 22): `first as i64` wraps
+                        // negative above i64::MAX, so a
+                        // crafted delta could resurrect a
+                        // lace size. The 8-byte vint cap
+                        // (first <= 2^56-1) makes that
+                        // unreachable through this parser
+                        // today; i128 keeps it unreachable
+                        // if the vint width ever grows, and
+                        // delta accumulation past i64 range
+                        // now runs to the used-sum check
+                        // below instead of dropping early.
+                        // Same values below i64::MAX.
+                        let mut prev = first as i128;
+                        for _ in 1..n_laces - 1 {
+                            let Some(delta) = read_signed_vint(data, &mut pos, end) else {
+                                return;
+                            };
+                            let Some(next) = prev.checked_add(delta as i128) else {
+                                return;
+                            };
+                            prev = next;
+                            if prev < 0 {
+                                return;
+                            }
+                            let Ok(prev_usize) = usize::try_from(prev) else {
+                                return;
+                            };
+                            lace_sizes.push(prev_usize);
                         }
-                        let Ok(prev_usize) = usize::try_from(prev) else {
-                            return;
-                        };
-                        lace_sizes.push(prev_usize);
                     }
                 }
             }

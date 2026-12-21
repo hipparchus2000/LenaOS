@@ -112,13 +112,36 @@ pub fn exp_f32(x: f32) -> f32 {
 }
 
 /// `(sin(x), cos(x))` with `x` in radians, range-reduced to [-pi, pi].
-/// Taylor to degree 9 (sin) / 8 (cos); error ~1e-6 on the reduced range.
+/// Taylor to degree 9 (sin) / 8 (cos). Measured error (Rattle
+/// round 17): up to 6.9e-3 (sin) / 2.4e-2 (cos) near +-pi, not
+/// the ~1e-6 this doc used to claim. For |x| >= 2^33 (and
+/// NaN/inf) returns (0, 1): the range reduction calls
+/// floor_f32(x / TAU), exact only for |x / TAU| < 2^31, and
+/// inf previously returned (inf, inf). Callers with unbounded
+/// angles must reduce first.
 pub fn sin_cos_f32(x: f32) -> (f32, f32) {
     const TWO_PI: f32 = core::f32::consts::TAU;
     const PI: f32 = core::f32::consts::PI;
+    // Round 24 merge-back (Rattle round 21): large-|x|
+    // range reduction is garbage in f32 (spacing at 2^33
+    // is 1024, so the reduced angle can land hundreds of
+    // radians out) and the Taylor polynomial exploded --
+    // sin_cos(1e9) was (-4.9e10, 6.9e9). Guard the domain
+    // and clamp the reduced angle to [-4, 4] so the output
+    // is always bounded (|sin|, |cos| <= 2). Inputs with
+    // |x| up to about 1e6 reduce to |a| <= pi and are
+    // bit-identical to before.
+    if !(x > -8589934592.0 && x < 8589934592.0) {
+        return (0.0, 1.0);
+    }
     let mut a = x - floor_f32(x / TWO_PI) * TWO_PI;
     if a > PI {
         a -= TWO_PI;
+    }
+    if a > 4.0 {
+        a = 4.0;
+    } else if a < -4.0 {
+        a = -4.0;
     }
     let x2 = a * a;
     let sin = a
@@ -166,5 +189,16 @@ pub fn ln_f32(x: f32) -> f32 {
 
 /// SwiGLU activation: `silu(x) = x / (1 + exp(-x))`.
 pub fn silu(x: f32) -> f32 {
+    // Round 24 merge-back (Rattle round 21): exact guards
+    // on finite x -- x > 80 has exp(-x) = 0 so silu = x;
+    // x < -80 has exp(-x) = +inf so silu = x / inf = -0.0.
+    // silu(-inf) was NaN (-inf / inf), now -0.0. NaN stays
+    // NaN through the formula below.
+    if x > 80.0 {
+        return x;
+    }
+    if x < -80.0 {
+        return -0.0;
+    }
     x / (1.0 + exp_f32(-x))
 }

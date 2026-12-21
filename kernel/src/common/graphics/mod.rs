@@ -246,7 +246,13 @@ impl GraphicsContext {
         let mut cx = x as i64;
         for i in 0..chars.len() {
             self.draw_char(chars[i], cx, y as i64, color, scale);
-            cx += 8 * scale as i64;
+            // Saturating (round 24 merge-back, Rattle round
+            // 22): a huge text/scale overflowed the i64
+            // cursor (wrap to negative in the kernel's
+            // overflow-checks=off build, drawing again at
+            // the left edge); draw_char clips a saturated
+            // cursor off-canvas.
+            cx = cx.saturating_add(8 * scale as i64);
         }
     }
 
@@ -258,10 +264,14 @@ impl GraphicsContext {
         for row in 0..8i64 {
             for col in 0..8i64 {
                 if bitmap[row as usize] & (1 << (7 - col)) != 0 {
-                    let px0 = x + col * scale;
-                    let py0 = y + row * scale;
-                    let px1 = (px0 + scale).min(self.width as i64);
-                    let py1 = (py0 + scale).min(self.height as i64);
+                    // Saturating origins (round 24 merge-
+                    // back, Rattle round 22): x can be a
+                    // saturated text cursor near i64::MAX,
+                    // where plain addition overflowed.
+                    let px0 = x.saturating_add(col * scale);
+                    let py0 = y.saturating_add(row * scale);
+                    let px1 = px0.saturating_add(scale).min(self.width as i64);
+                    let py1 = py0.saturating_add(scale).min(self.height as i64);
                     for py in py0.max(0)..py1 {
                         for px in px0.max(0)..px1 {
                             self.set_pixel_i64(px, py, color);
@@ -497,6 +507,56 @@ impl Clone for GraphicsContext {
             width: self.width,
             height: self.height,
             pixels: self.pixels.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Round 24 (Rattle round 22 merge-back): draw_char
+    // origins saturate. x can be a saturated draw_text
+    // cursor near i64::MAX; plain `x + col * scale` and
+    // `px0 + scale` overflowed there (panic with overflow
+    // checks, wrap to negative -- drawing at the left
+    // edge -- in the kernel's overflow-checks=off build).
+    // Run via tests/rattle_round24_host_test.rs --test.
+    #[test]
+    fn draw_char_origin_saturates() {
+        // Type boundaries + halfway points, scale limits.
+        for (x, y, scale) in [
+            (i64::MAX, 0, u32::MAX),
+            (i64::MAX - 5, 0, u32::MAX),
+            (i64::MAX - 1, i64::MAX - 1, 1),
+            (i64::MIN, 0, u32::MAX),
+            (0, i64::MAX, u32::MAX),
+            (0, i64::MIN, u32::MAX),
+            (i64::MAX / 2, i64::MIN / 2, u32::MAX),
+        ] {
+            let mut ctx = GraphicsContext::new(16, 16);
+            ctx.draw_char('A', x, y, 0xFFFF_FFFF, scale);
+            assert!(ctx.pixels().iter().all(|&p| p == 0),
+                "off-canvas origin ({x},{y}) scale {scale} drew");
+        }
+        // Limit-1/limit/limit+1 around the canvas edge at
+        // scale 1: char at x=15 draws its left column,
+        // x=16 and beyond draw nothing.
+        for (x, draws) in [(14i64, true), (15, true), (16, false), (17, false)] {
+            let mut ctx = GraphicsContext::new(16, 16);
+            ctx.draw_char('#', x, 0, 0xFFFF_FFFF, 1);
+            assert_eq!(ctx.pixels().iter().any(|&p| p != 0), draws, "x={x}");
+        }
+        // Seeded-random in-range origins draw inside.
+        let mut seed = 0x9E37_79B9u32;
+        for _ in 0..3 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let x = (seed % 8) as i64;
+            let mut ctx = GraphicsContext::new(16, 16);
+            ctx.draw_char('A', x, 0, 0xFFFF_FFFF, 1);
+            assert!(ctx.pixels().iter().any(|&p| p != 0));
         }
     }
 }
