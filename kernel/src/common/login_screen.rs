@@ -87,6 +87,10 @@ pub struct LoginScreen {
     /// TK-13: set when the last login attempt failed, so draw() can
     /// show a visible error. Cleared as soon as the user types again.
     login_failed: bool,
+    /// Round 29: seconds of account lockout remaining after
+    /// the last failed attempt (0 = not locked), so draw()
+    /// can say when to retry instead of a bare failure.
+    lockout_secs: u64,
     /// Beta 1.01: Ctrl-A selected the whole focused field;
     /// typing / Backspace / paste replaces it.
     selected_all: bool,
@@ -111,6 +115,7 @@ impl LoginScreen {
             cursor_position: 0,
             show_password: false,
             login_failed: false,
+            lockout_secs: 0,
             selected_all: false,
         }
     }
@@ -257,7 +262,13 @@ impl LoginScreen {
         // TK-13: visible error after a failed login, in the strip
         // between the button (ends rect_y+242) and the hint box (+260).
         driver.fill_rect(rect_x + 20, rect_y + 244, 360, 14, palette::CARD_BG);
-        if self.login_failed {
+        if self.login_failed && self.lockout_secs > 0 {
+            let msg = alloc::format!(
+                "Account locked: try again in {} min",
+                self.lockout_secs.saturating_add(59) / 60
+            );
+            driver.draw_text_prop(&msg, rect_x + 20, rect_y + 246, palette::ERROR_TEXT, 1);
+        } else if self.login_failed {
             driver.draw_text_prop(crate::platform::message("incorrect_login"), rect_x + 20, rect_y + 246, palette::ERROR_TEXT, 1);
         }
 
@@ -355,7 +366,13 @@ impl LoginScreen {
         // cleared as soon as the user starts retyping (redraw_fields
         // is what handle_key calls after every keystroke).
         driver.fill_rect(rect_x + 20, rect_y + 244, 360, 14, palette::CARD_BG);
-        if self.login_failed {
+        if self.login_failed && self.lockout_secs > 0 {
+            let msg = alloc::format!(
+                "Account locked: try again in {} min",
+                self.lockout_secs.saturating_add(59) / 60
+            );
+            driver.draw_text_prop(&msg, rect_x + 20, rect_y + 246, palette::ERROR_TEXT, 1);
+        } else if self.login_failed {
             driver.draw_text_prop(crate::platform::message("incorrect_login"), rect_x + 20, rect_y + 246, palette::ERROR_TEXT, 1);
         }
     }
@@ -659,6 +676,8 @@ impl LoginScreen {
             self.password.clear();
             self.focused_field = Field::Password;
             self.login_failed = true;
+            self.lockout_secs =
+                crate::users::lockout_remaining_secs(&username);
             self.draw();
             LoginAction::LoginFailed
         }

@@ -139,8 +139,11 @@ fn stop_listening() {
     }
     udp::close(Port::new(UDP_PORT));
     tcp::unlisten(Port::new(HTTP_PORT));
-    for (id, _) in st.http_conns.drain(..) {
-        let _ = tcp::close(id);
+    for _ in 0..st.http_conns.len() {
+        if !st.http_conns.is_empty() {
+            let (id, _) = st.http_conns.remove(0);
+            let _ = tcp::close(id);
+        }
     }
     st.listening = false;
 }
@@ -187,18 +190,18 @@ fn accept_inbound(counter: u64, hmac: &str, app: &str, title: &str, body: &str) 
         st.rate_count = 0;
     }
     if st.rate_count >= 60 {
-        st.rejected += 1;
+        st.rejected = st.rejected.saturating_add(1);
         return Err("rate limited");
     }
     if let Err(e) = verify_inbound(&token, st.last_counter, counter, hmac, app, title, body) {
-        st.rejected += 1;
+        st.rejected = st.rejected.saturating_add(1);
         return Err(e);
     }
-    st.rate_count += 1;
+    st.rate_count = st.rate_count.saturating_add(1);
     st.last_counter = counter;
-    st.accepted += 1;
+    st.accepted = st.accepted.saturating_add(1);
     let id = st.next_id;
-    st.next_id += 1;
+    st.next_id = st.next_id.saturating_add(1);
     let n = Notification {
         id,
         app: String::from(app),
@@ -228,7 +231,7 @@ pub fn post(app: &str, title: &str, body: &str) {
     let now = crate::drivers::timer::elapsed_ms();
     let mut st = STATE.lock();
     let id = st.next_id;
-    st.next_id += 1;
+    st.next_id = st.next_id.saturating_add(1);
     let n = Notification {
         id,
         app: String::from(app),
@@ -273,17 +276,19 @@ fn json_escape(s: &str) -> String {
 fn outbound_json() -> String {
     let st = STATE.lock();
     let mut out = String::from("[");
-    for (i, n) in st.outbound.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+    for i in 0..st.outbound.len() {
+        if let Some(n) = st.outbound.get(i) {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"id\":{},\"app\":\"{}\",\"title\":\"{}\",\"body\":\"{}\"}}",
+                n.id,
+                json_escape(&n.app),
+                json_escape(&n.title),
+                json_escape(&n.body)
+            ));
         }
-        out.push_str(&format!(
-            "{{\"id\":{},\"app\":\"{}\",\"title\":\"{}\",\"body\":\"{}\"}}",
-            n.id,
-            json_escape(&n.app),
-            json_escape(&n.title),
-            json_escape(&n.body)
-        ));
     }
     out.push(']');
     out
@@ -293,12 +298,12 @@ fn verify_poll(counter: u64, hmac: &str) -> Result<String, &'static str> {
     let mut st = STATE.lock();
     let token = st.token.ok_or("not paired")?;
     if counter <= st.last_counter {
-        st.rejected += 1;
+        st.rejected = st.rejected.saturating_add(1);
         return Err("replayed or stale counter");
     }
     let expect = hmac_hex(&token, &format!("POLL\n{}", counter));
     if !crate::crypto::constant_time_eq(expect.as_bytes(), hmac.to_ascii_lowercase().as_bytes()) {
-        st.rejected += 1;
+        st.rejected = st.rejected.saturating_add(1);
         return Err("bad hmac");
     }
     st.last_counter = counter;
@@ -367,20 +372,48 @@ fn poll_http() {
     // Adopt newly-established connections.
     {
         let mut st = STATE.lock();
-        for id in tcp::established_on(Port::new(HTTP_PORT)) {
-            if !st.http_conns.iter().any(|(c, _)| *c == id) && st.http_conns.len() < 8 {
-                st.http_conns.push((id, Vec::new()));
+        let established = tcp::established_on(Port::new(HTTP_PORT));
+        for ei in 0..established.len() {
+            if let Some(id) = established.get(ei).copied() {
+                let mut known = false;
+                for ci in 0..st.http_conns.len() {
+                    if let Some((c, _)) = st.http_conns.get(ci) {
+                        if *c == id {
+                            known = true;
+                        }
+                    }
+                }
+                if !known && st.http_conns.len() < 8 {
+                    st.http_conns.push((id, Vec::new()));
+                }
             }
         }
     }
     let mut done: Vec<tcp::ConnectionId> = Vec::new();
-    let conns: Vec<tcp::ConnectionId> = STATE.lock().http_conns.iter().map(|(id, _)| *id).collect();
+    let mut conns: Vec<tcp::ConnectionId> = Vec::new();
+    {
+        let st = STATE.lock();
+        for ci in 0..st.http_conns.len() {
+            if let Some((id, _)) = st.http_conns.get(ci) {
+                conns.push(*id);
+            }
+        }
+    }
     for id in conns {
         let mut chunk = Vec::new();
         tcp_recv_available(id, &mut chunk);
         let request = {
             let mut st = STATE.lock();
-            let Some(slot) = st.http_conns.iter_mut().find(|(c, _)| *c == id) else {
+            let mut slot_idx = None;
+            for ci in 0..st.http_conns.len() {
+                if let Some((c, _)) = st.http_conns.get(ci) {
+                    if *c == id {
+                        slot_idx = Some(ci);
+                        break;
+                    }
+                }
+            }
+            let Some(slot) = slot_idx.and_then(|ci| st.http_conns.get_mut(ci)) else {
                 continue;
             };
             slot.1.extend_from_slice(&chunk);
@@ -392,14 +425,14 @@ fn poll_http() {
             let text = String::from_utf8_lossy(&slot.1).into_owned();
             if let Some(hend) = text.find("\r\n\r\n") {
                 let mut want = 0usize;
-                for line in text[..hend].lines() {
+                for line in text.get(..hend).unwrap_or("").lines() {
                     if let Some((k, v)) = line.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("content-length") {
                             want = v.trim().parse().unwrap_or(0);
                         }
                     }
                 }
-                if slot.1.len() >= hend + 4 + want {
+                if slot.1.len() >= hend.saturating_add(4).saturating_add(want) {
                     Some(slot.1.clone())
                 } else {
                     None
@@ -444,8 +477,8 @@ fn handle_http(req: &[u8]) -> String {
     let Some(hend) = text.find("\r\n\r\n") else {
         return http_response("400 Bad Request", "text/plain", "bad request", "");
     };
-    let head = &text[..hend];
-    let body = &text[hend + 4..];
+    let head = text.get(..hend).unwrap_or("");
+    let body = text.get(hend.saturating_add(4)..).unwrap_or("");
     let mut lines = head.lines();
     let request_line = lines.next().unwrap_or("");
     let mut rl = request_line.split_whitespace();
@@ -521,19 +554,30 @@ pub fn dismiss_toasts() {
 /// Toast stack geometry: top-right cards. Returns rects matching
 /// draw_toasts so click-to-dismiss lines up.
 pub fn toast_rects(screen_w: i32, count: usize) -> Vec<(i32, i32, i32, i32)> {
-    (0..count)
-        .map(|i| (screen_w - 356, 36 + i as i32 * 76, 340, 68))
-        .collect()
+    let mut out: Vec<(i32, i32, i32, i32)> = Vec::new();
+    for i in 0..count {
+        let row = i.min(i32::MAX as usize) as i32;
+        out.push((
+            screen_w.saturating_sub(356),
+            36i32.saturating_add(row.saturating_mul(76)),
+            340,
+            68,
+        ));
+    }
+    out
 }
 
 pub fn draw_toasts(driver: &mut crate::drivers::vesa::VesaDriver, screen_w: i32) {
     let list = toasts();
-    for (n, (x, y, w, h)) in list.iter().zip(toast_rects(screen_w, list.len())) {
-        driver.fill_rounded_rect_border(x, y, w as u32, h as u32, 10, 0xFF666666, 0xF02A2E3A);
-        let title: String = format!("{}: {}", n.app, n.title).chars().take(44).collect();
-        driver.draw_text_prop(&title, x + 12, y + 10, 0xFFFFFFFF, 1);
-        let body: String = n.body.chars().take(48).collect();
-        driver.draw_text_prop(&body, x + 12, y + 32, 0xFFCCCCCC, 1);
+    let rects = toast_rects(screen_w, list.len());
+    for i in 0..list.len() {
+        if let (Some(n), Some((x, y, w, h))) = (list.get(i), rects.get(i).copied()) {
+            driver.fill_rounded_rect_border(x, y, w as u32, h as u32, 10, 0xFF666666, 0xF02A2E3A);
+            let title: String = format!("{}: {}", n.app, n.title).chars().take(44).collect();
+            driver.draw_text_prop(&title, x.saturating_add(12), y.saturating_add(10), 0xFFFFFFFF, 1);
+            let body: String = n.body.chars().take(48).collect();
+            driver.draw_text_prop(&body, x.saturating_add(12), y.saturating_add(32), 0xFFCCCCCC, 1);
+        }
     }
 }
 
@@ -585,8 +629,10 @@ pub fn handle_command(rest: &str) {
             if st.history.is_empty() {
                 println!("[notify] no notifications yet");
             }
-            for n in st.history.iter() {
-                println!("[notify] #{} {} {}: {} — {}", n.id, if n.outbound { "out" } else { "in" }, n.app, n.title, n.body);
+            for i in 0..st.history.len() {
+                if let Some(n) = st.history.get(i) {
+                    println!("[notify] #{} {} {}: {} — {}", n.id, if n.outbound { "out" } else { "in" }, n.app, n.title, n.body);
+                }
             }
         }
         "clear" => {

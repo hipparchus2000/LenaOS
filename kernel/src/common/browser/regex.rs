@@ -32,6 +32,18 @@ use alloc::vec::Vec;
 /// one step, and on total matcher steps per `exec`.
 const MAX_STATES: usize = 512;
 const MAX_BUDGET: u32 = 200_000;
+/// Round 29: parser nesting cap. Group/lookaround nesting
+/// recursed without limit (parser, matcher and `Box<Node>`
+/// drop), so a web-supplied pattern could stack-overflow
+/// the browser. 511 nested groups still compile (the
+/// 200-deep pin is well inside); deeper is a compile
+/// error, as in JS engines hitting their stack limit.
+const MAX_DEPTH: usize = 512;
+/// Round 29: capture-vector cap. `group_count` is a pub
+/// field; `usize::MAX` overflowed `group_count + 1` in
+/// `exec_from` and panicked. The vector is capped here
+/// (group writes past the cap are already guarded).
+const MAX_CAPS: usize = 100_000;
 
 /// Captures: index 0 is the whole match, 1.. are groups.
 /// Char indices into the searched text (not byte indices).
@@ -126,6 +138,7 @@ impl Regex {
             pos: 0,
             groups: 0,
             group_names: Vec::new(),
+            depth: 0,
         };
         let root = p.parse_alt()?;
         if p.pos != p.chars.len() {
@@ -191,11 +204,12 @@ impl Regex {
             Node::Seq(nodes) => nodes.clone(),
             other => alloc::vec![other.clone()],
         };
-        let mut start = from.min(chars.len());
-        loop {
+        let first = from.min(chars.len());
+        for start in first..=chars.len() {
             let mut budget = MAX_BUDGET;
             let mut out: Vec<(usize, Caps)> = Vec::new();
-            let caps: Caps = alloc::vec![None; self.group_count + 1];
+            let caps: Caps =
+                alloc::vec![None; self.group_count.min(MAX_CAPS - 1).saturating_add(1)];
             seq_states(
                 self,
                 &chars,
@@ -206,17 +220,21 @@ impl Regex {
                 &mut budget,
                 &mut out,
             );
-            if let Some((end, groups)) = out.into_iter().next() {
+            if let Some((end, mut groups)) = out.into_iter().next() {
+                // Round 29 fix: groups[0] is the whole match
+                // (the Caps doc and the JS caller both say
+                // so); it was always None because only
+                // Group nodes (index >= 1) wrote a slot.
+                if let Some(slot) = groups.get_mut(0) {
+                    *slot = Some((start, end));
+                }
                 return Some(Match { start, end, groups });
             }
             if self.sticky {
                 return None;
             }
-            if start >= chars.len() {
-                return None;
-            }
-            start += 1;
         }
+        None
     }
 }
 
@@ -242,7 +260,8 @@ fn eq_char(rx: &Regex, a: char, b: char) -> bool {
 
 fn class_matches(rx: &Regex, data: &ClassData, c: char) -> bool {
     let mut hit = false;
-    for item in &data.items {
+    for ci in 0..data.items.len() {
+        let item = &data.items[ci];
         let m = match item {
             ClassItem::Ch(x) => eq_char(rx, c, *x),
             ClassItem::Range(lo, hi) => {
@@ -335,21 +354,21 @@ fn node_states(
     if *budget == 0 || out.len() >= MAX_STATES {
         return;
     }
-    *budget -= 1;
+    *budget = budget.saturating_sub(1);
     match node {
         Node::Char(c) => {
             if pos < text.len() && eq_char(rx, text[pos], *c) {
-                out.push((pos + 1, caps));
+                out.push((pos.saturating_add(1), caps));
             }
         }
         Node::AnyChar => {
             if pos < text.len() && (rx.dot_all || text[pos] != '\n') {
-                out.push((pos + 1, caps));
+                out.push((pos.saturating_add(1), caps));
             }
         }
         Node::Class(data) => {
             if pos < text.len() && class_matches(rx, data, text[pos]) {
-                out.push((pos + 1, caps));
+                out.push((pos.saturating_add(1), caps));
             }
         }
         Node::Start => {
@@ -372,11 +391,23 @@ fn node_states(
         Node::Backref(n) => {
             match caps.get(*n).cloned().flatten() {
                 Some((s, e)) => {
-                    let len = e - s;
-                    if pos + len <= text.len()
-                        && (0..len).all(|i| eq_char(rx, text[pos + i], text[s + i]))
-                    {
-                        out.push((pos + len, caps));
+                    let len = e.saturating_sub(s);
+                    let mut ok = e <= text.len()
+                        && pos.saturating_add(len) <= text.len();
+                    for i in 0..len {
+                        if !ok {
+                            break;
+                        }
+                        ok = match (
+                            text.get(pos.saturating_add(i)),
+                            text.get(s.saturating_add(i)),
+                        ) {
+                            (Some(a), Some(b)) => eq_char(rx, *a, *b),
+                            _ => false,
+                        };
+                    }
+                    if ok {
+                        out.push((pos.saturating_add(len), caps));
                     }
                 }
                 // An unmatched group matches the empty string.
@@ -395,7 +426,11 @@ fn node_states(
                 if let Some((_, c2)) = tmp.into_iter().next() {
                     out.push((pos, c2));
                 }
-            } else if tmp.is_empty() {
+            } else if tmp.is_empty() && *budget > 0 {
+                // Round 29: an empty tmp with the budget
+                // spent proves nothing -- a negative
+                // lookahead must not succeed on exhaustion
+                // (bounded false negative instead).
                 out.push((pos, caps));
             }
         }
@@ -407,12 +442,15 @@ fn node_states(
             // mid-search, a negative lookbehind may wrongly
             // succeed — a bounded-engine caveat.
             let mut matched: Option<Caps> = None;
-            for s in 0..=pos {
+            for s in 0..pos.saturating_add(1) {
+                if *budget == 0 {
+                    break;
+                }
                 let mut tmp: Vec<(usize, Caps)> = Vec::new();
                 node_states(rx, text, node, s, caps.clone(), budget, &mut tmp);
-                for (end, c2) in tmp {
-                    if end == pos {
-                        matched = Some(c2);
+                for ti in 0..tmp.len() {
+                    if tmp[ti].0 == pos {
+                        matched = Some(tmp[ti].1.clone());
                         break;
                     }
                 }
@@ -424,14 +462,17 @@ fn node_states(
                 if let Some(c2) = matched {
                     out.push((pos, c2));
                 }
-            } else if matched.is_none() {
+            } else if matched.is_none() && *budget > 0 {
+                // Round 29: as for lookahead, budget
+                // exhaustion is not proof of no match.
                 out.push((pos, caps));
             }
         }
         Node::Group(i, inner) => {
             let mut tmp: Vec<(usize, Caps)> = Vec::new();
             node_states(rx, text, inner, pos, caps, budget, &mut tmp);
-            for (end, mut c2) in tmp {
+            for gi in 0..tmp.len() {
+                let (end, mut c2) = tmp[gi].clone();
                 if *i < c2.len() {
                     c2[*i] = Some((pos, end));
                 }
@@ -445,8 +486,11 @@ fn node_states(
             seq_states(rx, text, nodes, 0, pos, caps, budget, out);
         }
         Node::Alt(branches) => {
-            for branch in branches {
-                node_states(rx, text, branch, pos, caps.clone(), budget, out);
+            for bi in 0..branches.len() {
+                if *budget == 0 {
+                    return;
+                }
+                node_states(rx, text, &branches[bi], pos, caps.clone(), budget, out);
                 if out.len() >= MAX_STATES {
                     return;
                 }
@@ -459,23 +503,45 @@ fn node_states(
             greedy,
         } => {
             // States reachable after exactly k repetitions.
+            // Round 29: the expansion is a counted loop
+            // (each level that makes progress spends at
+            // least one budget unit, so MAX_BUDGET levels
+            // bound it) and empty iterations are kept
+            // aside instead of filtered away entirely:
+            // `(a?)+`, `()+`, `^+` never matched before,
+            // because an empty iteration was discarded
+            // and `min` could not be met. An empty
+            // iteration can now fill the remaining count
+            // up to `min` (JS matches empty there).
             let mut by_count: Vec<Vec<(usize, Caps)>> = Vec::new();
             by_count.push(alloc::vec![(pos, caps.clone())]);
             let mut cur: Vec<(usize, Caps)> = alloc::vec![(pos, caps)];
-            loop {
-                let done = by_count.len() - 1;
+            let mut empty_states: Vec<(usize, Caps)> = Vec::new();
+            for _rep in 0..=MAX_BUDGET {
+                let done = by_count.len().saturating_sub(1);
                 if let Some(m) = max {
-                    if done as u32 >= *m {
+                    if done >= *m as usize {
                         break;
                     }
                 }
                 let mut next: Vec<(usize, Caps)> = Vec::new();
-                for (p, c) in &cur {
+                empty_states = Vec::new();
+                for ci in 0..cur.len() {
+                    if *budget == 0 {
+                        break;
+                    }
+                    let (p, c) = cur[ci].clone();
                     let mut tmp: Vec<(usize, Caps)> = Vec::new();
-                    node_states(rx, text, inner, *p, c.clone(), budget, &mut tmp);
-                    for (end, c2) in tmp {
-                        if end == *p {
-                            continue; // empty match: no progress
+                    node_states(rx, text, inner, p, c, budget, &mut tmp);
+                    for ti in 0..tmp.len() {
+                        let (end, c2) = tmp[ti].clone();
+                        if end == p {
+                            // Empty match: no progress, but
+                            // it counts toward `min`.
+                            if empty_states.len() < MAX_STATES {
+                                empty_states.push((end, c2));
+                            }
+                            continue;
                         }
                         next.push((end, c2));
                         if next.len() >= MAX_STATES {
@@ -496,30 +562,30 @@ fn node_states(
             // match at all — the old code clamped `min` down to
             // the reachable count, so `\d+` matched empty.
             let min = *min as usize;
-            let top = by_count.len() - 1;
+            let top = by_count.len().saturating_sub(1);
             if min > top {
+                // Empty iterations fill the rest of `min`.
+                for ei in 0..empty_states.len() {
+                    out.push(empty_states[ei].clone());
+                    if out.len() >= MAX_STATES {
+                        return;
+                    }
+                }
                 return;
             }
             if *greedy {
-                let mut count = top;
-                loop {
-                    if count >= min {
-                        for (end, c2) in &by_count[count] {
-                            out.push((*end, c2.clone()));
-                            if out.len() >= MAX_STATES {
-                                return;
-                            }
+                for count in (min..=top).rev() {
+                    for si in 0..by_count[count].len() {
+                        out.push(by_count[count][si].clone());
+                        if out.len() >= MAX_STATES {
+                            return;
                         }
                     }
-                    if count == min {
-                        break;
-                    }
-                    count -= 1;
                 }
             } else {
                 for count in min..=top {
-                    for (end, c2) in &by_count[count] {
-                        out.push((*end, c2.clone()));
+                    for si in 0..by_count[count].len() {
+                        out.push(by_count[count][si].clone());
                         if out.len() >= MAX_STATES {
                             return;
                         }
@@ -530,7 +596,31 @@ fn node_states(
     }
 }
 
+/// One explicit `seq_states` stack frame: the states
+/// `nodes[idx]` produced, and how many have been tried.
+struct SeqFrame {
+    idx: usize,
+    next: usize,
+    states: Vec<(usize, Caps)>,
+}
+
 /// All ways `nodes[idx..]` can match starting at `pos`.
+///
+/// Round 29: iterative, with an explicit heap stack. The
+/// recursive form recursed once per sequence term, so a
+/// long literal pattern (200,001 chars observed) stack-
+/// overflowed and aborted the browser. The step count is
+/// bounded by the budget: every frame past the first is
+/// created by a `node_states` call that spent a budget
+/// unit, and a frame tries at most MAX_STATES states, so
+/// (MAX_BUDGET + 1) * (MAX_STATES + 2) steps bound it.
+/// Order, budget and state-cap behaviour match the
+/// recursive form, except completion: reaching the end
+/// of the sequence is checked before the budget, so a
+/// match whose last step spends the final budget unit
+/// completes instead of being discarded whole (sticky
+/// `a*` on 199,998 a's was None; it now matches, bounded
+/// by the budget as documented).
 fn seq_states(
     rx: &Regex,
     text: &[char],
@@ -541,20 +631,47 @@ fn seq_states(
     budget: &mut u32,
     out: &mut Vec<(usize, Caps)>,
 ) {
-    if out.len() >= MAX_STATES || *budget == 0 {
+    if out.len() >= MAX_STATES {
         return;
     }
-    if idx == nodes.len() {
+    if idx >= nodes.len() {
         out.push((pos, caps));
+        return;
+    }
+    if *budget == 0 {
         return;
     }
     let mut tmp: Vec<(usize, Caps)> = Vec::new();
     node_states(rx, text, &nodes[idx], pos, caps, budget, &mut tmp);
-    for (end, c2) in tmp {
-        seq_states(rx, text, nodes, idx + 1, end, c2, budget, out);
+    let mut stack: Vec<SeqFrame> = alloc::vec![SeqFrame { idx, next: 0, states: tmp }];
+    let step_cap = (MAX_BUDGET as usize)
+        .saturating_add(1)
+        .saturating_mul(MAX_STATES.saturating_add(2));
+    for _step in 0..step_cap {
         if out.len() >= MAX_STATES {
             return;
         }
+        let Some(frame) = stack.last_mut() else {
+            return;
+        };
+        if frame.next >= frame.states.len() {
+            stack.pop();
+            continue;
+        }
+        let at = frame.next;
+        frame.next = frame.next.saturating_add(1);
+        let nidx = frame.idx.saturating_add(1);
+        let (end, c2) = core::mem::replace(&mut frame.states[at], (0, Vec::new()));
+        if nidx >= nodes.len() {
+            out.push((end, c2));
+            continue;
+        }
+        if *budget == 0 {
+            continue;
+        }
+        let mut tmp: Vec<(usize, Caps)> = Vec::new();
+        node_states(rx, text, &nodes[nidx], end, c2, budget, &mut tmp);
+        stack.push(SeqFrame { idx: nidx, next: 0, states: tmp });
     }
 }
 
@@ -563,6 +680,8 @@ struct Parser {
     pos: usize,
     groups: usize,
     group_names: Vec<Option<String>>,
+    /// Round 29: group/lookaround nesting depth (MAX_DEPTH).
+    depth: usize,
 }
 
 impl Parser {
@@ -571,20 +690,20 @@ impl Parser {
     }
 
     fn peek_at(&self, n: usize) -> Option<char> {
-        self.chars.get(self.pos + n).copied()
+        self.chars.get(self.pos.saturating_add(n)).copied()
     }
 
     fn next(&mut self) -> Option<char> {
         let c = self.peek();
         if c.is_some() {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
         }
         c
     }
 
     fn eat(&mut self, c: char) -> bool {
         if self.peek() == Some(c) {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
             true
         } else {
             false
@@ -592,9 +711,25 @@ impl Parser {
     }
 
     fn parse_alt(&mut self) -> Result<Node, ()> {
+        // Round 29: nesting depth cap (see MAX_DEPTH) and
+        // a counted alternation loop (each branch after
+        // the first consumes at least the '|').
+        if self.depth >= MAX_DEPTH {
+            return Err(());
+        }
+        self.depth = self.depth.saturating_add(1);
+        let result = self.parse_alt_inner();
+        self.depth = self.depth.saturating_sub(1);
+        result
+    }
+
+    fn parse_alt_inner(&mut self) -> Result<Node, ()> {
         let mut branches = Vec::new();
         branches.push(self.parse_seq()?);
-        while self.eat('|') {
+        for _branch in 0..self.chars.len().saturating_add(1) {
+            if !self.eat('|') {
+                break;
+            }
             branches.push(self.parse_seq()?);
         }
         if branches.len() == 1 {
@@ -606,11 +741,12 @@ impl Parser {
 
     fn parse_seq(&mut self) -> Result<Node, ()> {
         let mut nodes = Vec::new();
-        while let Some(c) = self.peek() {
-            if c == '|' || c == ')' {
-                break;
+        // Counted: each term consumes at least one char.
+        for _term in 0..self.chars.len().saturating_add(1) {
+            match self.peek() {
+                None | Some('|') | Some(')') => break,
+                Some(_) => nodes.push(self.parse_term()?),
             }
-            nodes.push(self.parse_term()?);
         }
         Ok(Node::Seq(nodes))
     }
@@ -637,12 +773,13 @@ impl Parser {
                 let save = self.pos;
                 self.next();
                 let mut n_str = String::new();
-                while let Some(c) = self.peek() {
-                    if c.is_ascii_digit() {
-                        n_str.push(c);
-                        self.next();
-                    } else {
-                        break;
+                for _digit in 0..self.chars.len().saturating_add(1) {
+                    match self.peek() {
+                        Some(c) if c.is_ascii_digit() => {
+                            n_str.push(c);
+                            self.next();
+                        }
+                        _ => break,
                     }
                 }
                 let mut parsed: Option<(u32, Option<u32>)> = None;
@@ -652,12 +789,13 @@ impl Parser {
                         parsed = Some((n, Some(n)));
                     } else if self.eat(',') {
                         let mut m_str = String::new();
-                        while let Some(c) = self.peek() {
-                            if c.is_ascii_digit() {
-                                m_str.push(c);
-                                self.next();
-                            } else {
-                                break;
+                        for _digit in 0..self.chars.len().saturating_add(1) {
+                            match self.peek() {
+                                Some(c) if c.is_ascii_digit() => {
+                                    m_str.push(c);
+                                    self.next();
+                                }
+                                _ => break,
                             }
                         }
                         if self.eat('}') {
@@ -756,11 +894,11 @@ impl Parser {
                                     // counted as a capturing group;
                                     // the name is recorded.
                                     let mut name = String::new();
-                                    while let Some(c) = self.next() {
-                                        if c == '>' {
-                                            break;
+                                    for _nc in 0..self.chars.len().saturating_add(1) {
+                                        match self.next() {
+                                            Some('>') | None => break,
+                                            Some(c) => name.push(c),
                                         }
-                                        name.push(c);
                                     }
                                     group_name = Some(name);
                                 }
@@ -770,7 +908,7 @@ impl Parser {
                     }
                 }
                 let idx = if capturing {
-                    self.groups += 1;
+                    self.groups = self.groups.saturating_add(1);
                     self.group_names.push(group_name);
                     self.groups
                 } else {
@@ -839,12 +977,19 @@ impl Parser {
                 }
                 self.next();
                 let mut name = String::new();
-                loop {
+                let mut closed = false;
+                for _nc in 0..self.chars.len().saturating_add(1) {
                     match self.next() {
-                        Some('}') => break,
+                        Some('}') => {
+                            closed = true;
+                            break;
+                        }
                         Some(ch) => name.push(ch),
                         None => return Err(()),
                     }
+                }
+                if !closed {
+                    return Err(());
                 }
                 if name.is_empty() || !prop_known(&name) {
                     return Err(());
@@ -871,11 +1016,11 @@ impl Parser {
                 if self.peek() == Some('{') {
                     self.next();
                     let mut hex = String::new();
-                    while let Some(c) = self.next() {
-                        if c == '}' {
-                            break;
+                    for _hc in 0..self.chars.len().saturating_add(1) {
+                        match self.next() {
+                            Some('}') | None => break,
+                            Some(c) => hex.push(c),
                         }
-                        hex.push(c);
                     }
                     let v = u32::from_str_radix(&hex, 16).map_err(|_| ())?;
                     Ok(Node::Char(scalar_or_never(v)))
@@ -902,7 +1047,10 @@ impl Parser {
         let mut items: Vec<ClassItem> = Vec::new();
         // A `]` first is a literal.
         let mut first = true;
-        loop {
+        // Counted: each iteration consumes at least one
+        // char or returns; exhausting the count is the
+        // unterminated-class error below.
+        for _item in 0..self.chars.len().saturating_add(1) {
             let c = self.peek().ok_or(())?;
             if c == ']' && !first {
                 self.next();

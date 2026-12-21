@@ -373,17 +373,17 @@ impl OpusPcmDecoder {
             if frame.is_empty() {
                 let n = info.samples_per_frame as usize;
                 self.decode_plc_dtx(n, channels, out);
-                self.dtx_frames += 1;
-                self.dtx_samples += n as u64;
-                total += n;
+                self.dtx_frames = self.dtx_frames.saturating_add(1);
+                self.dtx_samples = self.dtx_samples.saturating_add(n as u64);
+                total = total.saturating_add(n);
                 continue;
             }
             let start = out.len();
             let n = self.decode_frame(&info, &frame, out)?;
-            let decoded: Vec<f32> = out[start..].to_vec();
+            let decoded: Vec<f32> = out.get(start..).unwrap_or(&[]).to_vec();
             self.plc_record(&decoded, channels);
-            real_frames += 1;
-            total += n;
+            real_frames = real_frames.saturating_add(1);
+            total = total.saturating_add(n);
         }
         if real_frames > 0 {
             self.plc_consecutive = 0;
@@ -415,15 +415,20 @@ impl OpusPcmDecoder {
                         .decode_frame_pcm(info, frame, &mut self.celt_synth)?;
                 for s in 0..decoded.samples {
                     for c in 0..decoded.channels {
-                        out.push(decoded.pcm[c][s]);
+                        let v = decoded
+                            .pcm
+                            .get(c)
+                            .and_then(|chan| chan.get(s).copied())
+                            .unwrap_or(0.0);
+                        out.push(v);
                     }
                 }
-                self.celt_frames += 1;
+                self.celt_frames = self.celt_frames.saturating_add(1);
                 Ok(decoded.samples)
             }
             Mode::SilkOnly => {
                 let n = self.silk.decode_frame(info, frame, out)?;
-                self.silk_frames += 1;
+                self.silk_frames = self.silk_frames.saturating_add(1);
                 Ok(n)
             }
             Mode::Hybrid => self.decode_hybrid_frame(info, frame, out),
@@ -459,7 +464,7 @@ impl OpusPcmDecoder {
     ) -> Result<usize, &'static str> {
         let info = super::opus::parse_packet(next_packet)?;
         if info.mode == Mode::CeltOnly {
-            self.fec_no_lbrr += 1;
+            self.fec_no_lbrr = self.fec_no_lbrr.saturating_add(1);
             return Err("opus fec: CELT-only packet carries no LBRR");
         }
         if info.frame_count != 1 {
@@ -467,7 +472,7 @@ impl OpusPcmDecoder {
         }
         let frame: Vec<u8> = info.frame_bytes(next_packet, 0).to_vec();
         if frame.is_empty() {
-            self.fec_no_lbrr += 1;
+            self.fec_no_lbrr = self.fec_no_lbrr.saturating_add(1);
             return Err("opus fec: empty frame (DTX) carries no LBRR");
         }
         self.apply_mode_transition(&info);
@@ -478,7 +483,7 @@ impl OpusPcmDecoder {
             Err(e) => {
                 out.truncate(start);
                 if e.contains("no LBRR") || e.contains("carries no LBRR") {
-                    self.fec_no_lbrr += 1;
+                    self.fec_no_lbrr = self.fec_no_lbrr.saturating_add(1);
                 }
                 return Err(e);
             }
@@ -488,19 +493,19 @@ impl OpusPcmDecoder {
             return Err("opus fec: recovered sample count mismatch");
         }
         if info.mode == Mode::Hybrid {
-            self.fec_hybrid_lowband_only += 1;
+            self.fec_hybrid_lowband_only = self.fec_hybrid_lowband_only.saturating_add(1);
         }
         // The recovered frame is this mode's audio:
         // committing it stops the following real
         // packet re-applying the transition resets
         // and wiping the FEC-advanced state.
         self.commit_mode(info.mode);
-        self.fec_packets += 1;
-        self.fec_samples += n as u64;
+        self.fec_packets = self.fec_packets.saturating_add(1);
+        self.fec_samples = self.fec_samples.saturating_add(n as u64);
         // Recovered audio is real signal for PLC
         // history purposes; it also ends any
         // consecutive-loss run.
-        let recovered: Vec<f32> = out[start..].to_vec();
+        let recovered: Vec<f32> = out.get(start..).unwrap_or(&[]).to_vec();
         self.plc_record(&recovered, channels);
         self.plc_consecutive = 0;
         Ok(n)
@@ -521,19 +526,27 @@ impl OpusPcmDecoder {
         for i in 0..frames {
             if self.plc_hist_len == PLC_HIST {
                 for c in 0..2 {
-                    self.plc_hist[c].copy_within(1.., 0);
+                    if let Some(chan) = self.plc_hist.get_mut(c) {
+                        chan.copy_within(1.., 0);
+                    }
                 }
-                self.plc_hist_len -= 1;
+                self.plc_hist_len = self.plc_hist_len.saturating_sub(1);
             }
             let at = self.plc_hist_len;
             for c in 0..channels.min(2) {
-                let v = pcm[i * channels + c];
-                self.plc_hist[c][at] = if v.is_finite() { v.clamp(-1.5, 1.5) } else { 0.0 };
+                let idx = i.saturating_mul(channels).saturating_add(c);
+                let v = pcm.get(idx).copied().unwrap_or(0.0);
+                if let Some(slot) = self.plc_hist.get_mut(c).and_then(|chan| chan.get_mut(at)) {
+                    *slot = if v.is_finite() { v.clamp(-1.5, 1.5) } else { 0.0 };
+                }
             }
             if channels == 1 {
-                self.plc_hist[1][at] = self.plc_hist[0][at];
+                let v = self.plc_hist.get(0).and_then(|chan| chan.get(at).copied()).unwrap_or(0.0);
+                if let Some(slot) = self.plc_hist.get_mut(1).and_then(|chan| chan.get_mut(at)) {
+                    *slot = v;
+                }
             }
-            self.plc_hist_len += 1;
+            self.plc_hist_len = self.plc_hist_len.saturating_add(1);
         }
     }
 
@@ -554,13 +567,13 @@ impl OpusPcmDecoder {
         if n == 0 {
             return 0.0;
         }
-        let start = self.plc_hist_len - n;
-        let ch = self.plc_hist_channels.max(1);
+        let start = self.plc_hist_len.saturating_sub(n);
+        let ch = self.plc_hist_channels.clamp(1, 2);
         let mut acc = 0.0f64;
         for i in start..self.plc_hist_len {
             let mut v = 0.0f32;
             for c in 0..ch {
-                v += self.plc_hist[c][i];
+                v += self.plc_hist.get(c).and_then(|chan| chan.get(i).copied()).unwrap_or(0.0);
             }
             v /= ch as f32;
             acc += (v as f64) * (v as f64);
@@ -578,23 +591,30 @@ impl OpusPcmDecoder {
         if avail < PLC_MAX_PERIOD + PLC_MIN_PERIOD {
             return None;
         }
-        let start = self.plc_hist_len - avail;
-        let ch = self.plc_hist_channels.max(1);
+        let start = self.plc_hist_len.saturating_sub(avail);
+        let ch = self.plc_hist_channels.clamp(1, 2);
         let mut mono = [0.0f32; 1920];
         for i in 0..avail {
             let mut v = 0.0f32;
             for c in 0..ch {
-                v += self.plc_hist[c][start + i];
+                v += self
+                    .plc_hist
+                    .get(c)
+                    .and_then(|chan| chan.get(start.saturating_add(i)).copied())
+                    .unwrap_or(0.0);
             }
-            mono[i] = v / ch as f32;
+            if let Some(slot) = mono.get_mut(i) {
+                *slot = v / ch as f32;
+            }
         }
         // Compare the last 20 ms against itself
         // shifted by the candidate lag.
-        let win = 960usize.min(avail - PLC_MIN_PERIOD);
-        let base = avail - win;
+        let win = 960usize.min(avail.saturating_sub(PLC_MIN_PERIOD));
+        let base = avail.saturating_sub(win);
         let mut energy = 0.0f64;
         for i in 0..win {
-            energy += (mono[base + i] as f64) * (mono[base + i] as f64);
+            let v = mono.get(base.saturating_add(i)).copied().unwrap_or(0.0) as f64;
+            energy += v * v;
         }
         if energy <= 0.0 {
             return None;
@@ -605,8 +625,11 @@ impl OpusPcmDecoder {
         for lag in PLC_MIN_PERIOD..=max_lag {
             let (mut xy, mut yy) = (0.0f64, 0.0f64);
             for i in 0..win {
-                let a = mono[base + i] as f64;
-                let b = mono[base + i - lag] as f64;
+                let a = mono.get(base.saturating_add(i)).copied().unwrap_or(0.0) as f64;
+                let b = mono
+                    .get(base.saturating_add(i).saturating_sub(lag))
+                    .copied()
+                    .unwrap_or(0.0) as f64;
                 xy += a * b;
                 yy += b * b;
             }
@@ -616,7 +639,7 @@ impl OpusPcmDecoder {
             } else {
                 0.0
             };
-            corrs[lag] = corr;
+            if let Some(slot) = corrs.get_mut(lag) { *slot = corr; }
             if corr > best {
                 best = corr;
             }
@@ -625,7 +648,7 @@ impl OpusPcmDecoder {
             return None;
         }
         for lag in PLC_MIN_PERIOD..=max_lag {
-            if corrs[lag] >= 0.92 * best {
+            if corrs.get(lag).copied().unwrap_or(0.0) >= 0.92 * best {
                 return Some(lag);
             }
         }
@@ -675,7 +698,7 @@ impl OpusPcmDecoder {
         out: &mut Vec<f32>,
     ) -> usize {
         let channels = channels.clamp(1, 2);
-        self.plc_calls += 1;
+        self.plc_calls = self.plc_calls.saturating_add(1);
         let start = out.len();
         let hist_ch = self.plc_hist_channels;
         let tail_rms = self.plc_tail_rms(960);
@@ -735,7 +758,7 @@ impl OpusPcmDecoder {
             if self.dtx_run == 0 {
                 self.dtx_level = tail_rms.min(PLC_COMFORT_MAX_RMS);
             }
-            self.dtx_run += samples;
+            self.dtx_run = self.dtx_run.saturating_add(samples);
         } else {
             for _ in 0..self.plc_consecutive.min(PLC_MAX_CONSECUTIVE) {
                 gain *= decay_per_sample;
@@ -758,8 +781,17 @@ impl OpusPcmDecoder {
         if kind == PlcKind::Pitch && period > 0 {
             for c in 0..2 {
                 let src = if hist_ch == 1 { 0 } else { c };
-                pitch_src[c][..period]
-                    .copy_from_slice(&self.plc_hist[src][hist_len - period..hist_len]);
+                let from = hist_len.saturating_sub(period);
+                let slice = self
+                    .plc_hist
+                    .get(src)
+                    .and_then(|chan| chan.get(from..hist_len))
+                    .unwrap_or(&[]);
+                if let Some(dst) = pitch_src.get_mut(c).and_then(|chan| chan.get_mut(..period)) {
+                    if dst.len() == slice.len() {
+                        dst.copy_from_slice(slice);
+                    }
+                }
             }
         }
         let grain_avail = hist_len.min(960);
@@ -767,8 +799,17 @@ impl OpusPcmDecoder {
         if kind == PlcKind::Grain {
             for c in 0..2 {
                 let src = if hist_ch == 1 { 0 } else { c };
-                grain_src[c][..grain_avail]
-                    .copy_from_slice(&self.plc_hist[src][hist_len - grain_avail..hist_len]);
+                let from = hist_len.saturating_sub(grain_avail);
+                let slice = self
+                    .plc_hist
+                    .get(src)
+                    .and_then(|chan| chan.get(from..hist_len))
+                    .unwrap_or(&[]);
+                if let Some(dst) = grain_src.get_mut(c).and_then(|chan| chan.get_mut(..grain_avail)) {
+                    if dst.len() == slice.len() {
+                        dst.copy_from_slice(slice);
+                    }
+                }
             }
         }
         let comfort_rms = if dtx {
@@ -790,8 +831,13 @@ impl OpusPcmDecoder {
         if hist_len > 0 {
             for c in 0..2 {
                 let src = if hist_ch == 1 { 0 } else { c };
-                prev[c] = self.plc_hist[src][hist_len - 1];
-                lp[c] = prev[c];
+                let v = self
+                    .plc_hist
+                    .get(src)
+                    .and_then(|chan| chan.get(hist_len.saturating_sub(1)).copied())
+                    .unwrap_or(0.0);
+                if let Some(slot) = prev.get_mut(c) { *slot = v; }
+                if let Some(slot) = lp.get_mut(c) { *slot = v; }
             }
         }
         // Grain schedule: deterministic shuffle of
@@ -802,8 +848,10 @@ impl OpusPcmDecoder {
         if kind == PlcKind::Grain {
             let starts = (grain_avail / PLC_GRAIN).max(1);
             for i in 0..starts.min(16) {
-                grain_starts[i] = i * PLC_GRAIN;
-                grain_count += 1;
+                if let Some(slot) = grain_starts.get_mut(i) {
+                    *slot = i.saturating_mul(PLC_GRAIN);
+                }
+                grain_count = grain_count.saturating_add(1);
             }
             for i in (1..grain_count).rev() {
                 let j = (self.plc_rng_next() as usize) % (i + 1);
@@ -811,7 +859,7 @@ impl OpusPcmDecoder {
             }
         }
 
-        let mut generated: Vec<f32> = Vec::with_capacity(samples * channels);
+        let mut generated: Vec<f32> = Vec::with_capacity(samples.saturating_mul(channels).min(1 << 20));
         for i in 0..samples {
             let g = if i < conceal { gain } else { 0.0 };
             if !dtx {
@@ -820,32 +868,51 @@ impl OpusPcmDecoder {
             // Fade the last 2.5 ms of the concealed
             // run toward zero when the cap cuts it,
             // so the cap boundary does not click.
-            let g = if conceal < samples && i + 120 >= conceal && i < conceal {
-                g * (conceal - i) as f32 / 120.0
+            let g = if conceal < samples && i.saturating_add(120) >= conceal && i < conceal {
+                g * conceal.saturating_sub(i) as f32 / 120.0
             } else {
                 g
             };
             for c in 0..channels {
                 let v = match kind {
                     PlcKind::Pitch if period > 0 => {
-                        let raw = pitch_src[c][i % period];
+                        let raw = pitch_src
+                            .get(c)
+                            .and_then(|chan| chan.get(i % period).copied())
+                            .unwrap_or(0.0);
                         // Gentle damping: each repeat
                         // is slightly duller, as a real
                         // decaying resonance would be.
-                        prev[c] = 0.85 * raw + 0.15 * prev[c];
-                        prev[c] * g
+                        let p = prev.get(c).copied().unwrap_or(0.0);
+                        let damped = 0.85 * raw + 0.15 * p;
+                        if let Some(slot) = prev.get_mut(c) { *slot = damped; }
+                        damped * g
                     }
                     PlcKind::Grain => {
                         let grain_idx = (i / PLC_GRAIN) % grain_count.max(1);
                         let within = i % PLC_GRAIN;
-                        let base = grain_starts[grain_idx];
-                        let mut raw = grain_src[c][(base + within).min(grain_avail - 1)];
+                        let base = grain_starts.get(grain_idx).copied().unwrap_or(0);
+                        let last = grain_avail.saturating_sub(1);
+                        let mut raw = grain_src
+                            .get(c)
+                            .and_then(|chan| chan.get(base.saturating_add(within).min(last)).copied())
+                            .unwrap_or(0.0);
                         if within < PLC_GRAIN_XFADE && i >= PLC_GRAIN {
                             let prev_idx =
                                 (i / PLC_GRAIN - 1) % grain_count.max(1);
-                            let prev_base = grain_starts[prev_idx];
-                            let prev_raw = grain_src[c]
-                                [(prev_base + PLC_GRAIN + within).min(grain_avail - 1)];
+                            let prev_base = grain_starts.get(prev_idx).copied().unwrap_or(0);
+                            let prev_raw = grain_src
+                                .get(c)
+                                .and_then(|chan| {
+                                    chan.get(
+                                        prev_base
+                                            .saturating_add(PLC_GRAIN)
+                                            .saturating_add(within)
+                                            .min(last),
+                                    )
+                                    .copied()
+                                })
+                                .unwrap_or(0.0);
                             let w = within as f32 / PLC_GRAIN_XFADE as f32;
                             raw = (1.0 - w) * prev_raw + w * raw;
                         }
@@ -854,8 +921,10 @@ impl OpusPcmDecoder {
                     PlcKind::Comfort => {
                         let white =
                             (self.plc_rng_next() % 20001) as f32 / 10000.0 - 1.0;
-                        lp[c] = lp_a * lp[c] + (1.0 - lp_a) * white;
-                        lp[c] * comfort_scale * g
+                        let cur = lp.get(c).copied().unwrap_or(0.0);
+                        let next = lp_a * cur + (1.0 - lp_a) * white;
+                        if let Some(slot) = lp.get_mut(c) { *slot = next; }
+                        next * comfort_scale * g
                     }
                     _ => 0.0,
                 };
@@ -867,18 +936,18 @@ impl OpusPcmDecoder {
             }
         }
         out.extend_from_slice(&generated);
-        debug_assert_eq!(out.len() - start, samples * channels);
+        debug_assert_eq!(out.len().saturating_sub(start), samples.saturating_mul(channels));
         match kind {
             PlcKind::Pitch | PlcKind::Grain => {
-                self.plc_samples += conceal as u64;
-                self.plc_silence_samples += (samples - conceal) as u64;
+                self.plc_samples = self.plc_samples.saturating_add(conceal as u64);
+                self.plc_silence_samples = self.plc_silence_samples.saturating_add(samples.saturating_sub(conceal) as u64);
             }
             PlcKind::Comfort => {
-                self.plc_comfort_samples += conceal as u64;
-                self.plc_silence_samples += (samples - conceal) as u64;
+                self.plc_comfort_samples = self.plc_comfort_samples.saturating_add(conceal as u64);
+                self.plc_silence_samples = self.plc_silence_samples.saturating_add(samples.saturating_sub(conceal) as u64);
             }
             PlcKind::Silence => {
-                self.plc_silence_samples += samples as u64;
+                self.plc_silence_samples = self.plc_silence_samples.saturating_add(samples as u64);
             }
         }
         if dtx {
@@ -886,7 +955,7 @@ impl OpusPcmDecoder {
             // is alive; it ends any loss run.
             self.plc_consecutive = 0;
         } else {
-            self.plc_consecutive += samples;
+            self.plc_consecutive = self.plc_consecutive.saturating_add(samples);
         }
         // Fold the concealed signal into PLC history
         // (so comfort level / pitch estimation see
@@ -948,14 +1017,19 @@ impl OpusPcmDecoder {
                         // PLC history is exactly that
                         // tail, planar per channel.
                         if self.plc_hist_len > 0 && self.plc_hist_channels > 0 {
-                            let ch = self.plc_hist_channels;
+                            let ch = self.plc_hist_channels.clamp(1, 2);
                             let take = self.plc_hist_len.min(1920);
-                            let start = self.plc_hist_len - take;
+                            let start = self.plc_hist_len.saturating_sub(take);
                             let mut tail: Vec<f32> =
-                                Vec::with_capacity(take * ch);
+                                Vec::with_capacity(take.saturating_mul(ch));
                             for i in start..self.plc_hist_len {
                                 for c in 0..ch {
-                                    tail.push(self.plc_hist[c][i]);
+                                    tail.push(
+                                        self.plc_hist
+                                            .get(c)
+                                            .and_then(|chan| chan.get(i).copied())
+                                            .unwrap_or(0.0),
+                                    );
                                 }
                             }
                             let bw = match info.bandwidth {
@@ -969,13 +1043,13 @@ impl OpusPcmDecoder {
                             };
                             self.silk.prime_from_48k(bw, info.stereo, &tail, ch);
                         }
-                        self.transition_resets += 1;
+                        self.transition_resets = self.transition_resets.saturating_add(1);
                     }
                     (Mode::SilkOnly, Mode::CeltOnly)
                     | (Mode::SilkOnly, Mode::Hybrid) => {
                         self.celt_energy.reset();
                         self.celt_synth.reset();
-                        self.transition_resets += 1;
+                        self.transition_resets = self.transition_resets.saturating_add(1);
                     }
                     _ => {}
                 }
@@ -988,7 +1062,7 @@ impl OpusPcmDecoder {
         self.dtx_level = 0.0;
         if let Some(prev) = self.prev_mode {
             if prev != mode {
-                self.mode_transitions += 1;
+                self.mode_transitions = self.mode_transitions.saturating_add(1);
             }
         }
         self.prev_mode = Some(mode);
@@ -1029,21 +1103,21 @@ impl OpusPcmDecoder {
         // enough of the frame remains for it to mean
         // anything — the reference gate is
         // tell + 17 + 20 <= frame bits.
-        let frame_bits = frame.len() as i32 * 8;
+        let frame_bits = (frame.len().min(i32::MAX as usize / 8) as i32).saturating_mul(8);
         let mut redundancy_bytes = 0usize;
         let mut redundancy_celt_to_silk: Option<bool> = None;
-        if dec.tell() + 17 + 20 <= frame_bits && dec.bit_logp(12) {
+        if dec.tell().saturating_add(17).saturating_add(20) <= frame_bits && dec.bit_logp(12) {
             let celt_to_silk = dec.bit_logp(1);
-            redundancy_bytes = dec.uint(256) as usize + 2;
+            redundancy_bytes = (dec.uint(256) as usize).saturating_add(2);
             if redundancy_bytes >= frame.len() {
                 return Err("opus hybrid: redundancy length overruns frame");
             }
-            self.redundancy_frames += 1;
-            self.redundancy_bytes += redundancy_bytes as u64;
+            self.redundancy_frames = self.redundancy_frames.saturating_add(1);
+            self.redundancy_bytes = self.redundancy_bytes.saturating_add(redundancy_bytes as u64);
             self.last_redundancy_celt_to_silk = Some(celt_to_silk);
             redundancy_celt_to_silk = Some(celt_to_silk);
         }
-        let celt_budget_bits = (frame.len() - redundancy_bytes) as i32 * 8;
+        let celt_budget_bits = (frame.len().saturating_sub(redundancy_bytes).min(i32::MAX as usize / 8) as i32).saturating_mul(8);
 
         // CELT->SILK/hybrid redundancy: decode the
         // redundant frame first, with the CELT state
@@ -1084,10 +1158,20 @@ impl OpusPcmDecoder {
         // sum in the right phase relationship, and a
         // SILK-only stretch before this frame primes
         // the resampler buffer naturally.
-        let mut pcm: Vec<f32> = Vec::with_capacity(silk_samples * channels);
+        let mut pcm: Vec<f32> =
+            Vec::with_capacity(silk_samples.saturating_mul(channels).min(1 << 20));
         for s in 0..silk_samples {
             for c in 0..channels {
-                pcm.push(silk_pcm[s * channels + c] + celt.pcm[c][s]);
+                let silk_v = silk_pcm
+                    .get(s.saturating_mul(channels).saturating_add(c))
+                    .copied()
+                    .unwrap_or(0.0);
+                let celt_v = celt
+                    .pcm
+                    .get(c)
+                    .and_then(|chan| chan.get(s).copied())
+                    .unwrap_or(0.0);
+                pcm.push(silk_v + celt_v);
             }
         }
         // Redundancy cross-fade (slice 12, §4.5.1):
@@ -1126,24 +1210,37 @@ impl OpusPcmDecoder {
                         let w = w0 * w0;
                         for c in 0..channels {
                             if celt_to_silk {
-                                let idx = i * channels + c;
-                                pcm[idx] = (1.0 - w) * red.pcm[c][i] + w * pcm[idx];
-                            } else {
-                                let idx = (silk_samples - 120 + i) * channels + c;
-                                pcm[idx] =
-                                    (1.0 - w) * pcm[idx] + w * red.pcm[c][120 + i];
+                                let idx = i.saturating_mul(channels).saturating_add(c);
+                                let red_v = red.pcm.get(c).and_then(|chan| chan.get(i).copied()).unwrap_or(0.0);
+                                if let Some(slot) = pcm.get_mut(idx) {
+                                    *slot = (1.0 - w) * red_v + w * *slot;
+                                }
+                            } else if silk_samples >= 120 {
+                                let idx = silk_samples
+                                    .saturating_sub(120)
+                                    .saturating_add(i)
+                                    .saturating_mul(channels)
+                                    .saturating_add(c);
+                                let red_v = red
+                                    .pcm
+                                    .get(c)
+                                    .and_then(|chan| chan.get(120usize.saturating_add(i)).copied())
+                                    .unwrap_or(0.0);
+                                if let Some(slot) = pcm.get_mut(idx) {
+                                    *slot = (1.0 - w) * *slot + w * red_v;
+                                }
                             }
                         }
                     }
-                    self.redundancy_crossfaded += 1;
+                    self.redundancy_crossfaded = self.redundancy_crossfaded.saturating_add(1);
                 }
                 None => {
-                    self.redundancy_errors += 1;
+                    self.redundancy_errors = self.redundancy_errors.saturating_add(1);
                 }
             }
         }
         out.extend_from_slice(&pcm);
-        self.hybrid_frames += 1;
+        self.hybrid_frames = self.hybrid_frames.saturating_add(1);
         Ok(silk_samples)
     }
     fn decode_redundant(
@@ -1157,11 +1254,11 @@ impl OpusPcmDecoder {
             Bandwidth::SuperWide => 19,
             _ => 21,
         };
-        let red_bytes = &frame[frame.len() - redundancy_bytes..];
+        let red_bytes = frame.get(frame.len().saturating_sub(redundancy_bytes)..).unwrap_or(&[]);
         let mut rdec = RangeDecoder::new(red_bytes);
         match self.celt_energy.decode_section_pcm(
             &mut rdec,
-            redundancy_bytes as i32 * 8,
+            (redundancy_bytes.min(i32::MAX as usize / 8) as i32).saturating_mul(8),
             0,
             end,
             1,

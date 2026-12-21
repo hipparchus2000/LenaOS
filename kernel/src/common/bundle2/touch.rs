@@ -78,16 +78,19 @@ pub fn parse_report_descriptor(desc: &[u8]) -> Option<TouchLayout> {
     let mut cur_id: u8 = 0;
 
     let mut i = 0;
-    while i < desc.len() {
-        let prefix = desc[i];
-        i += 1;
+    // Counted form: each step consumes at least the
+    // prefix byte, so desc.len() steps always suffice
+    // (invariant i <= desc.len() in proofs).
+    for _step in 0..desc.len() {
+        let Some(prefix) = desc.get(i).copied() else { break };
+        i = i.saturating_add(1);
         if prefix == 0xFE {
             // Long item: size, tag, data.
-            if i + 1 >= desc.len() {
+            if i.saturating_add(1) >= desc.len() {
                 break;
             }
-            let n = desc[i] as usize;
-            i += 2 + n;
+            let n = desc.get(i).copied().unwrap_or(0) as usize;
+            i = i.saturating_add(2).saturating_add(n);
             continue;
         }
         let size = match prefix & 0x03 {
@@ -96,12 +99,13 @@ pub fn parse_report_descriptor(desc: &[u8]) -> Option<TouchLayout> {
             2 => 2,
             _ => 4,
         };
-        if i + size > desc.len() {
+        if i.saturating_add(size) > desc.len() {
             break;
         }
         let mut value: u32 = 0;
         for k in 0..size {
-            value |= (desc[i + k] as u32) << (8 * k);
+            let byte = desc.get(i.saturating_add(k)).copied().unwrap_or(0);
+            value |= (byte as u32) << (8 * k);
         }
         // Sign-extend logical min/max.
         let signed = match size {
@@ -109,7 +113,7 @@ pub fn parse_report_descriptor(desc: &[u8]) -> Option<TouchLayout> {
             2 => value as u16 as i16 as i32,
             _ => value as i32,
         };
-        i += size;
+        i = i.saturating_add(size);
         let item_type = (prefix >> 2) & 0x03;
         let tag = prefix >> 4;
         match (item_type, tag) {
@@ -139,9 +143,18 @@ pub fn parse_report_descriptor(desc: &[u8]) -> Option<TouchLayout> {
             (2, 1) => usage_min = Some(value),
             (2, 2) => {
                 if let Some(min) = usage_min.take() {
+                    // Counted, capped at 64 usages; the
+                    // u == value break stops u32::MAX
+                    // overflowing on u += 1.
                     let mut u = min;
-                    while u <= value && usages.len() < 64 {
+                    for _ in 0..64 {
+                        if u > value || usages.len() >= 64 {
+                            break;
+                        }
                         usages.push((usage_page, u));
+                        if u == value {
+                            break;
+                        }
                         u += 1;
                     }
                 }
@@ -149,20 +162,32 @@ pub fn parse_report_descriptor(desc: &[u8]) -> Option<TouchLayout> {
             // Main: Input
             (0, 8) => {
                 let is_constant = value & 1 != 0;
-                let offset = offsets
-                    .iter()
-                    .find(|(id, _)| *id == cur_id)
-                    .map(|(_, o)| *o)
-                    .unwrap_or(0);
+                let mut offset = 0usize;
+                for oi in 0..offsets.len() {
+                    if let Some((id, o)) = offsets.get(oi).copied() {
+                        if id == cur_id {
+                            offset = o;
+                            break;
+                        }
+                    }
+                }
                 if !is_constant {
-                    for idx in 0..report_count {
+                    // Past usages.len() every field reuses
+                    // the last usage, so one extra index
+                    // decides tip/x/y exactly as the full
+                    // count would; capping there stops a
+                    // hostile report_count (up to u32::MAX
+                    // from the descriptor) hanging the
+                    // parser.
+                    let fields = report_count.min(usages.len().saturating_add(1));
+                    for idx in 0..fields {
                         let (page, usage) = usages
                             .get(idx)
                             .copied()
                             .or_else(|| usages.last().copied())
                             .unwrap_or((0, 0));
                         let field = Field {
-                            bit_offset: offset + idx * report_size,
+                            bit_offset: offset.saturating_add(idx.saturating_mul(report_size)),
                             bit_size: report_size,
                             logical_max,
                         };
@@ -174,10 +199,19 @@ pub fn parse_report_descriptor(desc: &[u8]) -> Option<TouchLayout> {
                         }
                     }
                 }
-                let new_offset = offset + report_size * report_count;
-                if let Some(slot) = offsets.iter_mut().find(|(id, _)| *id == cur_id) {
-                    slot.1 = new_offset;
-                } else {
+                let new_offset =
+                    offset.saturating_add(report_size.saturating_mul(report_count));
+                let mut slot_found = false;
+                for oi in 0..offsets.len() {
+                    if let Some(slot) = offsets.get_mut(oi) {
+                        if slot.0 == cur_id {
+                            slot.1 = new_offset;
+                            slot_found = true;
+                            break;
+                        }
+                    }
+                }
+                if !slot_found {
                     offsets.push((cur_id, new_offset));
                 }
                 usages.clear();
@@ -205,10 +239,10 @@ fn extract_bits(report: &[u8], field: Field) -> Option<u32> {
     }
     let mut v: u32 = 0;
     for b in 0..field.bit_size {
-        let bit = field.bit_offset + b;
+        let bit = field.bit_offset.saturating_add(b);
         let byte = *report.get(bit / 8)?;
         if (byte >> (bit % 8)) & 1 != 0 {
-            v |= 1 << b;
+            v |= 1u32 << b;
         }
     }
     Some(v)
@@ -221,7 +255,7 @@ pub fn decode_report(layout: &TouchLayout, report: &[u8]) -> Option<(bool, u32, 
         if report.first().copied() != Some(layout.report_id) {
             return None;
         }
-        &report[1..]
+        report.get(1..).unwrap_or(&[])
     } else {
         report
     };
@@ -272,14 +306,15 @@ pub fn map_point(
         ny = 1.0 - ny;
     }
     let apply_margin = |n: f32, m: f32| -> f32 {
-        let m = m.clamp(0.0, 0.4);
+        // A NaN/inf margin from config counts as none.
+        let m = if m.is_finite() { m.clamp(0.0, 0.4) } else { 0.0 };
         ((n - m) / (1.0 - 2.0 * m)).clamp(0.0, 1.0)
     };
     nx = apply_margin(nx, cal.margin_x);
     ny = apply_margin(ny, cal.margin_y);
     (
-        (nx * (screen_w - 1) as f32) as i32,
-        (ny * (screen_h - 1) as f32) as i32,
+        (nx * screen_w.saturating_sub(1) as f32) as i32,
+        (ny * screen_h.saturating_sub(1) as f32) as i32,
     )
 }
 
@@ -330,15 +365,17 @@ impl GestureTracker {
                 Gesture::Down(x, y)
             }
             (Some(since), true) => {
-                let dx = x - self.last.0;
-                let dy = y - self.last.1;
-                self.moved += dx.abs() + dy.abs();
+                let dx = x.saturating_sub(self.last.0);
+                let dy = y.saturating_sub(self.last.1);
+                self.moved = self
+                    .moved
+                    .saturating_add(dx.saturating_abs().saturating_add(dy.saturating_abs()));
                 self.last = (x, y);
                 if !self.long_fired && now_ms.saturating_sub(since) >= 600 && self.moved < 24 {
                     self.long_fired = true;
                     return Gesture::LongPress(self.start.0, self.start.1);
                 }
-                if dy.abs() >= 40 && dy.abs() > dx.abs() * 2 {
+                if dy.saturating_abs() >= 40 && dy.saturating_abs() > dx.saturating_abs().saturating_mul(2) {
                     // Consume the swipe so it does not also end as a tap.
                     self.moved = 1000;
                     return Gesture::Swipe(x, y, dy);
@@ -393,8 +430,8 @@ pub fn init() {
     st.cal.swap_xy = kv_get(&kv, "touch_swap") == Some("1");
     st.cal.invert_x = kv_get(&kv, "touch_invert_x") == Some("1");
     st.cal.invert_y = kv_get(&kv, "touch_invert_y") == Some("1");
-    st.cal.margin_x = kv_get(&kv, "touch_margin_x").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-    st.cal.margin_y = kv_get(&kv, "touch_margin_y").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    st.cal.margin_x = kv_get(&kv, "touch_margin_x").and_then(|v| v.parse::<f32>().ok()).filter(|m| m.is_finite()).unwrap_or(0.0);
+    st.cal.margin_y = kv_get(&kv, "touch_margin_y").and_then(|v| v.parse::<f32>().ok()).filter(|m| m.is_finite()).unwrap_or(0.0);
     OSK_ON.store(kv_get(&kv, "osk") == Some("on"), Ordering::Relaxed);
     println!("[touch] calibration loaded; osk {}", if osk_on() { "on" } else { "off" });
 }
@@ -420,7 +457,7 @@ pub fn feed_report(tip: bool, x: u32, y: u32, x_max: u32, y_max: u32) {
     let gesture = {
         let mut st = TOUCH.lock();
         st.present = true;
-        st.reports += 1;
+        st.reports = st.reports.saturating_add(1);
         let (px, py) = map_point(&st.cal, x, y, x_max, y_max, sw, sh);
         st.last_point = (px, py);
         let g = st.tracker.feed(tip, px, py, now);
@@ -489,13 +526,13 @@ const ROWS_SYM: [&str; 4] = ["1234567890", "-_=+[]{};:", "'\",.<>/?\\|", "`~"];
 /// above the dock when the dock is there (dock is 88px tall).
 pub fn osk_rect(screen_w: i32, screen_h: i32) -> (i32, i32, i32, i32) {
     let h = 220;
-    let w = (screen_w - 80).min(980);
-    ((screen_w - w) / 2, screen_h - 96 - h, w, h)
+    let w = screen_w.saturating_sub(80).min(980);
+    (screen_w.saturating_sub(w) / 2, screen_h.saturating_sub(96).saturating_sub(h), w, h)
 }
 
 /// The always-visible keyboard toggle button (bottom-right).
 pub fn osk_button_rect(screen_w: i32, screen_h: i32) -> (i32, i32, i32, i32) {
-    (screen_w - 64, screen_h - 64, 56, 56)
+    (screen_w.saturating_sub(64), screen_h.saturating_sub(64), 56, 56)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -513,7 +550,7 @@ pub enum OskKey {
 /// so the selftest can drive it without the desktop.
 pub fn osk_hit(screen_w: i32, screen_h: i32, x: i32, y: i32, shift: bool, symbols: bool) -> Option<OskKey> {
     let (ox, oy, ow, oh) = osk_rect(screen_w, screen_h);
-    if x < ox || x >= ox + ow || y < oy || y >= oy + oh {
+    if x < ox || x >= ox.saturating_add(ow) || y < oy || y >= oy.saturating_add(oh) {
         return None;
     }
     let rows: &[&str; 4] = if symbols {
@@ -524,15 +561,23 @@ pub fn osk_hit(screen_w: i32, screen_h: i32, x: i32, y: i32, shift: bool, symbol
         &ROWS_LOWER
     };
     let row_h = oh / 5;
-    let row = ((y - oy) / row_h) as usize;
+    let row = (y.saturating_sub(oy) / row_h) as usize;
     if row < 4 {
-        let keys: Vec<char> = rows[row].chars().collect();
+        let keys: Vec<char> = rows.get(row).copied().unwrap_or("").chars().collect();
+        if keys.is_empty() {
+            return None;
+        }
         let kw = ow / keys.len() as i32;
-        let idx = ((x - ox) / kw) as usize;
+        if kw <= 0 {
+            // Panel narrower than the key count: no
+            // key is wide enough to hit (was /0).
+            return None;
+        }
+        let idx = (x.saturating_sub(ox) / kw) as usize;
         return keys.get(idx).map(|c| OskKey::Char(*c));
     }
     // Bottom control row: Shift | Symbols | Space | Bksp | Enter | Hide
-    let frac = (x - ox) as f32 / ow as f32;
+    let frac = x.saturating_sub(ox) as f32 / ow as f32;
     Some(match frac {
         f if f < 0.14 => OskKey::Shift,
         f if f < 0.28 => OskKey::Symbols,
@@ -547,7 +592,7 @@ pub fn osk_hit(screen_w: i32, screen_h: i32, x: i32, y: i32, shift: bool, symbol
 /// (or its toggle button) consumed the click.
 pub fn osk_click(screen_w: i32, screen_h: i32, x: i32, y: i32) -> Option<Vec<char>> {
     let (bx, by, bw, bh) = osk_button_rect(screen_w, screen_h);
-    if x >= bx && x < bx + bw && y >= by && y < by + bh {
+    if x >= bx && x < bx.saturating_add(bw) && y >= by && y < by.saturating_add(bh) {
         set_osk(!osk_on());
         return Some(Vec::new());
     }
@@ -592,7 +637,7 @@ pub fn draw_osk(driver: &mut VesaDriver, screen_w: i32, screen_h: i32) {
     // Toggle button always drawn (touch users need a way in).
     let (bx, by, bw, bh) = osk_button_rect(screen_w, screen_h);
     driver.fill_rounded_rect_border(bx, by, bw as u32, bh as u32, 10, 0xFF888888, 0xE62A2E3A);
-    driver.draw_text_prop("Keys", bx + 8, by + 20, 0xFFFFFFFF, 1); // labelled (design review: lonely KBD meant nothing)
+    driver.draw_text_prop("Keys", bx.saturating_add(8), by.saturating_add(20), 0xFFFFFFFF, 1); // labelled (design review: lonely KBD meant nothing)
     if !osk_on() {
         return;
     }
@@ -608,31 +653,38 @@ pub fn draw_osk(driver: &mut VesaDriver, screen_w: i32, screen_h: i32) {
         &ROWS_LOWER
     };
     let row_h = oh / 5;
-    for (r, row) in rows.iter().enumerate() {
+    for r in 0..4 {
+        let row = rows.get(r).copied().unwrap_or("");
         let keys: Vec<char> = row.chars().collect();
+        if keys.is_empty() {
+            continue;
+        }
         let kw = ow / keys.len() as i32;
-        for (i, c) in keys.iter().enumerate() {
-            let kx = ox + i as i32 * kw;
-            let ky = oy + r as i32 * row_h;
-            driver.fill_rounded_rect_border(kx + 3, ky + 3, (kw - 6) as u32, (row_h - 6) as u32, 6, 0xFF444444, 0xFF2E3342);
+        for i in 0..keys.len() {
+            let c = keys.get(i).copied().unwrap_or(' ');
+            let kx = ox.saturating_add((i as i32).saturating_mul(kw));
+            let ky = oy.saturating_add((r as i32).saturating_mul(row_h));
+            driver.fill_rounded_rect_border(kx.saturating_add(3), ky.saturating_add(3), kw.saturating_sub(6).max(0) as u32, row_h.saturating_sub(6).max(0) as u32, 6, 0xFF444444, 0xFF2E3342);
             let mut s = String::new();
-            s.push(*c);
-            driver.draw_text_prop(&s, kx + kw / 2 - 4, ky + row_h / 2 - 6, 0xFFFFFFFF, 2);
+            s.push(c);
+            driver.draw_text_prop(&s, kx.saturating_add(kw / 2).saturating_sub(4), ky.saturating_add(row_h / 2).saturating_sub(6), 0xFFFFFFFF, 2);
         }
     }
     let labels = ["Shift", "Sym", "Space", "Bksp", "Enter", "Hide"];
     let bounds = [0.0f32, 0.14, 0.28, 0.62, 0.76, 0.90, 1.0];
     for i in 0..6 {
-        let kx = ox + (bounds[i] * ow as f32) as i32;
-        let kw = ((bounds[i + 1] - bounds[i]) * ow as f32) as i32;
-        let ky = oy + 4 * row_h;
+        let lo = bounds.get(i).copied().unwrap_or(0.0);
+        let hi = bounds.get(i.saturating_add(1)).copied().unwrap_or(1.0);
+        let kx = ox.saturating_add((lo * ow as f32) as i32);
+        let kw = ((hi - lo) * ow as f32) as i32;
+        let ky = oy.saturating_add(4i32.saturating_mul(row_h));
         let active = (i == 0 && shift) || (i == 1 && symbols);
         driver.fill_rounded_rect_border(
-            kx + 3, ky + 3, (kw - 6) as u32, (row_h - 6) as u32, 6,
+            kx.saturating_add(3), ky.saturating_add(3), kw.saturating_sub(6).max(0) as u32, row_h.saturating_sub(6).max(0) as u32, 6,
             0xFF444444,
             if active { 0xFF3E6AE0 } else { 0xFF2E3342 },
         );
-        driver.draw_text_prop(labels[i], kx + 12, ky + row_h / 2 - 6, 0xFFFFFFFF, 1);
+        driver.draw_text_prop(labels.get(i).copied().unwrap_or(""), kx.saturating_add(12), ky.saturating_add(row_h / 2).saturating_sub(6), 0xFFFFFFFF, 1);
     }
 }
 
@@ -654,6 +706,10 @@ pub fn handle_command(verb: &str, rest: &str) {
             match (parts.next(), parts.next()) {
                 (Some(what), Some(v)) if what == "margin" => {
                     if let Ok(m) = v.parse::<f32>() {
+                        if !m.is_finite() {
+                            println!("[touch] margin must be a number 0..0.4");
+                            return;
+                        }
                         let m = m.clamp(0.0, 0.4);
                         TOUCH.lock().cal.margin_x = m;
                         TOUCH.lock().cal.margin_y = m;

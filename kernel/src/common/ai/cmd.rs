@@ -103,6 +103,31 @@ fn parse_u64(s: &str) -> Option<u64> {
     s.parse::<u64>().ok()
 }
 
+/// Round 29: cap on a tensor row this diagnostic will
+/// allocate for. GGUF dims are unvalidated u64s from the
+/// file; `vec![0.0; cols]` on a crafted header was an
+/// unbounded allocation (abort) and `cols / 256 * 144`
+/// could overflow. 1M columns is far past any real row
+/// (embedding/ff widths are thousands).
+const MAX_COLS: usize = 1_048_576;
+
+/// Next whitespace-separated field and the remainder.
+/// Round 29: `cmd_run` used `splitn(4, whitespace)`, so a
+/// double space produced an empty field and shifted
+/// model/table/max_new/prompt -- the command silently
+/// read the wrong table path. Fields now skip runs of
+/// whitespace, like every other subcommand.
+fn next_field(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    match s.find(|c: char| c.is_whitespace()) {
+        Some(sp) => Some((&s[..sp], &s[sp..])),
+        None => Some((s, "")),
+    }
+}
+
 fn cmd_toy(mut parts: core::str::SplitWhitespace) {
     let Some(path) = parts.next() else {
         crate::println!("[ai] Usage: ai toy <path> [steps] [start_token]");
@@ -177,8 +202,8 @@ fn cmd_toy(mut parts: core::str::SplitWhitespace) {
 /// these back and compares them with its reference.
 fn print_logits(logits: &[f32]) {
     let mut line = String::from("[ai] logits:");
-    for (i, v) in logits.iter().enumerate() {
-        line = format!("{} {:.4}", line, v);
+    for i in 0..logits.len() {
+        line = format!("{} {:.4}", line, logits[i]);
         if i % 8 == 7 {
             crate::println!("{}", line);
             line = String::from("[ai] logits:");
@@ -228,6 +253,10 @@ fn cmd_dequant(mut parts: core::str::SplitWhitespace) {    let Some(path) = part
         crate::println!("[ai] row {} out of range ({} rows)", row, rows);
         return;
     }
+    if cols > MAX_COLS {
+        crate::println!("[ai] tensor row too wide: {} cols (cap {})", cols, MAX_COLS);
+        return;
+    }
     let mut out = alloc::vec![0.0f32; cols];
     if stream.parsed.tensors[idx].dims.len() < 2 {
         // 1-D tensor (e.g. norm weights): the whole tensor is row 0.
@@ -257,12 +286,12 @@ fn cmd_dequant(mut parts: core::str::SplitWhitespace) {    let Some(path) = part
 /// values + sum. Shared by the 2-D and 1-D paths above.
 fn print_dequant(out: &[f32]) {
     let mut sum = 0.0f32;
-    for v in out {
-        sum += *v;
+    for i in 0..out.len() {
+        sum += out[i];
     }
     let mut line = String::from("[ai] dequant first 8:");
-    for v in out.iter().take(8) {
-        line = format!("{} {:.6}", line, v);
+    for i in 0..out.len().min(8) {
+        line = format!("{} {:.6}", line, out[i]);
     }
     crate::println!("{}", line);
     crate::println!("[ai] dequant sum: {:.6} over {} values", sum, out.len());
@@ -343,8 +372,12 @@ fn cmd_bench(mut parts: core::str::SplitWhitespace) {
         return;
     };
     let t = &stream.parsed.tensors[idx];
-    let cols = t.dims[0] as usize;
-    let row_bytes = cols / 256 * 144;
+    let cols = t.dims.first().copied().unwrap_or(0) as usize;
+    if cols == 0 || cols > MAX_COLS {
+        crate::println!("[ai] bench: tensor width {} out of range (cap {})", cols, MAX_COLS);
+        return;
+    }
+    let row_bytes = (cols / 256).saturating_mul(144);
     crate::println!(
         "[ai] bench tensor {} [{}x{}] Q4_K, {} rows",
         t.name, cols, best_rows, best_rows
@@ -354,7 +387,11 @@ fn cmd_bench(mut parts: core::str::SplitWhitespace) {
     let mut n = 0usize;
     for r in 0..200 {
         let row = r % best_rows;
-        match stream.read_tensor(idx, (row * row_bytes) as u64, &mut buf) {
+        match stream.read_tensor(
+            idx,
+            (row as u64).saturating_mul(row_bytes as u64),
+            &mut buf,
+        ) {
             Ok(got) if got == row_bytes => n += 1,
             _ => break,
         }
@@ -369,8 +406,8 @@ fn cmd_bench(mut parts: core::str::SplitWhitespace) {
     // Pure compute: dequant the cached row + dot, 200 times.
     let mut deq = alloc::vec![0.0f32; cols];
     let mut x = alloc::vec![0.0f32; cols];
-    for (i, v) in x.iter_mut().enumerate() {
-        *v = ((i * 37) % 11) as f32 * 0.01;
+    for i in 0..x.len() {
+        x[i] = (((i % 11).saturating_mul(37)) % 11) as f32 * 0.01;
     }
     let t0 = crate::drivers::timer::ticks();
     let mut acc = 0.0f32;
@@ -402,8 +439,13 @@ fn cmd_gen(mut parts: core::str::SplitWhitespace) {
         return;
     };
     let steps = parts.next().and_then(parse_usize).unwrap_or(4);
+    // Round 29: "nan"/"inf" parse as f32; a non-finite or
+    // negative temperature is greedy, NaN top_p is 1.0 and
+    // top_p clamps to 0..=1 (sample() assumed all three).
     let temp = parts.next().and_then(parse_f32).unwrap_or(0.0);
+    let temp = if temp.is_finite() && temp > 0.0 { temp } else { 0.0 };
     let top_p = parts.next().and_then(parse_f32).unwrap_or(1.0);
+    let top_p = if top_p.is_nan() { 1.0 } else { top_p.clamp(0.0, 1.0) };
     let mut rng = parts.next().and_then(parse_u64).unwrap_or(0x9E3779B97F4A7C15);
     let start_token = parts.next().and_then(parse_usize).unwrap_or(1);
     let steps = steps.clamp(1, 31);
@@ -483,11 +525,11 @@ fn cmd_tokenize(rest: &str) {
     match tok.encode(text.as_bytes()) {
         Ok(ids) => {
             let mut line = String::new();
-            for (i, id) in ids.iter().enumerate() {
+            for i in 0..ids.len() {
                 if i > 0 {
                     line.push(' ');
                 }
-                line.push_str(&alloc::format!("{}", id));
+                line.push_str(&alloc::format!("{}", ids[i]));
             }
             crate::println!("[ai] tokenize '{}' -> [{}]", text, line);
             crate::println!("[ai] decode -> '{}'", tok.decode(&ids));
@@ -573,11 +615,11 @@ fn cmd_chat(rest: &str) {
     match built {
         Ok(()) => {
             let mut line = String::new();
-            for (i, id) in ids.iter().enumerate() {
+            for i in 0..ids.len() {
                 if i > 0 {
                     line.push(' ');
                 }
-                line.push_str(&alloc::format!("{}", id));
+                line.push_str(&alloc::format!("{}", ids[i]));
             }
             crate::println!("[ai] chat '{}' -> [{}]", text, line);
             crate::println!("[ai] chat decode -> '{}'", tok.decode(&ids));
@@ -601,14 +643,19 @@ fn cmd_run(rest: &str) {
         crate::println!("[ai] Usage: ai run <model> <table> <max_new> <prompt...>");
         return;
     };
-    let mut it = after.trim_start().splitn(4, |c: char| c.is_whitespace());
-    let (Some(model_path), Some(table_path), Some(max_new_s)) =
-        (it.next(), it.next(), it.next())
-    else {
+    let Some((model_path, rest)) = next_field(after) else {
         crate::println!("[ai] Usage: ai run <model> <table> <max_new> <prompt...>");
         return;
     };
-    let prompt = it.next().unwrap_or("").trim();
+    let Some((table_path, rest)) = next_field(rest) else {
+        crate::println!("[ai] Usage: ai run <model> <table> <max_new> <prompt...>");
+        return;
+    };
+    let Some((max_new_s, rest)) = next_field(rest) else {
+        crate::println!("[ai] Usage: ai run <model> <table> <max_new> <prompt...>");
+        return;
+    };
+    let prompt = rest.trim();
     let max_new = parse_usize(max_new_s).unwrap_or(32).clamp(1, 512);
     if prompt.is_empty() {
         crate::println!("[ai] run: empty prompt");
@@ -639,14 +686,24 @@ fn cmd_run(rest: &str) {
         "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
     let mut ids: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
     // "raw:<text>" = plain completion, no ChatML (short prefill).
+    // Round 29: `raw:` with no text encoded to zero ids and
+    // the empty-ids check below then built a full ChatML
+    // prompt instead -- an empty prompt must stay empty.
+    // Track raw mode explicitly, not by ids.is_empty().
+    let mut raw_mode = false;
     let prompt = if let Some(raw) = prompt.strip_prefix("raw:") {
-        match tok.encode(raw.trim().as_bytes()) {
-            Ok(v) => { ids = v; raw }
+        let raw = raw.trim();
+        if raw.is_empty() {
+            crate::println!("[ai] run: empty prompt");
+            return;
+        }
+        match tok.encode(raw.as_bytes()) {
+            Ok(v) => { ids = v; raw_mode = true; raw }
             Err(e) => { crate::println!("[ai] run encode failed: {}", e); return; }
         }
     } else { prompt };
     let built = (|| -> Result<(), &'static str> {
-        if !ids.is_empty() { return Ok(()); }
+        if raw_mode { return Ok(()); }
         ids.push(im_start);
         ids.extend(tok.encode(b"system\n")?);
         ids.extend(tok.encode(SYSTEM.as_bytes())?);
@@ -672,7 +729,7 @@ fn cmd_run(rest: &str) {
             return;
         }
     };
-    let max_pos = ids.len() + max_new + 8;
+    let max_pos = ids.len().saturating_add(max_new).saturating_add(8);
     let model = match Model::from_parsed(&stream.parsed, max_pos) {
         Ok(m) => m,
         Err(e) => {
@@ -685,7 +742,9 @@ fn cmd_run(rest: &str) {
     // reserve alone was smaller than a 1.5B KV cache). Otherwise
     // the model streams from disk row by row.
     let free = super::stream::heap_free();
-    let budget = free.saturating_sub(model.kv_bytes() as u64 + 32 * 1024 * 1024);
+    let budget = free.saturating_sub(
+        (model.kv_bytes() as u64).saturating_add(32 * 1024 * 1024),
+    );
     crate::println!("[ai] heap free {} bytes, cache budget {}", free, budget);
     let t0 = crate::drivers::timer::ticks();
     let cached = stream.load_cache(budget);
@@ -720,7 +779,9 @@ fn cmd_run(rest: &str) {
     let mut pos = ids.len();
     let mut generated: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
     let t0 = crate::drivers::timer::ticks();
-    loop {
+    // Counted: each pass breaks or generates one token,
+    // and generation stops at max_new.
+    for _gen in 0..=max_new {
         let next = argmax(&st.logits) as u32;
         if next == im_end || generated.len() >= max_new {
             break;
@@ -734,7 +795,7 @@ fn cmd_run(rest: &str) {
             crate::println!("\n[ai] generate failed at {}: {}", pos, e);
             return;
         }
-        pos += 1;
+        pos = pos.saturating_add(1);
     }
     let gen_ms = crate::drivers::timer::ticks().saturating_sub(t0).max(1);
     crate::println!();
