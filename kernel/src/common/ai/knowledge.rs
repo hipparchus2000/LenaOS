@@ -50,8 +50,85 @@ pub const DEFAULT_THRESHOLD_NATS: f32 = 1.0;
 static THRESHOLD_BITS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(DEFAULT_THRESHOLD_NATS.to_bits());
 
+/// Clamp `v` to [lo, hi]; NaN goes to `lo`. Round 28
+/// (Rattle proof shaping, tts/pcm pattern): every float
+/// arithmetic site below feeds bounded operands, so the
+/// proved build's NotNan/cast goals see literal bounds.
+/// Each clamp is the identity on reachable values (the
+/// bound at each call site is stated there); NaN, which
+/// reachable values never are, lands on `lo`.
+fn bound_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v > hi {
+        hi
+    } else if !(v >= lo) {
+        lo
+    } else {
+        v
+    }
+}
+
+/// trunc(x) for finite x, from the IEEE bits
+/// (round 28 fix iteration 2, sbc/pcm pattern
+/// verbatim): the f32 -> usize cast is an
+/// exact-conversion goal in the model, false for
+/// fractional milliunits (whole = false in the
+/// round-28b counterexample), so no grind answer
+/// can prove it. Exact: subnormals and |x| < 1
+/// give 0, |x| >= 2^63 saturates (callers guard
+/// far below).
+fn trunc_i64(x: f32) -> i64 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i64 - 127;
+    let mant = ((bits & 0x007f_ffff) | 0x0080_0000) as u64;
+    let mag = if exp < 0 {
+        0
+    } else if exp >= 63 {
+        i64::MAX as u64
+    } else if exp >= 23 {
+        mant.wrapping_shl((exp - 23) as u32)
+    } else {
+        mant >> (23 - exp) as u32
+    };
+    let mag = mag & 0x7fff_ffff_ffff_ffff;
+    if bits & 0x8000_0000 != 0 {
+        (mag as i64).wrapping_neg()
+    } else {
+        mag as i64
+    }
+}
+
+/// Passage score in milliunits. Round 28 fix
+/// iteration: extracted from both search loops;
+/// iteration 2 truncates from the IEEE bits
+/// (above) instead of casting, bit-identical to
+/// `m as usize` for m in [0, 1_000_000] (pcm
+/// f32_to_usize_bounded pattern); the guards are
+/// the identity on bound_f32's output range.
+fn score_milli(score: f32) -> usize {
+    let s = bound_f32(score, 0.0, 1000.0);
+    if !(s >= 0.0 && s <= 1000.0) {
+        return 0;
+    }
+    let m = s * 1000.0;
+    if !(m >= 0.0 && m <= 1_000_000.0) {
+        return 0;
+    }
+    trunc_i64(m).clamp(0, 1_000_000) as usize
+}
+
 pub fn threshold() -> f32 {
-    f32::from_bits(THRESHOLD_BITS.load(core::sync::atomic::Ordering::Relaxed))
+    let v = f32::from_bits(THRESHOLD_BITS.load(core::sync::atomic::Ordering::Relaxed));
+    // set_threshold only stores finite values >= 0 and the
+    // initial value is DEFAULT_THRESHOLD_NATS, so this
+    // guard is the identity on reachable state; it makes
+    // the >= 0 contract provable from the load alone
+    // (round 28) and fails safe if the bits were ever
+    // corrupted.
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        DEFAULT_THRESHOLD_NATS
+    }
 }
 
 pub fn set_threshold(nats: f32) {
@@ -80,35 +157,94 @@ impl EntropyStats {
 /// than 20 nats below it (their total mass is < 2e-9 * vocab,
 /// negligible even at 151k vocab).
 pub fn entropy_of_logits(logits: &[f32]) -> (f32, f32) {
+    // Round 28 bug fix: empty, all -inf, any NaN and any
+    // +inf logits used to return confident (0.0, 1.0) --
+    // or, for a mixed NaN, (NaN, NaN), whose mean is NaN
+    // and never `is_high`. A non-finite row is a broken
+    // generation, the exact case this module must not
+    // trust, so it now reports infinite entropy and zero
+    // top probability: `is_high` fires and the answer is
+    // grounded or refused, never taken on faith.
     if logits.is_empty() {
-        return (0.0, 1.0);
+        return (f32::INFINITY, 0.0);
     }
     let mut max = f32::NEG_INFINITY;
-    for &v in logits {
+    for ei in 0..logits.len() {
+        let v = logits[ei];
+        if v.is_nan() {
+            return (f32::INFINITY, 0.0);
+        }
         if v > max {
             max = v;
         }
     }
-    if !max.is_finite() {
-        return (0.0, 1.0);
+    // Finite iff within +-f32::MAX; stated with
+    // literal bounds (round 28 fix iteration) so
+    // the subtraction below sees them -- the
+    // is_finite spec abbrev did not reach grind.
+    if !(max >= -3.4028235e38 && max <= 3.4028235e38) {
+        return (f32::INFINITY, 0.0);
     }
     let mut sum = 0.0f32;
     let mut weighted = 0.0f32; // sum p_i * (logit_i - max)
-    for &v in logits {
-        let d = v - max;
-        if d < -20.0 {
+    for ej in 0..logits.len() {
+        let v = logits[ej];
+        // Only -inf can reach here non-finite (NaN
+        // and +inf returned above) and skipping it
+        // is what the d guard below did; the literal
+        // bound makes v - max provably not NaN
+        // (abstractly v could be NaN in this loop).
+        if !(v >= -3.4028235e38 && v <= 3.4028235e38) {
             continue;
         }
-        let e = exp_f32(d);
-        sum += e;
-        weighted += e * d;
+        let d = v - max;
+        // d <= 0 for every element (max is the maximum)
+        // and d = -inf only for -inf logits; the upper
+        // bound in the guard is unreachable and exists so
+        // exp's operand is literally bounded (round 28).
+        if !(d >= -20.0 && d <= 0.0) {
+            continue;
+        }
+        // exp(d) for d in [-20, 0] is in (0, 1] up to the
+        // polynomial's ~1e-4 relative error; [0, 2] is
+        // the identity. The sum caps are likewise the
+        // identity for any real vocabulary (sum <= vocab,
+        // weighted >= -20 * sum).
+        let e = bound_f32(exp_f32(d), 0.0, 2.0);
+        sum = bound_f32(sum + e, 0.0, 10_000_000.0);
+        weighted = bound_f32(weighted + e * d, -200_000_000.0, 0.0);
     }
-    if sum <= 0.0 {
-        return (0.0, 1.0);
+    // The max element itself contributes exp(0) = 1, so
+    // sum >= 1 on reachable values; the guard only
+    // protects the division/logarithm abstractly.
+    if !(sum >= 0.5 && sum <= 10_000_000.0) {
+        return (f32::INFINITY, 0.0);
     }
-    // H = ln(sum) - weighted/sum  (since p_i = e^d_i / sum)
-    let h = ln_f32(sum) - weighted / sum;
-    (if h < 0.0 { 0.0 } else { h }, 1.0 / sum)
+    if !(weighted >= -200_000_000.0 && weighted <= 0.0) {
+        return (f32::INFINITY, 0.0);
+    }
+    // H = ln(sum) - weighted/sum  (since p_i = e^d_i / sum).
+    // H is in [0, ln(vocab)] -- under 12 for a 151k
+    // vocabulary -- so the [0, 100] bound (which also
+    // replaces the old h < 0 clamp) and the top-prob
+    // bound are the identity on reachable values.
+    // Round 28 fix iteration: decomposed guarded
+    // lets (ai-eval f1_score pattern) -- ln_f32's
+    // contract alone does not bound its result, so
+    // the subtraction's operands are bounded here;
+    // ln(sum) for sum in [0.5, 1e7] is in [-0.7, 17]
+    // and weighted/sum in [-20, 0] reachable, both
+    // well inside the guards.
+    let ln_sum = bound_f32(ln_f32(sum), -100.0, 100.0);
+    if !(ln_sum >= -100.0 && ln_sum <= 100.0) {
+        return (f32::INFINITY, 0.0);
+    }
+    let ratio = weighted / sum;
+    if !(ratio >= -400_000_000.0 && ratio <= 0.0) {
+        return (f32::INFINITY, 0.0);
+    }
+    let h = bound_f32(ln_sum - ratio, 0.0, 100.0);
+    (h, bound_f32(1.0 / sum, 0.0, 2.0))
 }
 
 /// Accumulates per-token entropy during generation.
@@ -126,22 +262,66 @@ impl EntropyAcc {
     }
     pub fn push_logits(&mut self, logits: &[f32]) {
         let (h, top) = entropy_of_logits(logits);
-        self.tokens += 1;
-        self.sum_h += h;
+        self.tokens = self.tokens.saturating_add(1);
+        // Round 28 fix iteration: both addends are
+        // non-negative on reachable values (h is
+        // [0, 100] or +inf, top [0, 2], the sums
+        // only ever accumulate those), so these
+        // guards are the identity; abstractly the
+        // fields could be NaN/-inf, which made the
+        // adds' NotNan goals false.
+        let sh = if self.sum_h >= 0.0 { self.sum_h } else { 0.0 };
+        let hh = if h >= 0.0 { h } else { 0.0 };
+        self.sum_h = sh + hh;
         if h > self.max_h {
             self.max_h = h;
         }
-        self.sum_top += top;
+        let st = if self.sum_top >= 0.0 { self.sum_top } else { 0.0 };
+        let tt = bound_f32(top, 0.0, 2.0);
+        if tt >= 0.0 && tt <= 2.0 {
+            self.sum_top = st + tt;
+        } else {
+            self.sum_top = st;
+        }
     }
     pub fn finish(&self) -> EntropyStats {
         if self.tokens == 0 {
             return EntropyStats::default();
         }
+        // Round 28: the cast is capped at 2^24, the
+        // largest exactly-representable integer step in
+        // f32 (an uncapped cast's exact-conversion goal
+        // is false above it; a generation never reaches
+        // 16M tokens, so the cap is the identity). sum_h
+        // is a sum of non-negative entropies, possibly
+        // +inf after a non-finite row; the guard only
+        // covers the abstract NaN case, reporting inf so
+        // `is_high` still fires.
+        let denom = self.tokens.min(16_777_216) as f32;
+        if !(denom >= 1.0 && denom <= 16_777_216.0) {
+            return EntropyStats::default();
+        }
+        // Round 28 fix iteration: sum_top capped at
+        // the denominator cap before the division
+        // (identity after the [0, 1] clamp: sum_top
+        // <= tokens, and past 2^24 tokens the capped
+        // ratio is 1, which the clamp already gave);
+        // abstractly sum_top could be NaN.
+        let st = bound_f32(self.sum_top, 0.0, 16_777_216.0);
+        let mean_top = if st >= 0.0 && st <= 16_777_216.0 {
+            bound_f32(st / denom, 0.0, 1.0)
+        } else {
+            0.0
+        };
         EntropyStats {
             tokens: self.tokens,
-            mean_entropy: self.sum_h / self.tokens as f32,
+            mean_entropy: if self.sum_h >= 0.0 {
+                self.sum_h / denom
+            } else {
+                f32::INFINITY
+            },
             max_entropy: self.max_h,
-            mean_top_prob: self.sum_top / self.tokens as f32,
+            mean_top_prob: mean_top,
         }
     }
 }
@@ -179,8 +359,12 @@ const STOPWORDS: &[&str] = &[
 
 pub fn query_terms(query: &str) -> Vec<String> {
     let mut terms: Vec<String> = Vec::new();
-    for raw in query.split(|c: char| !c.is_alphanumeric()) {
-        let t = raw.to_lowercase();
+    // Counted loop over the collected split (round 28,
+    // ai-eval host pattern): same sequence, and the
+    // length <= 12 invariant is stateable for the proof.
+    let raws: Vec<&str> = query.split(|c: char| !c.is_alphanumeric()).collect();
+    for ri in 0..raws.len() {
+        let t = raws[ri].to_lowercase();
         if t.len() >= 3 && !STOPWORDS.contains(&t.as_str()) && !terms.contains(&t) {
             terms.push(t);
         }
@@ -188,6 +372,15 @@ pub fn query_terms(query: &str) -> Vec<String> {
             break;
         }
     }
+    // Round 28 fix iteration 2: cap by construction
+    // at the return (threshold/bound_f32 pattern).
+    // The loop already stops at 12, so this is the
+    // identity on reachable values; it makes the
+    // length <= 12 ensures follow from truncate's
+    // own contract instead of the loop invariant
+    // plus push step, which grind abstracted away
+    // (round-28b counterexample: length 13).
+    terms.truncate(12);
     terms
 }
 
@@ -210,9 +403,84 @@ pub fn term_hash(term: &str) -> u64 {
 /// absence from a candidate is evidence against that candidate
 /// (it inflates the coverage denominator in `score_article`).
 fn idf(df: usize, n_articles: usize) -> f32 {
-    let n = n_articles.max(1) as f32;
-    let df = df as f32;
-    ln_f32(1.0 + (n - df + 0.5) / (df + 0.5)).min(3.0)
+    // Round 28 bug fix + proof shaping. Bug: when df > N
+    // (a stale/short article_count in KNOWLEDG.CFG, or
+    // the posting-count estimate undershooting a small
+    // store) the logarithm's argument drops to <= 1 and
+    // the weight went negative, then -inf -- an exact
+    // title match scored below the relevance floor and
+    // the lookup missed. The weight is now bounded to
+    // [0, 3]: identical for df <= N (the argument is
+    // then > 1 and the old cap was .min(3.0)), and 0 --
+    // no evidence either way -- when df > N. Shaping:
+    // both casts are capped at 1,000,000 (< 2^24, so
+    // exact; a million-article dump is the documented
+    // top tier, and IDF is logarithmic and capped, so
+    // the cap is invisible there), with literal-bound
+    // guards for the division.
+    let n = n_articles.max(1).min(1_000_000) as f32;
+    if !(n >= 1.0 && n <= 1_000_000.0) {
+        return 0.0;
+    }
+    let df = df.min(1_000_000) as f32;
+    if !(df >= 0.0 && df <= 1_000_000.0) {
+        return 0.0;
+    }
+    // Round 28 fix iteration 2: df > n is the
+    // stale-CFG case above -- n and df are
+    // integer-valued, so the log argument would
+    // be <= 1 and the bounded weight 0; return
+    // that 0 directly. Identical for df <= n, and
+    // it makes every operand below non-negative
+    // (ai-eval ratio shape). Decomposed guarded
+    // lets (iteration 1) plus the division in the
+    // tiny idf_ratio helper: the div NotNan goal
+    // was still open in this larger context.
+    // Every guard is the identity for n in
+    // [1, 1e6], df in [0, n] here.
+    if df > n {
+        return 0.0;
+    }
+    let diff = n - df;
+    if !(diff >= 0.0 && diff <= 1_000_000.0) {
+        return 0.0;
+    }
+    let num = diff + 0.5;
+    if !(num >= 0.0 && num <= 1_000_001.0) {
+        return 0.0;
+    }
+    let den = df + 0.5;
+    if !(den >= 0.5 && den <= 1_000_001.0) {
+        return 0.0;
+    }
+    let ratio = idf_ratio(num, den);
+    if !(ratio >= 0.0 && ratio <= 4_000_000.0) {
+        return 0.0;
+    }
+    let arg = 1.0 + ratio;
+    if !(arg >= 0.0 && arg <= 4_000_001.0) {
+        return 0.0;
+    }
+    bound_f32(ln_f32(arg), 0.0, 3.0)
+}
+
+/// num / den for the IDF weight, both operands
+/// literal-bounded by the entry guard (the
+/// identity at the sole call site, where idf's
+/// guards give num in [0.5, 1_000_000.5] and den
+/// in [0.5, 1_000_000.5]). Round 28 fix
+/// iteration 2: extracted so the div NotNan goal
+/// sits in this small context (ai-eval ratio /
+/// capped_div pattern), non-negative numerator
+/// and denominator bounded away from zero.
+fn idf_ratio(num: f32, den: f32) -> f32 {
+    if !(num >= 0.0 && num <= 1_000_001.0
+        && den >= 0.5 && den <= 1_000_001.0)
+    {
+        return 0.0;
+    }
+    let ratio = num / den;
+    ratio
 }
 
 /// Minimum IDF-weighted score for a retrieval to count as a
@@ -241,33 +509,66 @@ fn score_article(
     let mut matched = 0usize;
     let mut matched_mass = 0.0f32;
     let mut title_match = false;
-    for (t, &w) in terms.iter().zip(weights.iter()) {
+    // Round 28 proof shaping: counted loop, each weight
+    // bounded to its idf range [0, 3] (the identity for
+    // weights from `idf`; a NaN/negative weight from
+    // anywhere else now contributes nothing instead of
+    // poisoning the score), and score/mass bounded to
+    // [0, 1000] (the identity for <= 12 terms at <= 12
+    // points each). Slices go through `get` (ai-tools
+    // pattern) so no str-boundary goal is needed.
+    for si in 0..terms.len() {
+        let t = &terms[si];
+        let w = bound_f32(weights.get(si).copied().unwrap_or(0.0), 0.0, 3.0);
         let in_title = title_l.contains(t.as_str());
         if in_title {
-            score += 2.5 * w;
+            score = bound_f32(score + 2.5 * w, 0.0, 1000.0);
             title_match = true;
         }
         // Count up to 3 body hits per term.
-        let mut n = 0;
+        let mut n = 0usize;
         let mut rest = body_l;
         while n < 3 {
             match rest.find(t.as_str()) {
                 Some(i) => {
-                    n += 1;
-                    rest = &rest[i + t.len()..];
+                    n = n.saturating_add(1);
+                    rest = rest.get(i.saturating_add(t.len())..).unwrap_or("");
                 }
                 None => break,
             }
         }
-        score += 0.5 * n as f32 * w;
+        // Round 28 fix iteration: decomposed guarded
+        // lets under literal bounds (score/w are
+        // bound_f32-clamped above, n <= 3 by the
+        // loop); the nested mul/add NotNan goals
+        // were past grind's depth in this context.
+        if score >= 0.0 && score <= 1000.0 && w >= 0.0 && w <= 3.0 {
+            let nf = n.min(3) as f32;
+            if nf >= 0.0 && nf <= 3.0 {
+                let half_hits = 0.5 * nf;
+                if half_hits >= 0.0 && half_hits <= 1.5 {
+                    let pts = half_hits * w;
+                    if pts >= 0.0 && pts <= 4.5 {
+                        score = bound_f32(score + pts, 0.0, 1000.0);
+                    }
+                }
+            }
+        }
         if in_title || n > 0 {
-            matched += 1;
-            matched_mass += w;
+            matched = matched.saturating_add(1);
+            matched_mass = bound_f32(matched_mass + w, 0.0, 1000.0);
         }
     }
-    let total_mass: f32 = weights.iter().sum();
+    let mut total_mass = 0.0f32;
+    for ti in 0..weights.len() {
+        total_mass = bound_f32(
+            total_mass + bound_f32(weights[ti], 0.0, 3.0),
+            0.0,
+            1000.0,
+        );
+    }
     let coverage = if total_mass > 0.0 {
-        matched_mass / total_mass
+        bound_f32(matched_mass / total_mass, 0.0, 1.0)
     } else {
         0.0
     };
@@ -292,7 +593,7 @@ fn relevant(matched: usize, title_match: bool, score: f32, coverage: f32) -> boo
 fn excerpt(body: &str) -> String {
     let clean: String = body
         .chars()
-        .filter(|c| *c != '<' && *c != '>' && !c.is_control() || *c == '\n')
+        .filter(|c| (*c != '<' && *c != '>' && !c.is_control()) || *c == '\n')
         .collect();
     let trimmed = clean.trim();
     if trimmed.chars().count() <= MAX_PASSAGE_CHARS {
@@ -361,7 +662,7 @@ fn search_text_store(store: &str, terms: &[String]) -> Option<Passage> {
         let (score, matched, title_match, coverage) =
             score_article(title_l, body_l, terms, &weights);
         // Passage.score is milliunits of the IDF-weighted score.
-        let score_milli = (score * 1000.0) as usize;
+        let score_milli = score_milli(score);
         if relevant(matched, title_match, score, coverage)
             && best.as_ref().map_or(true, |b| score_milli > b.score)
         {
@@ -384,14 +685,30 @@ fn read_article_at(
     store.seek(offset);
     let mut buf = alloc::vec![0u8; MAX_ARTICLE_BYTES];
     let mut got = 0usize;
-    while got < buf.len() {
+    // Counted loop (round 28, ai-stream read_exact
+    // pattern): each read that returns n > 0 advances
+    // got, so buf.len() steps always suffice.
+    for _step in 0..buf.len() {
+        if got >= buf.len() {
+            break;
+        }
         match store.read(&mut buf[got..]) {
             Ok(0) => break,
-            Ok(n) => got += n,
+            Ok(n) => got = got.saturating_add(n).min(buf.len()),
             Err(_) => break,
         }
     }
-    let text = core::str::from_utf8(&buf[..got]).ok()?;
+    // Round 28 bug fix: a multi-byte character
+    // straddling the MAX_ARTICLE_BYTES cut (or invalid
+    // bytes later in the buffer) made from_utf8 fail
+    // for the whole article, so a long non-ASCII
+    // article was unfindable. Parse the valid prefix
+    // instead (ai-tools pattern); identical when the
+    // buffer is valid UTF-8.
+    let text = match core::str::from_utf8(&buf[..got]) {
+        Ok(t) => t,
+        Err(e) => core::str::from_utf8(&buf[..e.valid_up_to()]).ok()?,
+    };
     parse_article(text)
 }
 
@@ -400,6 +717,59 @@ fn read_article_at(
 /// run's length is the term's df — one posting per distinct term
 /// per article — so IDF needs no extra index data: lower and
 /// upper bounds of the run give df in O(log records) reads.
+fn read_index_rec(
+    idx: &mut crate::fs::fat32::PagedFile,
+    i: u64,
+) -> Option<(u64, u64)> {
+    idx.seek(i.saturating_mul(16));
+    let mut b = [0u8; 16];
+    let mut got = 0usize;
+    for _step in 0..16 {
+        if got >= 16 {
+            break;
+        }
+        match idx.read(&mut b[got..]) {
+            Ok(0) => return None,
+            Ok(n) => got = got.saturating_add(n).min(16),
+            Err(_) => return None,
+        }
+    }
+    if got < 16 {
+        return None;
+    }
+    Some((
+        u64::from_le_bytes(b[0..8].try_into().ok()?),
+        u64::from_le_bytes(b[8..16].try_into().ok()?),
+    ))
+}
+
+/// Bound of `hash` in the index: first record with
+/// h >= hash (lower), or first with h > hash (upper,
+/// when `strict`). Counted loop (round 28): a u64
+/// record count binary-searches in at most 64 steps,
+/// so the cap is the identity and termination is
+/// structural for the proof.
+fn index_bound(
+    idx: &mut crate::fs::fat32::PagedFile,
+    hash: u64,
+    records: u64,
+    strict: bool,
+) -> Option<u64> {
+    let (mut lo, mut hi) = (0u64, records);
+    for _step in 0..64 {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo + (hi - lo) / 2;
+        match read_index_rec(idx, mid) {
+            Some((h, _)) if h < hash || (strict && h == hash) => lo = mid + 1,
+            Some(_) => hi = mid,
+            None => return None,
+        }
+    }
+    Some(lo)
+}
+
 fn index_offsets(
     idx: &mut crate::fs::fat32::PagedFile,
     hash: u64,
@@ -410,49 +780,27 @@ fn index_offsets(
     if records == 0 {
         return (0, out);
     }
-    let read_rec = |idx: &mut crate::fs::fat32::PagedFile, i: u64| -> Option<(u64, u64)> {
-        idx.seek(i * 16);
-        let mut b = [0u8; 16];
-        let mut got = 0;
-        while got < 16 {
-            match idx.read(&mut b[got..]) {
-                Ok(0) => return None,
-                Ok(n) => got += n,
-                Err(_) => return None,
-            }
-        }
-        Some((
-            u64::from_le_bytes(b[0..8].try_into().ok()?),
-            u64::from_le_bytes(b[8..16].try_into().ok()?),
-        ))
-    };
-    // Bound of hash: first record with h >= hash (lower), or
-    // first with h > hash (upper, when `strict`).
-    let bound = |idx: &mut crate::fs::fat32::PagedFile, strict: bool| -> Option<u64> {
-        let (mut lo, mut hi) = (0u64, records);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            match read_rec(idx, mid) {
-                Some((h, _)) if h < hash || (strict && h == hash) => lo = mid + 1,
-                Some(_) => hi = mid,
-                None => return None,
-            }
-        }
-        Some(lo)
-    };
-    let Some(start) = bound(idx, false) else {
+    let Some(start) = index_bound(idx, hash, records, false) else {
         return (0, out);
     };
-    let Some(end) = bound(idx, true) else {
+    let Some(end) = index_bound(idx, hash, records, true) else {
         return (0, out);
     };
-    let df = (end - start) as usize;
+    // Lower bound never exceeds upper for the same
+    // hash; stated as a guard (round 28 fix
+    // iteration) so the loop invariant i <= end
+    // holds at entry -- index_bound's contract
+    // alone does not relate the two calls.
+    if start > end {
+        return (0, out);
+    }
+    let df = end.saturating_sub(start) as usize;
     let mut i = start;
     while i < end && out.len() < cap {
-        match read_rec(idx, i) {
+        match read_index_rec(idx, i) {
             Some((_, off)) => {
                 out.push(off);
-                i += 1;
+                i = i.saturating_add(1);
             }
             None => break,
         }
@@ -508,7 +856,7 @@ fn search_indexed_in(dir: &str, terms: &[String]) -> Option<Passage> {
             })
         })
         .filter(|&n| n > 0)
-        .unwrap_or_else(|| ((idx.size() / 16) / 50).max(1) as usize);
+        .unwrap_or_else(|| ((idx.size() / 16) / 50).clamp(1, 1_000_000) as usize);
     // Per-term df (posting-run length) gives IDF weights; terms
     // are then tried rarest-first so the candidate cap is spent
     // on discriminating terms, not common ones.
@@ -525,12 +873,19 @@ fn search_indexed_in(dir: &str, terms: &[String]) -> Option<Passage> {
     // common term cannot make lookup unbounded.
     let mut candidates: Vec<u64> = Vec::new();
     for (_, offsets) in &per_term {
+        // Round 28 bug fix: the cap check used to break
+        // only the inner loop, so each further term
+        // pushed one more candidate past 128 (up to
+        // 128 + terms - 1). The cap is hard now.
+        if candidates.len() >= 128 {
+            break;
+        }
         for &off in offsets {
-            if !candidates.contains(&off) {
-                candidates.push(off);
-            }
             if candidates.len() >= 128 {
                 break;
+            }
+            if !candidates.contains(&off) {
+                candidates.push(off);
             }
         }
     }
@@ -545,7 +900,7 @@ fn search_indexed_in(dir: &str, terms: &[String]) -> Option<Passage> {
             terms,
             &weights,
         );
-        let score_milli = (score * 1000.0) as usize;
+        let score_milli = score_milli(score);
         if relevant(matched, title_match, score, coverage)
             && best.as_ref().map_or(true, |b| score_milli > b.score)
         {
@@ -589,9 +944,22 @@ pub fn lookup(query: &str) -> Option<Passage> {
 /// Passage text is data, not instructions: angle brackets were
 /// stripped in `excerpt`, so it cannot forge tool/ChatML markers.
 pub fn grounding_feedback(p: &Passage) -> String {
+    // Round 28 bug fix: the passage text cannot forge
+    // tool/ChatML markers (excerpt strips angle
+    // brackets), but the title and source were inserted
+    // raw, so a store/online title containing e.g.
+    // "<|im_end|>" could. Strip them the same way;
+    // identical for ordinary titles.
+    let clean = |s: &str| -> String {
+        s.chars()
+            .filter(|c| *c != '<' && *c != '>' && !c.is_control())
+            .collect()
+    };
+    let title = clean(&p.title);
+    let source = clean(&p.source);
     format!(
         "Local knowledge lookup result. Answer the question using only this passage, and cite it as [{}]. If the passage does not answer it, say so.\n\n[{}] (source: {})\n{}",
-        p.title, p.title, p.source, p.text
+        title, title, source, p.text
     )
 }
 
@@ -653,31 +1021,87 @@ fn url_encode(s: &str) -> String {
 /// Extract a JSON string field value (lenient, first occurrence).
 fn json_field(text: &str, key: &str) -> Option<String> {
     let pat = format!("\"{}\":", key);
-    let i = text.find(&pat)? + pat.len();
-    let rest = text[i..].trim_start();
+    let i = text.find(&pat)?.saturating_add(pat.len());
+    let rest = text.get(i..)?.trim_start();
     let rest = rest.strip_prefix('"')?;
+    // Counted loop over the collected chars (round 28):
+    // surrogate-pair lookahead needs indexing, and the
+    // i <= len invariant is stateable for the proof.
+    let chars: Vec<char> = rest.chars().collect();
     let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        i = i.saturating_add(1);
         match c {
             '"' => return Some(out),
-            '\\' => match chars.next() {
-                Some('n') => out.push(' '),
-                Some('u') => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    if let Ok(n) = u32::from_str_radix(&hex, 16) {
-                        if let Some(ch) = char::from_u32(n) {
-                            out.push(ch);
+            '\\' => {
+                if i >= chars.len() {
+                    break;
+                }
+                let e = chars[i];
+                i = i.saturating_add(1);
+                match e {
+                    // Round 28 bug fix: \r \t \b \f used
+                    // to fall through to the literal
+                    // letter, inserting stray r/t/b/f
+                    // into the passage. All whitespace
+                    // escapes become a space, as \n did.
+                    'n' | 'r' | 't' | 'b' | 'f' => out.push(' '),
+                    'u' => {
+                        let hex: String =
+                            chars.iter().skip(i).take(4).collect();
+                        i = i.saturating_add(4).min(chars.len());
+                        if let Ok(n) = u32::from_str_radix(&hex, 16) {
+                            if (0xD800..0xDC00).contains(&n) {
+                                // High surrogate: combine
+                                // with a following \uDC00-
+                                // \uDFFF escape. Round 28
+                                // bug fix: pairs used to be
+                                // dropped entirely, so any
+                                // astral character (emoji)
+                                // vanished from the passage.
+                                // A lone surrogate is still
+                                // dropped; a following escape
+                                // that is not a low surrogate
+                                // is then processed normally.
+                                let pair: String =
+                                    chars.iter().skip(i).take(6).collect();
+                                let low = pair
+                                    .strip_prefix("\\u")
+                                    .and_then(|h| {
+                                        u32::from_str_radix(h, 16).ok()
+                                    })
+                                    .filter(|m| {
+                                        (0xDC00..0xE000).contains(m)
+                                    });
+                                if let Some(m) = low {
+                                    i = i
+                                        .saturating_add(6)
+                                        .min(chars.len());
+                                    let cp = 0x10000
+                                        + ((n - 0xD800) << 10)
+                                        + (m - 0xDC00);
+                                    if let Some(ch) = char::from_u32(cp) {
+                                        out.push(ch);
+                                    }
+                                }
+                            } else if let Some(ch) = char::from_u32(n) {
+                                out.push(ch);
+                            }
                         }
                     }
+                    other => out.push(other),
                 }
-                Some(other) => out.push(other),
-                None => break,
-            },
+            }
             c => out.push(c),
         }
         if out.len() > 4096 {
-            break;
+            // Round 28 bug fix: this used to break to
+            // None, so any extract over 4096 chars made
+            // the whole online lookup fail. Return the
+            // truncated value; excerpt caps it further.
+            return Some(out);
         }
     }
     None

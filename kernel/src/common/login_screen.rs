@@ -12,6 +12,47 @@ use crate::println;
 use crate::drivers::vesa::{self, VesaDriver, colors};
 use crate::desktop;
 
+
+/// Clamp a blend factor to [0, 1]; NaN maps to 0.
+/// Mirror of the Rattle component's unit().
+fn unit(v: f32) -> f32 {
+    if !(v >= 0.0) {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+/// Dimension/coordinate as f32, clamped to
+/// [0, 16384] so the cast is exact.
+fn dim_f32(v: u32) -> f32 {
+    if v > 16384 {
+        16384.0
+    } else {
+        v as f32
+    }
+}
+
+/// a / b for dimensions, as a unit ratio
+/// (0 when b is 0). Round 28 fix iteration:
+/// carries the gradient division in a guarded
+/// helper (wallpaper ratio_dim shape) so the
+/// Rattle NotNan goal is provable; in-domain
+/// values are unchanged.
+fn ratio_dim(a: u32, b: u32) -> f32 {
+    let af = dim_f32(a);
+    let bf = dim_f32(b);
+    if !(af >= 0.0 && af <= 16384.0) {
+        return 0.0;
+    }
+    if !(bf >= 1.0 && bf <= 16384.0) {
+        return 0.0;
+    }
+    unit(af / bf)
+}
+
 /// Color palette for login screen
 mod palette {
     use super::vesa::colors;
@@ -113,8 +154,14 @@ impl LoginScreen {
         }
 
         let info = driver.info();
-        let screen_w = info.width as i32;
-        let screen_h = info.height as i32;
+        // Round 28 fix iteration: saturate the u32
+        // dims at i32::MAX instead of wrapping
+        // negative at >= 2^31 (the cast goal was
+        // unprovable; min-then-cast is the proved
+        // draw_input_field shape). Every real
+        // screen (< 2^31) is unchanged.
+        let screen_w = info.width.min(2147483647) as i32;
+        let screen_h = info.height.min(2147483647) as i32;
 
         // TK2-15: render into the backbuffer and flip in one bulk copy
         // (TK-02 pattern, as the desktop does). The login screen used
@@ -141,8 +188,10 @@ impl LoginScreen {
         // Draw a simple white rectangle in center as test
         let rect_w = 400u32;
         let rect_h = 300u32;
-        let rect_x = (screen_w - rect_w as i32) / 2;
-        let rect_y = (screen_h - rect_h as i32) / 2;
+        // Saturating: dims >= 2^31 cast to negative i32
+        // and the plain subtraction overflowed (Rattle r28).
+        let rect_x = screen_w.saturating_sub(rect_w as i32) / 2;
+        let rect_y = screen_h.saturating_sub(rect_h as i32) / 2;
 
         driver.fill_rect(rect_x, rect_y, rect_w, rect_h, palette::CARD_BG);
         driver.draw_rect(rect_x, rect_y, rect_w, rect_h, palette::INPUT_BORDER);
@@ -170,7 +219,12 @@ impl LoginScreen {
         driver.draw_text_prop(&self.username, input_x + 8, rect_y + 132, palette::TEXT_PRIMARY, 1);
         // Draw cursor if focused
         if self.focused_field == Field::Username {
-            let cursor_x = input_x + 8 + (self.username.len() as i32 * 8);
+            // Saturating cursor (draw_input_field
+            // shape): field cap is 32 chars, so
+            // in-domain values are unchanged; the
+            // unbounded len cast/mul goals go away.
+            let cursor_x = input_x.saturating_add(8)
+                .saturating_add((self.username.len().min(1048576) as i32).saturating_mul(8));
             driver.fill_rect(cursor_x, rect_y + 128, 2, 18, palette::TEXT_PRIMARY);
         }
 
@@ -185,7 +239,8 @@ impl LoginScreen {
         driver.draw_text_prop(&bullets, input_x + 8, rect_y + 172, palette::TEXT_PRIMARY, 1);
         // Draw cursor if focused
         if self.focused_field == Field::Password {
-            let cursor_x = input_x + 8 + (self.password.len() as i32 * 8);
+            let cursor_x = input_x.saturating_add(8)
+                .saturating_add((self.password.len().min(1048576) as i32).saturating_mul(8));
             driver.fill_rect(cursor_x, rect_y + 168, 2, 18, palette::TEXT_PRIMARY);
         }
 
@@ -230,13 +285,21 @@ impl LoginScreen {
         }
 
         let info = driver.info();
-        let screen_w = info.width as i32;
-        let screen_h = info.height as i32;
+        // Round 28 fix iteration: saturate the u32
+        // dims at i32::MAX instead of wrapping
+        // negative at >= 2^31 (the cast goal was
+        // unprovable; min-then-cast is the proved
+        // draw_input_field shape). Every real
+        // screen (< 2^31) is unchanged.
+        let screen_w = info.width.min(2147483647) as i32;
+        let screen_h = info.height.min(2147483647) as i32;
 
         let rect_w = 400u32;
         let rect_h = 300u32;
-        let rect_x = (screen_w - rect_w as i32) / 2;
-        let rect_y = (screen_h - rect_h as i32) / 2;
+        // Saturating: dims >= 2^31 cast to negative i32
+        // and the plain subtraction overflowed (Rattle r28).
+        let rect_x = screen_w.saturating_sub(rect_w as i32) / 2;
+        let rect_y = screen_h.saturating_sub(rect_h as i32) / 2;
 
         let input_x = rect_x + 120;
         let input_w = 240;
@@ -255,7 +318,12 @@ impl LoginScreen {
         driver.draw_rect(input_x, rect_y + 125, input_w, input_h, username_bg);
         driver.draw_text_prop(&self.username, input_x + 8, rect_y + 132, palette::TEXT_PRIMARY, 1);
         if self.focused_field == Field::Username {
-            let cursor_x = input_x + 8 + (self.username.len() as i32 * 8);
+            // Saturating cursor (draw_input_field
+            // shape): field cap is 32 chars, so
+            // in-domain values are unchanged; the
+            // unbounded len cast/mul goals go away.
+            let cursor_x = input_x.saturating_add(8)
+                .saturating_add((self.username.len().min(1048576) as i32).saturating_mul(8));
             driver.fill_rect(cursor_x, rect_y + 128, 2, 18, palette::TEXT_PRIMARY);
         }
 
@@ -268,7 +336,8 @@ impl LoginScreen {
         let bullets: alloc::string::String = (0..self.password.len()).map(|_| '•').collect();
         driver.draw_text_prop(&bullets, input_x + 8, rect_y + 172, palette::TEXT_PRIMARY, 1);
         if self.focused_field == Field::Password {
-            let cursor_x = input_x + 8 + (self.password.len() as i32 * 8);
+            let cursor_x = input_x.saturating_add(8)
+                .saturating_add((self.password.len().min(1048576) as i32).saturating_mul(8));
             driver.fill_rect(cursor_x, rect_y + 168, 2, 18, palette::TEXT_PRIMARY);
         }
 
@@ -292,95 +361,121 @@ impl LoginScreen {
     }
 
     /// Draw gradient background (horizontal lines with interpolated colors)
+    /// Dead code (never called); arithmetic hardened
+    /// round 28 (Rattle proved-build prep) so extreme
+    /// arguments saturate instead of overflowing.
+    /// In-domain behaviour is unchanged.
     fn draw_gradient_background(&self, driver: &mut VesaDriver, screen_w: i32, screen_h: i32) {
-        for y in 0..screen_h {
-            let t = y as f32 / screen_h as f32;
+        if screen_w <= 0 || screen_h <= 0 {
+            return;
+        }
+        let rows = screen_h.min(16384) as u32;
+        let width = screen_w.min(16384) as u32;
+        for y in 0..rows {
+            let t = ratio_dim(y, rows);
             let color = self.interpolate_color(palette::BG_TOP, palette::BG_BOTTOM, t);
-            driver.hline(0, y, screen_w as u32, color);
+            driver.hline(0, y as i32, width, color);
         }
     }
-    
-    /// Interpolate between two colors
+
+    /// Interpolate between two colors. t is clamped
+    /// to [0, 1] (NaN -> 0) and each channel to
+    /// [0, 255], so out-of-domain t saturates at an
+    /// endpoint instead of wrapping into the alpha
+    /// byte; in-domain values are unchanged.
     fn interpolate_color(&self, c1: u32, c2: u32, t: f32) -> u32 {
-        let r1 = ((c1 >> 16) & 0xFF) as f32;
-        let g1 = ((c1 >> 8) & 0xFF) as f32;
-        let b1 = (c1 & 0xFF) as f32;
-        
-        let r2 = ((c2 >> 16) & 0xFF) as f32;
-        let g2 = ((c2 >> 8) & 0xFF) as f32;
-        let b2 = (c2 & 0xFF) as f32;
-        
-        let r = (r1 + (r2 - r1) * t) as u32;
-        let g = (g1 + (g2 - g1) * t) as u32;
-        let b = (b1 + (b2 - b1) * t) as u32;
-        
+        let t = if !(t >= 0.0) {
+            0.0
+        } else if t > 1.0 {
+            1.0
+        } else {
+            t
+        };
+        let chan = |a: u32, b: u32| -> u32 {
+            let v = a as f32 + (b as f32 - a as f32) * t;
+            if !(v >= 0.0) {
+                0
+            } else if v > 255.0 {
+                255
+            } else {
+                v as u32
+            }
+        };
+        let r = chan((c1 >> 16) & 0xFF, (c2 >> 16) & 0xFF);
+        let g = chan((c1 >> 8) & 0xFF, (c2 >> 8) & 0xFF);
+        let b = chan(c1 & 0xFF, c2 & 0xFF);
+
         0xFF000000 | (r << 16) | (g << 8) | b
     }
-    
+
     /// Draw logo (simple globe/circle with lines)
     fn draw_logo(&self, driver: &mut VesaDriver, cx: i32, cy: i32) {
         let radius = 20i32;
         let color = palette::BUTTON_BG;
-        
+
         // Draw circle outline
         driver.draw_circle(cx, cy, radius, color);
-        
+
         // Draw horizontal line through center
-        driver.hline(cx - radius, cy, (radius * 2) as u32 + 1, color);
-        
-        // Draw vertical line through center  
-        driver.vline(cx, cy - radius, (radius * 2) as u32 + 1, color);
-        
+        driver.hline(cx.saturating_sub(radius), cy, (radius * 2) as u32 + 1, color);
+
+        // Draw vertical line through center
+        driver.vline(cx, cy.saturating_sub(radius), (radius * 2) as u32 + 1, color);
+
         // Draw curved lines to represent globe (simplified as smaller circles)
         driver.draw_circle(cx, cy, radius - 7, color);
     }
-    
+
     /// Draw an input field
-    fn draw_input_field(&self, driver: &mut VesaDriver, x: i32, y: i32, w: u32, h: u32, 
+    fn draw_input_field(&self, driver: &mut VesaDriver, x: i32, y: i32, w: u32, h: u32,
                         text: &str, focused: bool) {
         // Background
         driver.fill_rect(x, y, w, h, colors::WHITE);
-        
+
         // Border
         let border_color = if focused { palette::INPUT_BORDER_FOCUS } else { palette::INPUT_BORDER };
         driver.draw_rect(x, y, w, h, border_color);
-        
+
         // If focused, draw thicker border effect
         if focused {
-            driver.draw_rect(x - 1, y - 1, w + 2, h + 2, border_color);
+            driver.draw_rect(x.saturating_sub(1), y.saturating_sub(1),
+                w.saturating_add(2), h.saturating_add(2), border_color);
         }
-        
+
         // Text (with padding)
-        let text_x = x + 12;
-        let text_y = y + (h as i32 - 8) / 2; // Vertically centered (8 = char height)
+        let text_x = x.saturating_add(12);
+        let text_y = y.saturating_add((h.min(16384) as i32 - 8) / 2); // Vertically centered (8 = char height)
         driver.draw_text_prop(text, text_x, text_y, palette::TEXT_PRIMARY, 1);
-        
+
         // Draw cursor if focused
         if focused {
-            let cursor_x = text_x + (text.len() as i32 * 8) + 2;
-            driver.vline(cursor_x, text_y - 2, 12, palette::TEXT_PRIMARY);
+            let cursor_x = text_x
+                .saturating_add((text.len().min(1048576) as i32).saturating_mul(8))
+                .saturating_add(2);
+            driver.vline(cursor_x, text_y.saturating_sub(2), 12, palette::TEXT_PRIMARY);
         }
     }
-    
+
     /// Draw a button
     fn draw_button(&self, driver: &mut VesaDriver, x: i32, y: i32, w: u32, h: u32,
                    text: &str, focused: bool) {
         // Button background
         let bg_color = if focused { palette::BUTTON_HOVER } else { palette::BUTTON_BG };
         driver.fill_rect(x, y, w, h, bg_color);
-        
+
         // Button text (centered)
-        let text_width = text.len() as i32 * 8 * 2; // scale 2
-        let text_x = x + (w as i32 - text_width) / 2;
-        let text_y = y + (h as i32 - 8 * 2) / 2; // Vertically centered
+        let text_width = (text.len().min(1048576) as i32).saturating_mul(16); // scale 2
+        let text_x = x.saturating_add((w.min(16384) as i32).saturating_sub(text_width) / 2);
+        let text_y = y.saturating_add((h.min(16384) as i32 - 8 * 2) / 2); // Vertically centered
         driver.draw_text_prop(text, text_x, text_y, palette::BUTTON_TEXT, 2);
-        
+
         // Focus indicator
         if focused {
-            driver.draw_rect(x - 2, y - 2, w + 4, h + 4, palette::BUTTON_BG);
+            driver.draw_rect(x.saturating_sub(2), y.saturating_sub(2),
+                w.saturating_add(4), h.saturating_add(4), palette::BUTTON_BG);
         }
     }
-    
+
     // TK-21: the old draw_hint_box() printed the default accounts
     // (usernames and passwords) in plain text. It was dead code
     // (never called from draw()), but the credential strings are now

@@ -39,9 +39,9 @@
 //!   domain: last two labels, last three for a small built-in
 //!   list of two-level public suffixes (co.uk and friends).
 //!   There is no full public-suffix list in-tree, so a host
-//!   under an unlisted two-level suffix (e.g. foo.github.io)
-//!   is treated as same-site with its siblings — documented
-//!   limit. IP hosts and localhost are their own site, port
+//!   under an unlisted two-level suffix is treated as
+//!   same-site with its siblings — documented limit
+//!   (github.io and friends are in the list below). IP hosts and localhost are their own site, port
 //!   is ignored, as in the spec. A redirect to a different
 //!   site makes the rest of the chain cross-site (the HTTP
 //!   client rewrites the initiator on such a hop), so a typed
@@ -55,12 +55,22 @@
 //! - No Domain attribute = host-only cookie. A Domain attribute
 //!   must domain-match the request host or the cookie is rejected;
 //!   for IP hosts only an exact match is accepted (no suffix).
+//!   A Domain that is a public suffix (single label, or in the
+//!   two-level suffix list below: co.uk, github.io, ...) is
+//!   rejected, so no supercookies for sibling sites (round 28).
+//!   Cookie names must be RFC 7230 tokens and values must not
+//!   contain control characters, so a stored cookie can never
+//!   inject CR/LF into an outgoing Cookie header (round 28).
+//!   `__Secure-` requires Secure; `__Host-` requires Secure,
+//!   an explicit Path=/ and no Domain attribute (round 28).
 //! - Default path is the directory of the request path.
 //! - Send matching: domain (exact for host-only, dot-boundary
 //!   suffix otherwise), path (equal / prefix ending in '/' /
 //!   prefix followed by '/'), expiry, Secure only over https.
 //! - A Secure cookie set from a non-secure origin is rejected
-//!   (as in Chrome), except for localhost / 127.0.0.1.
+//!   (as in Chrome), except for localhost / 127.0.0.1, which
+//!   are also sent their Secure cookies over http (round 28:
+//!   previously stored from localhost but never sent).
 //! - HttpOnly cookies are sent but hidden from document.cookie,
 //!   and JS cannot overwrite or delete them.
 //! - Max-Age <= 0 or a past Expires deletes the cookie.
@@ -159,7 +169,7 @@ fn now_unix() -> Option<u64> {
 
 fn next_seq() -> u64 {
     let mut s = SEQ.lock();
-    *s += 1;
+    *s = s.saturating_add(1);
     *s
 }
 
@@ -175,20 +185,26 @@ fn esc(s: &str) -> String {
 fn unesc(s: &str) -> String {
     let b = s.as_bytes();
     let mut out: Vec<u8> = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
+    let mut i = 0usize;
+    // Counted (round 28): every step consumes at least one
+    // input byte, so b.len() steps always suffice.
+    for _step in 0..b.len() {
+        if i >= b.len() {
+            break;
+        }
+        if b[i] == b'%' && i.saturating_add(2) < b.len() {
             if let Ok(v) = u8::from_str_radix(
-                core::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""),
+                core::str::from_utf8(&b[i.saturating_add(1)..i.saturating_add(3)])
+                    .unwrap_or(""),
                 16,
             ) {
                 out.push(v);
-                i += 3;
+                i = i.saturating_add(3);
                 continue;
             }
         }
         out.push(b[i]);
-        i += 1;
+        i = i.saturating_add(1);
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -220,7 +236,7 @@ fn load() {
                         continue;
                     }
                 }
-                jar.push(Cookie {
+                let cookie = Cookie {
                     name: unesc(f[0]),
                     value: unesc(f[1]),
                     domain: unesc(f[2]),
@@ -240,11 +256,37 @@ fn load() {
                         String::from("browser")
                     },
                     seq: 0, // renumbered below, file order = age order
-                });
+                };
+                // Round 28: the file is not trusted to obey
+                // the jar limits. Same name/value validation
+                // as Set-Cookie (a %-escaped CR/LF in the
+                // file must not reach an outgoing header),
+                // duplicates replace, and the 200 cap holds
+                // during load (oldest first in the file).
+                if !valid_cookie_name(&cookie.name)
+                    || !valid_cookie_value(&cookie.value)
+                    || cookie.domain.is_empty()
+                    || cookie.name.len().saturating_add(cookie.value.len()) > MAX_PAIR
+                {
+                    continue;
+                }
+                if let Some(old) = jar.iter_mut().find(|c| {
+                    c.name == cookie.name
+                        && c.domain == cookie.domain
+                        && c.path == cookie.path
+                        && c.partition == cookie.partition
+                }) {
+                    *old = cookie;
+                } else {
+                    if jar.len() >= MAX_COOKIES {
+                        jar.remove(0);
+                    }
+                    jar.push(cookie);
+                }
             }
             let n = jar.len();
             for (i, c) in jar.iter_mut().enumerate() {
-                c.seq = (i + 1) as u64;
+                c.seq = (i as u64).saturating_add(1);
             }
             *SEQ.lock() = n as u64;
             if n > 0 {
@@ -333,10 +375,13 @@ fn matches(c: &Cookie, scheme: &str, host: &str, path: &str, now: Option<u64>) -
             return false;
         }
     }
-    if c.secure && scheme != "https" {
+    let host = host.to_ascii_lowercase();
+    // Secure cookies are sent over https, and to localhost /
+    // 127.0.0.1 over http (potentially trustworthy; round 28
+    // fix: they could be set from localhost but never sent).
+    if c.secure && scheme != "https" && host != "localhost" && host != "127.0.0.1" {
         return false;
     }
-    let host = host.to_ascii_lowercase();
     let domain_ok = if c.host_only {
         host == c.domain
     } else {
@@ -389,23 +434,120 @@ const TWO_LEVEL_SUFFIXES: &[&str] = &[
 /// Registrable domain ("site" without scheme) for a host:
 /// the host itself for IPs, localhost and single labels;
 /// otherwise eTLD+1 per the small suffix list above.
-pub fn registrable_domain(host: &str) -> String {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() || is_ip(&host) || !host.contains('.') {
-        return host;
+pub fn registrable_domain(host: &str) -> String
+{
+    // Round 28 fix iteration (proved-build goals): counted
+    // scans with sentinel dot positions (no Option), the
+    // trimmed ASCII-lowercased host built byte by byte
+    // (non-ASCII chars copied whole via push_str of the
+    // char segment, so length is preserved exactly), and
+    // the suffix built the same way instead of slicing.
+    // That is what makes the ensures length bound follow
+    // from the loop invariants: each step appends at most
+    // the bytes it consumes. Behaviour is unchanged.
+    let bytes = host.as_bytes();
+    // Trim trailing dots: end is just past the last
+    // non-dot byte (0 for an all-dots / empty host).
+    let mut end = 0usize;
+    for ti in 0..bytes.len() {
+        if bytes[ti] != b'.' {
+            end = ti.saturating_add(1);
+        }
     }
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() <= 2 {
-        return host;
+    let mut lower = String::new();
+    let mut dots = 0usize;
+    let mut last = 0usize;
+    let mut second = 0usize;
+    let mut third = 0usize;
+    // pending = bytes seen so far of an unfinished
+    // non-ASCII char starting at char_start.
+    let mut pending = 0usize;
+    let mut char_len = 0usize;
+    let mut char_start = 0usize;
+    for i in 0..end {
+        let b = bytes[i];
+        if pending > 0 {
+            pending = pending.saturating_add(1);
+            if pending >= char_len {
+                lower.push_str(
+                    host.get(char_start..i.saturating_add(1)).unwrap_or(""),
+                );
+                pending = 0;
+                char_start = i.saturating_add(1);
+            }
+        } else if b < 128 {
+            lower.push(b.to_ascii_lowercase() as char);
+            char_start = i.saturating_add(1);
+            if b == b'.' {
+                third = second;
+                second = last;
+                last = i;
+                dots = dots.saturating_add(1);
+            }
+        } else {
+            char_start = i;
+            pending = 1;
+            char_len = if b >= 240 {
+                4
+            } else if b >= 224 {
+                3
+            } else {
+                2
+            };
+        }
     }
-    let last_two = alloc::format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    if TWO_LEVEL_SUFFIXES.contains(&last_two.as_str()) {
-        // eTLD is two labels: site is three (or the whole host
-        // if it has exactly three).
-        labels[labels.len() - 3..].join(".")
+    let _ = last;
+    if end == 0 || is_ip(&lower) || dots == 0 {
+        return lower;
+    }
+    if dots <= 1 {
+        return lower;
+    }
+    // dots >= 2, so `second` is the second-last dot.
+    let last_two = lower.get(second.saturating_add(1)..).unwrap_or("");
+    let cut = if TWO_LEVEL_SUFFIXES.contains(&last_two) {
+        // eTLD is two labels: site is three (or the whole
+        // host if it has exactly three labels, dots == 2).
+        if dots >= 3 {
+            third.saturating_add(1)
+        } else {
+            0
+        }
     } else {
-        last_two
+        second.saturating_add(1)
+    };
+    let lbytes = lower.as_bytes();
+    let mut site = String::new();
+    let mut spend = 0usize;
+    let mut schar_len = 0usize;
+    let mut schar_start = cut;
+    for j in cut..lbytes.len() {
+        let b = lbytes.get(j).copied().unwrap_or(0);
+        if spend > 0 {
+            spend = spend.saturating_add(1);
+            if spend >= schar_len {
+                site.push_str(
+                    lower.get(schar_start..j.saturating_add(1)).unwrap_or(""),
+                );
+                spend = 0;
+                schar_start = j.saturating_add(1);
+            }
+        } else if b < 128 {
+            site.push(b as char);
+            schar_start = j.saturating_add(1);
+        } else {
+            schar_start = j;
+            spend = 1;
+            schar_len = if b >= 240 {
+                4
+            } else if b >= 224 {
+                3
+            } else {
+                2
+            };
+        }
     }
+    site
 }
 
 /// Schemeful same-site test between an initiator URL and a
@@ -439,13 +581,23 @@ fn same_site_allows(c: &Cookie, scheme: &str, host: &str, ctx: &RequestContext) 
 // ---- Set-Cookie parsing ----
 
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp as i64 + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
+    // Saturating throughout (round 28): callers validate
+    // the date, so values are small; this only removes
+    // overflow obligations at the type extremes.
+    let y = if m <= 2 { y.saturating_sub(1) } else { y };
+    let era = if y >= 0 { y } else { y.saturating_sub(399) } / 400;
+    let yoe = y.saturating_sub(era.saturating_mul(400));
+    let mp = (m.saturating_add(9)) % 12;
+    let doy = (153i64.saturating_mul(mp as i64).saturating_add(2)) / 5
+        + (d as i64).saturating_sub(1);
+    let doe = yoe
+        .saturating_mul(365)
+        .saturating_add(yoe / 4)
+        .saturating_sub(yoe / 100)
+        .saturating_add(doy);
+    era.saturating_mul(146097)
+        .saturating_add(doe)
+        .saturating_sub(719468)
 }
 
 /// Parse an Expires date. Accepts IMF-fixdate
@@ -457,69 +609,218 @@ fn parse_expires(s: &str) -> Option<u64> {
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
     ];
     let lower = s.to_ascii_lowercase();
-    let month = MONTHS
-        .iter()
-        .position(|m| lower.contains(m))
-        .map(|i| i as u32 + 1)?;
-    // Time hh:mm:ss.
-    let (mut hh, mut mm, mut ss) = (0i64, 0i64, 0i64);
-    if let Some(colon) = lower.find(':') {
-        let before: String = lower[..colon]
-            .chars()
-            .rev()
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        hh = before.parse().unwrap_or(0);
-        let rest = &lower[colon + 1..];
-        let mut it = rest.splitn(2, ':');
-        mm = it
-            .next()
-            .map(|t| t.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
-            .and_then(|t| t.parse().ok())
-            .unwrap_or(0);
-        ss = it
-            .next()
-            .map(|t| t.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
-            .and_then(|t| t.parse().ok())
-            .unwrap_or(0);
-    }
-    // Numbers outside the time: day (1..=31) and year.
-    let mut day: Option<i64> = None;
-    let mut year: Option<i64> = None;
-    for tok in lower.split(|c: char| !c.is_ascii_digit()) {
-        if tok.is_empty() {
-            continue;
-        }
-        // Skip the time fields: they sit next to ':' — handled by
-        // checking the token is not part of hh:mm:ss. Simpler:
-        // day/year tokens are the ones we have not consumed and
-        // a 4-digit (or 2-digit >= 70 / <= 69) token is a year.
-        let v: i64 = match tok.parse() {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if tok.len() == 4 && (1601..=9999).contains(&v) {
-            year = Some(v);
-        } else if day.is_none() && (1..=31).contains(&v) && tok.len() <= 2 {
-            // Could be hh; the first such token in IMF-fixdate is
-            // the day (it precedes the time), and in asctime the
-            // day also precedes the time.
-            day = Some(v);
-        } else if year.is_none() && tok.len() == 2 {
-            // 2-digit year (RFC 850): 70..=99 -> 19xx, else 20xx.
-            year = Some(if v >= 70 { 1900 + v } else { 2000 + v });
+    // Round 28 fix iteration: counted scans and sentinel
+    // values throughout (no iterator closures indexing
+    // bytes, no Option day/year), capped digit values.
+    // Behaviour is unchanged: month is the first in list
+    // order contained in the string, as `position` gave.
+    let mut month = 0u32;
+    for mi in 0..12usize {
+        if month == 0 && lower.contains(MONTHS.get(mi).copied().unwrap_or("")) {
+            month = (mi as u32).saturating_add(1);
         }
     }
-    let days = days_from_civil(year?, month, day? as u32);
-    let unix = days * 86400 + hh * 3600 + mm * 60 + ss;
+    if month == 0 {
+        return None;
+    }
+    // Time hh:mm:ss. Round 28: fields are range-checked
+    // (hour <= 23, minute/second <= 59; an out-of-range or
+    // unparseable field rejects the date). Before, a huge
+    // hour overflowed `hh * 3600` and panicked, and
+    // 99:99:99 was accepted. The time span is blanked out
+    // of `scrubbed` so its numbers cannot be mistaken for
+    // the day or year below (before, a missing day was
+    // silently taken from the hour).
+    let bytes = lower.as_bytes();
+    let mut colon = bytes.len();
+    let mut has_colon = false;
+    for ci in 0..bytes.len() {
+        if !has_colon && bytes[ci] == b':' {
+            colon = ci;
+            has_colon = true;
+        }
+    }
+    let (mut hh, mut mm, mut ss) = (0u32, 0u32, 0u32);
+    let mut scrubbed = lower.clone();
+    if has_colon {
+        // Span start: just past the last non-digit before
+        // the colon. Span end: first byte at/after the
+        // colon that is neither a digit nor a colon.
+        let mut start = 0usize;
+        for si in 0..colon {
+            if !bytes[si].is_ascii_digit() {
+                start = si.saturating_add(1);
+            }
+        }
+        let mut end = bytes.len();
+        let mut found_end = false;
+        for ei in colon..bytes.len() {
+            if !found_end && !(bytes[ei].is_ascii_digit() || bytes[ei] == b':') {
+                end = ei;
+                found_end = true;
+            }
+        }
+        // Fields split on ':'; hh required, mm/ss optional
+        // but must be non-empty when present, extras
+        // ignored -- exactly the split/parse shape this
+        // replaces. Values cap at 1000, past every limit,
+        // so a huge field rejects like an overflowing
+        // parse did.
+        let mut field = 0usize;
+        let mut cur = 0u32;
+        let mut curlen = 0usize;
+        let mut bad = false;
+        for fi in start..end.saturating_add(1) {
+            let b = if fi < end {
+                bytes.get(fi).copied().unwrap_or(b':')
+            } else {
+                b':'
+            };
+            if b == b':' {
+                if field == 0 {
+                    if curlen == 0 {
+                        bad = true;
+                    }
+                    hh = cur;
+                } else if field == 1 {
+                    if curlen == 0 {
+                        bad = true;
+                    }
+                    mm = cur;
+                } else if field == 2 {
+                    if curlen == 0 {
+                        bad = true;
+                    }
+                    ss = cur;
+                }
+                field = field.saturating_add(1);
+                cur = 0;
+                curlen = 0;
+            } else if b.is_ascii_digit() {
+                cur = cur
+                    .saturating_mul(10)
+                    .saturating_add((b - b'0') as u32);
+                if cur > 1000 {
+                    cur = 1000;
+                }
+                curlen = curlen.saturating_add(1);
+            } else {
+                // Unreachable: the span construction above
+                // leaves only digits and colons in
+                // start..end. The guard states that for
+                // the proof (the loop invariant does not
+                // carry the span contents); a non-digit
+                // field rejects the date, as a failed
+                // parse did.
+                bad = true;
+            }
+        }
+        if bad || hh > 23 || mm > 59 || ss > 59 {
+            return None;
+        }
+        let mut blanked: Vec<u8> = scrubbed.into_bytes();
+        for bi in start..end {
+            if let Some(b) = blanked.get_mut(bi) {
+                *b = b' ';
+            }
+        }
+        scrubbed = String::from_utf8_lossy(&blanked).into_owned();
+    }
+    // Numbers outside the time: day (1..=31) and year,
+    // 0 = not seen yet (valid values are never 0). One
+    // counted pass over digit runs, flushed on each
+    // separator and at the end; values cap at 100000,
+    // past every accepted range, so an overflowing token
+    // is ignored like an unparseable one was. A 4-digit
+    // year overwrites, a day and a 2-digit year are
+    // first-wins -- as before.
+    let sbytes = scrubbed.as_bytes();
+    let mut day = 0u32;
+    let mut year = 0u32;
+    let mut cur = 0u32;
+    let mut curlen = 0usize;
+    for ti in 0..sbytes.len().saturating_add(1) {
+        let b = sbytes.get(ti).copied().unwrap_or(b' ');
+        if b.is_ascii_digit() {
+            cur = cur
+                .saturating_mul(10)
+                .saturating_add((b - b'0') as u32);
+            if cur > 100000 {
+                cur = 100000;
+            }
+            curlen = curlen.saturating_add(1);
+        } else {
+            if curlen == 4 && (1601..=9999).contains(&cur) {
+                year = cur;
+            } else if day == 0 && (1..=31).contains(&cur) && curlen <= 2 {
+                day = cur;
+            } else if year == 0 && curlen == 2 {
+                // 2-digit year (RFC 850): 70..=99 -> 19xx,
+                // else 20xx. cur <= 99 here (2 digits);
+                // the min() states it for the proof.
+                year = if cur >= 70 {
+                    1900u32.saturating_add(cur.min(99))
+                } else {
+                    2000u32.saturating_add(cur.min(99))
+                };
+            }
+            cur = 0;
+            curlen = 0;
+        }
+    }
+    if year == 0 || day == 0 {
+        return None;
+    }
+    // Round 28: the day must exist in the month (31 Feb
+    // previously rolled over into March).
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month: u32 = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+    };
+    if day > days_in_month {
+        return None;
+    }
+    let days = days_from_civil(year as i64, month, day);
+    let unix = days
+        .saturating_mul(86400)
+        .saturating_add((hh as i64).saturating_mul(3600))
+        .saturating_add((mm as i64).saturating_mul(60))
+        .saturating_add(ss as i64);
     if unix < 0 {
         Some(0)
     } else {
         Some(unix as u64)
     }
+}
+
+/// Round 28: cookie names must be RFC 7230 tokens. Before,
+/// spaces and even CR/LF were accepted and later emitted
+/// verbatim in the outgoing Cookie header (injection).
+fn valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-'
+                        | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+                )
+        })
+}
+
+/// Round 28: values must not contain control characters
+/// (CR/LF header injection); spaces and other printable
+/// characters keep their previous behaviour.
+fn valid_cookie_value(value: &str) -> bool {
+    value.bytes().all(|b| b >= 0x20 && b != 0x7f)
 }
 
 enum Parsed {
@@ -545,18 +846,30 @@ fn parse_set_cookie(
         Some((n, v)) => (n.trim(), v.trim()),
         None => return None,
     };
-    if name.is_empty() || name.len() + value.len() > MAX_PAIR {
+    if !valid_cookie_name(name)
+        || name.len().saturating_add(value.len()) > MAX_PAIR
+    {
         return None;
     }
     // Strip one pair of surrounding quotes from the value.
+    // get(), not indexing (round 28 fix iteration): the
+    // range is in bounds and on char boundaries (the
+    // quotes are ASCII), so this is the same slice with
+    // no fits obligation.
     let value = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-        &value[1..value.len() - 1]
+        value
+            .get(1..value.len().saturating_sub(1))
+            .unwrap_or(value)
     } else {
         value
     };
+    if !valid_cookie_value(value) {
+        return None;
+    }
 
     let mut domain: Option<String> = None;
     let mut path: Option<String> = None;
+    let mut had_path_attr = false;
     let mut expires: Option<u64> = None;
     let mut max_age: Option<i64> = None;
     let mut secure = false;
@@ -580,6 +893,7 @@ fn parse_set_cookie(
                 }
             }
             "path" => {
+                had_path_attr = true;
                 if v.starts_with('/') {
                     path = Some(v.to_string());
                 }
@@ -605,10 +919,28 @@ fn parse_set_cookie(
         }
     }
 
+    let had_domain_attr = domain.is_some();
     let (domain, host_only) = match domain {
         Some(d) => {
             if !domain_match(&host_l, &d) {
                 return None; // foreign domain: reject
+            }
+            // Round 28: no supercookies. A Domain that is a
+            // public suffix -- a single label (Domain=com)
+            // or a listed two-level suffix (Domain=co.uk,
+            // Domain=github.io) -- is rejected unless it is
+            // the host itself. Empty labels are rejected too.
+            let single_label = !d.contains('.');
+            if (single_label && d != host_l)
+                || TWO_LEVEL_SUFFIXES.contains(&d.as_str())
+                || d.starts_with('.')
+                || d.ends_with('.')
+                || d.contains("..")
+                || !d.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_'
+                })
+            {
+                return None;
             }
             (d, false)
         }
@@ -622,6 +954,18 @@ fn parse_set_cookie(
     if same_site == SameSite::None && !secure {
         // RFC 6265bis: SameSite=None requires Secure. The
         // whole cookie is rejected, not downgraded to Lax.
+        return None;
+    }
+    // Round 28: name prefixes (case-insensitive).
+    // __Secure- requires Secure; __Host- additionally
+    // requires an explicit Path=/ and no Domain attribute.
+    let name_l = name.to_ascii_lowercase();
+    if name_l.starts_with("__secure-") && !secure {
+        return None;
+    }
+    if name_l.starts_with("__host-")
+        && (!secure || had_domain_attr || !had_path_attr || path != "/")
+    {
         return None;
     }
 
@@ -731,8 +1075,13 @@ fn apply(parsed: Parsed, from_js: bool) {
                         changed_persistent = true;
                     }
                     jar.push(cookie);
-                    while jar.len() > MAX_COOKIES {
-                        // Evict oldest.
+                    // Evict oldest if over the cap. One
+                    // eviction suffices on every reachable
+                    // state (round 28): load() caps the jar
+                    // at MAX_COOKIES, replace does not grow
+                    // it, and this push adds at most one, so
+                    // the jar is at most MAX_COOKIES + 1 here.
+                    if jar.len() > MAX_COOKIES {
                         let oldest = jar
                             .iter()
                             .enumerate()

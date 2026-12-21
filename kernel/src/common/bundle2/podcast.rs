@@ -50,7 +50,10 @@ struct State {
 static STATE: Mutex<State> = Mutex::new(State { feeds: Vec::new(), positions: Vec::new(), loaded: false });
 
 fn guid_key(guid: &str) -> String {
-    super::hex_encode(&crate::crypto::sha256::hash(guid.as_bytes())[..8])
+    // Guarded slice: same 8 bytes (the digest is 32),
+    // no slice-bounds goal resting on the digest length.
+    let digest = crate::crypto::sha256::hash(guid.as_bytes());
+    super::hex_encode(digest.get(..8).unwrap_or(&[]))
 }
 
 fn load_config() {
@@ -65,11 +68,18 @@ fn load_config() {
             if let Some(pos) = line.strip_prefix("pos=") {
                 if let Some((k, v)) = pos.split_once(':') {
                     if let Ok(secs) = v.parse() {
-                        st.positions.push((String::from(k), secs));
+                        // First position for a key wins (play
+                        // finds/updates the first); duplicates
+                        // in a hand-edited file are dropped.
+                        if !st.positions.iter().any(|(key, _)| key == k) {
+                            st.positions.push((String::from(k), secs));
+                        }
                     }
                 }
             } else if line.starts_with("http://") || line.starts_with("https://") {
-                st.feeds.push(Feed { url: String::from(line), title: String::new(), episodes: Vec::new() });
+                if !st.feeds.iter().any(|f| f.url == line) {
+                    st.feeds.push(Feed { url: String::from(line), title: String::new(), episodes: Vec::new() });
+                }
             }
         }
     }
@@ -96,14 +106,18 @@ fn save_config() {
 fn xml_unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(idx) = rest.find('&') {
-        out.push_str(&rest[..idx]);
-        let tail = &rest[idx..];
+    // Counted loop (round 28): each pass consumes at
+    // least "&;" (2 chars), so s.len() + 1 passes bound
+    // it; guarded get() slices carry no bounds goal.
+    for _step in 0..s.len().saturating_add(1) {
+        let Some(idx) = rest.find('&') else { break };
+        out.push_str(rest.get(..idx).unwrap_or(""));
+        let tail = rest.get(idx..).unwrap_or("");
         let Some(semi) = tail.find(';') else {
             out.push_str(tail);
             return out;
         };
-        let entity = &tail[1..semi];
+        let entity = tail.get(1..semi).unwrap_or("");
         match entity {
             "amp" => out.push('&'),
             "lt" => out.push('<'),
@@ -111,12 +125,12 @@ fn xml_unescape(s: &str) -> String {
             "quot" => out.push('"'),
             "apos" => out.push('\''),
             _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                if let Some(c) = u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32) {
+                if let Some(c) = u32::from_str_radix(entity.get(2..).unwrap_or(""), 16).ok().and_then(char::from_u32) {
                     out.push(c);
                 }
             }
             _ if entity.starts_with('#') => {
-                if let Some(c) = entity[1..].parse::<u32>().ok().and_then(char::from_u32) {
+                if let Some(c) = entity.get(1..).unwrap_or("").parse::<u32>().ok().and_then(char::from_u32) {
                     out.push(c);
                 }
             }
@@ -126,7 +140,7 @@ fn xml_unescape(s: &str) -> String {
                 out.push(';');
             }
         }
-        rest = &tail[semi + 1..];
+        rest = tail.get(semi.saturating_add(1)..).unwrap_or("");
     }
     out.push_str(rest);
     out
@@ -143,9 +157,12 @@ fn strip_cdata(s: &str) -> &str {
 fn tag_text(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{}", tag);
     let mut search = xml;
-    loop {
+    // Counted loop (round 28): a rejected match advances
+    // search past "<tag" (>= 1 char), so xml.len() + 1
+    // passes bound it; guarded get() slices throughout.
+    for _step in 0..xml.len().saturating_add(1) {
         let start = search.find(&open)?;
-        let after = &search[start + open.len()..];
+        let after = search.get(start.saturating_add(open.len())..).unwrap_or("");
         // Next char must end the tag name (>, space, /).
         match after.chars().next() {
             Some('>') | Some(' ') | Some('\t') | Some('\n') | Some('/') => {}
@@ -155,27 +172,48 @@ fn tag_text(xml: &str, tag: &str) -> Option<String> {
             }
         }
         let gt = after.find('>')?;
-        if after[..gt].ends_with('/') {
+        if after.get(..gt).unwrap_or("").ends_with('/') {
             return Some(String::new());
         }
-        let content = &after[gt + 1..];
+        let content = after.get(gt.saturating_add(1)..).unwrap_or("");
         let close = format!("</{}>", tag);
         let end = content.find(&close)?;
-        return Some(xml_unescape(strip_cdata(&content[..end])));
+        return Some(xml_unescape(strip_cdata(content.get(..end).unwrap_or(""))));
     }
+    None
 }
 
 fn attr_value(tag_xml: &str, attr: &str) -> Option<String> {
-    // attr="..." or attr='...'
+    // attr="..." or attr='...'. The attribute name must
+    // start the string or follow whitespace, so a longer
+    // attribute ending in the same name (data-url= when
+    // looking for url=, data-xmlUrl= for xmlUrl=) does
+    // not shadow the real one (round 28 bug: the first
+    // substring match won, enclosure/OPML URLs could be
+    // taken from data-* attributes).
     let needle = format!("{}=", attr);
-    let start = tag_xml.find(&needle)? + needle.len();
-    let rest = &tag_xml[start..];
-    let quote = rest.chars().next()?;
-    if quote != '"' && quote != '\'' {
-        return None;
+    let mut search = tag_xml;
+    // Counted loop: a rejected match advances >= 1 char.
+    for _step in 0..tag_xml.len().saturating_add(1) {
+        let start = search.find(&needle)?;
+        let before_ok = start == 0
+            || matches!(
+                search.get(..start).unwrap_or("").chars().last(),
+                Some(' ') | Some('\t') | Some('\n') | Some('\r')
+            );
+        if !before_ok {
+            search = search.get(start.saturating_add(1)..).unwrap_or("");
+            continue;
+        }
+        let rest = search.get(start.saturating_add(needle.len())..).unwrap_or("");
+        let quote = rest.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let end = rest.get(1..).unwrap_or("").find(quote)?;
+        return Some(xml_unescape(rest.get(1..1usize.saturating_add(end)).unwrap_or("")));
     }
-    let end = rest[1..].find(quote)?;
-    Some(xml_unescape(&rest[1..1 + end]))
+    None
 }
 
 /// Parse an RSS 2.0 / Atom feed. Pure; selftest-fed.
@@ -183,8 +221,13 @@ pub fn parse_feed(xml: &str) -> Feed {
     let mut feed = Feed { url: String::new(), title: String::new(), episodes: Vec::new() };
     // Channel/feed title is the first <title> before the first item.
     let first_item = xml.find("<item").unwrap_or(xml.len()).min(xml.find("<entry").unwrap_or(xml.len()));
-    feed.title = tag_text(&xml[..first_item], "title").unwrap_or_default();
+    feed.title = tag_text(xml.get(..first_item).unwrap_or(""), "title").unwrap_or_default();
     for chunk in xml.split("<item").skip(1) {
+        // "<itemized>" etc. is not an item: the char after
+        // "<item" must end the tag name (round 28).
+        if !matches!(chunk.chars().next(), Some('>') | Some(' ') | Some('\t') | Some('\n') | Some('/')) {
+            continue;
+        }
         let item = chunk.split("</item>").next().unwrap_or(chunk);
         let mut ep = Episode {
             title: tag_text(item, "title").unwrap_or_default(),
@@ -193,10 +236,22 @@ pub fn parse_feed(xml: &str) -> Feed {
             duration: tag_text(item, "itunes:duration").unwrap_or_default(),
             url: String::new(),
         };
-        if let Some(enc_start) = item.find("<enclosure") {
-            let enc = &item[enc_start..];
-            let enc_end = enc.find('>').unwrap_or(enc.len());
-            ep.url = attr_value(&enc[..enc_end], "url").unwrap_or_default();
+        // Enclosure scan: "<enclosurex ...>" is not an
+        // enclosure; keep scanning past phantoms. Counted
+        // loop: each pass advances past "<enclosure".
+        let mut search = item;
+        for _step in 0..item.len().saturating_add(1) {
+            let Some(enc_start) = search.find("<enclosure") else { break };
+            let enc = search.get(enc_start..).unwrap_or("");
+            if matches!(
+                enc.get(10..).unwrap_or("").chars().next(),
+                Some('>') | Some(' ') | Some('\t') | Some('\n') | Some('/')
+            ) {
+                let enc_end = enc.find('>').unwrap_or(enc.len());
+                ep.url = attr_value(enc.get(..enc_end).unwrap_or(""), "url").unwrap_or_default();
+                break;
+            }
+            search = enc.get(10..).unwrap_or("");
         }
         if ep.guid.is_empty() {
             ep.guid = ep.url.clone();
@@ -211,6 +266,10 @@ pub fn parse_feed(xml: &str) -> Feed {
     if feed.episodes.is_empty() {
         // Atom entries with <link rel="enclosure" href="..."/>.
         for chunk in xml.split("<entry").skip(1) {
+            // "<entrypoint>" etc. is not an entry.
+            if !matches!(chunk.chars().next(), Some('>') | Some(' ') | Some('\t') | Some('\n') | Some('/')) {
+                continue;
+            }
             let entry = chunk.split("</entry>").next().unwrap_or(chunk);
             let mut ep = Episode {
                 title: tag_text(entry, "title").unwrap_or_default(),
@@ -220,21 +279,34 @@ pub fn parse_feed(xml: &str) -> Feed {
                 url: String::new(),
             };
             let mut search = entry;
-            while let Some(ls) = search.find("<link") {
-                let link = &search[ls..];
+            // Counted loop: each pass advances past the
+            // "<link...>" tag (or the loop bound ends it).
+            for _step in 0..entry.len().saturating_add(1) {
+                let Some(ls) = search.find("<link") else { break };
+                let link = search.get(ls..).unwrap_or("");
                 let end = link.find('>').unwrap_or(link.len());
-                let tag = &link[..end];
-                if attr_value(tag, "rel").as_deref() == Some("enclosure") {
+                let tag = link.get(..end).unwrap_or("");
+                // "<linkfoo ...>" is not a link element.
+                if matches!(
+                    link.get(5..).unwrap_or("").chars().next(),
+                    Some('>') | Some(' ') | Some('\t') | Some('\n') | Some('/')
+                ) && attr_value(tag, "rel").as_deref() == Some("enclosure")
+                {
                     ep.url = attr_value(tag, "href").unwrap_or_default();
                     break;
                 }
-                search = &link[end..];
+                search = link.get(end..).unwrap_or("");
             }
             if ep.guid.is_empty() {
                 ep.guid = ep.url.clone();
             }
             if !ep.url.is_empty() {
                 feed.episodes.push(ep);
+            }
+            // Same 200-episode cap as RSS (round 28: Atom
+            // was uncapped, 201+ entries all kept).
+            if feed.episodes.len() >= 200 {
+                break;
             }
         }
     }
@@ -245,14 +317,28 @@ pub fn parse_feed(xml: &str) -> Feed {
 pub fn parse_opml(xml: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut search = xml;
-    while let Some(idx) = search.find("xmlUrl") {
-        let tail = &search[idx..];
-        if let Some(url) = attr_value(tail, "xmlUrl") {
-            if url.starts_with("http") && !out.contains(&url) {
-                out.push(url);
+    // Counted loop: each pass advances past "xmlUrl".
+    for _step in 0..xml.len().saturating_add(1) {
+        let Some(idx) = search.find("xmlUrl") else { break };
+        let tail = search.get(idx..).unwrap_or("");
+        // "data-xmlUrl=" is not xmlUrl: the tail slice
+        // would hide the name char before the match, so
+        // check it here (round 28).
+        let name_char = match search.get(..idx).unwrap_or("").chars().last() {
+            Some(c) => c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'),
+            None => false,
+        };
+        if !name_char {
+            if let Some(url) = attr_value(tail, "xmlUrl") {
+                // http(s) only: a bare "http" prefix accepted
+                // e.g. "httpevil://..." (round 28), which then
+                // never reloads from /PODCAST.TXT.
+                if (url.starts_with("http://") || url.starts_with("https://")) && !out.contains(&url) {
+                    out.push(url);
+                }
             }
         }
-        search = &tail[6..];
+        search = tail.get(6..).unwrap_or("");
     }
     out
 }
@@ -262,8 +348,9 @@ pub fn make_opml(feeds: &[Feed]) -> String {
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<opml version=\"2.0\"><head><title>LenaOS podcasts</title></head><body>\n",
     );
     for f in feeds {
-        let title = f.title.replace('&', "&amp;").replace('"', "&quot;");
-        let url = f.url.replace('&', "&amp;").replace('"', "&quot;");
+        // Escape &, <, > and the attribute quote (& first).
+        let title = f.title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+        let url = f.url.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
         out.push_str(&format!("<outline text=\"{}\" type=\"rss\" xmlUrl=\"{}\"/>\n", title, url));
     }
     out.push_str("</body></opml>\n");
@@ -282,6 +369,16 @@ fn fetch(url: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn add_feed(url: &str) -> Result<(), String> {
+    // Subscriptions persist one URL per line in
+    // /PODCAST.TXT and reload only http(s) lines: reject
+    // anything else, and any whitespace (a newline in
+    // the URL would inject extra config lines, e.g. a
+    // forged pos= resume position; round 28).
+    if !(url.starts_with("http://") || url.starts_with("https://"))
+        || url.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+    {
+        return Err(String::from("feed URL must be http(s) with no whitespace"));
+    }
     load_config();
     {
         let st = STATE.lock();
@@ -325,7 +422,8 @@ pub fn refresh() {
 }
 
 fn episode_path(ep: &Episode) -> String {
-    format!("/PODCAST/{}.MP3", &guid_key(&ep.guid)[..8].to_ascii_uppercase())
+    let key = guid_key(&ep.guid);
+    format!("/PODCAST/{}.MP3", key.get(..8).unwrap_or(&key).to_ascii_uppercase())
 }
 
 pub fn download(feed_idx: usize, ep_idx: usize) -> Result<String, String> {
@@ -365,8 +463,13 @@ pub fn play(feed_idx: usize, ep_idx: usize) {
         Ok(path) => {
             let (guid, title) = {
                 let st = STATE.lock();
-                let ep = &st.feeds[feed_idx].episodes[ep_idx];
-                (ep.guid.clone(), ep.title.clone())
+                match st.feeds.get(feed_idx).and_then(|f| f.episodes.get(ep_idx)) {
+                    Some(ep) => (ep.guid.clone(), ep.title.clone()),
+                    None => {
+                        println!("[podcast] play FAILED: no such episode");
+                        return;
+                    }
+                }
             };
             let key = guid_key(&guid);
             let resume = STATE
@@ -378,15 +481,19 @@ pub fn play(feed_idx: usize, ep_idx: usize) {
                 .unwrap_or(0);
             println!("[podcast] playing {} (resume {}s)", title, resume);
             let started = crate::drivers::timer::elapsed_ms();
-            play_mp3_file(&path, resume * 1000);
-            let played = ((crate::drivers::timer::elapsed_ms() - started) / 1000) as u32;
+            // Saturating throughout (round 28): the resume
+            // position comes from /PODCAST.TXT and can be
+            // u32::MAX, where resume * 1000 panicked with
+            // overflow checks (wrapped in release).
+            play_mp3_file(&path, resume.saturating_mul(1000));
+            let played = (crate::drivers::timer::elapsed_ms().saturating_sub(started) / 1000).min(u32::MAX as u64) as u32;
             // Blocking playback: if it returned, the episode ended
             // (or failed); record the furthest position reached.
             let mut st = STATE.lock();
             if let Some(slot) = st.positions.iter_mut().find(|(k, _)| *k == key) {
-                slot.1 = resume + played;
+                slot.1 = resume.saturating_add(played);
             } else {
-                st.positions.push((key, resume + played));
+                st.positions.push((key, resume.saturating_add(played)));
             }
             drop(st);
             save_config();
@@ -435,7 +542,20 @@ pub fn handle_command(rest: &str) {
         }
         "refresh" => refresh(),
         "episodes" => {
-            let feed_idx: usize = arg.parse().unwrap_or(0);
+            // Empty arg defaults to feed 0; a present but
+            // unparsable index (incl. overflow) is an
+            // error, not silently feed 0 (round 28).
+            let feed_idx: usize = if arg.is_empty() {
+                0
+            } else {
+                match arg.parse() {
+                    Ok(i) => i,
+                    Err(_) => {
+                        println!("Usage: podcast episodes <feed>");
+                        return;
+                    }
+                }
+            };
             let st = STATE.lock();
             match st.feeds.get(feed_idx) {
                 Some(f) => {
@@ -451,8 +571,22 @@ pub fn handle_command(rest: &str) {
         }
         "download" | "play" => {
             let mut parts = arg.split_whitespace();
-            let feed_idx: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-            let ep_idx: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let mut idx = [0usize; 2];
+            let mut bad = false;
+            for slot in idx.iter_mut() {
+                match parts.next() {
+                    None => {}
+                    Some(v) => match v.parse() {
+                        Ok(i) => *slot = i,
+                        Err(_) => bad = true,
+                    },
+                }
+            }
+            if bad {
+                println!("Usage: podcast download|play <feed> <ep>");
+                return;
+            }
+            let [feed_idx, ep_idx] = idx;
             if sub == "play" {
                 play(feed_idx, ep_idx);
             } else if let Err(e) = download(feed_idx, ep_idx) {

@@ -40,7 +40,10 @@
 //!   or shell: shortcuts on the desktop.
 
 pub const MAX_ENTRIES: usize = 64;
-pub const MAX_NAME: usize = 48;
+/// 64, not 48: the longest crash-dump name
+/// (`crash-<u32>-g<u32>-t<u64>-hang`) is 55 bytes and must
+/// fit an entry name (round 28: at 48 it was BadName).
+pub const MAX_NAME: usize = 64;
 pub const MAX_TITLE: usize = 64;
 pub const MAX_URL: usize = 256;
 
@@ -177,6 +180,33 @@ pub fn check_write(
     }
 }
 
+/// Who may create an entry of `kind` at all (round 28).
+/// `add` previously gated only writes into a parent, so at
+/// the top level (parent 0) any actor could create a fake
+/// SystemWebApp/AbSlot/CrashDump, and inside a user folder
+/// the user could forge a system webapp or crash dump.
+/// Creation is gated by kind here, wherever it is placed:
+/// system kinds are signed-update only, crash dumps are
+/// supervisor only, other apps create nothing.
+pub fn may_create(kind: ResourceKind, actor: Actor) -> bool {
+    match kind {
+        ResourceKind::SystemWebApp
+        | ResourceKind::AbSlot
+        | ResourceKind::Backup
+        | ResourceKind::Device
+        | ResourceKind::UserAccount => actor == Actor::SignedUpdate,
+        ResourceKind::CrashDump => actor == Actor::Supervisor,
+        ResourceKind::InstalledApp => {
+            matches!(actor, Actor::User | Actor::SignedUpdate)
+        }
+        ResourceKind::AppData | ResourceKind::GameSave => matches!(
+            actor,
+            Actor::User | Actor::OwningApp | Actor::SignedUpdate
+        ),
+        _ => matches!(actor, Actor::User | Actor::SignedUpdate),
+    }
+}
+
 // ---- Names -------------------------------------------------------
 
 /// Fixed-size entry name. No allocation; kernel- and Rattle-safe.
@@ -196,14 +226,30 @@ impl Name {
         if !valid_entry_name(s) {
             return None;
         }
+        // Explicit bound (round 28 goal dump): the
+        // valid_entry_name result carries no length
+        // fact across the call, so state it here; the
+        // copy loop is counted over MAX_NAME with a
+        // length guard, so both indices are bounded
+        // by facts inside the loop itself.
+        if s.len() > MAX_NAME {
+            return None;
+        }
         let mut n = Self::EMPTY;
-        n.bytes[..s.len()].copy_from_slice(s.as_bytes());
-        n.len = s.len() as u8;
+        let b = s.as_bytes();
+        for i in 0..MAX_NAME {
+            if i < b.len() {
+                n.bytes[i] = b[i];
+            }
+        }
+        n.len = b.len() as u8;
         Some(n)
     }
 
     pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+        // Clamp: a forged len must not slice-panic (round 28).
+        let n = (self.len as usize).min(MAX_NAME);
+        core::str::from_utf8(&self.bytes[..n]).unwrap_or("")
     }
 
     pub fn is_empty(&self) -> bool {
@@ -222,13 +268,22 @@ pub fn valid_entry_name(s: &str) -> bool {
     if s == "." || s == ".." {
         return false;
     }
-    if b[0] == b' ' || b[b.len() - 1] == b' ' {
-        return false;
-    }
-    for &c in b {
+    // Counted loop (round 28 proved prep); first/last tracked
+    // in the loop so no index arithmetic needs a bound proof.
+    let mut first = 0u8;
+    let mut last = 0u8;
+    for i in 0..b.len() {
+        let c = b[i];
+        if i == 0 {
+            first = c;
+        }
+        last = c;
         if c < 0x20 || c == 0x7f || c == b'/' || c == b'\\' || c == b':' {
             return false;
         }
+    }
+    if first == b' ' || last == b' ' {
+        return false;
     }
     !is_reserved_name(s)
 }
@@ -237,7 +292,23 @@ fn is_reserved_name(s: &str) -> bool {
     const RESERVED: [&str; 6] = [
         "system", "resources", "trash", "crash-dumps", "slots", "devices",
     ];
-    RESERVED.iter().any(|r| s.eq_ignore_ascii_case(r))
+    for r in 0..RESERVED.len() {
+        let want = RESERVED[r].as_bytes();
+        let got = s.as_bytes();
+        if want.len() != got.len() {
+            continue;
+        }
+        let mut same = true;
+        for i in 0..want.len() {
+            if want[i] != got[i].to_ascii_lowercase() {
+                same = false;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
 }
 
 // ---- Launch vs Resources -----------------------------------------
@@ -327,6 +398,22 @@ pub struct FolderTable {
     next_id: u32,
 }
 
+/// Entry count, as a free function so the ensures clause
+/// sits on a free function, not an impl method (install
+/// round 27: ensures on an impl method was a contract
+/// error; same clause, moved, not weakened). Counted loop
+/// over the fixed table; invariant in proofs/Invariants.antt.
+pub fn folder_count(table: &FolderTable) -> u32
+{
+    let mut n = 0u32;
+    for i in 0..MAX_ENTRIES {
+        if table.entries[i].present {
+            n += 1;
+        }
+    }
+    n
+}
+
 impl FolderTable {
     pub const fn new() -> Self {
         Self {
@@ -336,20 +423,38 @@ impl FolderTable {
     }
 
     pub fn count(&self) -> u32 {
-        self.entries.iter().filter(|e| e.present).count() as u32
+        folder_count(self)
     }
 
     pub fn get(&self, id: u32) -> Option<FolderEntry> {
-        self.entries
-            .iter()
-            .find(|e| e.present && e.id == id)
-            .copied()
+        for i in 0..MAX_ENTRIES {
+            let e = self.entries[i];
+            if e.present && e.id == id {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    fn position(&self, id: u32) -> Option<usize> {
+        for i in 0..MAX_ENTRIES {
+            if self.entries[i].present && self.entries[i].id == id {
+                return Some(i);
+            }
+        }
+        None
     }
 
     /// Add an entry under `parent` (0 = desktop/top). Refuses:
-    /// bad names, duplicates within the same parent, unknown
-    /// parents, writes into a read-only parent by an actor who may
-    /// not write there, and bookmarks inside Trash.
+    /// bad names, creation of a kind the actor may not create
+    /// (`may_create`, any parent including top level),
+    /// duplicates within the same parent, unknown or
+    /// non-container parents, writes into a parent the actor
+    /// may not write (an existing crash dump is immutable:
+    /// `creating` is for the dump itself, not children of
+    /// it), and bookmarks inside Trash. Ids are monotonic;
+    /// at u32::MAX the next id is 0 = exhausted, never a
+    /// wrapped duplicate (round 28).
     pub fn add(
         &mut self,
         parent: u32,
@@ -358,44 +463,66 @@ impl FolderTable {
         actor: Actor,
     ) -> Result<u32, FolderError> {
         let nm = Name::from_str(name).ok_or(FolderError::BadName)?;
+        if !may_create(kind, actor) {
+            return Err(FolderError::ReadOnly);
+        }
         if parent != 0 {
             let p = self.get(parent).ok_or(FolderError::BadParent)?;
-            check_write(p.kind, actor, true)?;
-            if p.kind == ResourceKind::Trash && kind == ResourceKind::Bookmark {
-                return Err(FolderError::Forbidden);
-            }
             // A bookmark or document is not a container.
             if matches!(p.kind, ResourceKind::Bookmark | ResourceKind::Document) {
                 return Err(FolderError::BadParent);
             }
+            if p.kind == ResourceKind::Trash && kind == ResourceKind::Bookmark {
+                return Err(FolderError::Forbidden);
+            }
+            // The owning app may create its AppData/GameSave
+            // inside its own InstalledApp folder even though
+            // it may not write the app folder generally.
+            let own_data = matches!(
+                kind,
+                ResourceKind::AppData | ResourceKind::GameSave
+            ) && actor == Actor::OwningApp
+                && p.kind == ResourceKind::InstalledApp;
+            if !own_data {
+                check_write(p.kind, actor, false)?;
+            }
         }
-        if self
-            .entries
-            .iter()
-            .any(|e| e.present && e.parent == parent && e.name == nm)
-        {
-            return Err(FolderError::Duplicate);
+        for i in 0..MAX_ENTRIES {
+            let e = self.entries[i];
+            if e.present && e.parent == parent && e.name == nm {
+                return Err(FolderError::Duplicate);
+            }
         }
-        let slot = self
-            .entries
-            .iter_mut()
-            .find(|e| !e.present)
-            .ok_or(FolderError::TableFull)?;
-        let id = self.next_id;
-        self.next_id += 1;
-        *slot = FolderEntry {
-            id,
-            parent,
-            kind,
-            name: nm,
-            present: true,
-        };
-        Ok(id)
+        if self.next_id == 0 {
+            return Err(FolderError::TableFull);
+        }
+        // Insert inside the search loop (round 28
+        // goal dump): a slot variable carried past
+        // the loop loses its bound; inside, the loop
+        // test itself bounds i.
+        for i in 0..MAX_ENTRIES {
+            if !self.entries[i].present {
+                let id = self.next_id;
+                self.next_id =
+                    self.next_id.checked_add(1).unwrap_or(0);
+                self.entries[i] = FolderEntry {
+                    id,
+                    parent,
+                    kind,
+                    name: nm,
+                    present: true,
+                };
+                return Ok(id);
+            }
+        }
+        Err(FolderError::TableFull)
     }
 
     /// Rename: read-only kinds refuse for everyone except the
     /// signed-update actor that owns them; crash dumps never
-    /// rename (their name is their identity, see below).
+    /// rename (their name is their identity, see below); the
+    /// supervisor may write crash dumps into an app folder
+    /// but may not rename the app itself (round 28).
     pub fn rename(
         &mut self,
         id: u32,
@@ -403,21 +530,32 @@ impl FolderTable {
         actor: Actor,
     ) -> Result<(), FolderError> {
         let nm = Name::from_str(new_name).ok_or(FolderError::BadName)?;
-        let idx = self
-            .entries
-            .iter()
-            .position(|e| e.present && e.id == id)
-            .ok_or(FolderError::NotFound)?;
+        let idx = self.position(id).ok_or(FolderError::NotFound)?;
+        // Bound stated here (round 28 goal dump):
+        // position's Option carries no index bound
+        // across the call. Unreachable in practice.
+        if idx >= MAX_ENTRIES {
+            return Err(FolderError::NotFound);
+        }
         let kind = self.entries[idx].kind;
         if kind == ResourceKind::CrashDump {
             return Err(FolderError::ReadOnly);
         }
+        if kind == ResourceKind::InstalledApp
+            && !matches!(actor, Actor::User | Actor::SignedUpdate)
+        {
+            return Err(FolderError::ReadOnly);
+        }
         check_write(kind, actor, false)?;
         let parent = self.entries[idx].parent;
-        if self.entries.iter().enumerate().any(|(i, e)| {
-            i != idx && e.present && e.parent == parent && e.name == nm
-        }) {
-            return Err(FolderError::Duplicate);
+        for i in 0..MAX_ENTRIES {
+            let e = self.entries[i];
+            if i != idx && e.present && e.parent == parent && e.name == nm {
+                return Err(FolderError::Duplicate);
+            }
+        }
+        if idx >= MAX_ENTRIES {
+            return Err(FolderError::NotFound);
         }
         self.entries[idx].name = nm;
         Ok(())
@@ -427,13 +565,17 @@ impl FolderTable {
     /// user-removable; crash dumps and backups are (inspect/delete
     /// is the point of showing them in Resources), but only by the
     /// user, and only the entry itself — contents policy is the
-    /// mechanism's, gated by `may_write` per kind.
+    /// mechanism's, gated by `may_write` per kind. An entry
+    /// with present children refuses (round 28: removal used
+    /// to orphan children under a dead parent id); the
+    /// supervisor may not remove an installed app.
     pub fn remove(&mut self, id: u32, actor: Actor) -> Result<(), FolderError> {
-        let idx = self
-            .entries
-            .iter()
-            .position(|e| e.present && e.id == id)
-            .ok_or(FolderError::NotFound)?;
+        let idx = self.position(id).ok_or(FolderError::NotFound)?;
+        // Bound stated here (round 28 goal dump), as
+        // in rename. Unreachable in practice.
+        if idx >= MAX_ENTRIES {
+            return Err(FolderError::NotFound);
+        }
         match self.entries[idx].kind {
             ResourceKind::SystemWebApp | ResourceKind::AbSlot => {
                 if actor != Actor::SignedUpdate {
@@ -445,7 +587,21 @@ impl FolderTable {
                     return Err(FolderError::ReadOnly);
                 }
             }
+            ResourceKind::InstalledApp => {
+                if !matches!(actor, Actor::User | Actor::SignedUpdate) {
+                    return Err(FolderError::ReadOnly);
+                }
+            }
             kind => check_write(kind, actor, false)?,
+        }
+        for i in 0..MAX_ENTRIES {
+            let e = self.entries[i];
+            if e.present && e.parent == id {
+                return Err(FolderError::Forbidden);
+            }
+        }
+        if idx >= MAX_ENTRIES {
+            return Err(FolderError::NotFound);
         }
         self.entries[idx].present = false;
         Ok(())
@@ -507,18 +663,37 @@ pub fn crash_dump_name(
 /// Parse a crash-dump folder name back to
 /// (app_id, generation, tick, cause). Strict: exact form only.
 pub fn parse_crash_dump_name(s: &str) -> Option<(u32, u32, u64, u32)> {
-    let rest = s.strip_prefix("crash-")?;
-    let (app, rest) = take_u64(rest)?;
-    let rest = rest.strip_prefix("-g")?;
-    let (gen, rest) = take_u64(rest)?;
-    let rest = rest.strip_prefix("-t")?;
-    let (tick, rest) = take_u64(rest)?;
-    let tag = rest.strip_prefix('-')?;
-    let cause = match tag {
-        "panic" => crash_cause::PANIC,
-        "fault" => crash_cause::FAULT,
-        "hang" => crash_cause::WATCHDOG_HANG,
-        _ => return None,
+    // Byte-level parse (round 28 goal dump): str
+    // slicing needs fits/boundary facts a digit
+    // count cannot carry across a call, so offsets
+    // into the byte slice are threaded instead and
+    // every index is guarded in-loop. Same strict
+    // form, same rejections.
+    let b = s.as_bytes();
+    if !bytes_match_at(b, 0, b"crash-") {
+        return None;
+    }
+    let (app, at) = take_u64(b, 6)?;
+    if !bytes_match_at(b, at, b"-g") {
+        return None;
+    }
+    let (gen, at) = take_u64(b, at.saturating_add(2))?;
+    if !bytes_match_at(b, at, b"-t") {
+        return None;
+    }
+    let (tick, at) = take_u64(b, at.saturating_add(2))?;
+    if !bytes_match_at(b, at, b"-") {
+        return None;
+    }
+    let tag_at = at.saturating_add(1);
+    let cause = if bytes_eq_tail(b, tag_at, b"panic") {
+        crash_cause::PANIC
+    } else if bytes_eq_tail(b, tag_at, b"fault") {
+        crash_cause::FAULT
+    } else if bytes_eq_tail(b, tag_at, b"hang") {
+        crash_cause::WATCHDOG_HANG
+    } else {
+        return None;
     };
     if app > u32::MAX as u64 || gen > u32::MAX as u64 {
         return None;
@@ -526,21 +701,69 @@ pub fn parse_crash_dump_name(s: &str) -> Option<(u32, u32, u64, u32)> {
     Some((app as u32, gen as u32, tick, cause))
 }
 
-fn take_u64(s: &str) -> Option<(u64, &str)> {
-    let digits = s.bytes().take_while(|c| c.is_ascii_digit()).count();
-    if digits == 0 || digits > 19 {
+/// Does `want` occur in `b` starting exactly at `at`?
+fn bytes_match_at(b: &[u8], at: usize, want: &[u8]) -> bool {
+    if at > b.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        let j = at.saturating_add(i);
+        if j >= b.len() || b[j] != want[i] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Is the tail of `b` from `at` exactly `want`?
+fn bytes_eq_tail(b: &[u8], at: usize, want: &[u8]) -> bool {
+    if at > b.len() || b.len().saturating_sub(at) != want.len() {
+        return false;
+    }
+    bytes_match_at(b, at, want)
+}
+
+fn take_u64(b: &[u8], start: usize) -> Option<(u64, usize)> {
+    // Counted digit scan (round 28). 20 digits, not 19:
+    // u64::MAX has 20, and crash_dump_name emits it, so a
+    // 19-digit cap made generated names unparseable at
+    // tick >= 10^19. Checked arithmetic rejects > u64::MAX.
+    // The scan counts a 21st digit too, so >20 is
+    // rejected by count exactly as before; indices
+    // are guarded in-loop and the value loop is
+    // counted over 20, so no bound has to survive a
+    // loop or a call (round 28 goal dump).
+    if start > b.len() {
+        return None;
+    }
+    let mut digits = 0usize;
+    for i in 0..21 {
+        let j = start.saturating_add(i);
+        if digits == i && j < b.len() && b[j].is_ascii_digit() {
+            digits = digits.saturating_add(1);
+        }
+    }
+    if digits == 0 || digits > 20 {
         return None;
     }
     // No leading zeros (except the number zero itself): one name
     // per crash, no aliases.
-    if digits > 1 && s.as_bytes()[0] == b'0' {
+    if digits > 1 && start < b.len() && b[start] == b'0' {
         return None;
     }
     let mut v: u64 = 0;
-    for &c in &s.as_bytes()[..digits] {
-        v = v.checked_mul(10)?.checked_add((c - b'0') as u64)?;
+    for i in 0..20 {
+        let j = start.saturating_add(i);
+        if i < digits && j < b.len() {
+            // saturating_sub: b[j] is a digit by the
+            // scan above, so this is exactly
+            // b[j] - b'0'; that fact does not survive
+            // the scan loop for the prover.
+            let d = b[j].saturating_sub(b'0') as u64;
+            v = v.checked_mul(10)?.checked_add(d)?;
+        }
     }
-    Some((v, &s[digits..]))
+    Some((v, start.saturating_add(digits)))
 }
 
 struct Writer<'a> {
@@ -550,26 +773,40 @@ struct Writer<'a> {
 
 impl Writer<'_> {
     fn str(&mut self, s: &str) -> Option<()> {
-        if self.pos + s.len() > self.buf.len() {
+        // Remaining-space guard, no pos+len overflow shape.
+        if s.len() > self.buf.len().saturating_sub(self.pos) {
             return None;
         }
-        self.buf[self.pos..self.pos + s.len()].copy_from_slice(s.as_bytes());
-        self.pos += s.len();
+        let b = s.as_bytes();
+        for i in 0..b.len() {
+            self.buf[self.pos + i] = b[i];
+        }
+        self.pos += b.len();
         Some(())
     }
 
     fn u64(&mut self, mut v: u64) -> Option<()> {
         let mut tmp = [0u8; 20];
-        let mut n = 0;
-        loop {
-            tmp[n] = b'0' + (v % 10) as u8;
-            n += 1;
+        let mut n = 0usize;
+        // Counted with the loop index as the digit
+        // count (round 28 goal dump): a separate
+        // counter incremented in the loop loses its
+        // bound; i < 20 is the loop test itself. At
+        // most 20 digits, always at least one.
+        for i in 0..20 {
+            tmp[i] = b'0' + (v % 10) as u8;
+            n = i + 1;
             v /= 10;
             if v == 0 {
                 break;
             }
         }
-        if self.pos + n > self.buf.len() {
+        // n is 1..=20 by construction; state it, as
+        // the bound does not survive the loop.
+        if n == 0 || n > 20 {
+            return None;
+        }
+        if n > self.buf.len().saturating_sub(self.pos) {
             return None;
         }
         for i in 0..n {
@@ -588,7 +825,8 @@ pub fn valid_guid(s: &str) -> bool {
     if b.len() != 36 {
         return false;
     }
-    for (i, &c) in b.iter().enumerate() {
+    for i in 0..36 {
+        let c = b[i];
         let ok = match i {
             8 | 13 | 18 | 23 => c == b'-',
             _ => c.is_ascii_digit() || (b'a'..=b'f').contains(&c),
@@ -692,7 +930,7 @@ pub fn validate_manifest(m: &SystemWebAppManifest) -> Result<(), ManifestError> 
 /// the broker; no file access at all.
 pub fn settings_manifest() -> SystemWebAppManifest {
     SystemWebAppManifest {
-        name: Name::from_str("Settings").unwrap(),
+        name: match Name::from_str("Settings") { Some(n) => n, None => Name::EMPTY },
         version: 1,
         signed: true,
         bundled: true,
@@ -705,7 +943,7 @@ pub fn settings_manifest() -> SystemWebAppManifest {
 /// only — the broker hands it one granted file at a time.
 pub fn paint_manifest() -> SystemWebAppManifest {
     SystemWebAppManifest {
-        name: Name::from_str("Paint").unwrap(),
+        name: match Name::from_str("Paint") { Some(n) => n, None => Name::EMPTY },
         version: 1,
         signed: true,
         bundled: true,
@@ -820,38 +1058,123 @@ pub fn validate_bookmark(
     url: &str,
     placement: BookmarkPlacement,
 ) -> Result<(), BookmarkError> {
-    if title.is_empty()
-        || title.len() > MAX_TITLE
-        || title.bytes().any(|c| c < 0x20 || c == 0x7f)
-    {
+    // Counted scans (round 28 proved prep). DEL (0x7f) is
+    // refused in the URL too, not just the title; the port,
+    // if present, must be 1..=65535 digits; host labels are
+    // alphanumerics and interior hyphens. Scheme matching
+    // is ASCII case-insensitive (URL schemes are), still
+    // http/https only.
+    if title.is_empty() || title.len() > MAX_TITLE {
         return Err(BookmarkError::BadTitle);
     }
-    if url.is_empty() || url.len() > MAX_URL || url.bytes().any(|c| c <= 0x20) {
+    let tb = title.as_bytes();
+    for i in 0..tb.len() {
+        if tb[i] < 0x20 || tb[i] == 0x7f {
+            return Err(BookmarkError::BadTitle);
+        }
+    }
+    if url.is_empty() || url.len() > MAX_URL {
         return Err(BookmarkError::BadUrl);
     }
-    let rest = if let Some(r) = url.strip_prefix("https://") {
-        r
-    } else if let Some(r) = url.strip_prefix("http://") {
-        r
-    } else if url.contains("://") || url.contains(':') {
+    let ub = url.as_bytes();
+    for i in 0..ub.len() {
+        if ub[i] <= 0x20 || ub[i] == 0x7f {
+            return Err(BookmarkError::BadUrl);
+        }
+    }
+    // Byte-level host/port parse (round 28 goal
+    // dump): slicing rest/host/host_no_port needs
+    // fits facts a scan cannot carry across its
+    // loop, so offsets into ub are threaded and
+    // every index is guarded in-loop. The scheme
+    // test is boolean; the offset is the literal
+    // scheme length. Same accept/reject outcomes.
+    let rest_start = if has_scheme_ci(url, "https://") {
+        8
+    } else if has_scheme_ci(url, "http://") {
+        7
+    } else if url.contains(':') {
         return Err(BookmarkError::ForbiddenScheme);
     } else {
         return Err(BookmarkError::BadUrl);
     };
-    // Host: up to first '/', '?' or '#'; must be non-empty, contain
-    // a dot or be localhost, and carry no credentials ('@').
-    let host_end = rest
-        .find(['/', '?', '#'])
-        .unwrap_or(rest.len());
-    let host = &rest[..host_end];
-    if host.is_empty() || host.contains('@') {
+    // Host: up to first '/', '?' or '#'; must be non-empty,
+    // contain a dot or be localhost, carry no credentials
+    // ('@'), and carry a valid port if one is written.
+    let mut host_end = ub.len();
+    for i in 0..ub.len() {
+        if host_end == ub.len() && i >= rest_start
+            && matches!(ub[i], b'/' | b'?' | b'#')
+        {
+            host_end = i;
+        }
+    }
+    if host_end <= rest_start {
         return Err(BookmarkError::BadUrl);
     }
-    let host_no_port = host.split(':').next().unwrap_or("");
-    if host_no_port != "localhost" && !host_no_port.contains('.') {
+    for i in 0..ub.len() {
+        if i >= rest_start && i < host_end && ub[i] == b'@' {
+            return Err(BookmarkError::BadUrl);
+        }
+    }
+    let mut colon = host_end;
+    for i in 0..ub.len() {
+        if colon == host_end && i >= rest_start && i < host_end
+            && ub[i] == b':'
+        {
+            colon = i;
+        }
+    }
+    if colon < host_end {
+        // Port: 1..=5 digits, value 1..=65535.
+        // Saturating arithmetic changes no outcome
+        // (a longer run is rejected by count, a
+        // bigger value by range) and avoids overflow
+        // goals the digit count cannot discharge
+        // across the loop.
+        let mut value = 0u32;
+        let mut digits = 0usize;
+        for i in 0..ub.len() {
+            if i > colon && i < host_end {
+                if !ub[i].is_ascii_digit() {
+                    return Err(BookmarkError::BadUrl);
+                }
+                digits = digits.saturating_add(1);
+                value = value.saturating_mul(10).saturating_add(
+                    ub[i].saturating_sub(b'0') as u32,
+                );
+            }
+        }
+        if digits == 0 || digits > 5 || value == 0 || value > 65535 {
+            return Err(BookmarkError::BadUrl);
+        }
+    }
+    let is_localhost = colon.saturating_sub(rest_start) == 9
+        && bytes_match_at(ub, rest_start, b"localhost");
+    let mut has_dot = false;
+    let mut prev = 0u8;
+    for i in 0..ub.len() {
+        if i >= rest_start && i < colon {
+            let c = ub[i];
+            if !(c.is_ascii_alphanumeric() || c == b'-' || c == b'.') {
+                return Err(BookmarkError::BadUrl);
+            }
+            if c == b'.' {
+                has_dot = true;
+            }
+            // No empty label, no label starting/ending '-'.
+            if (c == b'.' || c == b'-')
+                && (i == rest_start || prev == b'.' || prev == b'-')
+            {
+                return Err(BookmarkError::BadUrl);
+            }
+            prev = c;
+        }
+    }
+    if prev == b'.' || prev == b'-' {
         return Err(BookmarkError::BadUrl);
     }
-    if host_no_port.starts_with('.') || host_no_port.ends_with('.') {
+    if !is_localhost && !has_dot {
         return Err(BookmarkError::BadUrl);
     }
     if let BookmarkPlacement::Folder(id) = placement {
@@ -860,6 +1183,24 @@ pub fn validate_bookmark(
         }
     }
     Ok(())
+}
+
+/// ASCII case-insensitive scheme test. Boolean
+/// only (round 28 goal dump): returning the sliced
+/// rest needs a fits fact the scan cannot carry;
+/// the caller uses the literal scheme length.
+fn has_scheme_ci(url: &str, scheme: &str) -> bool {
+    let ub = url.as_bytes();
+    let sb = scheme.as_bytes();
+    if ub.len() < sb.len() {
+        return false;
+    }
+    for i in 0..sb.len() {
+        if ub[i].to_ascii_lowercase() != sb[i] {
+            return false;
+        }
+    }
+    true
 }
 
 
@@ -873,28 +1214,102 @@ pub struct ResourceLine { pub buf: [u8; RESOURCE_LINE_LEN], pub len: usize }
 impl ResourceLine {
     pub const EMPTY: Self = Self { buf: [0; RESOURCE_LINE_LEN], len: 0 };
     pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+        // Clamp: pub len can be forged past the buffer;
+        // slicing it used to panic (round 28).
+        let n = self.len.min(RESOURCE_LINE_LEN);
+        core::str::from_utf8(&self.buf[..n]).unwrap_or("")
+    }
+    fn push_str(&mut self, s: &str) {
+        let b = s.as_bytes();
+        for i in 0..b.len() {
+            if self.len < RESOURCE_LINE_LEN {
+                self.buf[self.len] = b[i];
+                self.len += 1;
+            }
+        }
+    }
+    fn push_u32(&mut self, mut v: u32) {
+        let mut tmp = [0u8; 10];
+        let mut n = 0usize;
+        // Loop index as digit count, bound restated
+        // after the loop (round 28 goal dump), as
+        // in Writer::u64.
+        for i in 0..10 {
+            tmp[i] = b'0' + (v % 10) as u8;
+            n = i + 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        if n == 0 || n > 10 {
+            return;
+        }
+        for i in 0..n {
+            if self.len < RESOURCE_LINE_LEN {
+                self.buf[self.len] = tmp[n - 1 - i];
+                self.len += 1;
+            }
+        }
     }
 }
 impl core::fmt::Write for ResourceLine {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        for &b in s.as_bytes() {
-            if self.len >= RESOURCE_LINE_LEN { break; }
-            self.buf[self.len] = b; self.len += 1;
-        }
+        self.push_str(s);
         Ok(())
     }
 }
+
+fn kind_name(kind: ResourceKind) -> &'static str {
+    match kind {
+        ResourceKind::InstalledApp => "InstalledApp",
+        ResourceKind::SystemWebApp => "SystemWebApp",
+        ResourceKind::Document => "Document",
+        ResourceKind::Trash => "Trash",
+        ResourceKind::Backup => "Backup",
+        ResourceKind::AppData => "AppData",
+        ResourceKind::UserAccount => "UserAccount",
+        ResourceKind::AbSlot => "AbSlot",
+        ResourceKind::CrashDump => "CrashDump",
+        ResourceKind::Model => "Model",
+        ResourceKind::Device => "Device",
+        ResourceKind::Share => "Share",
+        ResourceKind::GameSave => "GameSave",
+        ResourceKind::Album => "Album",
+        ResourceKind::Project => "Project",
+        ResourceKind::Bookmark => "Bookmark",
+        ResourceKind::Folder => "Folder",
+    }
+}
+
+/// Render the table, one line per present entry in slot
+/// order. Counted over the fixed table (round 28: this
+/// used to iterate `1..next_id`, unbounded after many
+/// add/remove cycles, and format through `write!`/`{:?}`;
+/// output text is unchanged).
 pub fn render_resources(table: &FolderTable, out: &mut [ResourceLine; MAX_RESOURCE_LINES]) -> usize {
-    use core::fmt::Write as _;
-    for l in out.iter_mut() { *l = ResourceLine::EMPTY; }
-    let _ = write!(out[0], "resources: {} entries guid=4f1bacd2-7512-51ed-b4a5-00bbadb07275", table.count());
+    for i in 0..MAX_RESOURCE_LINES {
+        out[i] = ResourceLine::EMPTY;
+    }
+    out[0].push_str("resources: ");
+    out[0].push_u32(table.count());
+    out[0].push_str(" entries guid=4f1bacd2-7512-51ed-b4a5-00bbadb07275");
     let mut n = 1usize;
-    for id in 1..table.next_id {
-        if n >= MAX_RESOURCE_LINES { break; }
-        if let Some(e) = table.get(id) {
-            let _ = write!(out[n], "  #{} parent={} kind={:?} name={} launchable={} read-only={}",
-                e.id, e.parent, e.kind, e.name.as_str(), e.kind.launchable(), e.kind.read_only_to_user());
+    for i in 0..MAX_ENTRIES {
+        let e = table.entries[i];
+        if e.present && n < MAX_RESOURCE_LINES {
+            out[n].push_str("  #");
+            out[n].push_u32(e.id);
+            out[n].push_str(" parent=");
+            out[n].push_u32(e.parent);
+            out[n].push_str(" kind=");
+            out[n].push_str(kind_name(e.kind));
+            out[n].push_str(" name=");
+            out[n].push_str(e.name.as_str());
+            out[n].push_str(" launchable=");
+            out[n].push_str(if e.kind.launchable() { "true" } else { "false" });
+            out[n].push_str(" read-only=");
+            out[n].push_str(if e.kind.read_only_to_user() { "true" } else { "false" });
             n += 1;
         }
     }
@@ -904,8 +1319,13 @@ pub fn seed_resources(table: &mut FolderTable) {
     if let Ok(app) = table.add(0, ResourceKind::InstalledApp, "Notes", Actor::User) {
         let mut buf = [0u8; 64];
         if let Some(n) = crash_dump_name(app, 1, 0, crash_cause::PANIC, &mut buf) {
-            let name = core::str::from_utf8(&buf[..n]).unwrap_or("");
-            let _ = table.add(app, ResourceKind::CrashDump, name, Actor::Supervisor);
+            // Bound stated here (round 28 goal dump):
+            // the returned count carries no bound
+            // across the call. Unreachable in practice.
+            if n <= 64 {
+                let name = core::str::from_utf8(&buf[..n]).unwrap_or("");
+                let _ = table.add(app, ResourceKind::CrashDump, name, Actor::Supervisor);
+            }
         }
     }
     let _ = table.add(0, ResourceKind::Document, "Documents", Actor::User);
@@ -940,8 +1360,12 @@ impl FileManagerNav {
         if self.depth < 16 { self.history[self.depth] = self.current; self.depth += 1; }
     }
     pub fn back(&mut self) -> Option<u32> {
-        if self.depth == 0 { return None; }
-        self.depth -= 1; self.current = self.history[self.depth]; Some(self.current)
+        // Clamp (round 28 goal dump): depth <= 16 is
+        // an invariant of push_history, not a fact
+        // the prover has about the field.
+        let d = self.depth.min(16);
+        if d == 0 { return None; }
+        self.depth = d - 1; self.current = self.history[d - 1]; Some(self.current)
     }
 }
 
@@ -954,34 +1378,96 @@ pub struct WindowSet { wins: [AppWindow; MAX_APP_WINDOWS], next_win: u32, seq: u
 impl WindowSet {
     pub const fn new() -> Self { Self{wins:[AppWindow{win:0,app:0,minimised:false,live:false,focus_seq:0};MAX_APP_WINDOWS], next_win:1, seq:0} }
     pub fn open(&mut self, app: u32) -> Option<u32> {
-        if app == 0 { return None; }
-        let slot = self.wins.iter_mut().find(|w| !w.live)?;
-        self.seq += 1;
-        *slot = AppWindow{win:self.next_win, app, minimised:false, live:true, focus_seq:self.seq};
-        self.next_win += 1; Some(slot.win)
+        // next_win 0 = id space exhausted (round 28: was
+        // `+= 1`, panicking/wrapping to a duplicate id).
+        if app == 0 || self.next_win == 0 { return None; }
+        // Insert inside the search loop (round 28
+        // goal dump), as in FolderTable::add: a slot
+        // carried past the loop loses its bound.
+        for i in 0..MAX_APP_WINDOWS {
+            if !self.wins[i].live {
+                self.seq = self.seq.saturating_add(1);
+                let win = self.next_win;
+                self.next_win = self.next_win.checked_add(1).unwrap_or(0);
+                self.wins[i] = AppWindow{win, app, minimised:false, live:true, focus_seq:self.seq};
+                return Some(win);
+            }
+        }
+        None
+    }
+    fn position(&self, win: u32) -> Option<usize> {
+        for i in 0..MAX_APP_WINDOWS {
+            if self.wins[i].live && self.wins[i].win == win {
+                return Some(i);
+            }
+        }
+        None
     }
     pub fn focus(&mut self, win: u32) -> bool {
-        self.seq += 1; let seq = self.seq;
-        match self.wins.iter_mut().find(|w| w.live && w.win == win) {
-            Some(w) => { w.minimised = false; w.focus_seq = seq; true } None => false,
+        // Only a real focus advances seq (round 28: a miss
+        // used to burn a sequence number).
+        match self.position(win) {
+            Some(i) => {
+                // Bound stated here (round 28 goal
+                // dump): position's Option carries no
+                // index bound across the call.
+                if i >= MAX_APP_WINDOWS { return false; }
+                self.seq = self.seq.saturating_add(1);
+                self.wins[i].minimised = false;
+                self.wins[i].focus_seq = self.seq;
+                true
+            }
+            None => false,
         }
     }
     pub fn minimise(&mut self, win: u32) -> bool {
-        match self.wins.iter_mut().find(|w| w.live && w.win == win) {
-            Some(w) => { w.minimised = true; true } None => false,
+        match self.position(win) {
+            Some(i) => {
+                if i >= MAX_APP_WINDOWS { return false; }
+                self.wins[i].minimised = true; true
+            }
+            None => false,
         }
     }
     pub fn close(&mut self, win: u32) -> bool {
-        match self.wins.iter_mut().find(|w| w.live && w.win == win) {
-            Some(w) => { w.live = false; true } None => false,
+        match self.position(win) {
+            Some(i) => {
+                if i >= MAX_APP_WINDOWS { return false; }
+                self.wins[i].live = false; true
+            }
+            None => false,
         }
     }
     pub fn active(&self) -> Option<u32> {
-        self.wins.iter().filter(|w| w.live && !w.minimised)
-            .max_by_key(|w| w.focus_seq).map(|w| w.win)
+        let mut best: Option<u32> = None;
+        let mut best_seq = 0u32;
+        for i in 0..MAX_APP_WINDOWS {
+            let w = self.wins[i];
+            if w.live && !w.minimised && (best.is_none() || w.focus_seq > best_seq) {
+                best = Some(w.win);
+                best_seq = w.focus_seq;
+            }
+        }
+        best
     }
-    pub fn taskbar_count(&self) -> u32 { self.wins.iter().filter(|w| w.live).count() as u32 }
-    pub fn minimised_count(&self) -> u32 { self.wins.iter().filter(|w| w.live && w.minimised).count() as u32 }
+    pub fn taskbar_count(&self) -> u32 {
+        let mut n = 0u32;
+        for i in 0..MAX_APP_WINDOWS {
+            // Saturating (round 28 goal dump): the
+            // n <= i bound does not survive the loop;
+            // at most 12 windows, so this never
+            // actually saturates.
+            if self.wins[i].live { n = n.saturating_add(1); }
+        }
+        n
+    }
+    pub fn minimised_count(&self) -> u32 {
+        let mut n = 0u32;
+        for i in 0..MAX_APP_WINDOWS {
+            if self.wins[i].live && self.wins[i].minimised { n = n.saturating_add(1); }
+        }
+        n
+    }
 }
 
 // Right-click context menus, same on desktop and file manager.
@@ -996,11 +1482,24 @@ pub mod menu {
 pub fn context_menu_items(kind: ResourceKind) -> u32 {
     let mut items = menu::OPEN | menu::PROPERTIES;
     if kind.has_resources_menu() { items |= menu::RESOURCES; }
-    if !kind.read_only_to_user() { items |= menu::COPY | menu::RENAME | menu::DELETE; }
+    if !kind.read_only_to_user() {
+        items |= menu::COPY | menu::RENAME | menu::DELETE;
+    } else if matches!(kind, ResourceKind::CrashDump | ResourceKind::Backup) {
+        // Inspect/delete is the point of showing these in
+        // Resources and `remove` allows the user; the menu
+        // used to offer no DELETE for them (round 28).
+        // Still no COPY/RENAME: contents are immutable.
+        items |= menu::DELETE;
+    }
     items
 }
 pub fn context_menu_choose(kind: ResourceKind, item: u32) -> bool {
-    item != 0 && item & (item - 1) == 0 && context_menu_items(kind) & item != 0
+    let single = matches!(
+        item,
+        menu::OPEN | menu::RESOURCES | menu::COPY
+            | menu::RENAME | menu::DELETE | menu::PROPERTIES
+    );
+    single && context_menu_items(kind) & item != 0
 }
 
 
@@ -1031,14 +1530,27 @@ pub fn desktop_dispatch(surface: Surface, table: &FolderTable,
             let Some(entry) = table.get(id) else {
                 return DispatchAction::Deny;
             };
+            // Right-click: launchable kinds open Resources
+            // on the desktop; everything else (and every
+            // kind in the file manager) shows the menu,
+            // whose Resources item opens the folder. A
+            // plain folder used to open on desktop
+            // right-click but show a menu in the file
+            // manager (round 28).
             if click == Click::Context
-                && surface == Surface::FileManager {
+                && (surface == Surface::FileManager
+                    || !entry.kind.launchable()) {
                 return DispatchAction::ShowMenu(id);
             }
             match nav.open(table, id, click) {
                 NavAction::Launch(i) => {
-                    let _ = wins.open(i);
-                    DispatchAction::Launch(i)
+                    // No window slot, no launch: report Deny
+                    // rather than a phantom Launch with no
+                    // taskbar window (round 28).
+                    match wins.open(i) {
+                        Some(_) => DispatchAction::Launch(i),
+                        None => DispatchAction::Deny,
+                    }
                 }
                 NavAction::OpenFolder(i) => DispatchAction::OpenFolder(i),
                 NavAction::OpenResources(i) =>
