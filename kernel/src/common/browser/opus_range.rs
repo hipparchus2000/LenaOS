@@ -234,6 +234,10 @@ impl<'a> RangeDecoder<'a> {
     /// (§4.1.3.3): `icdf[k] = (1<<ftb) - fh[k]`, table
     /// terminated by 0. Returns the symbol index.
     pub fn icdf(&mut self, icdf: &[u8], ftb: u32) -> usize {
+        if ftb > 16 {
+            self.error = true;
+            return 0;
+        }
         let r = self.rng >> ftb;
         let mut s = self.rng;
         let mut ret = 0usize;
@@ -264,6 +268,10 @@ impl<'a> RangeDecoder<'a> {
 
     /// `icdf()` with a 16-bit table (ftb up to 16).
     pub fn icdf16(&mut self, icdf: &[u16], ftb: u32) -> usize {
+        if ftb > 16 {
+            self.error = true;
+            return 0;
+        }
         let r = self.rng >> ftb;
         let mut s = self.rng;
         let mut ret = 0usize;
@@ -321,7 +329,14 @@ impl<'a> RangeDecoder<'a> {
         } else {
             self.end_window & ((1u32 << n) - 1)
         };
-        self.end_window >>= n;
+        // Shifting a u32 by 32 would panic/wrap; the whole
+        // window was consumed, so clear it instead of
+        // leaving stale bits for the next raw read.
+        if n == 32 {
+            self.end_window = 0;
+        } else {
+            self.end_window >>= n;
+        }
         self.nend_bits -= n;
         self.nbits_total += n as i32;
         ret

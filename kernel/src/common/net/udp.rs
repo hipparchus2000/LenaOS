@@ -47,29 +47,34 @@ impl UdpHeader {
 
     pub fn calculate_checksum(&self, src: Ipv4Address, dst: Ipv4Address, data: &[u8]) -> u16 {
         let header_bytes = self.to_bytes();
-        let mut sum: u32 = 0;
+        // u64 accumulator: a u32 sum overflows (panics in
+        // debug, wraps in release) once an oversize payload
+        // of 0xFFFF words passes ~128 KiB.
+        let mut sum: u64 = 0;
 
-        // Pseudo-header
+        // Pseudo-header. The length saturates at the u16
+        // field maximum; send_to rejects oversize payloads
+        // outright, this keeps direct callers well-defined.
         for chunk in src.as_bytes().chunks(2) {
-            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u64;
         }
         for chunk in dst.as_bytes().chunks(2) {
-            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u64;
         }
-        sum += IpProtocol::Udp as u32;
-        sum += (8 + data.len()) as u32;
+        sum += IpProtocol::Udp as u64;
+        sum += (8 + data.len()).min(u16::MAX as usize) as u64;
 
         // UDP header
         for i in (0..8).step_by(2) {
-            sum += u16::from_be_bytes([header_bytes[i], header_bytes[i + 1]]) as u32;
+            sum += u16::from_be_bytes([header_bytes[i], header_bytes[i + 1]]) as u64;
         }
 
         // UDP data
         for i in (0..data.len()).step_by(2) {
             if i + 1 < data.len() {
-                sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+                sum += u16::from_be_bytes([data[i], data[i + 1]]) as u64;
             } else {
-                sum += (data[i] as u32) << 8;
+                sum += (data[i] as u64) << 8;
             }
         }
 
@@ -162,6 +167,12 @@ pub fn send_to(
     remote_port: Port,
     data: &[u8]
 ) -> Result<usize, ()> {
+    // Length field is u16 including the 8-byte header, so
+    // the payload ceiling is 65527; reject rather than let
+    // the cast below wrap to a small bogus length.
+    if data.len() > 65527 {
+        return Err(());
+    }
     let config = super::get_config();
     if !config.is_configured() {
         return Err(());

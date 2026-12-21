@@ -29,7 +29,15 @@ pub fn sync(server: Option<Ipv4Address>) -> Option<u64> {
     }
     let mut buf = [0u8; 48];
     let start = crate::drivers::timer::elapsed_ms();
-    while crate::drivers::timer::elapsed_ms() - start < 5000 {
+    // Counted wait (as in arp.rs): the 5s deadline normally
+    // ends this after ~500 sleeps, but the attempt bound
+    // also ends it if the timer is frozen or goes backwards
+    // (saturating_sub: a clock step back must not underflow
+    // or look like a huge elapsed time).
+    for _attempt in 0..5000 {
+        if crate::drivers::timer::elapsed_ms().saturating_sub(start) >= 5000 {
+            break;
+        }
         super::poll();
         if let Some((src_ip, src_p, len)) = udp::receive_from(src_port, &mut buf) {
             if src_ip != server || src_p != Port::new(123) || len < 48 {

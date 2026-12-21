@@ -52,29 +52,33 @@ fn decode_name(data: &[u8], offset: usize) -> Option<(String, usize)> {
     loop {
         let len = *data.get(pos)? as usize;
         if len == 0 {
-            return Some((result, next.unwrap_or(pos + 1)));
+            return Some((result, next.unwrap_or(pos.checked_add(1)?)));
         }
         if len & 0xC0 == 0xC0 {
-            let b2 = *data.get(pos + 1)? as usize;
+            let b2 = *data.get(pos.checked_add(1)?)? as usize;
             let target = ((len & 0x3F) << 8) | b2;
             if target >= pos || jumps >= 16 {
                 return None;
             }
             if next.is_none() {
-                next = Some(pos + 2);
+                next = Some(pos.checked_add(2)?);
             }
             pos = target;
             jumps += 1;
             continue;
         }
-        if len & 0xC0 != 0 || pos + 1 + len > data.len() {
+        // Checked offsets: a hostile/huge offset must fail
+        // the decode, not overflow pos + 1 + len.
+        let label_start = pos.checked_add(1)?;
+        let label_end = label_start.checked_add(len)?;
+        if len & 0xC0 != 0 || label_end > data.len() {
             return None;
         }
         if !result.is_empty() {
             result.push('.');
         }
-        result.push_str(core::str::from_utf8(&data[pos + 1..pos + 1 + len]).ok()?);
-        pos += 1 + len;
+        result.push_str(core::str::from_utf8(&data[label_start..label_end]).ok()?);
+        pos = label_end;
         if result.len() > 255 {
             return None;
         }
@@ -109,7 +113,7 @@ fn parse_response(data: &[u8], expected_id: u16, qname: &str) -> Option<Answer> 
         if !name.eq_ignore_ascii_case(qname) {
             return None; // echoed question mismatch: spoof/stale
         }
-        pos = np + 4;
+        pos = np.checked_add(4)?;
         if pos > data.len() {
             return None;
         }
@@ -118,7 +122,7 @@ fn parse_response(data: &[u8], expected_id: u16, qname: &str) -> Option<Answer> 
     for _ in 0..answers {
         let (_, np) = decode_name(data, pos)?;
         pos = np;
-        if pos + 10 > data.len() {
+        if pos.checked_add(10).map_or(true, |end| end > data.len()) {
             break;
         }
         let rtype = u16::from_be_bytes([data[pos], data[pos + 1]]);
@@ -126,7 +130,7 @@ fn parse_response(data: &[u8], expected_id: u16, qname: &str) -> Option<Answer> 
         let ttl = u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]);
         let rdlen = u16::from_be_bytes([data[pos + 8], data[pos + 9]]) as usize;
         pos += 10;
-        if pos + rdlen > data.len() {
+        if pos.checked_add(rdlen).map_or(true, |end| end > data.len()) {
             break;
         }
         if rclass == CLASS_IN && rtype == TYPE_A && rdlen == 4 && found.ip.is_none() {
@@ -167,7 +171,15 @@ pub fn query_once_port(server: Ipv4Address, server_port: Port, hostname: &str, t
     }
     let mut buf = [0u8; 1232];
     let start = crate::drivers::timer::elapsed_ms();
-    while crate::drivers::timer::elapsed_ms() - start < timeout_ms {
+    // Counted wait (as in arp.rs): the deadline normally
+    // ends this after ~timeout_ms/10 sleeps, but the
+    // attempt bound also ends it if the timer is frozen or
+    // goes backwards (saturating_sub: a clock step back
+    // must not underflow or look like a huge elapsed time).
+    for _attempt in 0..timeout_ms.min(10_000) {
+        if crate::drivers::timer::elapsed_ms().saturating_sub(start) >= timeout_ms {
+            break;
+        }
         super::poll();
         if let Some((src_ip, src_p, len)) = udp::receive_from(src_port, &mut buf) {
             println!("[dns] reply from {:?}:{} len={}", src_ip, src_p.0, len);
@@ -223,7 +235,7 @@ pub fn lookup(hostname: &str) -> Option<Ipv4Address> {
                 cache.remove(0);
             }
             cache.push((String::from(hostname), ip,
-                        crate::drivers::timer::elapsed_ms() + ttl_ms));
+                        crate::drivers::timer::elapsed_ms().saturating_add(ttl_ms)));
             return Some(ip);
         }
         match ans.cname {
