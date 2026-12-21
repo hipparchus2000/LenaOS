@@ -191,18 +191,13 @@ fn fs_for(path: &str) -> Option<(MountedFs, alloc::string::String)> {
                 let rel = if trimmed == mount {
                     "/".to_string()
                 } else {
-                    path[mount.len()..].to_string()
+                    path.strip_prefix(mount).unwrap_or(path).to_string()
                 };
                 return Some((fs, rel));
             }
         }
     }
     MOUNTED_FS.lock().clone().map(|fs| (fs, path.to_string()))
-}
-
-/// Which mount a path belongs to (for cross-mount copy).
-fn is_data_path(path: &str) -> bool {
-    mount_id(path) != 0
 }
 
 /// Which mount a path belongs to: 0 root, 1 /data, 2 /linux.
@@ -234,7 +229,11 @@ fn gpt_partitions(
 ) -> Vec<(u64, u64, bool)> {
     let mut out = Vec::new();
     let mut mbr = [0u8; 512];
-    if disk.read_blocks(0, 1, &mut mbr).is_err() || mbr[446 + 4] != 0xEE {
+    if disk.read_blocks(0, 1, &mut mbr).is_err()
+        || mbr[446 + 4] != 0xEE
+        || mbr[510] != 0x55
+        || mbr[511] != 0xAA
+    {
         return out;
     }
     let mut hdr = [0u8; 512];
@@ -242,34 +241,60 @@ fn gpt_partitions(
         println!("[boot_disk] Protective MBR but no GPT header; not mounting via GPT");
         return out;
     }
-    let entries_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap());
-    let num_entries = u32::from_le_bytes(hdr[80..84].try_into().unwrap()) as usize;
-    let entry_size = u32::from_le_bytes(hdr[84..88].try_into().unwrap()) as usize;
-    if entry_size < 56 || entry_size > 512 || num_entries == 0 || num_entries > 1024 {
+    let entries_lba = u64::from_le_bytes(
+        hdr[72..80].try_into().unwrap_or([0u8; 8]));
+    let num_entries = u32::from_le_bytes(
+        hdr[80..84].try_into().unwrap_or([0u8; 4])) as usize;
+    let entry_size = u32::from_le_bytes(
+        hdr[84..88].try_into().unwrap_or([0u8; 4])) as usize;
+    if entry_size < 56 || entry_size > 512 || num_entries == 0
+        || num_entries > 1024 || entries_lba < 2
+    {
         println!("[boot_disk] GPT geometry implausible (entries={} size={}); refusing", num_entries, entry_size);
         return out;
     }
     let mut sector = [0u8; 512];
     let mut cur_sector = u64::MAX;
+    let disk_sectors = disk.block_count();
     for i in 0..num_entries {
-        let byte_off = i * entry_size;
-        let lba = entries_lba + (byte_off / 512) as u64;
+        let byte_off = i.saturating_mul(entry_size);
+        let Some(lba) = entries_lba.checked_add((byte_off / 512) as u64)
+        else {
+            break;
+        };
         if lba != cur_sector {
             if disk.read_blocks(lba, 1, &mut sector).is_err() {
                 break;
             }
             cur_sector = lba;
         }
-        let e = &sector[byte_off % 512..byte_off % 512 + entry_size.min(512 - byte_off % 512)];
+        let off = byte_off % 512;
+        let take = entry_size.min(512usize.saturating_sub(off));
+        let e = &sector[off..off + take];
         if e.len() < 56 || e[..16].iter().all(|&b| b == 0) {
             continue;
         }
-        let first_lba = u64::from_le_bytes(e[32..40].try_into().unwrap());
-        let last_lba = u64::from_le_bytes(e[40..48].try_into().unwrap());
-        if last_lba < first_lba {
+        let first_lba = u64::from_le_bytes(
+            e[32..40].try_into().unwrap_or([0u8; 8]));
+        let last_lba = u64::from_le_bytes(
+            e[40..48].try_into().unwrap_or([0u8; 8]));
+        // Refuse partitions overlapping the protective MBR/GPT
+        // header, wrapping the sector count, or running past
+        // the end of the disk: a crafted table must not let a
+        // filesystem driver write outside its partition.
+        let Some(sector_count) = last_lba
+            .checked_sub(first_lba)
+            .and_then(|n| n.checked_add(1))
+        else {
+            continue;
+        };
+        if first_lba == 0
+            || first_lba.checked_add(sector_count)
+                .map_or(true, |end| end > disk_sectors)
+        {
             continue;
         }
-        out.push((first_lba, last_lba - first_lba + 1, e[..16] == ESP_TYPE_GUID));
+        out.push((first_lba, sector_count, e[..16] == ESP_TYPE_GUID));
     }
     out
 }
@@ -339,10 +364,14 @@ pub fn mount_boot_disk() -> bool {
     };
     let parts = gpt_partitions(&disk);
     if parts.is_empty() {
-        BOOT_PARTITIONS.lock().push((0, 0));
         return match mount_volume(&disk, 0, disk.block_count(), "/") {
             Some(fs) => {
+                // Replace, never accumulate: a remount must not
+                // leave the previous disk's /data or partition
+                // records behind.
                 *MOUNTED_FS.lock() = Some(fs);
+                *DATA_FS.lock() = None;
+                *BOOT_PARTITIONS.lock() = alloc::vec![(0, 0)];
                 true
             }
             None => false,
@@ -357,24 +386,33 @@ pub fn mount_boot_disk() -> bool {
             parts[0]
         });
     println!("[boot_disk] GPT ESP at LBA {} ({} sectors)", esp.0, esp.1);
-    BOOT_PARTITIONS.lock().push((0, esp.0));
     let root = match mount_volume(&disk, esp.0, esp.1, "/") {
         Some(fs) => fs,
         None => return false,
     };
     *MOUNTED_FS.lock() = Some(root);
-    // Multi-mount: first non-ESP partition at /data.
-    if let Some(data) = parts.iter().find(|p| p.0 != esp.0).copied() {
+    *DATA_FS.lock() = None;
+    let mut records = alloc::vec![(0, esp.0)];
+    // Multi-mount: first non-ESP partition at /data that does
+    // not overlap the ESP (a crafted table must not alias the
+    // root filesystem as user-writable /data).
+    let esp_end = esp.0.saturating_add(esp.1);
+    let data = parts.iter().find(|p| {
+        !p.2 && (p.0 >= esp_end
+            || p.0.saturating_add(p.1) <= esp.0)
+    }).copied();
+    if let Some(data) = data {
         println!(
             "[boot_disk] GPT data partition at LBA {} ({} sectors); mounting at /data",
             data.0, data.1
         );
-        BOOT_PARTITIONS.lock().push((0, data.0));
+        records.push((0, data.0));
         if let Some(fs) = mount_volume(&disk, data.0, data.1, "/data") {
             *DATA_FS.lock() = Some(fs);
             println!("[boot_disk] data partition mounted at /data");
         }
     }
+    *BOOT_PARTITIONS.lock() = records;
     true
 }
 
@@ -388,6 +426,44 @@ pub struct OffsetDiskWrapper {
     pub disk: Arc<crate::storage::boot_disk::BootDisk>,
     pub start_lba: u64,
     pub sector_count: u64,
+}
+
+impl OffsetDiskWrapper {
+    /// Absolute LBA for a partition-relative access, checked
+    /// against the partition, the real disk size and the
+    /// buffer length. A crafted start_lba near u64::MAX must
+    /// refuse, never wrap onto low sectors (GPT/boot code).
+    fn checked_abs(
+        &self,
+        start: u64,
+        count: usize,
+        buf_len: usize,
+    ) -> Result<u64, StorageError> {
+        let end = start
+            .checked_add(count as u64)
+            .ok_or(StorageError::InvalidArgument)?;
+        if end > self.sector_count {
+            return Err(StorageError::InvalidArgument);
+        }
+        let abs = self
+            .start_lba
+            .checked_add(start)
+            .ok_or(StorageError::InvalidArgument)?;
+        if self
+            .start_lba
+            .checked_add(end)
+            .map_or(true, |abs_end| abs_end > self.disk.block_count())
+        {
+            return Err(StorageError::InvalidArgument);
+        }
+        let need = count
+            .checked_mul(self.disk.block_size())
+            .ok_or(StorageError::InvalidArgument)?;
+        if buf_len < need {
+            return Err(StorageError::InvalidArgument);
+        }
+        Ok(abs)
+    }
 }
 
 impl BlockDevice for OffsetDiskWrapper {
@@ -404,17 +480,13 @@ impl BlockDevice for OffsetDiskWrapper {
     }
 
     fn read_blocks(&self, start: u64, count: usize, buf: &mut [u8]) -> Result<(), StorageError> {
-        if start.checked_add(count as u64).map_or(true, |end| end > self.sector_count) {
-            return Err(StorageError::InvalidArgument);
-        }
-        self.disk.read_blocks(self.start_lba + start, count, buf)
+        let abs = self.checked_abs(start, count, buf.len())?;
+        self.disk.read_blocks(abs, count, buf)
     }
 
     fn write_blocks(&self, start: u64, count: usize, buf: &[u8]) -> Result<(), StorageError> {
-        if start.checked_add(count as u64).map_or(true, |end| end > self.sector_count) {
-            return Err(StorageError::InvalidArgument);
-        }
-        self.disk.write_blocks(self.start_lba + start, count, buf)
+        let abs = self.checked_abs(start, count, buf.len())?;
+        self.disk.write_blocks(abs, count, buf)
     }
 
     fn flush(&self) -> Result<(), StorageError> {
@@ -443,7 +515,7 @@ impl BlockDevice for OffsetDiskWrapper {
 //   — including ordinary user documents, which an app reaches
 //   only through the user's own save actions, not directly.
 
-use core::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WriteCaller {
@@ -452,41 +524,41 @@ pub enum WriteCaller {
     App,
 }
 
-/// Explicit caller override (0 = derive from session).
-static CALLER_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+lazy_static! {
+    /// Explicit caller overrides as a stack of (guard id,
+    /// caller); the top is effective. A stack, not one atomic
+    /// restored by value, so dropping guards out of order
+    /// cannot leak an override after every guard is gone.
+    static ref CALLER_STACK: Mutex<Vec<(u64, WriteCaller)>> =
+        Mutex::new(Vec::new());
+}
+static NEXT_CALLER_GUARD: AtomicU64 = AtomicU64::new(1);
 
-/// RAII caller-context guard; restores the previous context.
-pub struct CallerGuard(u8);
+/// RAII caller-context guard; removes its own stack entry.
+pub struct CallerGuard(u64);
 
 pub fn as_caller(caller: WriteCaller) -> CallerGuard {
-    let v = match caller {
-        WriteCaller::System => 1,
-        WriteCaller::User => 2,
-        WriteCaller::App => 3,
-    };
-    CallerGuard(CALLER_OVERRIDE.swap(v, AtomicOrdering::Relaxed))
+    let id = NEXT_CALLER_GUARD.fetch_add(1, AtomicOrdering::Relaxed);
+    CALLER_STACK.lock().push((id, caller));
+    CallerGuard(id)
 }
 
 impl Drop for CallerGuard {
     fn drop(&mut self) {
-        CALLER_OVERRIDE.store(self.0, AtomicOrdering::Relaxed);
+        CALLER_STACK.lock().retain(|(id, _)| *id != self.0);
     }
 }
 
 pub fn effective_caller() -> WriteCaller {
-    match CALLER_OVERRIDE.load(AtomicOrdering::Relaxed) {
-        1 => WriteCaller::System,
-        2 => WriteCaller::User,
-        3 => WriteCaller::App,
-        // No override: a logged-in non-admin is a normal user;
-        // admin session, setup and serial are system.
-        _ => {
-            if crate::users::session_is_normal_user() {
-                WriteCaller::User
-            } else {
-                WriteCaller::System
-            }
-        }
+    if let Some((_, caller)) = CALLER_STACK.lock().last() {
+        return *caller;
+    }
+    // No override: a logged-in non-admin is a normal user;
+    // admin session, setup and serial are system.
+    if crate::users::session_is_normal_user() {
+        WriteCaller::User
+    } else {
+        WriteCaller::System
     }
 }
 
@@ -510,11 +582,49 @@ pub fn normalize_path(path: &str) -> alloc::string::String {
     out
 }
 
+/// FAT 8.3 truncation form of a normalised path, mirroring
+/// the FAT32 driver's lookup (`to_short_name`: stem to 8
+/// chars, extension to 3). `/users.txtx` and `/settingsx.cfg`
+/// name USERS.TXT / SETTINGS.CFG on a FAT root, so the policy
+/// must judge the truncated form as well as the literal one.
+fn fat83_form(p: &str) -> alloc::string::String {
+    use alloc::string::String;
+    let mut out = String::new();
+    for comp in p.split('/') {
+        if comp.is_empty() {
+            continue;
+        }
+        out.push('/');
+        match comp.rfind('.') {
+            Some(dot) => {
+                let (stem, ext) = comp.split_at(dot);
+                let ext = ext.strip_prefix('.').unwrap_or(ext);
+                out.push_str(
+                    &stem.chars().take(8).collect::<String>());
+                out.push('.');
+                out.push_str(
+                    &ext.chars().take(3).collect::<String>());
+            }
+            None => {
+                out.push_str(&comp.chars().take(8).collect::<String>());
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
 /// System paths a normal user / app must never write: boot and
 /// kernel files, the vendored system tree, installed apps and
 /// the store, and every kernel config/state file at the root.
 pub fn is_system_path(path: &str) -> bool {
     let p = normalize_path(path);
+    is_system_normalized(&p) || is_system_normalized(&fat83_form(&p))
+}
+
+fn is_system_normalized(p: &str) -> bool {
     // /data is the user's data partition: not system, except the
     // mount point itself. /linux is a second OS: its system
     // directories are protected the same way.
@@ -524,26 +634,32 @@ pub fn is_system_path(path: &str) -> bool {
     let p = if p == "/DATA" {
         return true;
     } else if let Some(rest) = p.strip_prefix("/LINUX/") {
-        // Protect Linux system dirs; /linux/home stays writable.
+        // Protect Linux system dirs and every root-level file
+        // (vmlinuz, initrd, ...); /linux/home stays writable.
+        if !rest.contains('/') {
+            return true;
+        }
         let first = rest.split('/').next().unwrap_or("");
         return matches!(
             first,
             "ETC" | "BOOT" | "USR" | "BIN" | "SBIN" | "LIB" | "LIB64"
-                | "VAR" | "ROOT" | "PROC" | "SYS" | "DEV"
+                | "VAR" | "ROOT" | "PROC" | "SYS" | "DEV" | "OPT"
+                | "SRV" | "LOST+FOUND"
         );
     } else if p == "/LINUX" {
         return true;
     } else {
         p
     };
-    for dir in ["/EFI", "/BOOT", "/SYSTEM", "/APPS", "/GAMES", "/STORE", "/SYNC", "/KNOWLEDGE"] {
+    for dir in ["/EFI", "/BOOT", "/SYSTEM", "/APPS", "/GAMES", "/STORE", "/SYNC", "/KNOWLEDGE", "/KNOWLEDG"] {
         if p == dir || p.starts_with(&alloc::format!("{}/", dir)) {
             return true;
         }
     }
     // Root-level system files (config, state, models, keys).
-    if !p[1..].contains('/') {
-        let name = &p[1..];
+    let rest = p.strip_prefix('/').unwrap_or(p);
+    if !rest.contains('/') {
+        let name = rest;
         const SYSTEM_FILES: &[&str] = &[
             "USERS.TXT", "SETTINGS.CFG", "BUNDLE2.TXT", "DRIVE.TXT",
             "FACEPIN.TXT", "NOTIFY.TXT", "PODCAST.TXT", "SMB.TXT",
@@ -692,6 +808,15 @@ pub fn delete_file(path: &str) -> bool {
     }
 }
 
+/// True when src and dst name the same file on a
+/// case-insensitive mount (root /data; not ext4 /linux,
+/// where case variants are distinct files).
+fn same_path(src: &str, dst: &str) -> bool {
+    mount_id(src) == mount_id(dst)
+        && mount_id(src) != 2
+        && normalize_path(src) == normalize_path(dst)
+}
+
 /// Rename or move a file or directory. Cross-mount rename
 /// (/ <-> /data) is copy-then-delete for files; directories
 /// refuse cross-mount (no recursive copy — honest limit).
@@ -704,6 +829,11 @@ pub fn rename_file(src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
     }
     if !check_write(src) || !check_write(dst) {
         return Err(crate::fs::FsError::InvalidArgument);
+    }
+    // Renaming a file onto itself is a no-op, not the FAT
+    // driver's AlreadyExists (or a copy-then-delete).
+    if same_path(src, dst) && (is_file(src) || is_dir(src)) {
+        return Ok(());
     }
     if mount_id(src) != mount_id(dst) {
         if is_dir(src) {
@@ -754,6 +884,9 @@ pub fn create_dir(path: &str) -> Result<(), crate::fs::FsError> {
 pub fn copy_file(src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
     if !crate::platform::permissions::guard_write(dst) || !check_write(dst) {
         return Err(crate::fs::FsError::InvalidArgument);
+    }
+    if same_path(src, dst) && is_file(src) {
+        return Ok(());
     }
     if mount_id(src) != mount_id(dst) {
         return match copy_file_streaming(src, dst) {
@@ -957,8 +1090,8 @@ pub fn copy_file_streaming(src: &str, dst: &str) -> Option<u64> {
     let mut writer = create_writer(dst, size)?;
     let mut buf = alloc::vec![0u8; 64 * 1024];
     let mut done: u64 = 0;
-    while done < size {
-        let want = ((size - done) as usize).min(buf.len());
+    for _ in 0..size.div_ceil(64 * 1024) {
+        let want = (size - done).min(64 * 1024) as usize;
         if reader.read_exact(&mut buf[..want]).is_err() {
             writer.abort();
             return None;
@@ -967,7 +1100,7 @@ pub fn copy_file_streaming(src: &str, dst: &str) -> Option<u64> {
             writer.abort();
             return None;
         }
-        done += want as u64;
+        done = done.saturating_add(want as u64);
     }
     match writer.finish() {
         Ok(()) => Some(done),
@@ -993,15 +1126,20 @@ fn mbr_partitions(
     {
         return out;
     }
-    for i in 0..4 {
-        let e = &mbr[446 + i * 16..446 + i * 16 + 16];
+    let disk_sectors = disk.block_count();
+    for i in 0..4usize {
+        let base = 446usize.saturating_add(i.saturating_mul(16));
+        let e = &mbr[base..base + 16];
         let ptype = e[4];
         if ptype == 0 || ptype == 0xEE {
             continue;
         }
         let first = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as u64;
         let count = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as u64;
-        if first > 0 && count > 0 {
+        if first > 0 && count > 0
+            && first.checked_add(count)
+                .map_or(false, |end| end <= disk_sectors)
+        {
             out.push((first, count));
         }
     }
@@ -1016,7 +1154,10 @@ fn probe_ext4(
 ) -> bool {
     let mut sector = [0u8; 512];
     // Superblock starts at byte 1024 = sector start+2; magic at +56.
-    disk.read_blocks(start_lba + 2, 1, &mut sector).is_ok()
+    let Some(sb_lba) = start_lba.checked_add(2) else {
+        return false;
+    };
+    disk.read_blocks(sb_lba, 1, &mut sector).is_ok()
         && sector[56] == 0x53
         && sector[57] == 0xEF
 }
@@ -1051,7 +1192,7 @@ pub fn mount_second_drive() -> bool {
                 candidates.push((
                     *first,
                     *sectors,
-                    alloc::format!("device {} ({}) GPT partition {}", idx, name, n + 1),
+                    alloc::format!("device {} ({}) GPT partition {}", idx, name, n.saturating_add(1)),
                 ));
             }
         } else {
@@ -1061,7 +1202,7 @@ pub fn mount_second_drive() -> bool {
                     candidates.push((
                         *first,
                         *sectors,
-                        alloc::format!("device {} ({}) MBR partition {}", idx, name, n + 1),
+                        alloc::format!("device {} ({}) MBR partition {}", idx, name, n.saturating_add(1)),
                     ));
                 }
             } else {
