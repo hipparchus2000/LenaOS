@@ -190,7 +190,7 @@ impl Ime {
         if let Some((value, digits)) = self.hex {
             if let Some(d) = ch.to_digit(16) {
                 if digits < 6 {
-                    self.hex = Some((value * 16 + d, digits + 1));
+                    self.hex = Some((value.wrapping_mul(16).wrapping_add(d), digits + 1));
                 }
                 return None;
             }
@@ -354,8 +354,8 @@ impl HidParser {
     }
 
     pub fn set_mouse_position(&mut self, x: i32, y: i32) {
-        self.mouse_x = x.max(0).min(self.screen_w - 1);
-        self.mouse_y = y.max(0).min(self.screen_h - 1);
+        self.mouse_x = x.max(0).min(self.screen_w.saturating_sub(1));
+        self.mouse_y = y.max(0).min(self.screen_h.saturating_sub(1));
     }
 
     pub fn mouse_buttons(&self) -> u8 {
@@ -533,10 +533,10 @@ impl HidParser {
             return;
         }
         let buttons = report[0] & 0x07;
-        let dx = report[1] as i8 as i32;
-        let dy = report[2] as i8 as i32;
+        let dx = i8::from_ne_bytes([report[1]]) as i32;
+        let dy = i8::from_ne_bytes([report[2]]) as i32;
         let wheel = if report.len() >= 4 {
-            report[3] as i8
+            i8::from_ne_bytes([report[3]])
         } else {
             0
         };
@@ -544,8 +544,8 @@ impl HidParser {
         // Capture old buttons BEFORE overwriting (the original
         // donor bug read them after, so no button event fired).
         let last_buttons = self.mouse_buttons;
-        self.mouse_x = (self.mouse_x + dx).max(0).min(self.screen_w - 1);
-        self.mouse_y = (self.mouse_y + dy).max(0).min(self.screen_h - 1);
+        self.mouse_x = self.mouse_x.saturating_add(dx).max(0).min(self.screen_w.saturating_sub(1));
+        self.mouse_y = self.mouse_y.saturating_add(dy).max(0).min(self.screen_h.saturating_sub(1));
         self.mouse_buttons = buttons;
 
         if dx != 0 || dy != 0 || wheel != 0 {

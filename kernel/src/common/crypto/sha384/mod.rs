@@ -127,7 +127,7 @@ impl Sha512 {
 
     pub fn update(&mut self, data: &[u8]) {
         let mut data = data;
-        self.total_len += data.len() as u64;
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
         if self.buffer_len > 0 {
             let need = BLOCK_SIZE - self.buffer_len;
             let n = need.min(data.len());

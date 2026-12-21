@@ -63,6 +63,8 @@ const FL_COUNT: usize = 26;
 const ALLOCATED: usize = 1;
 
 pub struct Heap {
+    origin: *mut u8,
+    origin_addr: usize,
     start: usize,
     end: usize,
     total: usize,
@@ -83,9 +85,16 @@ pub struct Heap {
     heads: [[usize; SL_COUNT]; FL_COUNT],
 }
 
+// SAFETY: Heap is only accessed under the allocator Mutex;
+// origin is provenance for the init window, never dereferenced
+// outside heap methods holding that lock.
+unsafe impl Send for Heap {}
+
 impl Heap {
     pub const fn empty() -> Self {
         Self {
+            origin: core::ptr::null_mut(),
+            origin_addr: 0,
             start: 0,
             end: 0,
             total: 0,
@@ -99,6 +108,10 @@ impl Heap {
         }
     }
 
+    unsafe fn ptr_at(&self, addr: usize) -> *mut u8 {
+        self.origin.byte_add(addr.wrapping_sub(self.origin_addr))
+    }
+
     /// Hand the allocator the window `[base, base + size)`.
     /// The whole window becomes one free block.
     ///
@@ -110,6 +123,8 @@ impl Heap {
         // The class table tops out below 2 GiB; the kernel caps
         // the heap at 1280 MiB, and anything larger is truncated
         // rather than indexed out of bounds.
+        self.origin = base;
+        self.origin_addr = base as usize;
         let size = size.min((1 << 31) - 16);
         let start = (base as usize + 15) & !15;
         let end = (base as usize + size) & !15;
@@ -154,11 +169,11 @@ impl Heap {
             for sl in 0..SL_COUNT {
                 let mut cur = self.heads[fl][sl];
                 while cur != 0 {
-                    let size = unsafe { *(cur as *const usize) } & !15;
+                    let size = unsafe { *(self.ptr_at(cur) as *const usize) } & !15;
                     if size > best {
                         best = size;
                     }
-                    cur = unsafe { *((cur + 8) as *const usize) };
+                    cur = unsafe { *(self.ptr_at(cur + 8) as *const usize) };
                 }
             }
         }
@@ -192,14 +207,14 @@ impl Heap {
     /// the block is not currently in any list.
     unsafe fn insert_free(&mut self, base: usize, size: usize) {
         debug_assert!(size >= MIN_BLOCK && size % 16 == 0);
-        *(base as *mut usize) = size;
-        *((base + size - 8) as *mut usize) = size;
+        *(self.ptr_at(base) as *mut usize) = size;
+        *(self.ptr_at(base + size - 8) as *mut usize) = size;
         let (fl, sl) = Self::mapping_insert(size);
         let head = self.heads[fl][sl];
-        *((base + 8) as *mut usize) = head;
-        *((base + 16) as *mut usize) = 0;
+        *(self.ptr_at(base + 8) as *mut usize) = head;
+        *(self.ptr_at(base + 16) as *mut usize) = 0;
         if head != 0 {
-            *((head + 16) as *mut usize) = base;
+            *(self.ptr_at(head + 16) as *mut usize) = base;
         }
         self.heads[fl][sl] = base;
         self.sl_bitmap[fl] |= 1 << sl;
@@ -208,10 +223,10 @@ impl Heap {
 
     /// Unlink a free block from its class list.
     unsafe fn remove_free(&mut self, base: usize, size: usize) {
-        let next = *((base + 8) as *const usize);
-        let prev = *((base + 16) as *const usize);
+        let next = *(self.ptr_at(base + 8) as *const usize);
+        let prev = *(self.ptr_at(base + 16) as *const usize);
         if prev != 0 {
-            *((prev + 8) as *mut usize) = next;
+            *(self.ptr_at(prev + 8) as *mut usize) = next;
         } else {
             let (fl, sl) = Self::mapping_insert(size);
             debug_assert_eq!(self.heads[fl][sl], base);
@@ -224,7 +239,7 @@ impl Heap {
             }
         }
         if next != 0 {
-            *((next + 16) as *mut usize) = prev;
+            *(self.ptr_at(next + 16) as *mut usize) = prev;
         }
     }
 
@@ -251,7 +266,7 @@ impl Heap {
         if base == 0 {
             return None;
         }
-        let size = unsafe { *(base as *const usize) } & !15;
+        let size = unsafe { *(self.ptr_at(base) as *const usize) } & !15;
         debug_assert!(size >= need);
         Some((base, size))
     }
@@ -266,14 +281,14 @@ impl Heap {
             for sl in 0..SL_COUNT {
                 let mut cur = self.heads[fl][sl];
                 while cur != 0 {
-                    let size = unsafe { *(cur as *const usize) } & !15;
+                    let size = unsafe { *(self.ptr_at(cur) as *const usize) } & !15;
                     if size >= need && best.map_or(true, |(_, bs)| size < bs) {
                         best = Some((cur, size));
                         if size == need {
                             return best;
                         }
                     }
-                    cur = unsafe { *((cur + 8) as *const usize) };
+                    cur = unsafe { *(self.ptr_at(cur + 8) as *const usize) };
                 }
             }
         }
@@ -317,14 +332,14 @@ impl Heap {
         } else {
             block_size
         };
-        *(base as *mut usize) = alloc_size | ALLOCATED;
-        *((base + alloc_size - 8) as *mut usize) = alloc_size | ALLOCATED;
+        *(self.ptr_at(base) as *mut usize) = alloc_size | ALLOCATED;
+        *(self.ptr_at(base + alloc_size - 8) as *mut usize) = alloc_size | ALLOCATED;
         self.used += alloc_size;
         self.alloc_count += 1;
         self.alloc_bytes += alloc_size as u64;
         let user = (base + 16 + align - 1) & !(align - 1);
-        *((user - 8) as *mut usize) = base;
-        user as *mut u8
+        *(self.ptr_at(user - 8) as *mut usize) = base;
+        self.ptr_at(user)
     }
 
     /// Free a pointer returned by `alloc`. Null is a no-op; a
@@ -341,11 +356,11 @@ impl Heap {
         if user < self.start + 16 || user >= self.end {
             return;
         }
-        let base = *((user - 8) as *const usize);
+        let base = *(self.ptr_at(user - 8) as *const usize);
         if base < self.start || base >= self.end || base % 16 != 0 {
             return;
         }
-        let header = *(base as *const usize);
+        let header = *(self.ptr_at(base) as *const usize);
         if header & ALLOCATED == 0 {
             return; // double free: already on a free list
         }
@@ -358,7 +373,7 @@ impl Heap {
         let mut base = base;
         // Coalesce with the next physical block.
         if base + size < self.end {
-            let next_header = *((base + size) as *const usize);
+            let next_header = *(self.ptr_at(base + size) as *const usize);
             if next_header & ALLOCATED == 0 {
                 let next_size = next_header & !15;
                 if next_size >= MIN_BLOCK && base + size + next_size <= self.end {
@@ -370,7 +385,7 @@ impl Heap {
         // Coalesce with the previous physical block, found via
         // its boundary-tag footer.
         if base > self.start {
-            let prev_footer = *((base - 8) as *const usize);
+            let prev_footer = *(self.ptr_at(base - 8) as *const usize);
             if prev_footer & ALLOCATED == 0 {
                 let prev_size = prev_footer & !15;
                 if prev_size >= MIN_BLOCK && prev_size <= base - self.start {
@@ -396,7 +411,7 @@ impl Heap {
         }
         let mut addr = self.start;
         while addr < self.end {
-            let header = unsafe { *(addr as *const usize) };
+            let header = unsafe { *(self.ptr_at(addr) as *const usize) };
             let size = header & !15;
             if size < MIN_BLOCK || addr + size > self.end {
                 break;
@@ -430,7 +445,7 @@ impl Heap {
         let mut used_sum = 0usize;
         let mut free_count = 0usize;
         while addr < self.end {
-            let header = unsafe { *(addr as *const usize) };
+            let header = unsafe { *(self.ptr_at(addr) as *const usize) };
             let size = header & !15;
             if size < MIN_BLOCK || size % 16 != 0 {
                 return Err("bad block size in tiling walk");
@@ -438,7 +453,7 @@ impl Heap {
             if addr + size > self.end {
                 return Err("block overruns heap end");
             }
-            let footer = unsafe { *((addr + size - 8) as *const usize) };
+            let footer = unsafe { *(self.ptr_at(addr + size - 8) as *const usize) };
             if footer != header {
                 return Err("header/footer mismatch");
             }
@@ -449,7 +464,7 @@ impl Heap {
                 // No two adjacent free blocks: coalescing must
                 // have merged them.
                 if addr + size < self.end {
-                    let next = unsafe { *((addr + size) as *const usize) };
+                    let next = unsafe { *(self.ptr_at(addr + size) as *const usize) };
                     if next & ALLOCATED == 0 {
                         return Err("adjacent free blocks not coalesced");
                     }
@@ -475,18 +490,18 @@ impl Heap {
                     if cur < self.start || cur >= self.end || cur % 16 != 0 {
                         return Err("free-list node outside heap");
                     }
-                    let header = unsafe { *(cur as *const usize) };
+                    let header = unsafe { *(self.ptr_at(cur) as *const usize) };
                     if header & ALLOCATED != 0 {
                         return Err("allocated block on free list");
                     }
                     if Self::mapping_insert(header & !15) != (fl, sl) {
                         return Err("free block in wrong class list");
                     }
-                    if unsafe { *((cur + 16) as *const usize) } != prev {
+                    if unsafe { *(self.ptr_at(cur + 16) as *const usize) } != prev {
                         return Err("free-list prev pointer broken");
                     }
                     prev = cur;
-                    cur = unsafe { *((cur + 8) as *const usize) };
+                    cur = unsafe { *(self.ptr_at(cur + 8) as *const usize) };
                     if list_count > free_count {
                         return Err("free list longer than tiling free count (cycle?)");
                     }
