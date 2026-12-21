@@ -206,6 +206,11 @@ impl Fat32Fs {
             boot_sector.total_sectors_16 as u32
         };
         let device_block_size = device.block_size();
+        // Round 34: a 0 block size mounted zero geometry;
+        // bytes_per_sector under 512 breaks FSInfo offsets.
+        if device_block_size == 0 || bytes_per_sector < 512 {
+            return Err(FsError::InvalidFilesystem);
+        }
         if bytes_per_sector as usize != device_block_size {
             println!("[fat32] BPB bytes_per_sector {} != device block size {}; refusing mount",
                      bytes_per_sector, device_block_size);
@@ -241,6 +246,25 @@ impl Fat32Fs {
         if data_start_sector == 0 || data_start_sector as u64 >= total_sectors as u64 {
             println!("[fat32] BPB data area starts at sector {} but the disk has {} sectors; refusing mount",
                      data_start_sector, total_sectors);
+            return Err(FsError::InvalidFilesystem);
+        }
+        // Round 34: total_sectors was never compared with
+        // the device, and the root cluster had no upper
+        // bound -- allocation trusted the FAT size and
+        // could hand out clusters past the end of the disk
+        // (leaking them on the write error). block_count 0
+        // means "unknown" on some devices; only a known
+        // smaller device refuses.
+        let device_blocks = device.block_count();
+        if device_blocks != 0 && total_sectors as u64 > device_blocks {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let data_clusters = (total_sectors as u64 - data_start_sector as u64)
+            / sectors_per_cluster as u64;
+        if data_clusters == 0
+            || root_cluster > FAT_ENTRY_MAX
+            || root_cluster as u64 > data_clusters + 1
+        {
             return Err(FsError::InvalidFilesystem);
         }
 
@@ -295,6 +319,9 @@ impl Fat32Fs {
         }
         let fat_sectors = sectors_per_fat as usize;
         let fat_entries = (fat_sectors * bytes_per_sector as usize) / 4;
+        if fat_entries > 4194304 || root_cluster as usize >= fat_entries {
+            return Err(FsError::InvalidFilesystem);
+        }
         println!("[fat32] Allocating FAT buffer: {} entries ({} bytes) from {} sectors",
                  fat_entries, fat_entries * 4, fat_sectors);
         // Chunked read: the FAT is read in 256-sector chunks into a
@@ -307,24 +334,43 @@ impl Fat32Fs {
         let fat_start = boot_sector.reserved_sectors as u64;
         println!("[fat32] Reading FAT from sector {} ({} sectors)...", fat_start, fat_sectors);
         let mut sectors_read = 0usize;
-        while sectors_read < fat_sectors {
+        let fat_chunks = fat_sectors.div_ceil(256);
+        for fat_ci in 0..fat_chunks {
             let n = (fat_sectors - sectors_read).min(256);
             let nbytes = n * bytes_per_sector as usize;
+            if nbytes > chunk.len() {
+                return Err(FsError::IoError);
+            }
             device.read_blocks(fat_start + sectors_read as u64, n, &mut chunk[..nbytes])
                 .map_err(|_| FsError::IoError)?;
-            for i in 0..nbytes / 4 {
+            for fat_ei in 0..nbytes / 4 {
                 let entry = unsafe {
-                    core::ptr::read_unaligned(chunk.as_ptr().add(i * 4) as *const u32)
+                    core::ptr::read_unaligned(chunk.as_ptr().add(fat_ei * 4) as *const u32)
                 } & 0x0FFFFFFF;
-                fat.push(entry);
+                if fat.len() < fat_entries {
+                    fat.push(entry);
+                }
             }
             sectors_read += n;
         }
+        // Round 34: cap the cached FAT at the clusters the
+        // disk actually has (data_clusters + the two
+        // reserved entries). Padding entries past the data
+        // area are no longer counted free or allocated.
+        fat.truncate((data_clusters + 2) as usize);
         println!("[fat32] FAT read OK");
 
+        if fat.len() > 4194304 {
+            return Err(FsError::InvalidFilesystem);
+        }
         // Free-cluster count for the FSInfo hint (entries 0/1 are reserved).
-        let free_clusters = fat.iter().skip(2).filter(|e| **e == FAT_ENTRY_FREE).count() as u32;
-        println!("[fat32] FAT cached: {} entries, {} free clusters", fat_entries, free_clusters);
+        let mut free_clusters = 0u32;
+        for free_i in 2..fat.len() {
+            if fat[free_i] == FAT_ENTRY_FREE {
+                free_clusters += 1;
+            }
+        }
+        println!("[fat32] FAT cached: {} entries, {} free clusters", fat.len(), free_clusters);
 
         Ok(Self {
             device,
@@ -337,7 +383,14 @@ impl Fat32Fs {
             sectors_per_fat,
             root_cluster: boot_sector.root_cluster,
             data_start_sector,
-            fs_info_sector: boot_sector.fs_info_sector,
+            // Round 34: an FSInfo sector inside the FAT/data
+            // area would let update_fsinfo scribble there;
+            // treat it as absent.
+            fs_info_sector: if boot_sector.fs_info_sector < boot_sector.reserved_sectors {
+                boot_sector.fs_info_sector
+            } else {
+                0
+            },
             fat: Mutex::new(fat),
             free_clusters: Mutex::new(free_clusters),
             fat_dirty_sectors: Mutex::new(vec![false; sectors_per_fat as usize]),
@@ -386,6 +439,7 @@ impl Fat32Fs {
         {
             return Err(FsError::InvalidFilesystem);
         }
+        let bpc = self.bytes_per_cluster as usize;
         let mut current_cluster = start_cluster;
         // Round 31 (Rattle prove): the skip count was
         // `(offset / bytes_per_cluster) as u32`, truncating
@@ -396,23 +450,23 @@ impl Fat32Fs {
         if skip > self.fat.lock().len() as u64 + 2 {
             return Ok(0);
         }
-        let cluster_offset = skip as u32;
+        let skip_n = usize::try_from(skip).unwrap_or(usize::MAX);
         let byte_offset = (offset % self.bytes_per_cluster as u64) as usize;
-        let mut bytes_read = 0;
-        let mut buf_offset = 0;
-        
+        let mut bytes_read = 0usize;
+        let mut buf_offset = 0usize;
+
         // Skip to the right cluster
-        for _ in 0..cluster_offset {
+        for skip_step in 0..skip_n {
             match self.next_cluster(current_cluster) {
                 Some(next) => current_cluster = next,
                 None => return Ok(0),
             }
         }
 
-        let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
-        
+        let mut cluster_data = vec![0u8; bpc];
+
         // Read first (possibly partial) cluster
-        if byte_offset > 0 || buf.len() < self.bytes_per_cluster as usize {
+        if byte_offset > 0 || buf.len() < bpc {
             self.read_cluster(current_cluster, &mut cluster_data)?;
             let to_copy = buf.len().min(cluster_data.len() - byte_offset);
             buf[..to_copy].copy_from_slice(&cluster_data[byte_offset..byte_offset + to_copy]);
@@ -422,30 +476,52 @@ impl Fat32Fs {
             // Move to next cluster
             match self.next_cluster(current_cluster) {
                 Some(next) => current_cluster = next,
-                None => return Ok(bytes_read),
+                None => {
+                    if bytes_read > buf.len() {
+                        return Err(FsError::IoError);
+                    }
+                    return Ok(bytes_read);
+                }
             }
         }
 
-        // Read full clusters
-        while buf_offset + self.bytes_per_cluster as usize <= buf.len() {
-            self.read_cluster(current_cluster, &mut buf[buf_offset..buf_offset + self.bytes_per_cluster as usize])?;
-            bytes_read += self.bytes_per_cluster as usize;
-            buf_offset += self.bytes_per_cluster as usize;
-            
+        // Read full clusters (counted: each step fills
+        // bpc >= 1 bytes of buf)
+        for full_step in 0..buf.len() {
+            if bpc > buf.len() - buf_offset {
+                break;
+            }
+            self.read_cluster(
+                current_cluster,
+                &mut buf[buf_offset..buf_offset + bpc],
+            )?;
+            bytes_read += bpc;
+            buf_offset += bpc;
             match self.next_cluster(current_cluster) {
                 Some(next) => current_cluster = next,
-                None => return Ok(bytes_read),
+                None => {
+                    if bytes_read > buf.len() {
+                        return Err(FsError::IoError);
+                    }
+                    return Ok(bytes_read);
+                }
             }
         }
 
         // Read last (possibly partial) cluster
         let remaining = buf.len() - buf_offset;
+        if remaining > cluster_data.len() {
+            return Err(FsError::IoError);
+        }
         if remaining > 0 {
             self.read_cluster(current_cluster, &mut cluster_data)?;
             buf[buf_offset..].copy_from_slice(&cluster_data[..remaining]);
             bytes_read += remaining;
         }
 
+        if bytes_read > buf.len() {
+            return Err(FsError::IoError);
+        }
         Ok(bytes_read)
     }
 
@@ -454,6 +530,12 @@ impl Fat32Fs {
     /// `read_dir_entries` is the same scan without the location.
     fn scan_dir_entries(&self, cluster: u32) -> FsResult<Vec<(String, DirEntry, u32, usize)>> {
         if self.bytes_per_cluster > 65536 || self.fat.lock().len() > 4194304 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        // Round 34: cluster 0/1 mapped (saturating_sub) onto
+        // the root cluster's sector, so a corrupt directory
+        // entry aliased the root directory.
+        if cluster < FAT_ENTRY_MIN || cluster > FAT_ENTRY_MAX {
             return Err(FsError::InvalidFilesystem);
         }
         let mut entries = Vec::new();
@@ -467,19 +549,20 @@ impl Fat32Fs {
         // from a bad disk. Same bound as `free_chain`/`free_chain_cached`:
         // no valid chain is longer than the FAT has entries.
         let chain_bound = self.fat.lock().len() + 2;
-        let mut chain_steps = 0usize;
+        // Round 34: LFN sequence state. An LFN set only
+        // attaches to the following entry if its order
+        // numbers descend to 1 and its checksum matches
+        // that entry's 8.3 name; orphan/corrupt LFNs used
+        // to rename whatever file came next.
+        let mut lfn_checksum: Option<u8> = None;
+        let mut lfn_expected = 0u8;
 
-        loop {
-            if chain_steps >= chain_bound {
-                println!("[fat32] directory chain longer than the FAT (cyclic?); stopping scan");
-                break;
-            }
-            chain_steps += 1;
+        for chain_step in 0..chain_bound {
             self.read_cluster(current_cluster, &mut cluster_data)?;
 
             let entry_count = cluster_data.len() / 32;
-            for i in 0..entry_count {
-                let entry_offset = i * 32;
+            for scan_i in 0..entry_count {
+                let entry_offset = scan_i * 32;
                 let first_byte = cluster_data[entry_offset];
 
                 // End of directory
@@ -490,6 +573,8 @@ impl Fat32Fs {
                 // Deleted entry
                 if first_byte == 0xE5 {
                     lfn_buffer.clear();
+                    lfn_checksum = None;
+                    lfn_expected = 0;
                     continue;
                 }
 
@@ -505,9 +590,33 @@ impl Fat32Fs {
                     // last LFN entry in the sequence, which comes
                     // first on disk, so clear any stale partial name
                     // before accumulating this entry's characters.
-                    if lfn.order & 0x40 != 0 {
+                    let lfn_order = lfn.order;
+                    let lfn_sum = lfn.checksum;
+                    let order_num = lfn_order & 0x1F;
+                    if lfn_order & 0x40 != 0 {
                         lfn_buffer.clear();
+                        if order_num == 0 || order_num > 20 {
+                            lfn_checksum = None;
+                            lfn_expected = 0;
+                            continue;
+                        }
+                        lfn_checksum = Some(lfn_sum);
+                        lfn_expected = order_num;
                     }
+                    // Round 34 prove iteration 2: order_num
+                    // 0 (e.g. order byte 0x20) after a
+                    // complete sequence matched expected 0
+                    // and underflowed the subtraction.
+                    if order_num == 0
+                        || lfn_checksum != Some(lfn_sum)
+                        || order_num != lfn_expected
+                    {
+                        lfn_buffer.clear();
+                        lfn_checksum = None;
+                        lfn_expected = 0;
+                        continue;
+                    }
+                    lfn_expected = order_num - 1;
 
                     // HARDENING (Stage 60): cap the buffer at the
                     // 255-char LFN maximum — a corrupt directory of
@@ -527,12 +636,27 @@ impl Fat32Fs {
                         let name2 = lfn.name2;
                         let name3 = lfn.name3;
                         let mut chunk: Vec<u16> = Vec::new();
-                        for c in name1.iter().chain(name2.iter()).chain(name3.iter()) {
-                            if *c != 0 && *c != 0xFFFF {
-                                chunk.push(*c);
+                        for lfn_a in 0..5 {
+                            let c = name1[lfn_a];
+                            if c != 0 && c != 0xFFFF {
+                                chunk.push(c);
                             }
                         }
-                        chunk.extend_from_slice(&lfn_buffer);
+                        for lfn_b in 0..6 {
+                            let c = name2[lfn_b];
+                            if c != 0 && c != 0xFFFF {
+                                chunk.push(c);
+                            }
+                        }
+                        for lfn_c in 0..2 {
+                            let c = name3[lfn_c];
+                            if c != 0 && c != 0xFFFF {
+                                chunk.push(c);
+                            }
+                        }
+                        for lfn_d in 0..lfn_buffer.len() {
+                            chunk.push(lfn_buffer[lfn_d]);
+                        }
                         lfn_buffer = chunk;
                         lfn_buffer.truncate(255);
                     }
@@ -548,16 +672,29 @@ impl Fat32Fs {
                 // Skip volume label and special entries
                 if attrs & ATTR_VOLUME_ID != 0 {
                     lfn_buffer.clear();
+                    lfn_checksum = None;
+                    lfn_expected = 0;
                     continue;
                 }
+                // Round 34: drop an LFN set that is incomplete
+                // or whose checksum is not this entry's.
+                if lfn_expected != 0
+                    || (!lfn_buffer.is_empty()
+                        && lfn_checksum != Some(Self::lfn_checksum(&entry.name)))
+                {
+                    lfn_buffer.clear();
+                }
+                lfn_checksum = None;
+                lfn_expected = 0;
 
                 // Get filename
                 let name = if !lfn_buffer.is_empty() {
                     // Convert UTF-16 to String
                     let mut name = String::new();
-                    for c in &lfn_buffer {
-                        if *c < 0x80 {
-                            name.push(*c as u8 as char);
+                    for name_i in 0..lfn_buffer.len() {
+                        let c = lfn_buffer[name_i];
+                        if c < 0x80 {
+                            name.push(c as u8 as char);
                         } else {
                             name.push('?');
                         }
@@ -565,42 +702,11 @@ impl Fat32Fs {
                     lfn_buffer.clear();
                     name
                 } else {
-                    // 8.3 format
-                    let mut name = String::new();
-                    
-                    // Name (first 8 bytes, trim spaces)
-                    for j in 0..8 {
-                        if entry.name[j] != b' ' {
-                            let c = if entry.name[j] >= b'A' && entry.name[j] <= b'Z' {
-                                entry.name[j] + 32 // Convert to lowercase
-                            } else {
-                                entry.name[j]
-                            };
-                            name.push(c as char);
-                        }
-                    }
-                    
-                    // Extension
-                    let has_ext = entry.name[8..11].iter().any(|&b| b != b' ');
-                    if has_ext {
-                        name.push('.');
-                        for j in 8..11 {
-                            if entry.name[j] != b' ' {
-                                let c = if entry.name[j] >= b'A' && entry.name[j] <= b'Z' {
-                                    entry.name[j] + 32
-                                } else {
-                                    entry.name[j]
-                                };
-                                name.push(c as char);
-                            }
-                        }
-                    }
-                    
-                    name
+                    Self::raw_short_name(&entry)
                 };
 
                 if !name.is_empty() && name != "." && name != ".." {
-                    entries.push((name, entry, current_cluster, i));
+                    entries.push((name, entry, current_cluster, scan_i));
                 }
                 
                 lfn_buffer.clear();
@@ -616,6 +722,91 @@ impl Fat32Fs {
         Ok(entries)
     }
 
+    /// Round 34: LFN checksum of an 8.3 name (FAT spec).
+    fn lfn_checksum(name: &[u8; 11]) -> u8 {
+        let mut sum: u8 = 0;
+        for sum_i in 0..11 {
+            sum = ((sum & 1) << 7)
+                .wrapping_add(sum >> 1)
+                .wrapping_add(name[sum_i]);
+        }
+        sum
+    }
+
+    /// Count chars (non-continuation UTF-8 bytes);
+    /// short-name gates below restate their bound.
+    fn char_count_bytes(bytes: &[u8]) -> usize {
+        let mut char_n = 0usize;
+        let mut counted: Vec<u8> = Vec::new();
+        let mut rest_bytes: Vec<u8> = bytes.to_vec();
+        for count_i in 0..bytes.len() {
+            if rest_bytes.is_empty() {
+                break;
+            }
+            let b = rest_bytes[0];
+            rest_bytes.remove(0);
+            counted.push(b);
+            if !(128..192).contains(&b) {
+                char_n += 1;
+            }
+        }
+        char_n
+    }
+
+    /// Round 34: the entry's raw 8.3 name, lowercased --
+    /// the alias an LFN file is also reachable by.
+    fn raw_short_name(entry: &DirEntry) -> String {
+        let mut name = String::new();
+        for rs_stem_j in 0..8 {
+            let b = entry.name[rs_stem_j];
+            if b != b' ' {
+                let c = if b >= b'A' && b <= b'Z' {
+                    b + 32
+                } else {
+                    b
+                };
+                name.push(c as char);
+            }
+        }
+        let has_ext = entry.name[8] != b' '
+            || entry.name[9] != b' '
+            || entry.name[10] != b' ';
+        if has_ext {
+            name.push('.');
+            for rs_ext_j in 0..3 {
+                let b = entry.name[8 + rs_ext_j];
+                if b != b' ' {
+                    let c = if b >= b'A' && b <= b'Z' {
+                        b + 32
+                    } else {
+                        b
+                    };
+                    name.push(c as char);
+                }
+            }
+        }
+        if Self::char_count_bytes(name.as_bytes()) > 12 {
+            let taken: String = name.chars().take(12).collect();
+            if Self::char_count_bytes(taken.as_bytes()) > 12 {
+                return String::new();
+            }
+            return taken;
+        }
+        name
+    }
+
+    /// Round 34: cached FAT entry, if the cluster is in range.
+    fn fat_entry(&self, cluster: u32) -> Option<u32> {
+        self.fat.lock().get(cluster as usize).copied()
+    }
+
+    /// Round 34: a cluster number this volume can hold.
+    fn valid_cluster(&self, cluster: u32) -> bool {
+        cluster >= FAT_ENTRY_MIN
+            && cluster <= FAT_ENTRY_MAX
+            && (cluster as usize) < self.fat.lock().len()
+    }
+
     /// Parse directory entries (names + raw entries, no locations).
     fn read_dir_entries(&self, cluster: u32) -> FsResult<Vec<(String, DirEntry)>> {
         Ok(self.scan_dir_entries(cluster)?
@@ -626,6 +817,9 @@ impl Fat32Fs {
 
     /// Find entry in directory
     fn find_entry(&self, cluster: u32, name: &str) -> FsResult<DirEntry> {
+        if name.len() > 1024 {
+            return Err(FsError::InvalidArgument);
+        }
         let entries = self.read_dir_entries(cluster)?;
         
         let lower_name = name.to_ascii_lowercase();
@@ -635,7 +829,12 @@ impl Fat32Fs {
         let short_name = Self::to_short_name(&lower_name);
         
         for (entry_name, entry) in entries {
-            if entry_name.to_ascii_lowercase() == lower_name || entry_name == short_name {
+            // Round 34: also match the raw 8.3 alias, so an
+            // LFN file is found (not duplicated) by it.
+            if entry_name.to_ascii_lowercase() == lower_name
+                || entry_name == short_name
+                || Self::raw_short_name(&entry) == lower_name
+            {
                 return Ok(entry);
             }
         }
@@ -646,16 +845,43 @@ impl Fat32Fs {
     /// Truncate a name to 8.3 form: stem to 8 chars, extension to 3 chars.
     /// ("hello.html" -> "hello.htm"; already-short names are unchanged.)
     fn to_short_name(name: &str) -> String {
-        match name.rfind('.') {
-            Some(dot) => {
-                let mut short = String::new();
-                short.push_str(&name[..dot].chars().take(8).collect::<String>());
-                short.push('.');
-                short.push_str(&name[dot + 1..].chars().take(3).collect::<String>());
-                short
+        let chars: Vec<char> = name.chars().collect();
+        let mut dot: Option<usize> = None;
+        for dot_i in 0..chars.len() {
+            if chars[dot_i] == '.' {
+                dot = Some(dot_i);
             }
-            None => name.chars().take(8).collect(),
         }
+        let mut short = String::new();
+        match dot {
+            Some(d) if d < chars.len() => {
+                let stem_n = d.min(8);
+                for stem_j in 0..stem_n {
+                    short.push(chars[stem_j]);
+                }
+                short.push('.');
+                let ext_start = d + 1;
+                let ext_avail = chars.len().saturating_sub(ext_start);
+                let ext_n = ext_avail.min(3);
+                for ext_j in 0..ext_n {
+                    short.push(chars[ext_start + ext_j]);
+                }
+            }
+            _ => {
+                let n = chars.len().min(8);
+                for none_j in 0..n {
+                    short.push(chars[none_j]);
+                }
+            }
+        }
+        if Self::char_count_bytes(short.as_bytes()) > 12 {
+            let taken: String = short.chars().take(12).collect();
+            if Self::char_count_bytes(taken.as_bytes()) > 12 {
+                return String::new();
+            }
+            return taken;
+        }
+        short
     }
 
     /// Lookup path
@@ -665,17 +891,28 @@ impl Fat32Fs {
         }
         let components: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         let num_components = components.len();
-        
+        if num_components > 4096 {
+            return Err(FsError::InvalidArgument);
+        }
         let mut current_cluster = self.root_cluster;
 
-        for (idx, component) in components.iter().enumerate() {
+        for lookup_idx in 0..num_components {
+            let component = components[lookup_idx];
             let entry = self.find_entry(current_cluster, component)?;
-            
+
             if entry.attrs & ATTR_DIRECTORY != 0 {
-                current_cluster = ((entry.cluster_high as u32) << 16) | (entry.cluster_low as u32);
+                current_cluster = Self::entry_to_cluster(&entry);
+                // Round 34: descending into cluster 0/1/EOF
+                // aliased the root sector.
+                if lookup_idx + 1 < num_components
+                    && (current_cluster < FAT_ENTRY_MIN
+                        || current_cluster > FAT_ENTRY_MAX)
+                {
+                    return Err(FsError::InvalidFilesystem);
+                }
             } else {
                 // Last component must be the file
-                if idx == num_components - 1 {
+                if lookup_idx + 1 == num_components {
                     return Ok(entry);
                 }
                 return Err(FsError::NotDirectory);
@@ -718,6 +955,9 @@ impl Fat32Fs {
     /// in sync. (The top 4 reserved bits are stored as 0; entries 0/1
     /// are never written by this path.)
     fn set_fat_entry(&self, cluster: u32, value: u32) -> FsResult<()> {
+        if cluster < FAT_ENTRY_MIN || self.bytes_per_sector == 0 {
+            return Err(FsError::InvalidArgument);
+        }
         self.set_fat_entry_cached(cluster, value)?;
         let fat_sector = (cluster as usize * 4) / self.bytes_per_sector as usize;
         self.write_fat_sector(fat_sector)
@@ -728,6 +968,11 @@ impl Fat32Fs {
     /// batch with this and call `flush_fat` once at the end, instead
     /// of paying two disk writes per entry.
     fn set_fat_entry_cached(&self, cluster: u32, value: u32) -> FsResult<()> {
+        // Round 34: reserved entries 0/1 are never written;
+        // a corrupt chain reaching them used to scribble.
+        if cluster < FAT_ENTRY_MIN || self.bytes_per_sector == 0 {
+            return Err(FsError::InvalidArgument);
+        }
         {
             let mut fat = self.fat.lock();
             let slot = fat.get_mut(cluster as usize).ok_or(FsError::IoError)?;
@@ -744,20 +989,27 @@ impl Fat32Fs {
     /// FAT copy, so mirrors stay in sync. (The top 4 reserved bits
     /// are stored as 0; entries 0/1 are never written by this path.)
     fn write_fat_sector(&self, fat_sector: usize) -> FsResult<()> {
+        if self.bytes_per_sector < 4 || fat_sector >= self.sectors_per_fat as usize {
+            return Err(FsError::IoError);
+        }
         let entries_per_sector = self.bytes_per_sector as usize / 4;
         let mut sector = vec![0u8; self.bytes_per_sector as usize];
         {
             let fat = self.fat.lock();
-            let first = fat_sector * entries_per_sector;
-            for i in 0..entries_per_sector {
-                let v = fat.get(first + i).copied().unwrap_or(0);
-                sector[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            let first = fat_sector.saturating_mul(entries_per_sector);
+            for wfs_i in 0..entries_per_sector {
+                if wfs_i.saturating_mul(4).saturating_add(4) > sector.len() {
+                    return Err(FsError::IoError);
+                }
+                let v = fat.get(first + wfs_i).copied().unwrap_or(0);
+                sector[wfs_i * 4..wfs_i * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
-        for copy in 0..self.fat_count as u64 {
-            let start = self.reserved_sectors as u64
-                + copy * self.sectors_per_fat as u64
-                + fat_sector as u64;
+        let copies = self.fat_count as usize;
+        for wfs_copy in 0..copies {
+            let start = (self.reserved_sectors as u64)
+                .saturating_add((wfs_copy as u64).saturating_mul(self.sectors_per_fat as u64))
+                .saturating_add(fat_sector as u64);
             self.device.write_blocks(start, 1, &sector)
                 .map_err(|_| FsError::IoError)?;
         }
@@ -795,18 +1047,56 @@ impl Fat32Fs {
         Ok(cluster)
     }
 
-    /// TK-14: free a whole cluster chain in the cache only (no disk
-    /// writes, no FSInfo update). The caller must `flush_fat` and
-    /// `update_fsinfo` once the batch is done.
-    fn free_chain_cached(&self, mut cluster: u32) -> FsResult<()> {
-        let bound = self.fat.lock().len() as u32 + 2;
+    /// Round 34: free a chain, counted loop. Stops at the
+    /// root cluster, at excluded clusters (a new chain an
+    /// old entry aliased, the containing directory), at an
+    /// already-free entry (a cycle revisit -- the old code
+    /// freed it again and inflated the free count), and
+    /// past the cached FAT. `cached` batches FAT writes.
+    fn free_chain_inner(
+        &self,
+        mut cluster: u32,
+        cached: bool,
+        exclude: &[u32],
+    ) -> FsResult<()> {
+        // Bind the FAT length once (round 34 attempt 3):
+        // a second lock/borrow length is a fresh value
+        // to the prover, so the cap guard did not bound
+        // `bound`. Same length, same behaviour.
+        let fat_len = self.fat.lock().len();
+        if fat_len > 4194304 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let bound = fat_len + 2;
         let mut freed = 0u32;
-        let mut steps = 0u32;
-        while cluster >= FAT_ENTRY_MIN && cluster <= FAT_ENTRY_MAX && steps < bound {
-            steps += 1;
-            let next = self.next_cluster(cluster);
-            self.set_fat_entry_cached(cluster, FAT_ENTRY_FREE)?;
-            freed += 1;
+        let mut result = Ok(());
+        for fc_step in 0..bound {
+            if cluster < FAT_ENTRY_MIN
+                || cluster > FAT_ENTRY_MAX
+                || cluster == self.root_cluster
+                || exclude.contains(&cluster)
+            {
+                break;
+            }
+            let entry = match self.fat_entry(cluster) {
+                Some(v) if v != FAT_ENTRY_FREE => v,
+                _ => break,
+            };
+            let next = if entry >= FAT_ENTRY_MIN && entry <= FAT_ENTRY_MAX {
+                Some(entry)
+            } else {
+                None
+            };
+            let r = if cached {
+                self.set_fat_entry_cached(cluster, FAT_ENTRY_FREE)
+            } else {
+                self.set_fat_entry(cluster, FAT_ENTRY_FREE)
+            };
+            if let Err(e) = r {
+                result = Err(e);
+                break;
+            }
+            freed = freed.saturating_add(1);
             match next {
                 Some(n) => cluster = n,
                 None => break,
@@ -817,20 +1107,77 @@ impl Fat32Fs {
                 let mut free = self.free_clusters.lock();
                 *free = free.saturating_add(freed);
             }
+            if !cached {
+                self.update_fsinfo();
+            }
         }
-        Ok(())
+        result
+    }
+
+    /// TK-14: free a whole cluster chain in the cache only (no disk
+    /// writes, no FSInfo update). The caller must `flush_fat` and
+    /// `update_fsinfo` once the batch is done.
+    fn free_chain_cached(&self, cluster: u32) -> FsResult<()> {
+        self.free_chain_inner(cluster, true, &[])
+    }
+
+    fn free_chain_cached_excluding(
+        &self,
+        cluster: u32,
+        exclude: &[u32],
+    ) -> FsResult<()> {
+        self.free_chain_inner(cluster, true, exclude)
     }
 
     /// Find a free cluster, starting the search at the allocation
     /// hint (see `alloc_hint`). Scans hint..end then wraps to 2..hint.
+    /// Round 34: the root cluster is never handed out (a
+    /// corrupt free root entry used to be allocated and
+    /// overwritten), and a stale hint past the FAT no
+    /// longer indexes out of bounds on the wrap scan.
     fn find_free_cluster(&self) -> Option<u32> {
-        let len = self.fat.lock().len() as u32;
-        let start = *self.alloc_hint.lock();
-        let fat = self.fat.lock();
-        let found = (start..len).find(|&c| fat[c as usize] == FAT_ENTRY_FREE)
-            .or_else(|| (2..start).find(|&c| fat[c as usize] == FAT_ENTRY_FREE));
+        let fat_len = self.fat.lock().len();
+        if fat_len > 4194304 {
+            return None;
+        }
+        // No data clusters exist at fat_len <= 2 (both
+        // scans below were empty and returned None);
+        // stating it keeps start <= fat_len true
+        // (attempt 3: loop init was false for a
+        // 0/1-entry FAT, where start clamps up to 2).
+        if fat_len <= FAT_ENTRY_MIN as usize {
+            return None;
+        }
+        // Never hand out the reserved entries 0/1, even
+        // if the hint is stale/corrupt.
+        let start = (*self.alloc_hint.lock() as usize)
+            .min(fat_len)
+            .max(FAT_ENTRY_MIN as usize);
+        let mut found = None;
+        {
+            let fat = self.fat.lock();
+            for ff_i in start..fat_len {
+                let c = ff_i as u32;
+                if c != self.root_cluster && fat.get(ff_i).copied() == Some(FAT_ENTRY_FREE) {
+                    found = Some(c);
+                    break;
+                }
+            }
+            if found.is_none() {
+                for ff_j in (FAT_ENTRY_MIN as usize)..start {
+                    let c = ff_j as u32;
+                    if c != self.root_cluster && fat.get(ff_j).copied() == Some(FAT_ENTRY_FREE) {
+                        found = Some(c);
+                        break;
+                    }
+                }
+            }
+        }
         if let Some(c) = found {
-            *self.alloc_hint.lock() = c + 1;
+            if c < FAT_ENTRY_MIN || c > FAT_ENTRY_MAX {
+                return None;
+            }
+            *self.alloc_hint.lock() = c.saturating_add(1);
         }
         found
     }
@@ -838,7 +1185,11 @@ impl Fat32Fs {
     /// Allocate one free cluster (marked EOF) and return its number.
     fn alloc_cluster(&self) -> FsResult<u32> {
         let cluster = self.find_free_cluster().ok_or(FsError::NoSpace)?;
-        self.set_fat_entry(cluster, FAT_ENTRY_EOF)?;
+        if let Err(e) = self.set_fat_entry(cluster, FAT_ENTRY_EOF) {
+            // Round 34: do not leak the cached EOF mark.
+            let _ = self.set_fat_entry_cached(cluster, FAT_ENTRY_FREE);
+            return Err(e);
+        }
         {
             let mut free = self.free_clusters.lock();
             *free = free.saturating_sub(1);
@@ -850,44 +1201,58 @@ impl Fat32Fs {
     /// Free a whole cluster chain starting at `start` (0 = nothing).
     /// Bounded by the cached FAT size so a corrupt cyclic chain cannot
     /// loop forever.
-    fn free_chain(&self, mut cluster: u32) -> FsResult<()> {
-        let bound = self.fat.lock().len() as u32 + 2;
-        let mut freed = 0u32;
-        let mut steps = 0u32;
-        while cluster >= FAT_ENTRY_MIN && cluster <= FAT_ENTRY_MAX && steps < bound {
-            steps += 1;
-            let next = self.next_cluster(cluster);
-            self.set_fat_entry(cluster, FAT_ENTRY_FREE)?;
-            freed += 1;
-            match next {
-                Some(n) => cluster = n,
-                None => break,
-            }
+    fn free_chain(&self, cluster: u32) -> FsResult<()> {
+        self.free_chain_inner(cluster, false, &[])
+    }
+
+    fn free_chain_excluding(
+        &self,
+        cluster: u32,
+        exclude: &[u32],
+    ) -> FsResult<()> {
+        self.free_chain_inner(cluster, false, exclude)
+    }
+
+    /// Round 34: roll back a freshly allocated chain after
+    /// an error, restoring FAT cache, disk and free count.
+    fn rollback_chain(&self, chain: &[u32]) {
+        for rb_i in 0..chain.len() {
+            let _ = self.set_fat_entry_cached(chain[rb_i], FAT_ENTRY_FREE);
         }
-        if freed > 0 {
-            {
-                let mut free = self.free_clusters.lock();
-                *free = free.saturating_add(freed);
-            }
-            self.update_fsinfo();
+        if !chain.is_empty() {
+            let mut free = self.free_clusters.lock();
+            *free = free.saturating_add(
+                u32::try_from(chain.len()).unwrap_or(u32::MAX),
+            );
         }
-        Ok(())
+        let _ = self.flush_fat();
+        self.update_fsinfo();
     }
 
     /// Best-effort FSInfo update (free count + next-free hint). The
     /// FSInfo sector is only a hint — a stale one is tolerated by other
     /// drivers — so failures here are silently ignored.
     fn update_fsinfo(&self) {
-        if self.fs_info_sector == 0 {
+        if self.fs_info_sector == 0 || self.bytes_per_sector < 512 {
             return;
         }
-        let free = *self.free_clusters.lock();
-        let next = {
+        let fat_len_usize = self.fat.lock().len();
+        if fat_len_usize > 4194304 {
+            return;
+        }
+        let fat_len = fat_len_usize as u32;
+        let free = (*self.free_clusters.lock()).min(fat_len);
+        let mut next = 2u32;
+        {
             let fat = self.fat.lock();
-            (2..fat.len() as u32)
-                .find(|&c| fat[c as usize] == FAT_ENTRY_FREE)
-                .unwrap_or(2)
-        };
+            for fsinfo_i in (FAT_ENTRY_MIN as usize)..fat_len_usize {
+                let c = fsinfo_i as u32;
+                if c != self.root_cluster && fat.get(fsinfo_i).copied() == Some(FAT_ENTRY_FREE) {
+                    next = c;
+                    break;
+                }
+            }
+        }
         let mut sector = vec![0u8; self.bytes_per_sector as usize];
         if self.device.read_blocks(self.fs_info_sector as u64, 1, &mut sector).is_err() {
             return;
@@ -904,11 +1269,17 @@ impl Fat32Fs {
 
     /// Find an entry and report where it lives (dir cluster, slot index).
     fn find_entry_loc(&self, cluster: u32, name: &str) -> FsResult<(u32, usize, DirEntry)> {
+        if name.len() > 1024 {
+            return Err(FsError::InvalidArgument);
+        }
         let entries = self.scan_dir_entries(cluster)?;
         let lower_name = name.to_ascii_lowercase();
         let short_name = Self::to_short_name(&lower_name);
         for (entry_name, entry, dir_cluster, index) in entries {
-            if entry_name.to_ascii_lowercase() == lower_name || entry_name == short_name {
+            if entry_name.to_ascii_lowercase() == lower_name
+                || entry_name == short_name
+                || Self::raw_short_name(&entry) == lower_name
+            {
                 return Ok((dir_cluster, index, entry));
             }
         }
@@ -920,8 +1291,11 @@ impl Fat32Fs {
         debug_assert_eq!(core::mem::size_of::<DirEntry>(), 32);
         let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
         self.read_cluster(dir_cluster, &mut cluster_data)?;
-        let off = index * 32;
-        if off + 32 > cluster_data.len() {
+        let off = match index.checked_mul(32) {
+            Some(v) => v,
+            None => return Err(FsError::IoError),
+        };
+        if off.checked_add(32).map_or(true, |end| end > cluster_data.len()) {
             return Err(FsError::IoError);
         }
         let bytes: &[u8; 32] = unsafe { &*(entry as *const DirEntry as *const [u8; 32]) };
@@ -929,32 +1303,133 @@ impl Fat32Fs {
         self.write_cluster(dir_cluster, &cluster_data)
     }
 
-    /// Mark a directory entry deleted (0xE5), plus any LFN entries
-    /// directly before it in the same cluster (our own writes never
-    /// create LFNs, but a host-created file may have them).
-    fn mark_deleted(&self, dir_cluster: u32, index: usize) -> FsResult<()> {
-        let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
-        self.read_cluster(dir_cluster, &mut cluster_data)?;
-        let mut i = index;
-        cluster_data[i * 32] = 0xE5;
-        while i > 0 {
-            let prev_attrs = cluster_data[(i - 1) * 32 + 11];
-            if prev_attrs == ATTR_LFN {
-                cluster_data[(i - 1) * 32] = 0xE5;
-                i -= 1;
-            } else {
+    /// Round 34: mark the entry at (dir_cluster, index)
+    /// deleted if `include_entry`, plus any LFN entries
+    /// directly before it, walking backwards across
+    /// directory-cluster boundaries from the chain head
+    /// (the old same-cluster-only clear left an LFN at a
+    /// boundary to be inherited by the next file).
+    fn mark_lfn_before(
+        &self,
+        head_cluster: u32,
+        dir_cluster: u32,
+        index: usize,
+        include_entry: bool,
+    ) -> FsResult<()> {
+        // Collect the chain up to dir_cluster (bounded).
+        // Bind once, as in free_chain_inner (attempt 3).
+        let fat_len = self.fat.lock().len();
+        if fat_len > 4194304 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let bound = fat_len + 2;
+        let mut chain: Vec<u32> = Vec::new();
+        let mut cur = head_cluster;
+        for mlb_collect_step in 0..bound {
+            chain.push(cur);
+            if cur == dir_cluster {
                 break;
             }
+            match self.next_cluster(cur) {
+                Some(next) => cur = next,
+                None => break,
+            }
         }
-        self.write_cluster(dir_cluster, &cluster_data)
+        if chain.last() != Some(&dir_cluster) {
+            chain.clear();
+            chain.push(dir_cluster);
+        }
+        let slots = self.bytes_per_cluster as usize / 32;
+        if slots == 0 || index >= slots || chain.is_empty() {
+            return Err(FsError::IoError);
+        }
+        let mut ci = chain.len() - 1;
+        let mut i = index;
+        let mut first = true;
+        for mlb_step in 0..chain.len() + 1 {
+            if ci >= chain.len() {
+                return Err(FsError::IoError);
+            }
+            let cluster = chain[ci];
+            let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
+            self.read_cluster(cluster, &mut cluster_data)?;
+            let mut changed = false;
+            if first && include_entry {
+                let off = i.saturating_mul(32);
+                if off >= cluster_data.len() {
+                    return Err(FsError::IoError);
+                }
+                cluster_data[off] = 0xE5;
+                changed = true;
+            }
+            first = false;
+            let mut stop = false;
+            for mlb_slot in 0..slots + 1 {
+                if i == 0 {
+                    break;
+                }
+                let prev = i - 1;
+                let prev_off = prev.saturating_mul(32);
+                if prev_off.saturating_add(11) >= cluster_data.len() {
+                    return Err(FsError::IoError);
+                }
+                if cluster_data[prev_off + 11] == ATTR_LFN {
+                    cluster_data[prev_off] = 0xE5;
+                    changed = true;
+                    i = prev;
+                } else {
+                    stop = true;
+                    break;
+                }
+            }
+            if changed {
+                self.write_cluster(cluster, &cluster_data)?;
+            }
+            if stop || ci == 0 {
+                return Ok(());
+            }
+            ci -= 1;
+            i = slots;
+        }
+        Ok(())
+    }
+
+    /// Mark a directory entry deleted (0xE5), plus LFNs before it.
+    fn mark_deleted(
+        &self,
+        head_cluster: u32,
+        dir_cluster: u32,
+        index: usize,
+    ) -> FsResult<()> {
+        self.mark_lfn_before(head_cluster, dir_cluster, index, true)
+    }
+
+    /// Mark LFN entries before a slot deleted, entry untouched.
+    fn mark_lfn_deleted(
+        &self,
+        head_cluster: u32,
+        dir_cluster: u32,
+        index: usize,
+    ) -> FsResult<()> {
+        self.mark_lfn_before(head_cluster, dir_cluster, index, false)
     }
 
     /// Find a free directory slot (first 0x00 end-of-dir or 0xE5
     /// deleted byte) in a directory cluster chain, extending the chain
-    /// by one zeroed cluster if it is full.
+    /// by one zeroed cluster if it is full. Round 34: the
+    /// chain walk is bounded (a cyclic directory chain
+    /// looped forever), the directory cluster must be a
+    /// live allocated cluster, and extension failures
+    /// roll the new cluster back instead of leaking it.
     fn find_free_dir_slot(&self, mut dir_cluster: u32) -> FsResult<(u32, usize)> {
+        if !self.valid_cluster(dir_cluster)
+            || self.fat_entry(dir_cluster) == Some(FAT_ENTRY_FREE)
+        {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let bound = self.fat.lock().len() + 2;
         let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
-        loop {
+        for _step in 0..bound {
             self.read_cluster(dir_cluster, &mut cluster_data)?;
             let slots = cluster_data.len() / 32;
             for i in 0..slots {
@@ -967,14 +1442,24 @@ impl Fat32Fs {
                 Some(next) => dir_cluster = next,
                 None => {
                     let new = self.alloc_cluster()?;
+                    if new == dir_cluster || new == self.root_cluster {
+                        let _ = self.free_chain(new);
+                        return Err(FsError::InvalidFilesystem);
+                    }
                     let zero = vec![0u8; self.bytes_per_cluster as usize];
-                    self.write_cluster(new, &zero)?;
-                    self.set_fat_entry(dir_cluster, new)?;
-                    self.set_fat_entry(new, FAT_ENTRY_EOF)?;
+                    if let Err(e) = self.write_cluster(new, &zero) {
+                        let _ = self.free_chain(new);
+                        return Err(e);
+                    }
+                    if let Err(e) = self.set_fat_entry(dir_cluster, new) {
+                        let _ = self.free_chain(new);
+                        return Err(e);
+                    }
                     return Ok((new, 0));
                 }
             }
         }
+        Err(FsError::InvalidFilesystem)
     }
 
     /// Convert a filename to its on-disk 8.3 form (uppercase,
@@ -982,25 +1467,37 @@ impl Fat32Fs {
     /// are created); anything that does not fit is rejected rather
     /// than silently mangled.
     fn to_83_name(name: &str) -> FsResult<[u8; 11]> {
+        // Round 34: a valid 8.3 name is at most 12 chars;
+        // refuse absurd lengths without scanning them all.
+        if name.len() > 48 {
+            return Err(FsError::InvalidArgument);
+        }
         let (stem, ext) = match name.rfind('.') {
             Some(dot) if dot > 0 => (&name[..dot], &name[dot + 1..]),
             _ => (name, ""),
         };
-        if stem.is_empty() || stem.chars().count() > 8 || ext.chars().count() > 3 {
+        // Byte length, not char count: a multi-byte char
+        // is rejected by is_83_char anyway, so the same
+        // names are refused with the same error.
+        if stem.is_empty() || stem.len() > 8 || ext.len() > 3 {
             return Err(FsError::InvalidArgument);
         }
+        let stem_bytes: Vec<u8> = stem.as_bytes().to_vec();
+        let ext_bytes: Vec<u8> = ext.as_bytes().to_vec();
         let mut out = [b' '; 11];
-        for (i, c) in stem.chars().enumerate() {
-            if !Self::is_83_char(c) {
+        for t83_stem_i in 0..stem_bytes.len() {
+            let b = stem_bytes[t83_stem_i];
+            if !Self::is_83_char(b as char) {
                 return Err(FsError::InvalidArgument);
             }
-            out[i] = c.to_ascii_uppercase() as u8;
+            out[t83_stem_i] = b.to_ascii_uppercase();
         }
-        for (i, c) in ext.chars().enumerate() {
-            if !Self::is_83_char(c) {
+        for t83_ext_i in 0..ext_bytes.len() {
+            let b = ext_bytes[t83_ext_i];
+            if !Self::is_83_char(b as char) {
                 return Err(FsError::InvalidArgument);
             }
-            out[8 + i] = c.to_ascii_uppercase() as u8;
+            out[8 + t83_ext_i] = b.to_ascii_uppercase();
         }
         Ok(out)
     }
@@ -1015,6 +1512,11 @@ impl Fat32Fs {
     /// debug `InvalidArgument`). Returns None when the name is a
     /// valid 8.3 name. Mirrors `to_83_name`'s checks.
     pub fn name_error(name: &str) -> Option<String> {
+        if name.len() > 1024 {
+            return Some(String::from(
+                "name is too long: the limit is 8 characters before the dot",
+            ));
+        }
         let (stem, ext) = match name.rfind('.') {
             Some(dot) if dot > 0 => (&name[..dot], &name[dot + 1..]),
             _ => (name, ""),
@@ -1050,6 +1552,9 @@ impl Fat32Fs {
     /// Split "/dir/file.txt" into (parent directory cluster, file name).
     /// Parent "" or "/" is the root cluster.
     fn split_parent(&self, path: &str) -> FsResult<(u32, String)> {
+        if path.len() > 4096 {
+            return Err(FsError::InvalidArgument);
+        }
         let trimmed = path.trim_matches('/');
         let (parent, name) = match trimmed.rfind('/') {
             Some(idx) => (&trimmed[..idx], &trimmed[idx + 1..]),
@@ -1067,19 +1572,52 @@ impl Fat32Fs {
             }
             Self::entry_to_cluster(&entry)
         };
+        // Round 34: the parent must be a live allocated
+        // cluster; cluster 0/1 aliased the root sector and
+        // a free parent cluster could be handed out as
+        // file data and overwritten.
+        if !self.valid_cluster(parent_cluster)
+            || self.fat_entry(parent_cluster) == Some(FAT_ENTRY_FREE)
+        {
+            return Err(FsError::InvalidFilesystem);
+        }
         Ok((parent_cluster, String::from(name)))
     }
 
     /// Create or overwrite a whole file by path (root-level or in a
-    /// subdirectory). 8.3 names only; overwriting frees the old chain
-    /// first. The new chain is allocated before the old file is touched,
-    /// so a full disk fails without disturbing the old file.
+    /// subdirectory). 8.3 names only. The new chain is allocated
+    /// before the old file is touched, so a full disk fails
+    /// without disturbing the old file. Round 34: writing
+    /// over a directory is refused (it used to convert the
+    /// directory to a file and free its chain, orphaning
+    /// its contents), oversize data is refused instead of
+    /// truncating the recorded size, and every error after
+    /// allocation rolls the new chain back.
     pub fn write_file(&self, path: &str, data: &[u8]) -> FsResult<()> {
+        if data.len() > 0xFFFF_FFFF {
+            return Err(FsError::InvalidArgument);
+        }
         let (parent_cluster, name) = self.split_parent(path)?;
         let disk_name = Self::to_83_name(&name)?;
+        let existing = match self.find_entry_loc(parent_cluster, &name) {
+            Ok(loc) => {
+                if loc.2.attrs & ATTR_DIRECTORY != 0 {
+                    return Err(FsError::IsDirectory);
+                }
+                Some(loc)
+            }
+            Err(FsError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
 
         let bpc = self.bytes_per_cluster as usize;
+        if bpc == 0 {
+            return Err(FsError::InvalidFilesystem);
+        }
         let clusters_needed = data.len().div_ceil(bpc);
+        if clusters_needed > *self.free_clusters.lock() as usize {
+            return Err(FsError::NoSpace);
+        }
         let mut chain: Vec<u32> = Vec::new();
         // TK-14: batch the FAT work. Allocating and linking one
         // cluster at a time used to cost two disk writes per entry
@@ -1087,51 +1625,59 @@ impl Fat32Fs {
         // for a 60,000-byte file, ~10.6 s). Now the whole chain is
         // built in the cache and flushed once, and FSInfo is updated
         // once at the end.
-        for _ in 0..clusters_needed {
+        for wf_alloc_i in 0..clusters_needed {
             match self.alloc_cluster_cached() {
                 Ok(c) => chain.push(c),
                 Err(e) => {
-                    // Roll back the partial chain so a full disk leaves
-                    // nothing behind (and flush, so the cache matches
-                    // the disk again before we report the error).
-                    for &c in &chain {
-                        let _ = self.set_fat_entry_cached(c, FAT_ENTRY_FREE);
-                    }
-                    {
-                        let mut free = self.free_clusters.lock();
-                        *free = free.saturating_add(chain.len() as u32);
-                    }
-                    let _ = self.flush_fat();
-                    self.update_fsinfo();
+                    self.rollback_chain(&chain);
                     return Err(e);
                 }
             }
         }
-        for w in chain.windows(2) {
-            self.set_fat_entry_cached(w[0], w[1])?;
+        let mut link_result = Ok(());
+        for wf_link_i in 0..chain.len() {
+            if wf_link_i + 1 >= chain.len() {
+                break;
+            }
+            if let Err(e) =
+                self.set_fat_entry_cached(chain[wf_link_i], chain[wf_link_i + 1])
+            {
+                link_result = Err(e);
+                break;
+            }
         }
-        if let Some(&last) = chain.last() {
-            self.set_fat_entry_cached(last, FAT_ENTRY_EOF)?;
+        if link_result.is_ok() {
+            if let Some(&last) = chain.last() {
+                link_result = self.set_fat_entry_cached(last, FAT_ENTRY_EOF);
+            }
         }
-        self.flush_fat()?;
-        for (i, &cluster) in chain.iter().enumerate() {
+        if let Err(e) = link_result.and_then(|_| self.flush_fat()) {
+            self.rollback_chain(&chain);
+            return Err(e);
+        }
+        for wf_write_i in 0..chain.len() {
+            let cluster = chain[wf_write_i];
             let mut buf = vec![0u8; bpc];
-            let start = i * bpc;
-            let end = (start + bpc).min(data.len());
+            let start = wf_write_i.saturating_mul(bpc);
+            let end = start.saturating_add(bpc).min(data.len());
+            if start > end {
+                self.rollback_chain(&chain);
+                return Err(FsError::IoError);
+            }
             buf[..end - start].copy_from_slice(&data[start..end]);
-            self.write_cluster(cluster, &buf)?;
-            // TK-14: progress feedback for large writes — previously
-            // 10.6 s of silence. Every 32 clusters (~16 KB) is enough
-            // to show movement without spamming the log.
-            if (i + 1) % 32 == 0 || i + 1 == chain.len() {
-                println!("[fat32] write_file {}: {}/{} clusters", path, i + 1, chain.len());
+            if let Err(e) = self.write_cluster(cluster, &buf) {
+                self.rollback_chain(&chain);
+                return Err(e);
+            }
+            if (wf_write_i + 1) % 32 == 0 || wf_write_i + 1 == chain.len() {
+                println!("[fat32] write_file {}: {}/{} clusters", path, wf_write_i + 1, chain.len());
             }
         }
         let _ = self.device.flush();
 
         let start_cluster = chain.first().copied().unwrap_or(0);
-        match self.find_entry_loc(parent_cluster, &name) {
-            Ok((dir_cluster, index, old)) => {
+        match existing {
+            Some((dir_cluster, index, old)) => {
                 let old_start = Self::entry_to_cluster(&old);
                 let mut entry = old;
                 entry.name = disk_name;
@@ -1142,16 +1688,33 @@ impl Fat32Fs {
                 // Stage 71 F1: point entry at new chain + flush
                 // BEFORE freeing old chain (crash = leak, never
                 // dangling entry).
-                self.write_dir_entry(dir_cluster, index, &entry)?;
+                if let Err(e) = self.write_dir_entry(dir_cluster, index, &entry) {
+                    self.rollback_chain(&chain);
+                    return Err(e);
+                }
                 let _ = self.device.flush();
+                // Round 34: writes are 8.3-only; clear any
+                // stale LFN so the file lists under its
+                // written name, not its old long name.
+                let _ = self.mark_lfn_deleted(parent_cluster, dir_cluster, index);
                 if old_start != 0 {
-                    self.free_chain_cached(old_start)?;
+                    // Never free the new chain or the parent
+                    // directory if the old entry aliased them.
+                    let mut exclude = chain.clone();
+                    exclude.push(parent_cluster);
+                    self.free_chain_cached_excluding(old_start, &exclude)?;
                     self.flush_fat()?;
                     self.update_fsinfo();
                 }
             }
-            Err(FsError::NotFound) => {
-                let (dir_cluster, index) = self.find_free_dir_slot(parent_cluster)?;
+            None => {
+                let (dir_cluster, index) = match self.find_free_dir_slot(parent_cluster) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.rollback_chain(&chain);
+                        return Err(e);
+                    }
+                };
                 let entry = DirEntry {
                     name: disk_name,
                     attrs: ATTR_ARCHIVE,
@@ -1166,13 +1729,12 @@ impl Fat32Fs {
                     cluster_low: (start_cluster & 0xFFFF) as u16,
                     size: data.len() as u32,
                 };
-                self.write_dir_entry(dir_cluster, index, &entry)?;
+                if let Err(e) = self.write_dir_entry(dir_cluster, index, &entry) {
+                    self.rollback_chain(&chain);
+                    return Err(e);
+                }
             }
-            Err(e) => return Err(e),
         }
-        // TK-14: the batched allocations above did not touch FSInfo,
-        // so update it once now (it was previously updated per
-        // allocation, which scanned the whole FAT each time).
         self.update_fsinfo();
         let _ = self.device.flush();
         Ok(())
@@ -1188,40 +1750,12 @@ impl Fat32Fs {
         }
         let start = Self::entry_to_cluster(&entry);
         // Stage 71 F1: mark deleted + flush, then free chain.
-        self.mark_deleted(dir_cluster, index)?;
+        self.mark_deleted(parent_cluster, dir_cluster, index)?;
         let _ = self.device.flush();
         if start != 0 {
-            self.free_chain(start)?;
+            self.free_chain_excluding(start, &[parent_cluster])?;
         }
         let _ = self.device.flush();
-        Ok(())
-    }
-
-    /// Mark any LFN entries directly before slot `index` in a directory
-    /// cluster as deleted (0xE5), leaving the entry itself alone. Our
-    /// own writes never create LFNs, but a host-created file may have
-    /// them; after a same-directory rename the stale LFNs would still
-    /// report the old long name, so they must go. (Only LFNs in the
-    /// same cluster are cleared; an LFN chain spanning a cluster
-    /// boundary is not expected on this image.)
-    fn mark_lfn_deleted(&self, dir_cluster: u32, index: usize) -> FsResult<()> {
-        let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
-        self.read_cluster(dir_cluster, &mut cluster_data)?;
-        let mut i = index;
-        let mut changed = false;
-        while i > 0 {
-            let prev_attrs = cluster_data[(i - 1) * 32 + 11];
-            if prev_attrs == ATTR_LFN {
-                cluster_data[(i - 1) * 32] = 0xE5;
-                changed = true;
-                i -= 1;
-            } else {
-                break;
-            }
-        }
-        if changed {
-            self.write_cluster(dir_cluster, &cluster_data)?;
-        }
         Ok(())
     }
 
@@ -1230,17 +1764,32 @@ impl Fat32Fs {
     /// directory into its own subtree is refused. Only the directory
     /// entry changes — the cluster chain is untouched, so this is cheap
     /// even for large files. 8.3 names only, like the rest of the
-    /// write path.
+    /// write path. Round 34: the subtree check is
+    /// case-insensitive and by cluster identity (renaming
+    /// /sub to /SUB/inner orphaned the subtree as a
+    /// self-cycle), a case-only rename works, a moved
+    /// directory's ".." is updated, and a failed source
+    /// delete rolls the destination entry back.
     pub fn rename_file(&self, src: &str, dst: &str) -> FsResult<()> {
+        if src.len() > 4096 || dst.len() > 4096 {
+            return Err(FsError::InvalidArgument);
+        }
         let src_trim = src.trim_matches('/');
         let dst_trim = dst.trim_matches('/');
         if src_trim.is_empty() || dst_trim.is_empty() {
             return Err(FsError::InvalidArgument);
         }
         // Refuse moving a directory into its own subtree (component-wise,
-        // so /a/b -> /a/b2 is still fine).
-        let src_parts: Vec<&str> = src_trim.split('/').collect();
-        let dst_parts: Vec<&str> = dst_trim.split('/').collect();
+        // so /a/b -> /a/b2 is still fine; FAT names are
+        // case-insensitive, so compare lowercased).
+        let src_parts: Vec<String> = src_trim
+            .split('/')
+            .map(|p| p.to_ascii_lowercase())
+            .collect();
+        let dst_parts: Vec<String> = dst_trim
+            .split('/')
+            .map(|p| p.to_ascii_lowercase())
+            .collect();
         if dst_parts.len() > src_parts.len()
             && dst_parts[..src_parts.len()] == src_parts[..]
         {
@@ -1250,14 +1799,21 @@ impl Fat32Fs {
         let (dst_parent, dst_name) = self.split_parent(dst)?;
         let dst_disk = Self::to_83_name(&dst_name)?;
         let (src_dir, src_idx, mut entry) = self.find_entry_loc(src_parent, &src_name)?;
-        if self.find_entry_loc(dst_parent, &dst_name).is_ok() {
-            return Err(FsError::AlreadyExists);
+        if let Ok((dst_dir, dst_idx, _)) = self.find_entry_loc(dst_parent, &dst_name) {
+            // The same entry (case-only rename) is not a clash.
+            if dst_dir != src_dir || dst_idx != src_idx {
+                return Err(FsError::AlreadyExists);
+            }
+        }
+        let entry_cluster = Self::entry_to_cluster(&entry);
+        if entry.attrs & ATTR_DIRECTORY != 0 && dst_parent == entry_cluster {
+            return Err(FsError::InvalidArgument);
         }
         if src_parent == dst_parent {
             // Same directory: rewrite the name in place.
             entry.name = dst_disk;
             self.write_dir_entry(src_dir, src_idx, &entry)?;
-            self.mark_lfn_deleted(src_dir, src_idx)?;
+            self.mark_lfn_deleted(src_parent, src_dir, src_idx)?;
         } else {
             // Different directory: create the entry at the destination
             // (same cluster chain, size and attributes), then delete
@@ -1266,7 +1822,35 @@ impl Fat32Fs {
             let mut new_entry = entry;
             new_entry.name = dst_disk;
             self.write_dir_entry(dst_dir, dst_idx, &new_entry)?;
-            self.mark_deleted(src_dir, src_idx)?;
+            if let Err(e) = self.mark_deleted(src_parent, src_dir, src_idx) {
+                // Roll back: two entries sharing one chain
+                // would dangle when either is deleted.
+                let _ = self.mark_deleted(dst_parent, dst_dir, dst_idx);
+                return Err(e);
+            }
+            // Update a moved directory's ".." entry (0 when
+            // the new parent is the root, per spec).
+            if entry.attrs & ATTR_DIRECTORY != 0
+                && entry_cluster >= FAT_ENTRY_MIN
+                && entry_cluster <= FAT_ENTRY_MAX
+                && self.bytes_per_cluster >= 64
+            {
+                let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
+                if self.read_cluster(entry_cluster, &mut cluster_data).is_ok()
+                    && &cluster_data[32..43] == b"..         "
+                {
+                    let dotdot = if dst_parent == self.root_cluster {
+                        0
+                    } else {
+                        dst_parent
+                    };
+                    cluster_data[32 + 20..32 + 22]
+                        .copy_from_slice(&(((dotdot >> 16) & 0xFFFF) as u16).to_le_bytes());
+                    cluster_data[32 + 26..32 + 28]
+                        .copy_from_slice(&((dotdot & 0xFFFF) as u16).to_le_bytes());
+                    let _ = self.write_cluster(entry_cluster, &cluster_data);
+                }
+            }
         }
         let _ = self.device.flush();
         Ok(())
@@ -1282,16 +1866,35 @@ impl Fat32Fs {
     }
 
     /// Create a directory called `name` inside `parent_cluster`.
-    /// Returns the new directory's first cluster.
+    /// Returns the new directory's first cluster. Round 34:
+    /// ".." is 0 under the root (spec), the parent must be
+    /// a live cluster, and allocation is rolled back on
+    /// any later failure instead of leaking.
     fn create_dir_in(&self, parent_cluster: u32, name: &str) -> FsResult<u32> {
+        if !self.valid_cluster(parent_cluster)
+            || self.fat_entry(parent_cluster) == Some(FAT_ENTRY_FREE)
+            || self.bytes_per_cluster < 64
+        {
+            return Err(FsError::InvalidFilesystem);
+        }
         if self.find_entry_loc(parent_cluster, name).is_ok() {
             return Err(FsError::AlreadyExists);
         }
         let disk_name = Self::to_83_name(name)?;
         let start = self.alloc_cluster()?;
-        // "." points at the new directory, ".." at the parent; both
-        // are DIRECTORY entries with size 0. The rest of the cluster
-        // stays zeroed (end-of-directory).
+        if start == parent_cluster || start == self.root_cluster {
+            let _ = self.free_chain(start);
+            return Err(FsError::InvalidFilesystem);
+        }
+        // "." points at the new directory, ".." at the parent
+        // (0 if the parent is the root); both are DIRECTORY
+        // entries with size 0. The rest of the cluster stays
+        // zeroed (end-of-directory).
+        let dotdot_cluster = if parent_cluster == self.root_cluster {
+            0
+        } else {
+            parent_cluster
+        };
         let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
         let dot = DirEntry {
             name: *b".          ",
@@ -1315,10 +1918,10 @@ impl Fat32Fs {
             create_time: 0,
             create_date: 0,
             access_date: 0,
-            cluster_high: ((parent_cluster >> 16) & 0xFFFF) as u16,
+            cluster_high: ((dotdot_cluster >> 16) & 0xFFFF) as u16,
             modify_time: 0,
             modify_date: 0,
-            cluster_low: (parent_cluster & 0xFFFF) as u16,
+            cluster_low: (dotdot_cluster & 0xFFFF) as u16,
             size: 0,
         };
         let dot_bytes: &[u8; 32] =
@@ -1327,8 +1930,17 @@ impl Fat32Fs {
             unsafe { &*(&dotdot as *const DirEntry as *const [u8; 32]) };
         cluster_data[0..32].copy_from_slice(dot_bytes);
         cluster_data[32..64].copy_from_slice(dotdot_bytes);
-        self.write_cluster(start, &cluster_data)?;
-        let (dir_cluster, index) = self.find_free_dir_slot(parent_cluster)?;
+        if let Err(e) = self.write_cluster(start, &cluster_data) {
+            let _ = self.free_chain(start);
+            return Err(e);
+        }
+        let (dir_cluster, index) = match self.find_free_dir_slot(parent_cluster) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.free_chain(start);
+                return Err(e);
+            }
+        };
         let entry = DirEntry {
             name: disk_name,
             attrs: ATTR_DIRECTORY,
@@ -1343,7 +1955,10 @@ impl Fat32Fs {
             cluster_low: (start & 0xFFFF) as u16,
             size: 0,
         };
-        self.write_dir_entry(dir_cluster, index, &entry)?;
+        if let Err(e) = self.write_dir_entry(dir_cluster, index, &entry) {
+            let _ = self.free_chain(start);
+            return Err(e);
+        }
         let _ = self.device.flush();
         Ok(start)
     }
@@ -1449,38 +2064,56 @@ impl Fat32Fs {
         let (parent_cluster, name) = self.split_parent(path)?;
         let disk_name = Self::to_83_name(&name)?;
         // Refuse to stream over a directory before allocating.
-        if let Ok((_, _, old)) = self.find_entry_loc(parent_cluster, &name) {
-            if old.attrs & ATTR_DIRECTORY != 0 {
-                return Err(FsError::IsDirectory);
+        match self.find_entry_loc(parent_cluster, &name) {
+            Ok((_, _, old)) => {
+                if old.attrs & ATTR_DIRECTORY != 0 {
+                    return Err(FsError::IsDirectory);
+                }
             }
+            Err(FsError::NotFound) => {}
+            Err(e) => return Err(e),
         }
         let bpc = self.bytes_per_cluster as usize;
+        if bpc == 0 {
+            return Err(FsError::InvalidFilesystem);
+        }
         let clusters_needed = (size as usize).div_ceil(bpc);
+        // Round 34: refuse up front if it cannot fit,
+        // instead of allocating most of the disk first.
+        if clusters_needed > *self.free_clusters.lock() as usize {
+            return Err(FsError::NoSpace);
+        }
         let mut chain: Vec<u32> = Vec::new();
-        for _ in 0..clusters_needed {
+        for cs_alloc_i in 0..clusters_needed {
             match self.alloc_cluster_cached() {
                 Ok(c) => chain.push(c),
                 Err(e) => {
-                    for &c in &chain {
-                        let _ = self.set_fat_entry_cached(c, FAT_ENTRY_FREE);
-                    }
-                    {
-                        let mut free = self.free_clusters.lock();
-                        *free = free.saturating_add(chain.len() as u32);
-                    }
-                    let _ = self.flush_fat();
-                    self.update_fsinfo();
+                    self.rollback_chain(&chain);
                     return Err(e);
                 }
             }
         }
-        for w in chain.windows(2) {
-            self.set_fat_entry_cached(w[0], w[1])?;
+        let mut link_result = Ok(());
+        for cs_link_i in 0..chain.len() {
+            if cs_link_i + 1 >= chain.len() {
+                break;
+            }
+            if let Err(e) =
+                self.set_fat_entry_cached(chain[cs_link_i], chain[cs_link_i + 1])
+            {
+                link_result = Err(e);
+                break;
+            }
         }
-        if let Some(&last) = chain.last() {
-            self.set_fat_entry_cached(last, FAT_ENTRY_EOF)?;
+        if link_result.is_ok() {
+            if let Some(&last) = chain.last() {
+                link_result = self.set_fat_entry_cached(last, FAT_ENTRY_EOF);
+            }
         }
-        self.flush_fat()?;
+        if let Err(e) = link_result.and_then(|_| self.flush_fat()) {
+            self.rollback_chain(&chain);
+            return Err(e);
+        }
         Ok(StreamWriter {
             fs: Arc::clone(self),
             parent_cluster,
@@ -1662,27 +2295,41 @@ pub struct StreamWriter {
 }
 
 impl StreamWriter {
-    pub fn write_chunk(&mut self, mut data: &[u8]) -> FsResult<()> {
-        if self.written + data.len() as u64 > self.size {
+    pub fn write_chunk(&mut self, data: &[u8]) -> FsResult<()> {
+        // Round 34 prove iteration 2: counted offset
+        // loop, no zeroing loop (finish pads from a
+        // fresh zeroed buffer).
+        if self.written > self.size
+            || data.len() as u64 > self.size - self.written
+        {
             return Err(FsError::InvalidArgument);
         }
-        self.written += data.len() as u64;
-        while !data.is_empty() {
-            let n = (self.buf.len() - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + n].copy_from_slice(&data[..n]);
+        if self.buf.is_empty() && !data.is_empty() {
+            return Err(FsError::IoError);
+        }
+        self.written = self.written.saturating_add(data.len() as u64);
+        let total = data.len();
+        let mut off = 0usize;
+        for wc_step in 0..total {
+            if off >= total {
+                break;
+            }
+            let n = self.buf.len().saturating_sub(self.buf_len).min(total - off);
+            if n == 0 {
+                return Err(FsError::IoError);
+            }
+            self.buf[self.buf_len..self.buf_len + n]
+                .copy_from_slice(&data[off..off + n]);
             self.buf_len += n;
-            data = &data[n..];
+            off += n;
             if self.buf_len == self.buf.len() {
                 let cluster = *self
                     .chain
                     .get(self.cluster_index)
                     .ok_or(FsError::IoError)?;
                 self.fs.write_cluster(cluster, &self.buf)?;
-                self.cluster_index += 1;
+                self.cluster_index = self.cluster_index.saturating_add(1);
                 self.buf_len = 0;
-                for b in self.buf.iter_mut() {
-                    *b = 0;
-                }
             }
         }
         Ok(())
@@ -1691,65 +2338,101 @@ impl StreamWriter {
     /// Flush the partial last cluster, swap the directory entry
     /// onto the new chain, then free the old chain.
     pub fn finish(mut self) -> FsResult<()> {
-        if self.written != self.size {
+        if self.written != self.size || self.size > 0xFFFF_FFFF {
             self.abort_inner();
             return Err(FsError::InvalidArgument);
         }
+        let size_u32 = self.size as u32;
         if self.buf_len > 0 {
-            let cluster = *self
-                .chain
-                .get(self.cluster_index)
-                .ok_or(FsError::IoError)?;
-            // buf tail is already zero from creation/last flush.
-            self.fs.write_cluster(cluster, &self.buf)?;
-            self.cluster_index += 1;
+            let cluster = match self.chain.get(self.cluster_index) {
+                Some(c) => *c,
+                None => {
+                    self.abort_inner();
+                    return Err(FsError::IoError);
+                }
+            };
+            let mut padded = vec![0u8; self.buf.len()];
+            let take = self.buf_len.min(self.buf.len());
+            padded[..take].copy_from_slice(&self.buf[..take]);
+            if let Err(e) = self.fs.write_cluster(cluster, &padded) {
+                self.abort_inner();
+                return Err(e);
+            }
+            self.cluster_index = self.cluster_index.saturating_add(1);
             self.buf_len = 0;
         }
         let _ = self.fs.device.flush();
         let start_cluster = self.chain.first().copied().unwrap_or(0);
-        let result = (|| -> FsResult<()> {
-            match self.fs.find_entry_loc(self.parent_cluster, &self.name) {
-                Ok((dir_cluster, index, old)) => {
+        // Round 34: once the entry is swapped onto the new
+        // chain, a later error must not abort-free it.
+        // No closure (prove iteration 2): the size cast
+        // stays in this body, under the guard above.
+        let mut swapped = false;
+        let mut result: FsResult<()> = Ok(());
+        match self.fs.find_entry_loc(self.parent_cluster, &self.name) {
+            Ok((dir_cluster, index, old)) => {
+                if old.attrs & ATTR_DIRECTORY != 0 {
+                    result = Err(FsError::IsDirectory);
+                } else {
                     let old_start = Fat32Fs::entry_to_cluster(&old);
                     let mut entry = old;
                     entry.name = self.disk_name;
                     entry.cluster_high = ((start_cluster >> 16) & 0xFFFF) as u16;
                     entry.cluster_low = (start_cluster & 0xFFFF) as u16;
-                    entry.size = self.size as u32;
+                    entry.size = size_u32;
                     entry.attrs = (entry.attrs & !ATTR_DIRECTORY) | ATTR_ARCHIVE;
-                    self.fs.write_dir_entry(dir_cluster, index, &entry)?;
-                    let _ = self.fs.device.flush();
-                    if old_start != 0 {
-                        self.fs.free_chain_cached(old_start)?;
-                        self.fs.flush_fat()?;
+                    match self.fs.write_dir_entry(dir_cluster, index, &entry) {
+                        Ok(()) => {
+                            swapped = true;
+                            let _ = self.fs.device.flush();
+                            let _ = self.fs.mark_lfn_deleted(
+                                self.parent_cluster,
+                                dir_cluster,
+                                index,
+                            );
+                            if old_start != 0 {
+                                let mut exclude = self.chain.clone();
+                                exclude.push(self.parent_cluster);
+                                result = self
+                                    .fs
+                                    .free_chain_cached_excluding(old_start, &exclude)
+                                    .and_then(|()| self.fs.flush_fat());
+                            }
+                        }
+                        Err(e) => result = Err(e),
                     }
                 }
-                Err(FsError::NotFound) => {
-                    let (dir_cluster, index) =
-                        self.fs.find_free_dir_slot(self.parent_cluster)?;
-                    let entry = DirEntry {
-                        name: self.disk_name,
-                        attrs: ATTR_ARCHIVE,
-                        reserved: 0,
-                        create_time_tenths: 0,
-                        create_time: 0,
-                        create_date: 0,
-                        access_date: 0,
-                        cluster_high: ((start_cluster >> 16) & 0xFFFF) as u16,
-                        modify_time: 0,
-                        modify_date: 0,
-                        cluster_low: (start_cluster & 0xFFFF) as u16,
-                        size: self.size as u32,
-                    };
-                    self.fs.write_dir_entry(dir_cluster, index, &entry)?;
-                }
-                Err(e) => return Err(e),
             }
-            Ok(())
-        })();
+            Err(FsError::NotFound) => {
+                match self.fs.find_free_dir_slot(self.parent_cluster) {
+                    Ok((dir_cluster, index)) => {
+                        let entry = DirEntry {
+                            name: self.disk_name,
+                            attrs: ATTR_ARCHIVE,
+                            reserved: 0,
+                            create_time_tenths: 0,
+                            create_time: 0,
+                            create_date: 0,
+                            access_date: 0,
+                            cluster_high: ((start_cluster >> 16) & 0xFFFF) as u16,
+                            modify_time: 0,
+                            modify_date: 0,
+                            cluster_low: (start_cluster & 0xFFFF) as u16,
+                            size: size_u32,
+                        };
+                        match self.fs.write_dir_entry(dir_cluster, index, &entry) {
+                            Ok(()) => swapped = true,
+                            Err(e) => result = Err(e),
+                        }
+                    }
+                    Err(e) => result = Err(e),
+                }
+            }
+            Err(e) => result = Err(e),
+        }
         self.fs.update_fsinfo();
         let _ = self.fs.device.flush();
-        if result.is_ok() {
+        if result.is_ok() || swapped {
             self.finished = true;
         } else {
             self.abort_inner();
@@ -1841,37 +2524,112 @@ impl FileSystem for Fat32Fs {
         // `write_file` with 0 bytes have start cluster 0 and cannot be
         // written this way (use `create`, which allocates a cluster, or
         // `write_file`); non-empty files always have a start cluster.
-        let start_cluster = inode.as_u64() as u32;
-        if start_cluster < FAT_ENTRY_MIN {
+        // Round 34 (round-31 follow-up): a huge INode
+        // truncated to a low cluster here and in
+        // create/remove; the offset walk was unbounded (a
+        // cyclic chain + huge offset looped forever, an
+        // extending walk allocated until the disk filled),
+        // new_size truncated to u32, sparse gaps kept stale
+        // disk bytes, and an empty write extended the file.
+        let inode_u = inode.as_u64();
+        if inode_u > 4294967295 {
             return Err(FsError::InvalidArgument);
         }
+        let start_cluster = inode_u as u32;
+        if !self.valid_cluster(start_cluster)
+            || start_cluster == self.root_cluster
+            || self.fat_entry(start_cluster) == Some(FAT_ENTRY_FREE)
+        {
+            return Err(FsError::InvalidArgument);
+        }
+        let new_size = match offset.checked_add(buf.len() as u64) {
+            Some(v) if v <= 0xFFFF_FFFF => v,
+            _ => return Err(FsError::InvalidArgument),
+        };
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let bpc = self.bytes_per_cluster as u64;
-        // Walk to the cluster holding `offset`, extending the chain.
+        if bpc == 0 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        // Count the existing chain (bounded; longer than
+        // the FAT means cyclic) and refuse up front if the
+        // extension cannot fit, before mutating anything.
+        let fat_len_usize = self.fat.lock().len();
+        if fat_len_usize > 4194304 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let fat_len = fat_len_usize as u64;
+        let needed_clusters = (new_size - 1) / bpc + 1;
+        if needed_clusters > fat_len {
+            return Err(FsError::InvalidArgument);
+        }
+        let mut existing_clusters = 1u64;
+        let mut walk = start_cluster;
+        for fw_count_step in 0..fat_len + 2 {
+            match self.next_cluster(walk) {
+                Some(next) => {
+                    existing_clusters = existing_clusters.saturating_add(1);
+                    if existing_clusters > fat_len {
+                        return Err(FsError::InvalidFilesystem);
+                    }
+                    walk = next;
+                }
+                None => break,
+            }
+        }
+        if needed_clusters > existing_clusters
+            && needed_clusters - existing_clusters
+                > *self.free_clusters.lock() as u64
+        {
+            return Err(FsError::NoSpace);
+        }
+        // Walk to the cluster holding `offset`, extending
+        // the chain with zeroed clusters (sparse gaps read
+        // as zeros, not stale disk bytes).
         let mut cluster = start_cluster;
-        let mut remaining = offset / bpc;
-        while remaining > 0 {
+        let remaining = offset / bpc;
+        for fw_walk_step in 0..remaining {
             match self.next_cluster(cluster) {
                 Some(next) => cluster = next,
                 None => {
                     let new = self.alloc_cluster()?;
-                    self.set_fat_entry(cluster, new)?;
-                    self.set_fat_entry(new, FAT_ENTRY_EOF)?;
+                    let zero = vec![0u8; self.bytes_per_cluster as usize];
+                    if let Err(e) = self.write_cluster(new, &zero) {
+                        let _ = self.free_chain(new);
+                        return Err(e);
+                    }
+                    if let Err(e) = self.set_fat_entry(cluster, new) {
+                        let _ = self.free_chain(new);
+                        return Err(e);
+                    }
                     cluster = new;
                 }
             }
-            remaining -= 1;
         }
         // Write, extending the chain as the buffer crosses clusters.
         let mut written = 0usize;
         let mut byte_off = (offset % bpc) as usize;
-        while written < buf.len() {
+        let write_steps = buf.len().saturating_add(needed_clusters as usize).saturating_add(1);
+        for fw_write_step in 0..write_steps {
+            if written >= buf.len() {
+                break;
+            }
             if byte_off == bpc as usize {
                 match self.next_cluster(cluster) {
                     Some(next) => cluster = next,
                     None => {
                         let new = self.alloc_cluster()?;
-                        self.set_fat_entry(cluster, new)?;
-                        self.set_fat_entry(new, FAT_ENTRY_EOF)?;
+                        let zero = vec![0u8; self.bytes_per_cluster as usize];
+                        if let Err(e) = self.write_cluster(new, &zero) {
+                            let _ = self.free_chain(new);
+                            return Err(e);
+                        }
+                        if let Err(e) = self.set_fat_entry(cluster, new) {
+                            let _ = self.free_chain(new);
+                            return Err(e);
+                        }
                         cluster = new;
                     }
                 }
@@ -1880,18 +2638,24 @@ impl FileSystem for Fat32Fs {
             // Read-modify-write so a partial-cluster write keeps the rest.
             let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
             self.read_cluster(cluster, &mut cluster_data)?;
-            let n = (buf.len() - written).min(cluster_data.len() - byte_off);
+            let n = (buf.len() - written)
+                .min(cluster_data.len().saturating_sub(byte_off));
+            if n == 0 {
+                return Err(FsError::IoError);
+            }
             cluster_data[byte_off..byte_off + n].copy_from_slice(&buf[written..written + n]);
             self.write_cluster(cluster, &cluster_data)?;
-            written += n;
-            byte_off += n;
+            written = written.saturating_add(n);
+            byte_off = byte_off.saturating_add(n);
         }
         // Update the size in the owning root directory entry, if found.
         // (Root-level files only: the trait has no parent to scan for
         // nested files.)
-        let new_size = offset + written as u64;
         if let Ok(entries) = self.scan_dir_entries(self.root_cluster) {
-            for (_, entry, dir_cluster, index) in entries {
+            for fw_scan_i in 0..entries.len() {
+                let entry = entries[fw_scan_i].1;
+                let dir_cluster = entries[fw_scan_i].2;
+                let index = entries[fw_scan_i].3;
                 if Self::entry_to_cluster(&entry) == start_cluster
                     && entry.attrs & ATTR_DIRECTORY == 0
                 {
@@ -1905,6 +2669,9 @@ impl FileSystem for Fat32Fs {
             }
         }
         let _ = self.device.flush();
+        if written > buf.len() {
+            return Err(FsError::IoError);
+        }
         Ok(written)
     }
 
@@ -1912,17 +2679,28 @@ impl FileSystem for Fat32Fs {
         if name.len() > 1024 {
             return Err(FsError::InvalidArgument);
         }
-        if parent.as_u64() > 4294967295 {
+        let parent_u = parent.as_u64();
+        if parent_u > 4294967295 {
             return Err(FsError::InvalidArgument);
         }
-        let parent_cluster = parent.as_u64() as u32;
+        let parent_cluster = parent_u as u32;
         let entry = self.find_entry(parent_cluster, name)?;
         let cluster = Self::entry_to_cluster(&entry);
         Ok(INode::new(cluster as u64))
     }
 
     fn create(&self, parent: INode, name: &str, file_type: FileType) -> FsResult<INode> {
-        let parent_cluster = parent.as_u64() as u32;
+        // Round 34: huge parent INode truncated to root.
+        let parent_u = parent.as_u64();
+        if parent_u > 4294967295 || name.len() > 1024 {
+            return Err(FsError::InvalidArgument);
+        }
+        let parent_cluster = parent_u as u32;
+        if !self.valid_cluster(parent_cluster)
+            || self.fat_entry(parent_cluster) == Some(FAT_ENTRY_FREE)
+        {
+            return Err(FsError::InvalidArgument);
+        }
         if file_type == FileType::Directory {
             // TK-06: mkdir via the VFS path now works too.
             let start = self.create_dir_in(parent_cluster, name)?;
@@ -1934,10 +2712,25 @@ impl FileSystem for Fat32Fs {
         let disk_name = Self::to_83_name(name)?;
         // Allocate one cluster up front so trait write() always has a
         // valid start cluster (a 0-byte file with a cluster is valid FAT).
+        // Round 34: roll back on any later failure; never
+        // zero the parent directory itself.
         let start = self.alloc_cluster()?;
+        if start == parent_cluster || start == self.root_cluster {
+            let _ = self.free_chain(start);
+            return Err(FsError::InvalidFilesystem);
+        }
         let zero = vec![0u8; self.bytes_per_cluster as usize];
-        self.write_cluster(start, &zero)?;
-        let (dir_cluster, index) = self.find_free_dir_slot(parent_cluster)?;
+        if let Err(e) = self.write_cluster(start, &zero) {
+            let _ = self.free_chain(start);
+            return Err(e);
+        }
+        let (dir_cluster, index) = match self.find_free_dir_slot(parent_cluster) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = self.free_chain(start);
+                return Err(e);
+            }
+        };
         let entry = DirEntry {
             name: disk_name,
             attrs: ATTR_ARCHIVE,
@@ -1952,33 +2745,44 @@ impl FileSystem for Fat32Fs {
             cluster_low: (start & 0xFFFF) as u16,
             size: 0,
         };
-        self.write_dir_entry(dir_cluster, index, &entry)?;
+        if let Err(e) = self.write_dir_entry(dir_cluster, index, &entry) {
+            let _ = self.free_chain(start);
+            return Err(e);
+        }
         let _ = self.device.flush();
         Ok(INode::new(start as u64))
     }
 
     fn remove(&self, parent: INode, name: &str) -> FsResult<()> {
-        let parent_cluster = parent.as_u64() as u32;
+        let parent_u = parent.as_u64();
+        if parent_u > 4294967295 || name.len() > 1024 {
+            return Err(FsError::InvalidArgument);
+        }
+        let parent_cluster = parent_u as u32;
+        if !self.valid_cluster(parent_cluster) {
+            return Err(FsError::InvalidArgument);
+        }
         let (dir_cluster, index, entry) = self.find_entry_loc(parent_cluster, name)?;
         if entry.attrs & ATTR_DIRECTORY != 0 {
             return Err(FsError::IsDirectory);
         }
         let start = Self::entry_to_cluster(&entry);
         // Stage 71 F1: mark deleted + flush, then free chain.
-        self.mark_deleted(dir_cluster, index)?;
+        self.mark_deleted(parent_cluster, dir_cluster, index)?;
         let _ = self.device.flush();
         if start != 0 {
-            self.free_chain(start)?;
+            self.free_chain_excluding(start, &[parent_cluster])?;
         }
         let _ = self.device.flush();
         Ok(())
     }
 
     fn read_dir(&self, inode: INode) -> FsResult<Vec<(String, INode)>> {
-        if inode.as_u64() > 4294967295 {
+        let inode_u = inode.as_u64();
+        if inode_u > 4294967295 {
             return Err(FsError::InvalidArgument);
         }
-        let cluster = inode.as_u64() as u32;
+        let cluster = inode_u as u32;
         let entries = self.read_dir_entries(cluster)?;
         
         let mut result = Vec::with_capacity(entries.len());

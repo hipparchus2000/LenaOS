@@ -63,6 +63,24 @@
 //! FAT32's); the trait `read` walks the FAT chain, so contiguous
 //! (NoFatChain) files read correctly through `read_file`, not
 //! through the trait.
+//!
+//! Round 34 (Rattle exfat-write prep, bugs reproduced
+//! first, host test tests/rattle_round34_exfat_write_
+//! host_test.rs): trait write refuses invalid/system
+//! start clusters, checked offset span vs volume/free
+//! space and cyclic chains before mutating; directory
+//! mutation refuses zero/invalid directory clusters
+//! (was FAT[0] clobber + leak); allocation never hands
+//! out root/bitmap/upcase or past-FAT clusters and
+//! rolls back on error; bitmap/upcase entries aliasing
+//! system clusters refuse mount; NoFatChain delete/
+//! overwrite frees the tail and rename preserves the
+//! flag; rename subtree refusal is case-insensitive;
+//! oversized SecondaryCount refuses instead of writing
+//! an invisible file; path/name/alloc caps upfront.
+//! Spec-validity findings remain: AllocationPossible
+//! clear, NameHash over raw units, directory DataLength
+//! not maintained, boot sector never written.
 
 use alloc::string::String;
 use alloc::vec;
@@ -162,6 +180,9 @@ pub struct ExFatFs {
     /// write-back on alloc/free).
     bitmap_first: u32,
     bitmap_len: u64,
+    /// First cluster of the Up-case Table (round 34: kept so
+    /// allocation/free/trait-write can refuse system clusters).
+    upcase_first: u32,
     volume_label: String,
     /// Whole FAT cached in memory (same policy as FAT32).
     fat: Mutex<Vec<u32>>,
@@ -394,6 +415,7 @@ impl ExFatFs {
             root_cluster,
             bitmap_first: 0,
             bitmap_len: 0,
+            upcase_first: 0,
             volume_label: String::new(),
             fat: Mutex::new(fat),
             bitmap: Mutex::new(Vec::new()),
@@ -452,9 +474,25 @@ impl ExFatFs {
             println!("[exfat] No Up-case Table entry in the root directory; refusing mount");
             FsError::InvalidFilesystem
         })?;
+        // Round 34: system entries must name distinct,
+        // in-range, non-root clusters. A bitmap entry
+        // aliasing the root mounted fine and the first
+        // flush_bitmap then overwrote the root directory.
+        let cc1 = cluster_count.saturating_add(1);
+        if bitmap_first < 2 || bitmap_first > cc1
+            || upcase_first < 2 || upcase_first > cc1
+            || bitmap_first == root_cluster
+            || upcase_first == root_cluster
+            || bitmap_first == upcase_first
+        {
+            println!("[exfat] Bitmap/upcase first cluster invalid or aliasing (bitmap {}, upcase {}, root {}); refusing mount",
+                     bitmap_first, upcase_first, root_cluster);
+            return Err(FsError::InvalidFilesystem);
+        }
         // Keep the bitmap's location for write-back on alloc/free.
         fs.bitmap_first = bitmap_first;
         fs.bitmap_len = bitmap_len;
+        fs.upcase_first = upcase_first;
         // Bitmap must cover every cluster (one bit per cluster).
         let bitmap_need = (cluster_count as u64 + 7) / 8;
         // Round 30 cap: at most one cluster of padding past
@@ -671,11 +709,60 @@ impl ExFatFs {
 
     // ---- Write side (Slice D) ----
 
+    /// Round 34 helpers: cluster range / system clusters /
+    /// allocatable counting. A cluster is allocatable only
+    /// if its bitmap bit is clear, it is not a system
+    /// cluster (root/bitmap/upcase -- a clear bitmap bit
+    /// there is corruption, not free space), and the cached
+    /// FAT actually has a slot for it (a short FAT mounted
+    /// fine; allocating past it used to mark the bitmap
+    /// cache and then fail, diverging cache from disk).
+    fn valid_cluster(&self, cluster: u32) -> bool {
+        cluster >= 2 && cluster <= self.cluster_count.saturating_add(1)
+    }
+    fn is_system_cluster(&self, cluster: u32) -> bool {
+        cluster == self.root_cluster
+            || cluster == self.bitmap_first
+            || cluster == self.upcase_first
+    }
+    fn count_allocatable(&self, cap: usize) -> usize {
+        if cap == 0 {
+            return 0;
+        }
+        let fat_len = self.fat.lock().len();
+        let bitmap = self.bitmap.lock();
+        let mut n = 0usize;
+        let mut c = 2u32;
+        while c <= self.cluster_count.saturating_add(1) {
+            let byte = bitmap.get(((c - 2) as usize) / 8).copied().unwrap_or(0xFF);
+            if byte & (1 << ((c - 2) % 8)) == 0
+                && !self.is_system_cluster(c)
+                && (c as usize) < fat_len
+            {
+                n += 1;
+                if n >= cap {
+                    return n;
+                }
+            }
+            c = c.saturating_add(1);
+            if c == u32::MAX {
+                break;
+            }
+        }
+        n
+    }
+
     /// Update one FAT entry in the cache and write its sector to
     /// every FAT copy, so mirrors stay in sync. (Entries 0/1 are
     /// never written by this path; sector 0 is rebuilt from the
     /// cache, which still holds the values read at mount.)
     fn set_fat_entry(&self, cluster: u32, value: u32) -> FsResult<()> {
+        // Round 34: reserved entries 0/1 are never written
+        // (directory extension from cluster 0 clobbered
+        // FAT[0] in both copies).
+        if cluster < 2 || self.bytes_per_sector == 0 {
+            return Err(FsError::IoError);
+        }
         {
             let mut fat = self.fat.lock();
             let slot = fat.get_mut(cluster as usize).ok_or(FsError::IoError)?;
@@ -688,11 +775,16 @@ impl ExFatFs {
     /// Rebuild one FAT sector from the cache and write it to every
     /// FAT copy.
     fn write_fat_sector(&self, fat_sector: usize) -> FsResult<()> {
+        // Round 34: never write a sector past the FAT
+        // region (into the next copy / heap).
+        if fat_sector >= self.fat_length as usize || self.bytes_per_sector < 4 {
+            return Err(FsError::IoError);
+        }
         let entries_per_sector = self.bytes_per_sector as usize / 4;
         let mut sector = vec![0u8; self.bytes_per_sector as usize];
         {
             let fat = self.fat.lock();
-            let first = fat_sector * entries_per_sector;
+            let first = fat_sector.saturating_mul(entries_per_sector);
             for i in 0..entries_per_sector {
                 let v = fat.get(first + i).copied().unwrap_or(0);
                 sector[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
@@ -700,8 +792,8 @@ impl ExFatFs {
         }
         for copy in 0..self.fat_count as u64 {
             let start = self.fat_offset
-                + copy * self.fat_length as u64
-                + fat_sector as u64;
+                .saturating_add(copy.saturating_mul(self.fat_length as u64))
+                .saturating_add(fat_sector as u64);
             self.device.write_blocks(start, 1, &sector)
                 .map_err(|_| FsError::IoError)?;
         }
@@ -722,26 +814,30 @@ impl ExFatFs {
     /// a chain (or leaves it EOF for a single-cluster file/dir).
     fn alloc_cluster(&self) -> FsResult<u32> {
         let start = *self.alloc_hint.lock();
-        let mut c = if start < 2 || start > self.cluster_count + 1 { 2 } else { start };
+        let mut c = if start < 2 || start > self.cluster_count.saturating_add(1) { 2 } else { start };
+        let fat_len = self.fat.lock().len();
         let mut scanned = 0u32;
         loop {
             if scanned > self.cluster_count {
                 return Err(FsError::NoSpace);
             }
-            scanned += 1;
+            scanned = scanned.saturating_add(1);
             // Bitmap bit for a cluster is (cluster - 2): cluster 2
             // is bit 0 of byte 0 (spec). Getting this wrong
             // allocates clusters that already hold data.
+            // Round 34: system clusters and clusters past the
+            // cached FAT are never handed out, whatever the
+            // bitmap says.
             let free = {
                 let bitmap = self.bitmap.lock();
                 let byte = bitmap.get(((c - 2) as usize) / 8).copied().unwrap_or(0xFF);
                 byte & (1 << ((c - 2) % 8)) == 0
             };
-            if free {
+            if free && !self.is_system_cluster(c) && (c as usize) < fat_len {
                 break;
             }
-            c += 1;
-            if c > self.cluster_count + 1 {
+            c = c.saturating_add(1);
+            if c > self.cluster_count.saturating_add(1) {
                 c = 2;
             }
         }
@@ -751,9 +847,21 @@ impl ExFatFs {
                 *b |= 1 << ((c - 2) % 8);
             }
         }
-        *self.alloc_hint.lock() = if c >= self.cluster_count + 1 { 2 } else { c + 1 };
-        self.set_fat_entry(c, FAT_ENTRY_EOF)?;
-        self.flush_bitmap()?;
+        *self.alloc_hint.lock() = if c >= self.cluster_count.saturating_add(1) { 2 } else { c.saturating_add(1) };
+        // Round 34: roll the bitmap bit back on any error so
+        // cache and disk cannot diverge and the cluster is
+        // not lost for the session.
+        if let Err(e) = self.set_fat_entry(c, FAT_ENTRY_EOF).and_then(|()| self.flush_bitmap()) {
+            let _ = self.set_fat_entry(c, FAT_ENTRY_FREE);
+            {
+                let mut bitmap = self.bitmap.lock();
+                if let Some(b) = bitmap.get_mut(((c - 2) as usize) / 8) {
+                    *b &= !(1 << ((c - 2) % 8));
+                }
+            }
+            let _ = self.flush_bitmap();
+            return Err(e);
+        }
         Ok(c)
     }
 
@@ -766,7 +874,16 @@ impl ExFatFs {
         let mut seen = 0u32;
         let mut freed = 0u32;
         while cluster >= 2 && cluster <= self.cluster_count.saturating_add(1) && seen <= self.cluster_count {
-            seen += 1;
+            // Round 34: never free a system cluster. An
+            // entry pointing at the root used to free the
+            // whole root chain before erroring.
+            if self.is_system_cluster(cluster) {
+                if freed > 0 {
+                    let _ = self.flush_bitmap();
+                }
+                return Err(FsError::InvalidFilesystem);
+            }
+            seen = seen.saturating_add(1);
             let next = self.next_cluster(cluster);
             self.set_fat_entry(cluster, FAT_ENTRY_FREE)?;
             {
@@ -775,7 +892,7 @@ impl ExFatFs {
                     *b &= !(1 << ((cluster - 2) % 8));
                 }
             }
-            freed += 1;
+            freed = freed.saturating_add(1);
             match next {
                 Some(n) => cluster = n,
                 None => break,
@@ -785,6 +902,61 @@ impl ExFatFs {
             self.flush_bitmap()?;
         }
         Ok(())
+    }
+
+    /// Free a contiguous (NoFatChain) allocation: round 34.
+    /// Deleting/overwriting one used to free only its first
+    /// cluster via the FAT and leak the tail (or free an
+    /// unrelated stale chain).
+    fn free_contig(&self, first: u32, data_len: u64) -> FsResult<()> {
+        if first == 0 {
+            return Ok(());
+        }
+        if !self.valid_cluster(first) || self.bytes_per_cluster == 0 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let n = data_len
+            .div_ceil(self.bytes_per_cluster as u64)
+            .max(1);
+        if n > self.cluster_count as u64 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let last = (first as u64).saturating_add(n.saturating_sub(1));
+        if last > self.cluster_count.saturating_add(1) as u64 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        // Refuse before freeing anything if the range
+        // covers a system cluster.
+        for sys in [self.root_cluster, self.bitmap_first, self.upcase_first] {
+            if (sys as u64) >= first as u64 && (sys as u64) <= last {
+                return Err(FsError::InvalidFilesystem);
+            }
+        }
+        let mut i = 0u64;
+        while i < n {
+            let cluster = first.saturating_add(i as u32);
+            self.set_fat_entry(cluster, FAT_ENTRY_FREE)?;
+            {
+                let mut bitmap = self.bitmap.lock();
+                if let Some(b) = bitmap.get_mut(((cluster - 2) as usize) / 8) {
+                    *b &= !(1 << ((cluster - 2) % 8));
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        self.flush_bitmap()
+    }
+
+    /// Free an entry's allocation the way it was allocated.
+    fn free_entry_chain(&self, entry: &ExFatEntry) -> FsResult<()> {
+        if entry.first_cluster == 0 {
+            return Ok(());
+        }
+        if entry.no_fat_chain {
+            self.free_contig(entry.first_cluster, entry.data_len)
+        } else {
+            self.free_chain(entry.first_cluster)
+        }
     }
 
     /// Write `data` through a FAT chain starting at `first` (the
@@ -799,14 +971,23 @@ impl ExFatFs {
             return Err(FsError::IoError);
         }
         let bpc = self.bytes_per_cluster as usize;
+        if bpc == 0 {
+            return Err(FsError::IoError);
+        }
+        // Round 34: data longer than the whole volume can
+        // never fit a chain; refuse before writing round a
+        // cyclic chain.
+        if (data.len() as u64).div_ceil(bpc as u64) > self.cluster_count as u64 {
+            return Err(FsError::IoError);
+        }
         let mut cluster = first;
         let mut off = 0usize;
         let mut seen = 0u32;
         while off < data.len() {
-            if cluster < 2 || cluster > self.cluster_count + 1 || seen > self.cluster_count {
+            if cluster < 2 || cluster > self.cluster_count.saturating_add(1) || seen > self.cluster_count {
                 return Err(FsError::IoError);
             }
-            seen += 1;
+            seen = seen.saturating_add(1);
             let n = (data.len() - off).min(bpc);
             if n == bpc {
                 self.write_cluster(cluster, &data[off..off + n])?;
@@ -816,7 +997,7 @@ impl ExFatFs {
                 buf[..n].copy_from_slice(&data[off..off + n]);
                 self.write_cluster(cluster, &buf)?;
             }
-            off += n;
+            off = off.saturating_add(n);
             if off >= data.len() {
                 break;
             }
@@ -829,11 +1010,17 @@ impl ExFatFs {
     /// via the FAT). Used when a new entry set does not fit in the
     /// directory's current clusters.
     fn extend_dir_chain(&self, dir_cluster: u32, extra: usize) -> FsResult<()> {
+        // Round 34: a zero/invalid directory cluster used
+        // to allocate an extension and link it by writing
+        // FAT[0]/FAT[999], then fail and leak it.
+        if !self.valid_cluster(dir_cluster) || extra > self.cluster_count as usize {
+            return Err(FsError::IoError);
+        }
         let mut last = dir_cluster;
         let mut seen = 0u32;
         while let Some(next) = self.next_cluster(last) {
             last = next;
-            seen += 1;
+            seen = seen.saturating_add(1);
             if seen > self.cluster_count {
                 return Err(FsError::InvalidFilesystem);
             }
@@ -842,8 +1029,12 @@ impl ExFatFs {
         for _ in 0..extra {
             let c = self.alloc_cluster()?;
             let zero = vec![0u8; self.bytes_per_cluster as usize];
-            self.write_cluster(c, &zero)?;
-            self.set_fat_entry(prev, c)?;
+            if let Err(e) = self.write_cluster(c, &zero)
+                .and_then(|()| self.set_fat_entry(prev, c))
+            {
+                let _ = self.free_chain(c);
+                return Err(e);
+            }
             prev = c;
         }
         Ok(())
@@ -854,8 +1045,16 @@ impl ExFatFs {
     /// the end-of-directory marker (extending the chain when the set
     /// does not fit in the remaining clusters).
     fn find_free_set_slot(&self, dir_cluster: u32, set_len: usize) -> FsResult<usize> {
+        // Round 34: invalid directory / set size refused
+        // before any allocation (see extend_dir_chain).
+        if !self.valid_cluster(dir_cluster) || set_len == 0 || set_len > 19 {
+            return Err(FsError::IoError);
+        }
         let need = set_len * 32;
         let bpc = self.bytes_per_cluster as usize;
+        if bpc == 0 {
+            return Err(FsError::IoError);
+        }
         let bytes = self.read_chain_full(dir_cluster, MAX_DIR_BYTES)?;
         let mut i = 0usize;
         while i + 32 <= bytes.len() {
@@ -863,8 +1062,8 @@ impl ExFatFs {
             if t == ENTRY_TYPE_END {
                 // Free to the end of the stream; extend the chain
                 // when the set does not fit in what is left.
-                if i + need > bytes.len() {
-                    let extra = (i + need - bytes.len()).div_ceil(bpc);
+                if i.saturating_add(need) > bytes.len() {
+                    let extra = (i.saturating_add(need) - bytes.len()).div_ceil(bpc);
                     self.extend_dir_chain(dir_cluster, extra)?;
                 }
                 return Ok(i);
@@ -880,7 +1079,7 @@ impl ExFatFs {
                         break;
                     }
                     run += 1;
-                    j += 32;
+                    j = j.saturating_add(32);
                 }
                 if run >= set_len {
                     return Ok(i);
@@ -890,9 +1089,17 @@ impl ExFatFs {
             }
             // Live entry: skip the whole set (file sets) or one entry.
             if t == ENTRY_TYPE_FILE {
-                i += (1 + bytes[i + 1] as usize) * 32;
+                let set_bytes = (1 + bytes[i + 1] as usize) * 32;
+                // Round 34: a set claiming to run past the
+                // directory stream is corrupt; appending
+                // past it wrote the new file where the scan
+                // could never see it (Ok but invisible).
+                if i.saturating_add(set_bytes) > bytes.len() {
+                    return Err(FsError::InvalidFilesystem);
+                }
+                i = i.saturating_add(set_bytes);
             } else {
-                i += 32;
+                i = i.saturating_add(32);
             }
         }
         // No end marker and no deleted run: append past the stream.
@@ -905,11 +1112,15 @@ impl ExFatFs {
     /// the stream back through its chain. The chain must already be
     /// long enough (see `find_free_set_slot`).
     fn patch_dir_stream(&self, dir_cluster: u32, offset: usize, bytes: &[u8]) -> FsResult<()> {
-        let mut stream = self.read_chain_full(dir_cluster, MAX_DIR_BYTES)?;
-        if offset + bytes.len() > stream.len() {
+        if !self.valid_cluster(dir_cluster) {
             return Err(FsError::IoError);
         }
-        stream[offset..offset + bytes.len()].copy_from_slice(bytes);
+        let mut stream = self.read_chain_full(dir_cluster, MAX_DIR_BYTES)?;
+        let end = offset.checked_add(bytes.len()).ok_or(FsError::IoError)?;
+        if end > stream.len() {
+            return Err(FsError::IoError);
+        }
+        stream[offset..end].copy_from_slice(bytes);
         self.write_chain_bytes(dir_cluster, &stream)
     }
 
@@ -918,9 +1129,12 @@ impl ExFatFs {
     /// chain is NOT freed here — callers free it first (or not at
     /// all, for rename, where the chain moves with the new set).
     fn mark_set_deleted(&self, dir_cluster: u32, set_byte_offset: usize, set_entries: usize) -> FsResult<()> {
+        if !self.valid_cluster(dir_cluster) || set_entries > 256 {
+            return Err(FsError::IoError);
+        }
         let mut stream = self.read_chain_full(dir_cluster, MAX_DIR_BYTES)?;
         for k in 0..set_entries {
-            let off = set_byte_offset + k * 32;
+            let off = set_byte_offset.saturating_add(k.saturating_mul(32));
             if off >= stream.len() {
                 return Err(FsError::IoError);
             }
@@ -934,17 +1148,17 @@ impl ExFatFs {
     /// the changed bytes, so it must be refreshed or external
     /// readers will reject the set).
     fn update_set_sizes(&self, dir_cluster: u32, set_byte_offset: usize, set_entries: usize, data_len: u64, valid_len: u64) -> FsResult<()> {
+        if !self.valid_cluster(dir_cluster) || set_entries < 2 || set_entries > 256 {
+            return Err(FsError::IoError);
+        }
         let mut stream = self.read_chain_full(dir_cluster, MAX_DIR_BYTES)?;
-        let s = set_byte_offset + 32; // stream extension entry
-        if s + 32 > stream.len() || set_entries < 2 {
+        let s = set_byte_offset.saturating_add(32); // stream extension entry
+        let end = set_byte_offset.saturating_add(set_entries.saturating_mul(32));
+        if s.saturating_add(32) > stream.len() || end > stream.len() {
             return Err(FsError::IoError);
         }
         stream[s + 8..s + 16].copy_from_slice(&valid_len.to_le_bytes());
         stream[s + 24..s + 32].copy_from_slice(&data_len.to_le_bytes());
-        let end = set_byte_offset + set_entries * 32;
-        if end > stream.len() {
-            return Err(FsError::IoError);
-        }
         let c = set_checksum(&stream[set_byte_offset..end]);
         stream[set_byte_offset + 2..set_byte_offset + 4].copy_from_slice(&c.to_le_bytes());
         self.write_chain_bytes(dir_cluster, &stream)
@@ -955,7 +1169,13 @@ impl ExFatFs {
     /// to be written into a directory. New files/dirs get the fixed
     /// timestamp; names are stored as given (comparison is
     /// case-insensitive, storage is case-preserving).
-    fn build_entry_set(&self, units: &[u16], is_dir: bool, first_cluster: u32, data_len: u64, valid_len: u64) -> Vec<u8> {
+    fn build_entry_set(&self, units: &[u16], is_dir: bool, first_cluster: u32, data_len: u64, valid_len: u64, no_fat_chain: bool) -> FsResult<Vec<u8>> {
+        // Round 34: NameLength/SecondaryCount are u8
+        // fields; a longer name truncated and aliased.
+        // Callers validate, this refuses regardless.
+        if units.is_empty() || units.len() > 255 {
+            return Err(FsError::InvalidArgument);
+        }
         let name_entries = units.len().div_ceil(15);
         let set_len = 2 + name_entries;
         let mut set = vec![0u8; set_len * 32];
@@ -971,7 +1191,11 @@ impl ExFatFs {
         // Stream extension (0xC0).
         let s = 32;
         set[s] = ENTRY_TYPE_STREAM;
-        set[s + 1] = 0; // flags: FAT-chained (NoFatChain clear)
+        // Round 34: preserve NoFatChain on rename (was
+        // stripped, renamed contiguous file unreadable).
+        // AllocationPossible remains clear: pinned
+        // spec-validity finding, Jeff's call.
+        set[s + 1] = if no_fat_chain { STREAM_FLAG_NO_FAT_CHAIN } else { 0 };
         set[s + 3] = units.len() as u8; // NameLength, UTF-16 units
         let hash = name_hash(units);
         set[s + 4..s + 6].copy_from_slice(&hash.to_le_bytes());
@@ -989,13 +1213,16 @@ impl ExFatFs {
         }
         let c = set_checksum(&set);
         set[2..4].copy_from_slice(&c.to_le_bytes());
-        set
+        Ok(set)
     }
 
     /// Write a new entry set into a directory; returns its byte
     /// offset in the directory stream.
-    fn create_entry_in(&self, dir_cluster: u32, units: &[u16], is_dir: bool, first_cluster: u32, data_len: u64, valid_len: u64) -> FsResult<usize> {
-        let set = self.build_entry_set(units, is_dir, first_cluster, data_len, valid_len);
+    fn create_entry_in(&self, dir_cluster: u32, units: &[u16], is_dir: bool, first_cluster: u32, data_len: u64, valid_len: u64, no_fat_chain: bool) -> FsResult<usize> {
+        if !self.valid_cluster(dir_cluster) {
+            return Err(FsError::IoError);
+        }
+        let set = self.build_entry_set(units, is_dir, first_cluster, data_len, valid_len, no_fat_chain)?;
         let set_len = set.len() / 32;
         let offset = self.find_free_set_slot(dir_cluster, set_len)?;
         self.patch_dir_stream(dir_cluster, offset, &set)?;
@@ -1005,6 +1232,10 @@ impl ExFatFs {
     /// Split a path into (parent directory cluster, file name).
     /// The parent must be an existing directory ("" is the root).
     fn split_parent(&self, path: &str) -> FsResult<(u32, String)> {
+        // Round 34: same path cap as resolve.
+        if path.len() > 4096 {
+            return Err(FsError::InvalidArgument);
+        }
         let trimmed = path.trim_matches('/');
         if trimmed.is_empty() {
             return Err(FsError::InvalidArgument);
@@ -1024,6 +1255,9 @@ impl ExFatFs {
             if !entry.is_dir {
                 return Err(FsError::NotDirectory);
             }
+            if !self.valid_cluster(entry.first_cluster) {
+                return Err(FsError::InvalidFilesystem);
+            }
             entry.first_cluster
         };
         Ok((parent_cluster, String::from(name)))
@@ -1034,7 +1268,9 @@ impl ExFatFs {
     /// characters (" * : < > ? \ | and 0x00-0x1F), not "." or "..".
     /// Returns the UTF-16 units.
     fn validate_name(name: &str) -> FsResult<Vec<u16>> {
-        if name.is_empty() || name == "." || name == ".." {
+        // Round 34: a 255-unit name is at most 765 UTF-8
+        // bytes; cap before allocating the units.
+        if name.len() > 1024 || name.is_empty() || name == "." || name == ".." {
             return Err(FsError::InvalidArgument);
         }
         let units = string_to_units(name);
@@ -1055,6 +1291,9 @@ impl ExFatFs {
     /// Returns the new directory's first cluster. (exFAT has no
     /// "." / ".." entries, unlike FAT32.)
     fn create_dir_in(&self, parent_cluster: u32, units: &[u16]) -> FsResult<u32> {
+        if !self.valid_cluster(parent_cluster) {
+            return Err(FsError::IoError);
+        }
         if self.find_in_dir(parent_cluster, units)?.is_some() {
             return Err(FsError::AlreadyExists);
         }
@@ -1064,7 +1303,7 @@ impl ExFatFs {
             let _ = self.free_chain(start);
             return Err(e);
         }
-        if let Err(e) = self.create_entry_in(parent_cluster, units, true, start, 0, 0) {
+        if let Err(e) = self.create_entry_in(parent_cluster, units, true, start, 0, 0, false) {
             let _ = self.free_chain(start);
             return Err(e);
         }
@@ -1260,14 +1499,28 @@ impl ExFatFs {
         let (parent_cluster, name) = self.split_parent(path)?;
         let units = Self::validate_name(&name)?;
         let bpc = self.bytes_per_cluster as usize;
+        if bpc == 0 {
+            return Err(FsError::InvalidFilesystem);
+        }
         let clusters_needed = data.len().div_ceil(bpc);
+        // Round 34: refuse upfront when the volume cannot
+        // hold it, instead of allocating every free cluster
+        // and rolling back.
+        if clusters_needed > self.cluster_count as usize
+            || self.count_allocatable(clusters_needed) < clusters_needed
+        {
+            return Err(FsError::NoSpace);
+        }
         let mut chain: Vec<u32> = Vec::new();
         for _ in 0..clusters_needed {
             match self.alloc_cluster() {
                 Ok(c) => {
                     if let Some(&prev) = chain.last() {
                         if let Err(e) = self.set_fat_entry(prev, c) {
+                            // Round 34: c is not linked yet;
+                            // freeing the chain alone leaked it.
                             let _ = self.free_chain(chain[0]);
+                            let _ = self.free_chain(c);
                             return Err(e);
                         }
                     }
@@ -1284,8 +1537,8 @@ impl ExFatFs {
         // Write the data clusters (zero-padded last cluster).
         for (i, &cluster) in chain.iter().enumerate() {
             let mut buf = vec![0u8; bpc];
-            let start = i * bpc;
-            let end = (start + bpc).min(data.len());
+            let start = i.saturating_mul(bpc);
+            let end = start.saturating_add(bpc).min(data.len());
             buf[..end - start].copy_from_slice(&data[start..end]);
             if let Err(e) = self.write_cluster(cluster, &buf) {
                 let _ = self.free_chain(chain[0]);
@@ -1294,7 +1547,18 @@ impl ExFatFs {
         }
         let start_cluster = chain.first().copied().unwrap_or(0);
         let len = data.len() as u64;
-        match self.find_in_dir(parent_cluster, &units)? {
+        // Round 34: a scan error here used to leak the
+        // freshly written chain via `?`.
+        let found = match self.find_in_dir(parent_cluster, &units) {
+            Ok(f) => f,
+            Err(e) => {
+                if start_cluster != 0 {
+                    let _ = self.free_chain(start_cluster);
+                }
+                return Err(e);
+            }
+        };
+        match found {
             Some(old) => {
                 if old.is_dir {
                     // Do not leak the chain just allocated.
@@ -1306,8 +1570,16 @@ impl ExFatFs {
                 let old_start = old.first_cluster;
                 // Same name => same set length, so the set can be
                 // rewritten in place.
-                let set = self.build_entry_set(&units, false, start_cluster, len, len);
-                if set.len() != old.set_entries * 32 {
+                let set = match self.build_entry_set(&units, false, start_cluster, len, len, false) {
+                    Ok(set) => set,
+                    Err(e) => {
+                        if start_cluster != 0 {
+                            let _ = self.free_chain(start_cluster);
+                        }
+                        return Err(e);
+                    }
+                };
+                if set.len() != old.set_entries.saturating_mul(32) {
                     if start_cluster != 0 {
                         let _ = self.free_chain(start_cluster);
                     }
@@ -1320,11 +1592,11 @@ impl ExFatFs {
                     return Err(e);
                 }
                 if old_start != 0 && old_start != start_cluster {
-                    self.free_chain(old_start)?;
+                    self.free_entry_chain(&old)?;
                 }
             }
             None => {
-                if let Err(e) = self.create_entry_in(parent_cluster, &units, false, start_cluster, len, len) {
+                if let Err(e) = self.create_entry_in(parent_cluster, &units, false, start_cluster, len, len, false) {
                     if start_cluster != 0 {
                         let _ = self.free_chain(start_cluster);
                     }
@@ -1342,36 +1614,37 @@ impl ExFatFs {
     /// cache and flushed once, instead of per cluster. Returns
     /// the chain in order; on NoSpace nothing is left allocated.
     fn alloc_chain_batched(&self, count: usize) -> FsResult<Vec<u32>> {
+        // Round 34: caps upfront. An absurd count used to
+        // allocate every free cluster, then roll back;
+        // a short-FAT error mid-chain leaked the partial
+        // chain with bitmap bits set in cache only.
+        if count > self.cluster_count as usize
+            || self.count_allocatable(count) < count
+        {
+            return Err(FsError::NoSpace);
+        }
+        let fat_len = self.fat.lock().len();
         let mut chain: Vec<u32> = Vec::new();
         let mut hint = *self.alloc_hint.lock();
         for _ in 0..count {
-            let mut c = if hint < 2 || hint > self.cluster_count + 1 { 2 } else { hint };
+            let mut c = if hint < 2 || hint > self.cluster_count.saturating_add(1) { 2 } else { hint };
             let mut scanned = 0u32;
             loop {
                 if scanned > self.cluster_count {
-                    // Roll back: clear bits + FAT entries, flush.
-                    for &cc in &chain {
-                        let _ = self.set_fat_entry_cached(cc, FAT_ENTRY_FREE);
-                        let mut bitmap = self.bitmap.lock();
-                        if let Some(b) = bitmap.get_mut(((cc - 2) as usize) / 8) {
-                            *b &= !(1 << ((cc - 2) % 8));
-                        }
-                    }
-                    let _ = self.flush_fat_range(&chain);
-                    let _ = self.flush_bitmap();
+                    self.rollback_batched(&chain);
                     return Err(FsError::NoSpace);
                 }
-                scanned += 1;
+                scanned = scanned.saturating_add(1);
                 let free = {
                     let bitmap = self.bitmap.lock();
                     let byte = bitmap.get(((c - 2) as usize) / 8).copied().unwrap_or(0xFF);
                     byte & (1 << ((c - 2) % 8)) == 0
                 };
-                if free {
+                if free && !self.is_system_cluster(c) && (c as usize) < fat_len {
                     break;
                 }
-                c += 1;
-                if c > self.cluster_count + 1 {
+                c = c.saturating_add(1);
+                if c > self.cluster_count.saturating_add(1) {
                     c = 2;
                 }
             }
@@ -1381,21 +1654,53 @@ impl ExFatFs {
                     *b |= 1 << ((c - 2) % 8);
                 }
             }
-            self.set_fat_entry_cached(c, FAT_ENTRY_EOF)?;
-            if let Some(&prev) = chain.last() {
-                self.set_fat_entry_cached(prev, c)?;
-            }
             chain.push(c);
-            hint = if c >= self.cluster_count + 1 { 2 } else { c + 1 };
+            let linked = self.set_fat_entry_cached(c, FAT_ENTRY_EOF).and_then(|()| {
+                if chain.len() >= 2 {
+                    let prev = chain[chain.len() - 2];
+                    self.set_fat_entry_cached(prev, c)
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(e) = linked {
+                self.rollback_batched(&chain);
+                return Err(e);
+            }
+            hint = if c >= self.cluster_count.saturating_add(1) { 2 } else { c.saturating_add(1) };
         }
         *self.alloc_hint.lock() = hint;
-        self.flush_fat_range(&chain)?;
-        self.flush_bitmap()?;
+        if let Err(e) = self.flush_fat_range(&chain).and_then(|()| self.flush_bitmap()) {
+            self.rollback_batched(&chain);
+            return Err(e);
+        }
         Ok(chain)
+    }
+
+    /// Undo a batched allocation: clear bits + FAT entries
+    /// in cache, flush best-effort (round 34).
+    fn rollback_batched(&self, chain: &[u32]) {
+        for &cc in chain {
+            let _ = self.set_fat_entry_cached(cc, FAT_ENTRY_FREE);
+            // Round 34 prove iteration: cc < 2 underflowed
+            // cc - 2; set_fat_entry_cached already refuses
+            // those, skip the bitmap clear too.
+            if cc >= 2 {
+                let mut bitmap = self.bitmap.lock();
+                if let Some(b) = bitmap.get_mut(((cc - 2) as usize) / 8) {
+                    *b &= !(1 << ((cc - 2) % 8));
+                }
+            }
+        }
+        let _ = self.flush_fat_range(chain);
+        let _ = self.flush_bitmap();
     }
 
     /// FAT entry update in cache only (caller flushes).
     fn set_fat_entry_cached(&self, cluster: u32, value: u32) -> FsResult<()> {
+        if cluster < 2 {
+            return Err(FsError::IoError);
+        }
         let mut fat = self.fat.lock();
         let slot = fat.get_mut(cluster as usize).ok_or(FsError::IoError)?;
         *slot = value;
@@ -1406,6 +1711,9 @@ impl ExFatFs {
     fn flush_fat_range(&self, chain: &[u32]) -> FsResult<()> {
         if chain.is_empty() {
             return Ok(());
+        }
+        if self.bytes_per_sector < 4 {
+            return Err(FsError::IoError);
         }
         let entries_per_sector = (self.bytes_per_sector as usize / 4) as u32;
         let mut sectors: Vec<usize> = chain
@@ -1460,7 +1768,16 @@ impl ExFatFs {
             }
         }
         let bpc = self.bytes_per_cluster as u64;
-        let clusters_needed = size.div_ceil(bpc) as usize;
+        if bpc == 0 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        // Round 34: checked cluster count; an absurd size
+        // truncated to usize / churned allocation.
+        let clusters_needed_u = size.div_ceil(bpc);
+        if clusters_needed_u > self.cluster_count as u64 {
+            return Err(FsError::NoSpace);
+        }
+        let clusters_needed = clusters_needed_u as usize;
         let chain = self.alloc_chain_batched(clusters_needed)?;
         Ok(ExFatStreamWriter {
             fs: Arc::clone(self),
@@ -1485,9 +1802,7 @@ impl ExFatFs {
         if entry.is_dir {
             return Err(FsError::IsDirectory);
         }
-        if entry.first_cluster != 0 {
-            self.free_chain(entry.first_cluster)?;
-        }
+        self.free_entry_chain(&entry)?;
         self.mark_set_deleted(parent_cluster, entry.set_byte_offset, entry.set_entries)?;
         let _ = self.device.flush();
         Ok(())
@@ -1499,6 +1814,9 @@ impl ExFatFs {
     /// create-new-set + delete-old-set — the cluster chain is
     /// untouched, so this is cheap even for large files.
     pub fn rename_file(&self, src: &str, dst: &str) -> FsResult<()> {
+        if src.len() > 4096 || dst.len() > 4096 {
+            return Err(FsError::InvalidArgument);
+        }
         let src_trim = src.trim_matches('/');
         let dst_trim = dst.trim_matches('/');
         if src_trim.is_empty() || dst_trim.is_empty() {
@@ -1508,8 +1826,18 @@ impl ExFatFs {
         // (component-wise, so /a/b -> /a/b2 is still fine).
         let src_parts: Vec<&str> = src_trim.split('/').collect();
         let dst_parts: Vec<&str> = dst_trim.split('/').collect();
+        // Round 34: component comparison through the
+        // up-case table. Lexical case-sensitive comparison
+        // allowed /sub -> /SUB/inner, orphaning the
+        // subtree inside itself.
         if dst_parts.len() > src_parts.len()
-            && dst_parts[..src_parts.len()] == src_parts[..]
+            && dst_parts[..src_parts.len()]
+                .iter()
+                .zip(src_parts.iter())
+                .all(|(d, s)| {
+                    self.upcase_units(&string_to_units(d))
+                        == self.upcase_units(&string_to_units(s))
+                })
         {
             return Err(FsError::InvalidArgument);
         }
@@ -1523,7 +1851,7 @@ impl ExFatFs {
         }
         // The old set is still live while the new one is created, so
         // its slots cannot be reused for the new set.
-        self.create_entry_in(dst_parent, &dst_units, entry.is_dir, entry.first_cluster, entry.data_len, entry.valid_len)?;
+        self.create_entry_in(dst_parent, &dst_units, entry.is_dir, entry.first_cluster, entry.data_len, entry.valid_len, entry.no_fat_chain)?;
         self.mark_set_deleted(src_parent, entry.set_byte_offset, entry.set_entries)?;
         let _ = self.device.flush();
         Ok(())
@@ -1644,11 +1972,54 @@ impl FileSystem for ExFatFs {
             return Err(FsError::InvalidArgument);
         }
         let start_cluster = inode.as_u64() as u32;
-        if start_cluster < 2 {
+        // Round 34: in-range, non-system start cluster only.
+        // Cluster 999 used to create FAT[999] and allocate;
+        // the root/bitmap/upcase clusters were writable.
+        if !self.valid_cluster(start_cluster) || self.is_system_cluster(start_cluster) {
             return Err(FsError::InvalidArgument);
         }
         let bpc = self.bytes_per_cluster as u64;
-        // Walk to the cluster holding `offset`, extending the chain.
+        if bpc == 0 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        // Round 34: checked end + cluster span, refused
+        // before mutating. A huge offset on a cyclic chain
+        // walked up to 2^64/bpc steps (hang); an offset
+        // past the volume allocated every free cluster
+        // before failing; offset+written could overflow.
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or(FsError::NoSpace)?;
+        let needed = end
+            .div_ceil(bpc)
+            .max((offset / bpc).saturating_add(1));
+        if needed > self.cluster_count as u64 {
+            return Err(FsError::NoSpace);
+        }
+        // Count the existing chain (bounded: a cycle is
+        // corruption, refused before writing round it)
+        // and check extension space upfront.
+        let mut existing = 0u64;
+        let mut cur = start_cluster;
+        loop {
+            existing += 1;
+            if existing > self.cluster_count as u64 {
+                return Err(FsError::InvalidFilesystem);
+            }
+            match self.next_cluster(cur) {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        if needed > existing {
+            let extra = (needed - existing) as usize;
+            if self.count_allocatable(extra) < extra {
+                return Err(FsError::NoSpace);
+            }
+        }
+        // Walk to the cluster holding `offset`, extending
+        // the chain. Steps are bounded by the span check
+        // above (needed <= cluster_count).
         let mut cluster = start_cluster;
         let mut remaining = offset / bpc;
         while remaining > 0 {
@@ -1656,7 +2027,10 @@ impl FileSystem for ExFatFs {
                 Some(next) => cluster = next,
                 None => {
                     let new = self.alloc_cluster()?;
-                    self.set_fat_entry(cluster, new)?;
+                    if let Err(e) = self.set_fat_entry(cluster, new) {
+                        let _ = self.free_chain(new);
+                        return Err(e);
+                    }
                     cluster = new;
                 }
             }
@@ -1671,7 +2045,10 @@ impl FileSystem for ExFatFs {
                     Some(next) => cluster = next,
                     None => {
                         let new = self.alloc_cluster()?;
-                        self.set_fat_entry(cluster, new)?;
+                        if let Err(e) = self.set_fat_entry(cluster, new) {
+                            let _ = self.free_chain(new);
+                            return Err(e);
+                        }
                         cluster = new;
                     }
                 }
@@ -1680,17 +2057,20 @@ impl FileSystem for ExFatFs {
             // Read-modify-write so a partial-cluster write keeps the rest.
             let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
             self.read_cluster(cluster, &mut cluster_data)?;
-            let n = (buf.len() - written).min(cluster_data.len() - byte_off);
+            let n = (buf.len() - written).min(cluster_data.len().saturating_sub(byte_off));
+            if n == 0 {
+                return Err(FsError::IoError);
+            }
             cluster_data[byte_off..byte_off + n].copy_from_slice(&buf[written..written + n]);
             self.write_cluster(cluster, &cluster_data)?;
-            written += n;
-            byte_off += n;
+            written = written.saturating_add(n);
+            byte_off = byte_off.saturating_add(n);
         }
         // Update the size in the owning root directory entry, if
         // found. (Root-level files only: the trait has no parent to
         // scan for nested files.) The set checksum is recomputed
         // with the new sizes, so external readers still accept it.
-        let new_size = offset + written as u64;
+        let new_size = end;
         if let Ok(entries) = self.scan_dir(self.root_cluster) {
             for entry in entries {
                 if entry.first_cluster == start_cluster && !entry.is_dir {
@@ -1729,6 +2109,15 @@ impl FileSystem for ExFatFs {
             return Err(FsError::InvalidArgument);
         }
         let parent_cluster = parent.as_u64() as u32;
+        // Round 34: parent must be a real directory
+        // cluster (root allowed, bitmap/upcase not);
+        // cluster 0/999 clobbered FAT[0]/FAT[999].
+        if !self.valid_cluster(parent_cluster)
+            || parent_cluster == self.bitmap_first
+            || parent_cluster == self.upcase_first
+        {
+            return Err(FsError::InvalidArgument);
+        }
         let units = Self::validate_name(name)?;
         if self.find_in_dir(parent_cluster, &units)?.is_some() {
             return Err(FsError::AlreadyExists);
@@ -1741,8 +2130,15 @@ impl FileSystem for ExFatFs {
         // valid start cluster (a 0-byte file with a cluster is valid exFAT).
         let start = self.alloc_cluster()?;
         let zero = vec![0u8; self.bytes_per_cluster as usize];
-        self.write_cluster(start, &zero)?;
-        self.create_entry_in(parent_cluster, &units, false, start, 0, 0)?;
+        // Round 34: roll back on failure (create_dir_in
+        // already did; this leaked the cluster).
+        if let Err(e) = self.write_cluster(start, &zero).and_then(|()| {
+            self.create_entry_in(parent_cluster, &units, false, start, 0, 0, false)
+                .map(|_| ())
+        }) {
+            let _ = self.free_chain(start);
+            return Err(e);
+        }
         let _ = self.device.flush();
         Ok(INode::new(start as u64))
     }
@@ -1752,14 +2148,19 @@ impl FileSystem for ExFatFs {
             return Err(FsError::InvalidArgument);
         }
         let parent_cluster = parent.as_u64() as u32;
+        if !self.valid_cluster(parent_cluster)
+            || parent_cluster == self.bitmap_first
+            || parent_cluster == self.upcase_first
+            || name.len() > 4096
+        {
+            return Err(FsError::InvalidArgument);
+        }
         let units = string_to_units(name);
         let entry = self.find_in_dir(parent_cluster, &units)?.ok_or(FsError::NotFound)?;
         if entry.is_dir {
             return Err(FsError::IsDirectory);
         }
-        if entry.first_cluster != 0 {
-            self.free_chain(entry.first_cluster)?;
-        }
+        self.free_entry_chain(&entry)?;
         self.mark_set_deleted(parent_cluster, entry.set_byte_offset, entry.set_entries)?;
         let _ = self.device.flush();
         Ok(())
@@ -1899,23 +2300,25 @@ pub struct ExFatStreamWriter {
 
 impl ExFatStreamWriter {
     pub fn write_chunk(&mut self, mut data: &[u8]) -> FsResult<()> {
-        if self.written + data.len() as u64 > self.size {
+        // Round 34: checked against the remaining size
+        // (written + len could overflow for absurd size).
+        if self.written > self.size
+            || data.len() as u64 > self.size - self.written
+        {
             return Err(FsError::InvalidArgument);
         }
-        self.written += data.len() as u64;
+        self.written = self.written.saturating_add(data.len() as u64);
         while !data.is_empty() {
-            let n = (self.buf.len() - self.buf_len).min(data.len());
+            let n = self.buf.len().saturating_sub(self.buf_len).min(data.len());
             self.buf[self.buf_len..self.buf_len + n].copy_from_slice(&data[..n]);
             self.buf_len += n;
             data = &data[n..];
             if self.buf_len == self.buf.len() {
                 let cluster = *self.chain.get(self.cluster_index).ok_or(FsError::IoError)?;
                 self.fs.write_cluster(cluster, &self.buf)?;
-                self.cluster_index += 1;
+                self.cluster_index = self.cluster_index.saturating_add(1);
                 self.buf_len = 0;
-                for b in self.buf.iter_mut() {
-                    *b = 0;
-                }
+                self.buf.fill(0);
             }
         }
         Ok(())
@@ -1929,7 +2332,7 @@ impl ExFatStreamWriter {
         if self.buf_len > 0 {
             let cluster = *self.chain.get(self.cluster_index).ok_or(FsError::IoError)?;
             self.fs.write_cluster(cluster, &self.buf)?;
-            self.cluster_index += 1;
+            self.cluster_index = self.cluster_index.saturating_add(1);
             self.buf_len = 0;
         }
         let _ = self.fs.device.flush();
@@ -1947,14 +2350,15 @@ impl ExFatStreamWriter {
                         start_cluster,
                         self.size,
                         self.size,
-                    );
-                    if set.len() != old.set_entries * 32 {
+                        false,
+                    )?;
+                    if set.len() != old.set_entries.saturating_mul(32) {
                         return Err(FsError::InvalidArgument);
                     }
                     self.fs.patch_dir_stream(self.parent_cluster, old.set_byte_offset, &set)?;
                     let _ = self.fs.device.flush();
                     if old_start != 0 && old_start != start_cluster {
-                        self.fs.free_chain(old_start)?;
+                        self.fs.free_entry_chain(&old)?;
                     }
                 }
                 None => {
@@ -1965,6 +2369,7 @@ impl ExFatStreamWriter {
                         start_cluster,
                         self.size,
                         self.size,
+                        false,
                     )?;
                 }
             }

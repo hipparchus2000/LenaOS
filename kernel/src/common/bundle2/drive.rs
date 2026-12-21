@@ -12,7 +12,11 @@
 //! enabled flag. Sync still refuses unless OAuth is configured and
 //! the mirror has been unlocked in RAM for this boot. The refresh
 //! token is stored encrypted under the same passphrase-derived key;
-//! access tokens and the derived key are RAM-only.
+//! access tokens and the derived key are RAM-only. The client
+//! secret is likewise never persisted in plaintext: before the
+//! first unlock vaults it, it is RAM-only (round 34). The
+//! api_base test override is loopback-only, so OAuth grants and
+//! bearer tokens cannot be redirected to another endpoint.
 //!
 //! OAuth uses Google's device-code flow with the narrow
 //! `drive.file` scope and a user-supplied OAuth client ID (and
@@ -109,9 +113,29 @@ pub fn init() {
     st.enabled = kv_get(&kv, "enabled") == Some("1");
     st.client_id = kv_get(&kv, "client_id").unwrap_or("").into();
     st.client_secret = kv_get(&kv, "client_secret").unwrap_or("").into();
-    st.api_base = kv_get(&kv, "api_base").unwrap_or("").into();
-    st.folder_id = kv_get(&kv, "folder_id").unwrap_or("").into();
+    // A non-loopback override in the config is refused, not
+    // honoured: it would redirect OAuth/bearer traffic.
+    let api_base = kv_get(&kv, "api_base").unwrap_or("");
+    st.api_base = if api_base.is_empty() || valid_api_base(api_base) {
+        api_base.into()
+    } else {
+        println!("[drive] refusing non-loopback api_base override in config");
+        String::new()
+    };
+    let folder_id = kv_get(&kv, "folder_id").unwrap_or("");
+    st.folder_id = if valid_drive_id(folder_id) {
+        folder_id.into()
+    } else {
+        String::new()
+    };
     st.last_sync = kv_get(&kv, "last_sync").unwrap_or("").into();
+    // Reloading config re-locks: no stale key/token/device
+    // code or salt survives from a previous state.
+    st.key = None;
+    st.access_token.clear();
+    st.access_expiry_ms = 0;
+    st.pending_device_code.clear();
+    st.salt = None;
     if let Some(salt) = kv_get(&kv, "salt").and_then(hex_decode) {
         if salt.len() == 16 {
             let mut s = [0u8; 16];
@@ -124,7 +148,14 @@ pub fn init() {
     st.secret_blob = kv_get(&kv, "client_secret_enc").and_then(hex_decode);
     st.mirror.clear();
     for (k, v) in &kv {
-        if k.starts_with("mirror") && !v.is_empty() && !st.mirror.contains(v) {
+        // Only mirror<digits> keys are mirror entries; an
+        // unrelated mirrorXYZ key is not a path. The config
+        // file itself is never mirrored.
+        let is_mirror_key = k
+            .strip_prefix("mirror")
+            .map(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .unwrap_or(false);
+        if is_mirror_key && !v.is_empty() && !is_config_path(v) && !st.mirror.contains(v) {
             st.mirror.push(v.clone());
         }
     }
@@ -148,12 +179,12 @@ fn persist() -> bool {
         // Vaulted: the client secret is only ever persisted as
         // ciphertext under the passphrase key, like the refresh token.
         kv.push((String::from("client_secret_enc"), hex_encode(blob)));
-    } else if !st.client_secret.is_empty() {
-        // Pre-unlock setup only: no key exists yet to encrypt under.
-        // The first unlock migrates this to client_secret_enc and
-        // this plaintext entry disappears from the file.
-        kv.push((String::from("client_secret"), st.client_secret.clone()));
     }
+    // No plaintext fallback (round 34): before the first unlock
+    // vaults it, the client secret is RAM-only and is simply
+    // not persisted. A legacy plaintext entry loaded by init()
+    // therefore disappears at the next persist, and setup
+    // must be re-run after a reboot that precedes first unlock.
     if !st.api_base.is_empty() {
         kv.push((String::from("api_base"), st.api_base.clone()));
     }
@@ -244,7 +275,7 @@ pub fn encrypt_blob_with_nonce(
 ) -> Vec<u8> {
     let mut ct = plaintext.to_vec();
     let tag = xchacha_encrypt(key, nonce, aad, &mut ct);
-    let mut out = Vec::with_capacity(40 + ct.len());
+    let mut out = Vec::with_capacity(ct.len().saturating_add(40));
     out.extend_from_slice(nonce);
     out.extend_from_slice(&tag);
     out.extend_from_slice(&ct);
@@ -291,7 +322,7 @@ pub fn manifest_json(entries: &[(String, String, usize, String)]) -> String {
         out.push_str(&format!(
             "{{\"path\":\"{}\",\"sha256\":\"{}\",\"size\":{},\"remote\":\"{}\"}}",
             json_escape(path),
-            hash,
+            json_escape(hash),
             size,
             json_escape(remote)
         ));
@@ -302,13 +333,118 @@ pub fn manifest_json(entries: &[(String, String, usize, String)]) -> String {
 
 fn remote_name(path: &str) -> String {
     let digest = sha256::hash(path.as_bytes());
-    format!("{}.lenaenc", &hex_encode(&digest)[..24])
+    let hex = hex_encode(&digest);
+    format!("{}.lenaenc", hex.get(..24).unwrap_or(""))
+}
+
+
+/// API-base override is for a local mock only: loopback host,
+/// http or https, no userinfo/query/fragment/whitespace. Any
+/// other override would redirect OAuth grants and bearer
+/// tokens to an arbitrary endpoint, so it is refused at load
+/// and at the `apibase` command (round 34).
+fn valid_api_base(s: &str) -> bool {
+    let rest = match s.strip_prefix("http://").or_else(|| s.strip_prefix("https://")) {
+        Some(r) => r,
+        None => return false,
+    };
+    if rest.is_empty()
+        || rest.bytes().any(|b| b <= b' ' || matches!(b, b'@' | b'?' | b'#' | b'\\'))
+    {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        match v6.split_once(']') {
+            Some((h, tail)) if tail.is_empty() || tail.starts_with(':') => h,
+            _ => return false,
+        }
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if let Some(port) = authority.rsplit(':').next() {
+        if authority.contains(':') && !authority.ends_with(']')
+            && (port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+    }
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Drive file/folder IDs: bounded, no whitespace or quote, so
+/// an ID from a server response or config cannot break out of
+/// a Drive query literal or inject a config line on persist.
+fn valid_drive_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Lexically, is this the drive config file itself (any case,
+/// `.`/`..`/duplicate separators resolved)? Mirroring or
+/// restoring over it would upload/roll back the credential
+/// store, so add/restore/load refuse it.
+fn is_config_path(path: &str) -> bool {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split(|c| c == '/' || c == '\\') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.len() == 1 && parts[0].eq_ignore_ascii_case("DRIVE.TXT")
+}
+
+/// Escape a value for a single-quoted Drive query literal.
+fn q_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c == '\\' || c == '\'' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Access-token expiry: server-supplied `expires_in` is
+/// capped at a day and all arithmetic saturates, so a huge
+/// or hostile value cannot overflow the millisecond clock.
+fn expiry_ms(now: u64, expires_in: u64) -> u64 {
+    now.saturating_add(
+        expires_in
+            .min(86_400)
+            .saturating_sub(60)
+            .saturating_mul(1000),
+    )
+}
+
+/// Same scheme+authority check for the resumable session URI:
+/// the session URI is a bearer-equivalent capability, so it
+/// must stay on the upload endpoint's origin (no downgrade,
+/// no redirect to another host).
+fn same_origin(base: &str, url: &str) -> bool {
+    let origin_end = match base.find("://") {
+        Some(scheme_end) => match base[scheme_end + 3..].find('/') {
+            Some(p) => scheme_end + 3 + p,
+            None => base.len(),
+        },
+        None => return false,
+    };
+    let origin = &base[..origin_end];
+    url.len() > origin.len()
+        && url.starts_with(origin)
+        && matches!(url.as_bytes().get(origin.len()), Some(b'/') | Some(b'?'))
 }
 
 // ---- HTTP / OAuth / Drive API ----
 
 fn endpoints(api_base: &str) -> (String, String, String) {
-    if api_base.is_empty() {
+    if api_base.is_empty() || !valid_api_base(api_base) {
         (
             String::from("https://oauth2.googleapis.com"),
             String::from("https://www.googleapis.com/drive/v3"),
@@ -391,68 +527,160 @@ fn http_full(
     }
 }
 
-/// Extract a JSON string field. Deliberately tiny and bounded by
-/// the response already in memory; handles the escapes Google and
-/// the mock emit for tokens/IDs/URLs.
-pub fn json_string(json: &str, field: &str) -> Option<String> {
-    let needle = format!("\"{}\"", field);
-    let mut at = json.find(&needle)? + needle.len();
+/// Byte offset of the value for `field`, scanning JSON string
+/// tokens properly: a `"field"` sequence inside a string value
+/// (escaped quotes) is not a key, and a key must be followed
+/// by a colon. Nested objects are still found (Drive search
+/// returns files[0].id); the first real key wins.
+fn json_field_value(json: &str, field: &str) -> Option<usize> {
     let bytes = json.as_bytes();
-    while at < bytes.len() && matches!(bytes[at], b' ' | b'\t' | b'\r' | b'\n' | b':') {
-        at += 1;
+    let mut i = 0usize;
+    for _ in 0..bytes.len().saturating_add(1) {
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes.get(i) != Some(&b'"') {
+            i += 1;
+            continue;
+        }
+        // Scan one string token starting at i.
+        let start = i.saturating_add(1);
+        let mut j = start;
+        let mut closed = false;
+        for _ in 0..bytes.len().saturating_add(1) {
+            match bytes.get(j) {
+                None => break,
+                Some(b'\\') => j = j.saturating_add(2),
+                Some(b'"') => {
+                    closed = true;
+                    break;
+                }
+                Some(_) => j += 1,
+            }
+        }
+        if !closed {
+            return None;
+        }
+        let key = json.get(start..j).unwrap_or("");
+        let mut k = j.saturating_add(1);
+        for _ in 0..bytes.len().saturating_add(1) {
+            if matches!(bytes.get(k), Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n')) {
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        if bytes.get(k) == Some(&b':') {
+            k += 1;
+            for _ in 0..bytes.len().saturating_add(1) {
+                if matches!(bytes.get(k), Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n')) {
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+            if key == field {
+                return Some(k);
+            }
+            i = k;
+        } else {
+            i = j.saturating_add(1);
+        }
     }
-    if at >= bytes.len() || bytes[at] != b'"' {
+    None
+}
+
+/// Extract a JSON string field. Deliberately tiny and bounded
+/// by the response already in memory; handles the escapes
+/// Google and the mock emit for tokens/IDs/URLs, including
+/// \b, \f and surrogate pairs (a lone surrogate is '?').
+pub fn json_string(json: &str, field: &str) -> Option<String> {
+    let bytes = json.as_bytes();
+    let mut at = json_field_value(json, field)?;
+    if bytes.get(at) != Some(&b'"') {
         return None;
     }
     at += 1;
     let mut out = String::new();
-    while at < bytes.len() {
-        match bytes[at] {
-            b'"' => return Some(out),
-            b'\\' if at + 1 < bytes.len() => {
+    for _ in 0..bytes.len().saturating_add(1) {
+        match bytes.get(at) {
+            None => return None,
+            Some(b'"') => return Some(out),
+            Some(b'\\') => {
                 at += 1;
-                match bytes[at] {
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'/' => out.push('/'),
-                    b'\\' => out.push('\\'),
-                    b'"' => out.push('"'),
-                    b'u' if at + 4 < bytes.len() => {
-                        let hex = core::str::from_utf8(&bytes[at + 1..at + 5]).ok()?;
+                match bytes.get(at) {
+                    Some(b'n') => out.push('\n'),
+                    Some(b'r') => out.push('\r'),
+                    Some(b't') => out.push('\t'),
+                    Some(b'b') => out.push('\u{8}'),
+                    Some(b'f') => out.push('\u{c}'),
+                    Some(b'/') => out.push('/'),
+                    Some(b'\\') => out.push('\\'),
+                    Some(b'"') => out.push('"'),
+                    Some(b'u') => {
+                        let hex = json.get(at + 1..at + 5)?;
                         let code = u32::from_str_radix(hex, 16).ok()?;
-                        out.push(char::from_u32(code).unwrap_or('?'));
                         at += 4;
+                        if (0xD800..0xDC00).contains(&code) {
+                            // High surrogate: combine a following
+                            // \uDC00..\uDFFF if present.
+                            let pair = json
+                                .get(at + 1..at + 7)
+                                .filter(|s| s.starts_with("\\u"))
+                                .and_then(|s| u32::from_str_radix(&s[2..6], 16).ok())
+                                .filter(|lo| (0xDC00..0xE000).contains(lo));
+                            match pair {
+                                Some(lo) => {
+                                    let c = 0x10000
+                                        + ((code - 0xD800) << 10)
+                                        + (lo - 0xDC00);
+                                    out.push(char::from_u32(c).unwrap_or('?'));
+                                    at += 6;
+                                }
+                                None => out.push('?'),
+                            }
+                        } else {
+                            out.push(char::from_u32(code).unwrap_or('?'));
+                        }
                     }
                     _ => return None,
                 }
+                at += 1;
             }
-            b => {
+            Some(_) => {
                 // Copy one UTF-8 scalar.
-                let rest = core::str::from_utf8(&bytes[at..]).ok()?;
+                let rest = json.get(at..)?;
                 let c = rest.chars().next()?;
-                let _ = b;
                 out.push(c);
-                at += c.len_utf8() - 1;
+                at += c.len_utf8();
             }
         }
-        at += 1;
     }
     None
 }
 
 fn json_u64(json: &str, field: &str) -> Option<u64> {
-    let needle = format!("\"{}\"", field);
-    let mut at = json.find(&needle)? + needle.len();
     let bytes = json.as_bytes();
-    while at < bytes.len() && matches!(bytes[at], b' ' | b'\t' | b'\r' | b'\n' | b':') {
-        at += 1;
+    let start = json_field_value(json, field)?;
+    let mut at = start;
+    for _ in 0..bytes.len().saturating_add(1) {
+        if matches!(bytes.get(at), Some(b) if b.is_ascii_digit()) {
+            at += 1;
+        } else {
+            break;
+        }
     }
-    let start = at;
-    while at < bytes.len() && bytes[at].is_ascii_digit() {
-        at += 1;
+    if at == start {
+        return None;
     }
-    json[start..at].parse().ok()
+    // A number must end at a JSON delimiter: "3600.5",
+    // "3600e3" and "3600abc" are not u64 field values.
+    if let Some(&next) = bytes.get(at) {
+        if !matches!(next, b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']') {
+            return None;
+        }
+    }
+    json.get(start..at)?.parse().ok()
 }
 
 fn ensure_access_token(st: &State) -> Option<String> {
@@ -484,11 +712,14 @@ fn ensure_access_token(st: &State) -> Option<String> {
         return None;
     }
     let text = String::from_utf8_lossy(&body);
-    let token = json_string(&text, "access_token")?;
+    let token = match json_string(&text, "access_token") {
+        Some(t) if !t.is_empty() => t,
+        _ => return None,
+    };
     let expires = json_u64(&text, "expires_in").unwrap_or(3600);
     let mut state = STATE.lock();
     state.access_token = token.clone();
-    state.access_expiry_ms = now + expires.saturating_sub(60) * 1000;
+    state.access_expiry_ms = expiry_ms(now, expires);
     Some(token)
 }
 
@@ -513,16 +744,29 @@ fn drive_search(token: &str, drive_base: &str, query: &str) -> Option<String> {
     }
     let text = String::from_utf8_lossy(&body);
     // Empty result is a successful "not found", distinct from error:
-    // represent it with an empty string.
-    Some(json_string(&text, "id").unwrap_or_default())
+    // represent it with an empty string. A malformed ID (quote,
+    // whitespace, oversized) is an error, never persisted or
+    // interpolated into a query.
+    match json_string(&text, "id") {
+        None => Some(String::new()),
+        Some(id) if valid_drive_id(&id) => Some(id),
+        Some(_) => {
+            println!("[drive] search failed: malformed file id in response");
+            None
+        }
+    }
 }
 
 /// Next byte offset from a resumable-upload `Range: bytes=0-N`
 /// response header (308 Resume Incomplete). Selftest-covered.
 pub fn resume_offset(range: Option<&str>) -> Option<usize> {
-    let range = range?.trim();
-    let (_, last) = range.rsplit_once('-')?;
-    last.trim().parse::<usize>().ok()?.checked_add(1)
+    // Strictly `bytes=0-N`: any other shape (a range not
+    // starting at 0, a bare "x-N") is not a resume offset.
+    let last = range?.trim().strip_prefix("bytes=0-")?;
+    if last.is_empty() || !last.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    last.parse::<usize>().ok()?.checked_add(1)
 }
 
 /// (start, end_inclusive, total) from a download
@@ -531,11 +775,14 @@ pub fn parse_content_range(value: Option<&str>) -> Option<(usize, usize, usize)>
     let value = value?.trim().strip_prefix("bytes ")?.trim();
     let (span, total) = value.split_once('/')?;
     let (start, end) = span.split_once('-')?;
-    Some((
-        start.trim().parse().ok()?,
-        end.trim().parse().ok()?,
-        total.trim().parse().ok()?,
-    ))
+    let start: usize = start.trim().parse().ok()?;
+    let end: usize = end.trim().parse().ok()?;
+    let total: usize = total.trim().parse().ok()?;
+    // A span must lie inside the representation.
+    if total == 0 || start > end || end >= total {
+        return None;
+    }
+    Some((start, end, total))
 }
 
 /// (sha256 hex, remote name) for `path` in a decrypted manifest.
@@ -543,8 +790,25 @@ pub fn parse_content_range(value: Option<&str>) -> Option<(usize, usize, usize)>
 pub fn manifest_lookup(manifest: &str, path: &str) -> Option<(String, String)> {
     let needle = format!("\"path\":\"{}\"", json_escape(path));
     let at = manifest.find(&needle)? + needle.len();
-    let rest = &manifest[at..];
-    Some((json_string(rest, "sha256")?, json_string(rest, "remote")?))
+    let rest = manifest.get(at..)?;
+    let sha = json_string(rest, "sha256")?;
+    let remote = json_string(rest, "remote")?;
+    // The manifest is decrypted, but validate before use: sha
+    // is 64 hex chars; remote is a plain file name (no path
+    // separators or query-breaking characters).
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if remote.is_empty()
+        || remote.len() > 128
+        || remote.contains("..")
+        || !remote
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return None;
+    }
+    Some((sha, remote))
 }
 
 enum UploadOutcome {
@@ -621,12 +885,12 @@ fn resumable_session(
             return UploadOutcome::Failed;
         }
     };
-    // The session URI carries the upload capability: on the real
-    // Google endpoints it must stay HTTPS (a downgrade would leak
-    // ciphertext and the bearer-equivalent session). The mock
-    // override is the only plain-HTTP case.
-    if upload_base.starts_with("https://") && !session.starts_with("https://") {
-        println!("[drive] refusing non-HTTPS resumable session URI for {}", name);
+    // The session URI carries the upload capability: it must
+    // stay on the upload endpoint's origin. A downgrade or a
+    // redirect to another host would leak ciphertext and the
+    // bearer-equivalent session.
+    if !same_origin(upload_base, &session) {
+        println!("[drive] refusing off-origin resumable session URI for {}", name);
         return UploadOutcome::Failed;
     }
 
@@ -655,13 +919,13 @@ fn resumable_session(
                 }
             }
         }
-        let end = (offset + CHUNK).min(data.len());
+        let end = offset.saturating_add(CHUNK).min(data.len());
         let (range, chunk): (String, Vec<u8>) = if data.is_empty() {
             (String::new(), Vec::new())
         } else {
             (
-                format!("bytes {}-{}/{}", offset, end - 1, data.len()),
-                data[offset..end].to_vec(),
+                format!("bytes {}-{}/{}", offset, end.saturating_sub(1), data.len()),
+                data.get(offset..end).map(|c| c.to_vec()).unwrap_or_default(),
             )
         };
         let length = chunk.len().to_string();
@@ -794,7 +1058,11 @@ fn resumable_upload(
 ) -> Option<String> {
     for attempt in 0..2 {
         match resumable_session(token, upload_base, existing_id, name, parent, data) {
-            UploadOutcome::Done(id) => return Some(id),
+            UploadOutcome::Done(id) if valid_drive_id(&id) => return Some(id),
+            UploadOutcome::Done(_) => {
+                println!("[drive] upload of {} returned no usable file id", name);
+                return None;
+            }
             UploadOutcome::Restart if attempt == 0 => {
                 println!("[drive] upload session for {} expired; restarting session", name);
             }
@@ -826,7 +1094,7 @@ fn download(token: &str, drive_base: &str, id: &str) -> Option<Vec<u8>> {
     // Drive reports size as a JSON string; tolerate a bare number too.
     let total: usize = json_string(&text, "size")
         .and_then(|v| v.parse().ok())
-        .or_else(|| json_u64(&text, "size").map(|v| v as usize))?;
+        .or_else(|| json_u64(&text, "size").and_then(|v| usize::try_from(v).ok()))?;
     if total > MAX_FILE + 4096 {
         println!("[drive] download refused: {} bytes over mirror cap", total);
         return None;
@@ -838,7 +1106,7 @@ fn download(token: &str, drive_base: &str, id: &str) -> Option<Vec<u8>> {
             return Some(out);
         }
         let start = out.len();
-        let end = (start + CHUNK).min(total) - 1;
+        let end = start.saturating_add(CHUNK).min(total).saturating_sub(1);
         let range = format!("bytes={}-{}", start, end);
         let resp = http_full(
             Method::Get,
@@ -851,12 +1119,20 @@ fn download(token: &str, drive_base: &str, id: &str) -> Option<Vec<u8>> {
             Some(r) if r.status == 206 => {
                 match parse_content_range(r.headers.get("content-range").map(|v| v.as_str())) {
                     Some((s, e, t)) if s == start && t == total && e >= s => {
-                        let want = (e - s + 1).min(r.body.len());
+                        // Never append past the declared total,
+                        // however long the body actually is.
+                        let want = e
+                            .saturating_sub(s)
+                            .saturating_add(1)
+                            .min(r.body.len())
+                            .min(total.saturating_sub(start));
                         if want == 0 {
                             stalls += 1;
-                        } else {
-                            out.extend_from_slice(&r.body[..want]);
+                        } else if let Some(chunk) = r.body.get(..want) {
+                            out.extend_from_slice(chunk);
                             stalls = 0;
+                        } else {
+                            stalls += 1;
                         }
                     }
                     _ => {
@@ -935,6 +1211,17 @@ fn unlock(passphrase: &str) -> bool {
             }
             _ => false,
         }
+    } else if st.salt.is_some()
+        || st.verifier_blob.is_some()
+        || st.refresh_blob.is_some()
+        || st.secret_blob.is_some()
+    {
+        // Partial credential state (e.g. salt without verifier,
+        // or blobs without either): refuse rather than
+        // re-establish under a new passphrase, which would
+        // orphan the stored blobs and accept any passphrase.
+        println!("[drive] credential state incomplete; refusing to re-establish");
+        false
     } else {
         // First unlock before OAuth completes: establish salt and
         // verifier so auth can encrypt the refresh token.
@@ -1006,8 +1293,8 @@ fn sync() -> bool {
                     Some((status, body)) if (200..300).contains(&status) => {
                         let text = String::from_utf8_lossy(&body);
                         match json_string(&text, "id") {
-                            Some(id) => folder_id = id,
-                            None => {
+                            Some(id) if valid_drive_id(&id) => folder_id = id,
+                            _ => {
                                 println!("[drive] folder create returned no id");
                                 return false;
                             }
@@ -1039,7 +1326,11 @@ fn sync() -> bool {
         let hash = hex_encode(&sha256::hash(&data));
         let remote = remote_name(path);
         let blob = encrypt_blob(&key, path.as_bytes(), &data);
-        let q = format!("name = '{}' and '{}' in parents and trashed = false", remote, folder_id);
+        let q = format!(
+            "name = '{}' and '{}' in parents and trashed = false",
+            q_escape(&remote),
+            q_escape(&folder_id)
+        );
         let existing = match drive_search(&token, &drive_base, &q) {
             Some(id) if !id.is_empty() => Some(id),
             Some(_) => None,
@@ -1057,7 +1348,10 @@ fn sync() -> bool {
     // end-to-end check before claiming success.
     let manifest = manifest_json(&entries);
     let manifest_blob = encrypt_blob(&key, b"manifest", manifest.as_bytes());
-    let q = format!("name = 'manifest.lenaenc' and '{}' in parents and trashed = false", folder_id);
+    let q = format!(
+        "name = 'manifest.lenaenc' and '{}' in parents and trashed = false",
+        q_escape(&folder_id)
+    );
     let existing = match drive_search(&token, &drive_base, &q) {
         Some(id) if !id.is_empty() => Some(id),
         Some(_) => None,
@@ -1098,6 +1392,10 @@ fn sync() -> bool {
 /// (ranged), then the file blob (ranged), decrypt, verify the
 /// manifest SHA-256, and only then write it over the local path.
 fn restore(path: &str) -> bool {
+    if is_config_path(path) {
+        println!("[drive] restore refused: {} is the drive config itself", path);
+        return false;
+    }
     let st = STATE.lock().clone();
     if !st.enabled {
         println!("[drive] restore refused: mirror is off (drive on or Settings toggle)");
@@ -1131,7 +1429,11 @@ fn restore(path: &str) -> bool {
         }
     }
     let find = |name: &str| -> Option<String> {
-        let q = format!("name = '{}' and '{}' in parents and trashed = false", name, folder_id);
+        let q = format!(
+            "name = '{}' and '{}' in parents and trashed = false",
+            q_escape(name),
+            q_escape(&folder_id)
+        );
         match drive_search(&token, &drive_base, &q) {
             Some(id) if !id.is_empty() => Some(id),
             _ => None,
@@ -1199,6 +1501,15 @@ pub fn handle_command(rest: &str) {
                 st.client_id = String::from(*client_id);
                 st.client_secret = args.get(2).copied().unwrap_or("").into();
                 st.secret_blob = None; // stale vault for the old secret
+                // A new OAuth client invalidates the old grant:
+                // refresh token, access token, pending device
+                // flow and the old account's folder must not be
+                // reused under the new client.
+                st.refresh_blob = None;
+                st.access_token.clear();
+                st.access_expiry_ms = 0;
+                st.pending_device_code.clear();
+                st.folder_id.clear();
                 st.key
             };
             persist();
@@ -1237,6 +1548,10 @@ pub fn handle_command(rest: &str) {
                     let text = String::from_utf8_lossy(&resp);
                     let device = json_string(&text, "device_code").unwrap_or_default();
                     let user = json_string(&text, "user_code").unwrap_or_default();
+                    if device.is_empty() || user.is_empty() {
+                        println!("[drive] device-code response missing code fields");
+                        return;
+                    }
                     let url = json_string(&text, "verification_url")
                         .or_else(|| json_string(&text, "verification_uri"))
                         .unwrap_or_else(|| String::from("https://www.google.com/device"));
@@ -1277,22 +1592,26 @@ pub fn handle_command(rest: &str) {
                 Some((200, resp)) => {
                     let text = String::from_utf8_lossy(&resp);
                     match json_string(&text, "refresh_token") {
-                        Some(refresh) => {
+                        Some(refresh) if !refresh.is_empty() => {
                             {
                                 let mut state = STATE.lock();
                                 state.refresh_blob =
                                     Some(encrypt_blob(&key, b"refresh-token", refresh.as_bytes()));
                                 state.pending_device_code.clear();
-                                if let Some(access) = json_string(&text, "access_token") {
+                                if let Some(access) = json_string(&text, "access_token")
+                                    .filter(|t| !t.is_empty())
+                                {
                                     state.access_token = access;
-                                    state.access_expiry_ms = crate::drivers::timer::elapsed_ms()
-                                        + json_u64(&text, "expires_in").unwrap_or(3600) * 1000;
+                                    state.access_expiry_ms = expiry_ms(
+                                        crate::drivers::timer::elapsed_ms(),
+                                        json_u64(&text, "expires_in").unwrap_or(3600),
+                                    );
                                 }
                             }
                             persist();
                             println!("[drive] authorised; refresh token stored encrypted");
                         }
-                        None => println!("[drive] token response had no refresh_token; revoke prior grant and retry"),
+                        _ => println!("[drive] token response had no refresh_token; revoke prior grant and retry"),
                     }
                 }
                 Some((status, resp)) => {
@@ -1322,6 +1641,7 @@ pub fn handle_command(rest: &str) {
             }
             st.access_token.clear();
             st.access_expiry_ms = 0;
+            st.pending_device_code.clear();
             println!("[drive] locked");
         }
         Some("add") => {
@@ -1329,6 +1649,10 @@ pub fn handle_command(rest: &str) {
                 println!("Usage: drive add </path>");
                 return;
             };
+            if is_config_path(path) {
+                println!("[drive] refusing to mirror the drive config itself");
+                return;
+            }
             if !crate::fs::boot_disk::is_file(path) {
                 println!("[drive] not a file: {}", path);
                 return;
@@ -1417,6 +1741,12 @@ pub fn handle_command(rest: &str) {
             // Test-only override for the mock Drive server. Real use
             // must stay on Google's HTTPS endpoints.
             let value = args.get(1).copied().unwrap_or("");
+            if !value.is_empty() && value != "default" && !valid_api_base(value) {
+                // Loopback mock only: anything else would send
+                // OAuth grants/bearer tokens to that endpoint.
+                println!("[drive] refusing non-loopback API base override");
+                return;
+            }
             STATE.lock().api_base = if value == "default" { String::new() } else { String::from(value) };
             persist();
             println!("[drive] API base {}", if value.is_empty() || value == "default" { "reset to Google" } else { value });
