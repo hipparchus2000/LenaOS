@@ -156,6 +156,9 @@ fn base_image() -> Vec<u8> {
     let mut u1 = [0xFFFFu16; 13];
     for (j, c) in "long file na".chars().enumerate() { u1[j] = c as u16; }
     lfn_entry(&mut img, root + 96, 0x01, &u1);
+    // Round 34: LFN checksum must match LONGFI~1TXT.
+    img[root + 64 + 13] = 0xD4;
+    img[root + 96 + 13] = 0xD4;
     dir_entry(&mut img, root + 128, b"LONGFI~1TXT", 0x20, 7, 3);
     let docs = coff(5);
     dir_entry(&mut img, docs, b"INNER   TXT", 0x20, 6, 3);
