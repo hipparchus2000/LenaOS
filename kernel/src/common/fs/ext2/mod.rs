@@ -38,6 +38,11 @@ const EXT2_MAGIC: u16 = 0xEF53;
 const FEATURE_INCOMPAT_FILETYPE: u32 = 0x0002;
 const FEATURE_RO_COMPAT_LARGE_FILE: u32 = 0x0002;
 
+/// Cap on entries returned by one read_dir: cycling
+/// block pointers in a crafted image must not make the
+/// walk allocate without bound.
+const MAX_DIR_ENTRIES: usize = 1_048_576;
+
 /// Inode mode file-type field values (mode & 0xF000).
 const S_IFREG: u16 = 0x8000;
 const S_IFDIR: u16 = 0x4000;
@@ -250,6 +255,11 @@ impl Ext2Fs {
         if sb.magic != EXT2_MAGIC {
             return Err(FsError::InvalidFilesystem);
         }
+        // Only rev 0 (original) and rev 1 (dynamic) layouts
+        // are understood; anything newer may differ.
+        if sb.rev_level > 1 {
+            return Err(FsError::InvalidFilesystem);
+        }
         // Geometry: ext2 block sizes are 1024/2048/4096.
         if sb.log_block_size > 2 {
             return Err(FsError::InvalidFilesystem);
@@ -346,17 +356,38 @@ impl Ext2Fs {
     }
 
     /// Read `buf.len()` bytes at byte offset `off` from the
-    /// device, converting to device blocks. `off` and the
-    /// length must be device-block aligned (all callers are:
-    /// superblock, descriptor table, filesystem blocks).
+    /// device, converting to device blocks. Unaligned
+    /// reads align down (and cover the tail block): the
+    /// superblock sits at byte 1024, which is not aligned
+    /// on 2048/4096-byte devices, so requiring alignment
+    /// made such devices unmountable.
     fn read_bytes(device: &dyn BlockDevice, off: u64, buf: &mut [u8]) -> FsResult<()> {
         let dev_bs = device.block_size() as u64;
-        if dev_bs == 0 || off % dev_bs != 0 || (buf.len() as u64) % dev_bs != 0 {
+        if dev_bs == 0 {
             return Err(FsError::InvalidFilesystem);
         }
+        if off % dev_bs == 0 && (buf.len() as u64) % dev_bs == 0 {
+            return device
+                .read_blocks(off / dev_bs, buf.len() / dev_bs as usize, buf)
+                .map_err(|_| FsError::IoError);
+        }
+        let start = off - off % dev_bs;
+        let end = off
+            .checked_add(buf.len() as u64)
+            .ok_or(FsError::InvalidFilesystem)?;
+        let read_end = end
+            .div_ceil(dev_bs)
+            .checked_mul(dev_bs)
+            .ok_or(FsError::InvalidFilesystem)?;
+        let read_len = usize::try_from(read_end - start)
+            .map_err(|_| FsError::InvalidFilesystem)?;
+        let mut tmp = vec![0u8; read_len];
         device
-            .read_blocks(off / dev_bs, buf.len() / dev_bs as usize, buf)
-            .map_err(|_| FsError::IoError)
+            .read_blocks(start / dev_bs, read_len / dev_bs as usize, &mut tmp)
+            .map_err(|_| FsError::IoError)?;
+        let skip = (off - start) as usize;
+        buf.copy_from_slice(&tmp[skip..skip + buf.len()]);
+        Ok(())
     }
 
     /// Read one filesystem block. Block 0 is never a data block
@@ -585,10 +616,18 @@ impl Ext2Fs {
         Ok(None)
     }
 
-    /// Directory size must be a whole number of blocks.
+    /// Directory size must be a whole number of blocks,
+    /// and no larger than the whole filesystem: cycling
+    /// block pointers in a crafted image otherwise make
+    /// the walk run for the size field's full range.
     fn dir_blocks(&self, dir_inode: &Inode) -> FsResult<u32> {
         let size = self.inode_size_bytes(dir_inode);
-        if size % self.block_size as u64 != 0 || size > u32::MAX as u64 {
+        if size % self.block_size as u64 != 0
+            || size > u32::MAX as u64
+            || size
+                > self.superblock.blocks_count as u64
+                    * self.block_size as u64
+        {
             return Err(FsError::InvalidFilesystem);
         }
         Ok((size / self.block_size as u64) as u32)
@@ -733,17 +772,25 @@ impl FileSystem for Ext2Fs {
             if n != self.block_size as usize {
                 return Err(FsError::InvalidFilesystem);
             }
+            let mut cap_exceeded = false;
             self.walk_dir_block(&buffer, |ino, entry_name| {
                 // VFS names are Strings; a non-UTF-8 name cannot
                 // be represented or looked up, so it is omitted
                 // rather than listed lossily under a wrong name.
                 if let Ok(name) = core::str::from_utf8(entry_name) {
                     if name != "." && name != ".." {
+                        if entries.len() >= MAX_DIR_ENTRIES {
+                            cap_exceeded = true;
+                            return Some(());
+                        }
                         entries.push((String::from(name), INode::new(ino as u64)));
                     }
                 }
                 None::<()>
             })?;
+            if cap_exceeded {
+                return Err(FsError::InvalidFilesystem);
+            }
         }
         Ok(entries)
     }

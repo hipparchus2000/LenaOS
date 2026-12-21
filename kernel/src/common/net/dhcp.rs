@@ -417,7 +417,11 @@ fn parse_offer(data: &[u8]) -> Option<DhcpOffer> {
 
         match opt {
             OPT_MESSAGE_TYPE => {
-                message_type = data[pos + 2];
+                // len 0 would read the next option's byte
+                // as the type (or panic at buffer end).
+                if len >= 1 {
+                    message_type = data[pos + 2];
+                }
             }
             OPT_SUBNET_MASK => {
                 if len == 4 {
@@ -513,7 +517,11 @@ fn parse_ack(data: &[u8]) -> bool {
 
         match opt {
             OPT_MESSAGE_TYPE => {
-                message_type = data[pos + 2];
+                // len 0 would read the next option's byte
+                // as the type (or panic at buffer end).
+                if len >= 1 {
+                    message_type = data[pos + 2];
+                }
             }
             OPT_SUBNET_MASK => {
                 if len == 4 {
@@ -575,8 +583,11 @@ fn parse_ack(data: &[u8]) -> bool {
     unsafe {
         DHCP_SERVER = server_ip;
         if lease_secs > 0 {
-            DHCP_LEASE_END_MS = now + lease_secs as u64 * 1000;
-            DHCP_RENEW_AT_MS = now + lease_secs as u64 * 500; // T1 = lease/2
+            DHCP_LEASE_END_MS = now
+                .saturating_add((lease_secs as u64).saturating_mul(1000));
+            // T1 = lease/2
+            DHCP_RENEW_AT_MS = now
+                .saturating_add((lease_secs as u64).saturating_mul(500));
         }
     }
 

@@ -597,12 +597,15 @@ fn ferment(word: &mut [u8], i: usize) -> usize {
 }
 
 /// The static-dictionary word for copy length `length` and
-/// word id, with its transform applied, appended to `out`.
-/// Returns the number of bytes appended.
+/// word id, with its transform applied, appended to `out`
+/// if it fits within `limit` further bytes (checked
+/// before appending). Returns the number of bytes
+/// appended.
 fn dictionary_word(
     out: &mut Vec<u8>,
     length: usize,
     word_id: usize,
+    limit: usize,
 ) -> Result<usize> {
     if !(4..=24).contains(&length) {
         return Err("brotli: bad dictionary word length");
@@ -614,8 +617,15 @@ fn dictionary_word(
         return Err("brotli: bad dictionary transform");
     }
     let start = DOFFSET[length] + index * length;
-    let mut word: Vec<u8> =
-        DICTIONARY[start..start + length].to_vec();
+    // Bounds-check against the dictionary actually linked:
+    // a short/empty dictionary must error, not panic.
+    let Some(end) = start.checked_add(length) else {
+        return Err("brotli: dictionary word out of range");
+    };
+    if end > DICTIONARY.len() {
+        return Err("brotli: dictionary word out of range");
+    }
+    let mut word: Vec<u8> = DICTIONARY[start..end].to_vec();
     let (prefix, kind, suffix) = TRANSFORMS[transform_id];
     match kind {
         0 => {}
@@ -640,6 +650,9 @@ fn dictionary_word(
         }
     }
     let total = prefix.len() + word.len() + suffix.len();
+    if total > limit {
+        return Err("brotli: dictionary word past meta-block end");
+    }
     out.extend_from_slice(prefix);
     out.extend_from_slice(&word);
     out.extend_from_slice(suffix);
@@ -683,7 +696,20 @@ fn compressed_meta_block(
     }
 
     let end = out.len() + mlen;
+    // Step bound: a zero-length dictionary word under
+    // single-symbol codes consumes no input and produces
+    // no output, so without a bound this loop can spin
+    // forever. Every legitimate command either consumes
+    // input or produces output.
+    let max_steps = mlen
+        .saturating_add(br.data.len().saturating_mul(8))
+        .saturating_add(2);
+    let mut steps = 0usize;
     while out.len() < end {
+        steps += 1;
+        if steps > max_steps {
+            return Err("brotli: too many commands in meta-block");
+        }
         let cmd_type = cmd_blocks.step(br)?;
         let code = cmd_codes[cmd_type].decode(br)? as usize;
         let (ibase, cbase) = CELLS[code >> 6];
@@ -738,11 +764,7 @@ fn compressed_meta_block(
             // Distance past the start of the output names a
             // static-dictionary word; the copy length is the
             // dictionary word length.
-            let before = out.len();
-            let produced = dictionary_word(out, clen, d - max_d - 1)?;
-            if before + produced > end {
-                return Err("brotli: dictionary word past meta-block end");
-            }
+            dictionary_word(out, clen, d - max_d - 1, end - out.len())?;
         }
     }
     Ok(())

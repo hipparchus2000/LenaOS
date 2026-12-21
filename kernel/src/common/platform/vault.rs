@@ -51,6 +51,11 @@ const MAGIC_V1: &[u8; 8] = b"LENAULT1";
 const MAGIC: &[u8; 8] = b"LENAULT2";
 const VERIFIER_PLAINTEXT: &[u8] = b"lenaos-vault-verifier-v1";
 pub const DEFAULT_ITERATIONS: u32 = 20_000;
+/// Caps open() enforces on header fields; format clamps
+/// to the same values so it cannot produce an image
+/// open() would refuse.
+const MAX_ITERATIONS: u32 = 10_000_000;
+const MAX_SECTORS: u32 = 1_000_000;
 
 /// PBKDF2-HMAC-SHA256, 32-byte output (one block).
 pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
@@ -202,6 +207,8 @@ impl Vault {
         salt: [u8; 16],
         iterations: u32,
     ) -> Vault {
+        let iterations = iterations.clamp(1, MAX_ITERATIONS);
+        let sector_count = sector_count.min(MAX_SECTORS);
         let key = pbkdf2_sha256(passphrase.as_bytes(), &salt, iterations);
         let mut image = alloc::vec![
             0u8;
@@ -252,10 +259,10 @@ impl Vault {
         let salt: [u8; 16] = image[8..24].try_into().unwrap();
         let iterations = u32::from_le_bytes(image[24..28].try_into().unwrap());
         let sector_count = u32::from_le_bytes(image[28..32].try_into().unwrap());
-        if iterations == 0 || iterations > 10_000_000 {
+        if iterations == 0 || iterations > MAX_ITERATIONS {
             return Err("vault: implausible KDF iteration count");
         }
-        if sector_count > 1_000_000 {
+        if sector_count > MAX_SECTORS {
             return Err("vault: implausible sector count");
         }
         let expected = if version == 2 {
@@ -363,8 +370,37 @@ impl Vault {
         true
     }
 
+    /// The pub `image`/`sector_count` fields can be
+    /// truncated/inflated by a caller; verify the image
+    /// actually holds every sector record (and, for v2,
+    /// the generation table) before indexing into it.
+    fn image_consistent(&self) -> bool {
+        let Some(records) = (self.sector_count as usize)
+            .checked_mul(SECTOR_SIZE + TAG_SIZE)
+        else {
+            return false;
+        };
+        let expected = if self.version == 1 {
+            HEADER_SIZE.checked_add(records)
+        } else {
+            (self.sector_count as usize)
+                .checked_mul(8)
+                .and_then(|table| HEADER_SIZE.checked_add(table))
+                .and_then(|off| off.checked_add(records))
+        };
+        match expected {
+            Some(expected) => {
+                self.image.len() >= expected
+                    && (self.version == 1
+                        || self.generations.len()
+                            >= self.sector_count as usize)
+            }
+            None => false,
+        }
+    }
+
     pub fn write_sector(&mut self, sector: u32, data: &[u8; SECTOR_SIZE]) -> bool {
-        if sector >= self.sector_count {
+        if sector >= self.sector_count || !self.image_consistent() {
             return false;
         }
         if self.version == 1 && !self.migrate_v1_to_v2() {
@@ -398,7 +434,7 @@ impl Vault {
     /// Read + authenticate a sector. None = out of range or tag
     /// mismatch (tampered/corrupt/replayed — fail closed).
     pub fn read_sector(&self, sector: u32) -> Option<[u8; SECTOR_SIZE]> {
-        if sector >= self.sector_count {
+        if sector >= self.sector_count || !self.image_consistent() {
             return None;
         }
         if self.version == 1 {

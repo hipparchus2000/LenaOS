@@ -244,12 +244,22 @@ pub fn connect(fd: usize, addr: Ipv4Address, port: Port) -> Result<(), NetError>
                 crate::drivers::timer::sleep_ms(10);
             };
             if !established {
+                // Do not leak the TCP connection.
+                let _ = tcp::close(conn_id);
                 return Err(NetError::ConnectionRefused);
             }
             let mut sockets = SOCKETS.lock();
-            let socket = sockets.get_mut(fd)
+            let socket = match sockets.get_mut(fd)
                 .and_then(|s| s.as_mut())
-                .ok_or(NetError::InvalidSocket)?;
+            {
+                Some(socket) => socket,
+                None => {
+                    // Socket vanished during the wait.
+                    drop(sockets);
+                    let _ = tcp::close(conn_id);
+                    return Err(NetError::InvalidSocket);
+                }
+            };
             socket.tcp_id = Some(conn_id);
             socket.state = SocketState::Connected;
             socket.remote_addr = Some(addr);
@@ -466,7 +476,7 @@ pub fn print_sockets() {
                 let addr_str = socket.local_addr.map(|a| {
                     let s = a.format();
                     let mut buf = [0u8; 16];
-                    buf.copy_from_slice(&s[..16.min(s.len())]);
+                    buf[..s.len()].copy_from_slice(&s);
                     buf
                 }).unwrap_or([b'*', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
                 let addr = core::str::from_utf8(&addr_str).unwrap_or("*").trim_end_matches('\0');
@@ -482,7 +492,7 @@ pub fn print_sockets() {
                 let addr_str = socket.remote_addr.map(|a| {
                     let s = a.format();
                     let mut buf = [0u8; 16];
-                    buf.copy_from_slice(&s[..16.min(s.len())]);
+                    buf[..s.len()].copy_from_slice(&s);
                     buf
                 }).unwrap_or([b'*', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
                 let addr = core::str::from_utf8(&addr_str).unwrap_or("*").trim_end_matches('\0');
