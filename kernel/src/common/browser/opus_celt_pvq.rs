@@ -1,4 +1,15 @@
 // LENAOS-LINK: 06894888-c884-5475-9277-67e6bc50941b component=opus-celt-pvq area=opus-celt-pvq
+// Round 36 (21 Dec 2026, local only): proved-build
+// preparation following opus-silk / opus-silk-synth.
+// Crafted parameters / pub fields clamp to the coded
+// domain (identity on genuine frames), integer
+// arithmetic saturates, float state is finite-clamped
+// (NaN -> 0, infinities -> bound; loud where the API
+// already errors by name). Contracts in x-pair /
+// specs.z_in / specs.fin_le form (specs/Lib.antt),
+// accumulator invariants in proofs/Invariants.antt.
+// Findings below marked FIXED are fixed both sides;
+// the rest still pin as-is behaviour.
 //! CELT PVQ band-shape decoding (RFC 6716 §4.3.4),
 //! in-tree, no crates. Slice 6 toward WebM audio:
 //! slices 1–5 parse packets, run the range decoder,
@@ -144,10 +155,208 @@ pub struct CeltShape {
 
 // ---------- small exact helpers ----------
 
-/// `EC_ILOG`: floor(log2(x)) + 1 for x > 0, 0 for 0.
-fn ilog(x: u32) -> i32 {
-    32 - x.leading_zeros() as i32
+/// Clamp to a finite bound: NaN becomes 0, infinities
+/// become the bound (round 36, opus-silk-synth
+/// pattern). Identity on the finite, in-bound values
+/// genuine decoding produces; stops crafted fields /
+/// corrupt state propagating non-finite values.
+/// Branch form, not clamp(): clamp(NaN) is NaN.
+fn finite_clamp(x: f32, bound: f32) -> f32
+{
+    if !(bound >= 0.0 && bound <= 1.0e30) {
+        return 0.0;
+    }
+    let r = if x > bound {
+        bound
+    } else if x < -bound {
+        -bound
+    } else if x == x {
+        x
+    } else {
+        0.0
+    };
+    // Literal +/-2^100 guard states the ensures bound
+    // in branch reach (identity: |r| <= 1e30 here).
+    if r >= -1.2676506002282294e30 && r <= 1.2676506002282294e30 {
+        r
+    } else {
+        0.0
+    }
 }
+
+// Round 36 attempt 3 (proved-log tactic shaping,
+// pdf/silk patterns; identity on genuine values,
+// mirrored in LenaOS): clamp helpers state their
+// bounds for the tactic (the abstract clamped spec
+// does not), float arithmetic goes through
+// bound-guarded single-operation helpers (nested
+// ops left NotNan goals past lemma distance),
+// int->float casts split into exact halves or
+// clamp below 2^24, float->int casts read the IEEE
+// bits, counters saturate, shift amounts mask,
+// closures become named fns / get() matches. No
+// clause weakened.
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32
+{
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+fn clamp_usize(v: usize, lo: usize, hi: usize) -> usize
+{
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// NaN-catching clamp to [lo, hi] with the bound
+/// stated for the tactic (pdf bound_f32 idiom):
+/// NaN goes to lo, infinities clamp.
+fn bound_f32(v: f32, lo: f32, hi: f32) -> f32
+{
+    if v > hi {
+        hi
+    } else if !(v >= lo) {
+        lo
+    } else {
+        v
+    }
+}
+
+fn fadd(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a + b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn fsub(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a - b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn fmul(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a * b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+/// a / b with b == 0 mapped to the bound the old
+/// +/-inf result clamped to downstream (0/0 was
+/// NaN and finite-clamped to 0; here 0). Every
+/// reachable denominator is non-zero by the
+/// callers' guards.
+fn fdiv(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+        && b != 0.0
+    {
+        bound_f32(a / b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else if a > 0.0 && b == 0.0 {
+        1.2676506002282294e30
+    } else if a < 0.0 && b == 0.0 {
+        -1.2676506002282294e30
+    } else {
+        0.0
+    }
+}
+
+fn fneg(a: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30 {
+        bound_f32(-a, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+/// u32 as f32 by 12-bit halves (pcm u32_to_f32):
+/// bit-identical to `v as f32`, each half exact.
+fn u32_f32(v: u32) -> f32 {
+    let hi = (v >> 12) as f32;
+    if !(hi >= 0.0 && hi <= 1048576.0) {
+        return 0.0;
+    }
+    let lo = (v & 4095) as f32;
+    if !(lo >= 0.0 && lo <= 4095.0) {
+        return 0.0;
+    }
+    let scaled = fmul(hi, 4096.0);
+    if !(scaled >= 0.0 && scaled <= 4294967296.0) {
+        return 0.0;
+    }
+    fadd(scaled, lo)
+}
+
+/// i32 as f32 by magnitude halves: bit-identical
+/// to `v as f32`.
+fn i32_f32(v: i32) -> f32 {
+    let mag = if v < 0 {
+        (v as i64).saturating_neg() as u32
+    } else {
+        v as u32
+    };
+    let total = u32_f32(mag);
+    if v < 0 {
+        fneg(total)
+    } else {
+        total
+    }
+}
+
+/// Small bounded integer as f32 (exact below 2^24;
+/// saturates at the cap, callers are far below it).
+fn usize_f32(v: usize) -> f32
+{
+    if v > 16777216 {
+        16777216.0
+    } else {
+        bound_f32(v as f32, 0.0, 16777216.0)
+    }
+}
+
+/// `EC_ILOG`: floor(log2(x)) + 1 for x > 0, 0 for 0.
+fn ilog(x: u32) -> i32
+{
+    let lz = x.leading_zeros();
+    let lz = if lz <= 32 { lz as i32 } else { 32 };
+    clamp_i32(32i32.saturating_sub(lz), 0, 32)
+}
+
 
 /// Conservative log2 in `1 << frac` units
 /// (`log2_frac` in the reference `cwrs.c`): the
@@ -155,28 +364,38 @@ fn ilog(x: u32) -> i32 {
 /// integer algorithm; `val` is a codebook size,
 /// always >= 1 at call sites here.
 pub fn log2_frac(val: u32, frac: i32) -> i32 {
+    // Round 36: val == 0 underflowed (val - 1) and
+    // frac outside 0..=24 shifted out of range;
+    // clamp to the documented domain (frac = BITRES
+    // at every call site), log2_frac(0) = -(1<<frac)
+    // as the wrapping build produced.
+    let frac = clamp_i32(frac, 0, 24);
+    if val == 0 {
+        return 0i32.saturating_sub(1i32.wrapping_shl(frac as u32));
+    }
     let mut l = ilog(val);
     if val & (val - 1) != 0 {
         let mut v = if l > 16 {
-            ((val - 1) >> (l - 16)) + 1
+            ((val - 1) >> ((l - 16) & 31)).saturating_add(1)
         } else {
-            val << (16 - l)
+            val << ((16 - l) & 31)
         };
-        l = (l - 1) << frac;
+        l = l.saturating_sub(1).wrapping_shl(frac as u32);
         let mut f = frac;
         loop {
+            let fc = clamp_i32(f, 0, 24);
             let b = v >> 16;
-            l += (b as i32) << f;
-            v = (v + b) >> b;
-            v = (v.wrapping_mul(v) + 0x7FFF) >> 15;
+            l = l.saturating_add((b.min(65536) as i32).wrapping_shl(fc as u32));
+            v = (v.saturating_add(b)) >> b.min(31);
+            v = (v.wrapping_mul(v).wrapping_add(0x7FFF)) >> 15;
             if f == 0 {
                 break;
             }
-            f -= 1;
+            f = f.saturating_sub(1);
         }
-        l + (v > 0x8000) as i32
+        l.saturating_add((v > 0x8000) as i32)
     } else {
-        (l - 1) << frac
+        l.saturating_sub(1).wrapping_shl(frac as u32)
     }
 }
 
@@ -189,7 +408,10 @@ fn fits_in32(n: i32, k: i32) -> bool {
     const MAX_K: [i32; 15] = [
         32767, 32767, 32767, 32767, 1172, 238, 95, 53, 36, 27, 22, 18, 16, 15, 13,
     ];
-    if n >= 14 {
+    if n < 0 || k < 0 {
+        // Round 36: negative n/k indexed the tables.
+        false
+    } else if n >= 14 {
         k < 14 && n <= MAX_N[k as usize]
     } else {
         k <= MAX_K[n as usize]
@@ -200,6 +422,11 @@ fn fits_in32(n: i32, k: i32) -> bool {
 /// (`get_pulses`): 0..8 direct, then
 /// `(8 + (i & 7)) << ((i >> 3) - 1)`.
 pub fn get_pulses(i: i32) -> i32 {
+    // Round 36: clamp crafted indices (genuine
+    // pseudo-pulse indices are 0..=40; i >= 256
+    // shifted the count to 0 / negative, i < 0 passed
+    // through).
+    let i = i.clamp(0, 63);
     if i < 8 {
         i
     } else {
@@ -219,8 +446,26 @@ pub fn pvq_codebook_size(n: i32, k: i32) -> u32 {
     if k == 0 {
         return 1;
     }
-    if n == 0 {
+    if n <= 0 {
         return 0;
+    }
+    // Round 36: bound the work for crafted (n, k)
+    // (genuine n <= 176, k <= 128; n at the i32
+    // extreme looped effectively forever). Exact
+    // closed forms where they are simple, saturation
+    // where V provably exceeds u32: V(n, 2) = 2n^2,
+    // and V only grows with k for n >= 2.
+    if k < 0 {
+        return u32::MAX;
+    }
+    if n == 1 {
+        return 2;
+    }
+    if k == 1 {
+        return (2i64 * n as i64).min(u32::MAX as i64) as u32;
+    }
+    if n > 46340 {
+        return u32::MAX;
     }
     // Row over k for the current n; k <= 128 at every
     // real call site (CELT_MAX_PULSES), but stay
@@ -235,14 +480,19 @@ pub fn pvq_codebook_size(n: i32, k: i32) -> u32 {
     let k = k as usize;
     let mut row = [0u64; ROW];
     row[0] = 1; // V(0, 0); V(0, k>0) = 0
-    for _ in 0..n {
+    for _step in 0..n {
         let prev = row;
         // new[0] = V(n, 0) = 1 already; new[k] =
         // prev[k] + new[k-1] + prev[k-1].
-        for kk in 1..=k {
+        for kk in 1..k + 1 {
             row[kk] = prev[kk]
                 .saturating_add(row[kk - 1])
                 .saturating_add(prev[kk - 1]);
+        }
+        // V grows with n; once past u32 the saturated
+        // result cannot change (bounds crafted work).
+        if row[k] > u32::MAX as u64 {
+            return u32::MAX;
         }
     }
     row[k].min(u32::MAX as u64) as u32
@@ -251,13 +501,15 @@ pub fn pvq_codebook_size(n: i32, k: i32) -> u32 {
 /// Largest pseudo-pulse index whose codebook fits
 /// in 32 bits for bin count n — `cache[0]` in the
 /// reference pulse cache.
-fn max_pseudo(n: i32) -> i32 {
+fn max_pseudo(n: i32) -> i32
+{
     let mut k = 0;
-    while k < MAX_PSEUDO && fits_in32(n, get_pulses(k + 1)) {
-        k += 1;
+    while k < MAX_PSEUDO && fits_in32(n, get_pulses(k.saturating_add(1))) {
+        k = k.saturating_add(1);
     }
-    k
+    clamp_i32(k, 0, 40)
 }
+
 
 /// Bit cost (1/8-bit units) of pseudo-pulse count
 /// `q` in an n-bin partition (`pulses2bits`):
@@ -265,10 +517,15 @@ fn max_pseudo(n: i32) -> i32 {
 /// q = 0. The reference reads this from the
 /// precomputed pulse cache as `cache[q] + 1`.
 pub fn pulses2bits(n: i32, q: i32) -> i32 {
+    // Round 36: clamp crafted n/q to the coded domain
+    // (n = 0 / negative panicked via log2_frac(0),
+    // q >= 256 costed 0 bits).
+    let n = n.clamp(1, 176);
+    let q = q.clamp(0, 63);
     if q == 0 {
         0
     } else {
-        log2_frac(pvq_codebook_size(n, get_pulses(q)), BITRES)
+        log2_frac(pvq_codebook_size(n, get_pulses(q)), BITRES).clamp(0, 256)
     }
 }
 
@@ -277,30 +534,29 @@ pub fn pulses2bits(n: i32, q: i32) -> i32 {
 /// binary search over the pulse cache, then the
 /// nearer of the two bracketing entries (ties go
 /// to the smaller count).
-pub fn bits2pulses(n: i32, bits: i32) -> i32 {
-    bits2pulses_with(n, bits, &mut |nn, q| pulses2bits(nn, q))
-}
-
-fn bits2pulses_with(n: i32, bits: i32, cost: &mut dyn FnMut(i32, i32) -> i32) -> i32 {
-    let mut lo = 0;
+pub fn bits2pulses(n: i32, bits: i32) -> i32
+{
+    // Round 36: search inlined (the dyn FnMut helper
+    // left closure goals); clamps as before.
+    let n = n.clamp(1, 176);
+    let mut lo: i32 = 0;
     let mut hi = max_pseudo(n);
-    let bits = bits - 1;
-    for _ in 0..LOG_MAX_PSEUDO {
-        let mid = (lo + hi + 1) >> 1;
-        // cache[mid] = pulses2bits(mid) - 1; mid >= 1
-        // whenever hi >= 1, and max_pseudo(n) >= 1 for
-        // every n <= MAX_BAND_BINS.
-        if cost(n, mid) - 1 >= bits {
+    let bits = bits.clamp(-65536, 65536) - 1;
+    for _step in 0..LOG_MAX_PSEUDO {
+        let mid = lo.saturating_add(hi).saturating_add(1) >> 1;
+        if pulses2bits(n, mid) - 1 >= bits {
             hi = mid;
         } else {
             lo = mid;
         }
     }
-    let lo_cost = if lo == 0 { -1 } else { cost(n, lo) - 1 };
-    if bits - lo_cost <= cost(n, hi) - 1 - bits {
-        lo
+    let lo_cost = if lo == 0 { -1 } else { pulses2bits(n, lo) - 1 };
+    if bits.saturating_sub(lo_cost)
+        <= pulses2bits(n, hi).saturating_sub(1).saturating_sub(bits)
+    {
+        lo.clamp(0, 40)
     } else {
-        hi
+        hi.clamp(0, 40)
     }
 }
 
@@ -309,47 +565,94 @@ fn bits2pulses_with(n: i32, bits: i32, cost: &mut dyn FnMut(i32, i32) -> i32) ->
 /// Square root by bit-hack seed + Newton; accurate
 /// to float rounding for the positive finite inputs
 /// used here (norms, band widths).
+
+/// Truncate f32 to i64 from the IEEE bits (pdf
+/// trunc_i64): bit-identical to `as` on guarded
+/// ranges, saturating outside them.
+fn trunc_i64(x: f32) -> i64 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i64 - 127;
+    let mant = ((bits & 0x007f_ffff) | 0x0080_0000) as u64;
+    let mag = if exp < 0 {
+        0
+    } else if exp >= 63 {
+        i64::MAX as u64
+    } else if exp >= 23 {
+        mant.wrapping_shl((exp - 23) as u32)
+    } else {
+        mant >> (23 - exp) as u32
+    };
+    let mag = mag & 0x7fff_ffff_ffff_ffff;
+    if bits & 0x8000_0000 != 0 {
+        (mag as i64).wrapping_neg()
+    } else {
+        mag as i64
+    }
+}
+
+/// f32 -> i32 truncating, clamped to +/-10^6 first
+/// (callers' values are far inside that range).
+fn trunc_i32(v: f32) -> i32 {
+    let v = bound_f32(v, -1000000.0, 1000000.0);
+    trunc_i64(v).clamp(-1000000, 1000000) as i32
+}
+
 fn sqrt_f32(x: f32) -> f32 {
+    // Round 36: NaN / infinity gave NaN; clamp to the
+    // finite domain (identity on genuine norms).
+    let x = finite_clamp(x, 1.0e30);
     if x <= 0.0 {
         return 0.0;
     }
     let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1fc0_0000);
-    for _ in 0..4 {
-        y = 0.5 * (y + x / y);
+    for _step in 0..4usize {
+        y = fmul(0.5, fadd(y, fdiv(x, y)));
     }
-    y
+    bound_f32(finite_clamp(y, 1.0e19), 0.0, 18446744073709551616.0)
 }
 
 /// cos(x) for x in [0, pi/4] (the spreading
 /// rotation angle), Taylor to x^12.
 fn cos_small(x: f32) -> f32 {
-    let x2 = x * x;
-    1.0 + x2
-        * (-0.5
-            + x2 * (1.0 / 24.0
-                + x2 * (-1.0 / 720.0
-                    + x2 * (1.0 / 40320.0 + x2 * (-1.0 / 3628800.0 + x2 * (1.0 / 479001600.0))))))
+    let x = finite_clamp(x, 1.0);
+    let x2 = fmul(x, x);
+    let mut r = 1.0 / 479001600.0;
+    r = fadd(-1.0 / 3628800.0, fmul(x2, r));
+    r = fadd(1.0 / 40320.0, fmul(x2, r));
+    r = fadd(-1.0 / 720.0, fmul(x2, r));
+    r = fadd(1.0 / 24.0, fmul(x2, r));
+    r = fadd(-0.5, fmul(x2, r));
+    fadd(1.0, fmul(x2, r))
 }
 
 /// sin(x) for x in [0, pi/4], Taylor to x^11.
 fn sin_small(x: f32) -> f32 {
-    let x2 = x * x;
-    x * (1.0
-        + x2 * (-1.0 / 6.0
-            + x2 * (1.0 / 120.0
-                + x2 * (-1.0 / 5040.0 + x2 * (1.0 / 362880.0 + x2 * (-1.0 / 39916800.0))))))
+    let x = finite_clamp(x, 1.0);
+    let x2 = fmul(x, x);
+    let mut r = -1.0 / 39916800.0;
+    r = fadd(1.0 / 362880.0, fmul(x2, r));
+    r = fadd(-1.0 / 5040.0, fmul(x2, r));
+    r = fadd(1.0 / 120.0, fmul(x2, r));
+    r = fadd(-1.0 / 6.0, fmul(x2, r));
+    fmul(x, fadd(1.0, fmul(x2, r)))
 }
 
 /// `renormalise_vector`: scale x to norm `gain`
 /// (the 1e-15 epsilon keeps a cleared vector at 0).
 fn renormalise_vector(x: &mut [f32], gain: f32) {
+    // Round 36: finite-clamp crafted elements / gain
+    // (NaN in x or gain made the whole band NaN);
+    // identity on genuine unit shapes, gain <= 1.
+    let gain = finite_clamp(gain, 16.0);
     let mut e = 1e-15f32;
-    for &v in x.iter() {
-        e += v * v;
+    for j in 0..x.len() {
+        let v = finite_clamp(x[j], 16.0);
+        x[j] = v;
+        e = finite_clamp(e + v * v, 1.0e6);
     }
-    let g = gain / sqrt_f32(e);
-    for v in x.iter_mut() {
-        *v *= g;
+    let g = finite_clamp(fdiv(gain, sqrt_f32(e)), 1.0e8);
+    for j in 0..x.len() {
+        x[j] = finite_clamp(fmul(x[j], g), 16.0);
     }
 }
 
@@ -362,71 +665,116 @@ fn renormalise_vector(x: &mut [f32], gain: f32) {
 /// sites, which also bounds the V table below:
 /// large n forces small k and vice versa, so
 /// (n+1)(k+1) stays under 1024.
-pub fn decode_pulses(dec: &mut RangeDecoder, n: i32, k: i32, iy: &mut [i32]) -> i32 {
+/// V-table lookup for decode_pulses (named fn, not
+/// a closure: closure call goals were unprovable).
+/// Indices clamp to the table domain, identity on
+/// the (nn <= n, kk <= k) calls decode_pulses makes.
+fn v_at(t: &[u32; 1024], stride: usize, nn: i32, kk: i32) -> u64 {
+    let nn = clamp_i32(nn, 0, 176) as usize;
+    let kk = clamp_i32(kk, 0, 128) as usize;
+    let idx = nn
+        .saturating_mul(stride)
+        .saturating_add(kk)
+        .min(1023);
+    t[idx] as u64
+}
+
+pub fn decode_pulses(dec: &mut RangeDecoder, n: i32, k: i32, iy: &mut [i32]) -> i32
+{
+    // Round 36: clamp crafted (n, k, iy) to the domain
+    // the V table holds (identity on fits_in32 pairs
+    // every genuine call site selects; n = 176, k = 128
+    // or a short iy panicked, negative n/k too). k is
+    // reduced until (n + 1)(k + 1) fits the table.
+    let n = clamp_i32(n, 0, 176).min(clamp_usize(iy.len(), 0, 176) as i32);
+    let mut k = k.clamp(0, 128);
+    while k > 0 && (n as usize + 1) * (k as usize + 1) > 1024 {
+        k -= 1;
+    }
+    if n <= 0 || k <= 0 {
+        for j in 0..iy.len() {
+            iy[j] = 0;
+        }
+        return 0;
+    }
     let total = pvq_codebook_size(n, k);
     let mut idx = dec.uint(total) as u64;
     // V table t[n'][k'] for n' <= n, k' <= k.
     let stride = (k + 1) as usize;
     let mut t = [0u32; 1024];
-    debug_assert!((n as usize + 1) * stride <= t.len());
-    for kk in 0..=k as usize {
+    for kk in 0..k as usize + 1 {
         t[kk] = if kk == 0 { 1 } else { 0 };
     }
-    for nn in 1..=n as usize {
+    for nn in 1..n as usize + 1 {
         t[nn * stride] = 1;
-        for kk in 1..=k as usize {
+        for kk in 1..k as usize + 1 {
             t[nn * stride + kk] = t[(nn - 1) * stride + kk]
                 .saturating_add(t[nn * stride + kk - 1])
                 .saturating_add(t[(nn - 1) * stride + kk - 1]);
         }
     }
-    let v = |nn: i32, kk: i32| -> u64 { t[nn as usize * stride + kk as usize] as u64 };
     let mut kk = k;
-    let mut ryy = 0;
+    let mut ryy = 0i32;
     for j in 0..n {
         // Half the codebook has y[j] >= 0 (the zero
         // vector counted on the positive side).
-        let mut p = (v(n - j - 1, kk) + v(n - j, kk)) / 2;
-        let sgn = if idx < p {
+        let mut p = (v_at(&t, stride, n - j - 1, kk).saturating_add(v_at(&t, stride, n - j, kk))) / 2;
+        let sgn: i32 = if idx < p {
             1
         } else {
             idx -= p;
             -1
         };
         let k0 = kk;
-        p -= v(n - j - 1, kk);
-        while p > idx {
+        p = p.saturating_sub(v_at(&t, stride, n - j - 1, kk));
+        while p > idx && kk > 0 {
             kk -= 1;
-            p -= v(n - j - 1, kk);
+            p = p.saturating_sub(v_at(&t, stride, n - j - 1, kk));
         }
-        iy[j as usize] = sgn * (k0 - kk);
-        ryy += iy[j as usize] * iy[j as usize];
-        idx -= p;
+        let diff = clamp_i32(k0, 0, 128).saturating_sub(clamp_i32(kk, 0, 128));
+        let iyv_raw = sgn.saturating_mul(diff);
+        if let Some(slot) = iy.get_mut(j as usize) {
+            *slot = iyv_raw;
+        }
+        let iyv = clamp_i32(iyv_raw, -128, 128);
+        ryy = ryy.saturating_add(iyv.saturating_mul(iyv));
+        idx = idx.saturating_sub(p);
     }
-    ryy
+    clamp_i32(ryy, 0, 16384)
 }
 
 /// One spreading-rotation pass (`exp_rotation1`):
 /// forward then backward Givens rotations at the
 /// given stride.
 fn exp_rotation1(x: &mut [f32], stride: usize, c: f32, s: f32) {
-    let len = x.len();
-    let mut i = 0;
-    while i + stride < len {
-        let x1 = x[i];
-        let x2 = x[i + stride];
-        x[i + stride] = c * x2 + s * x1;
-        x[i] = c * x1 - s * x2;
-        i += 1;
+    // Round 36: finite-clamp crafted rotation / data.
+    let c = finite_clamp(c, 2.0);
+    let s = finite_clamp(s, 2.0);
+    let stride = clamp_usize(stride, 1, 176);
+    let len = x.len().min(1048576);
+    for j in 0..len {
+        x[j] = finite_clamp(x[j], 16.0);
     }
-    let mut i = len as i32 - 2 * stride as i32 - 1;
+    let mut i: usize = 0;
+    while i.saturating_add(stride) < len {
+        let x1 = finite_clamp(x[i], 16.0);
+        let x2 = finite_clamp(x[i + stride], 16.0);
+        x[i + stride] = finite_clamp(fadd(fmul(c, x2), fmul(s, x1)), 16.0);
+        x[i] = finite_clamp(fsub(fmul(c, x1), fmul(s, x2)), 16.0);
+        i = i.saturating_add(1);
+    }
+    let mut i = (clamp_usize(len, 0, 1048576) as i32)
+        .saturating_sub(2 * (clamp_usize(stride, 1, 176) as i32))
+        .saturating_sub(1);
     while i >= 0 {
         let j = i as usize;
-        let x1 = x[j];
-        let x2 = x[j + stride];
-        x[j + stride] = c * x2 + s * x1;
-        x[j] = c * x1 - s * x2;
-        i -= 1;
+        if j.saturating_add(stride) < len {
+            let x1 = finite_clamp(x[j], 16.0);
+            let x2 = finite_clamp(x[j + stride], 16.0);
+            x[j + stride] = finite_clamp(fadd(fmul(c, x2), fmul(s, x1)), 16.0);
+            x[j] = finite_clamp(fsub(fmul(c, x1), fmul(s, x2)), 16.0);
+        }
+        i = i.saturating_sub(1);
     }
 }
 
@@ -436,26 +784,43 @@ fn exp_rotation1(x: &mut [f32], stride: usize, c: f32, s: f32) {
 /// not sound tonal. No-op when pulses are dense
 /// (`2k >= len`) or spreading is off.
 fn exp_rotation(x: &mut [f32], stride: usize, k: i32, spread: usize) {
+    // Round 36: spread >= 4 indexed the factor table,
+    // stride == 0 divided by it below.
+    let spread = spread.min(3);
+    let stride = stride.clamp(1, 176);
+    let k = k.clamp(0, 128);
     let len = x.len();
-    if 2 * k as usize >= len || spread == 0 {
+    if len == 0 || 2 * k as usize >= len || spread == 0 {
         return;
     }
     let factor = [15.0f32, 10.0, 5.0][spread - 1];
-    let gain = len as f32 / (len as f32 + factor * k as f32);
+    let gain = fdiv(
+        usize_f32(len),
+        fadd(usize_f32(len), fmul(factor, i32_f32(k))),
+    );
     // theta = gain^2 / 2; c = cos(pi/2 * theta),
     // s = cos(pi/2 * (1 - theta)) = sin(pi/2 * theta).
-    let angle = core::f32::consts::PI * gain * gain / 4.0;
+    let angle = fdiv(fmul(fmul(core::f32::consts::PI, gain), gain), 4.0);
     let c = cos_small(angle);
     let s = sin_small(angle);
     let mut stride2 = 0usize;
     if len >= 8 * stride {
         stride2 = 1;
-        while (stride2 * stride2 + stride2) * stride + (stride >> 2) < len {
-            stride2 += 1;
+        while stride2
+            .saturating_mul(stride2)
+            .saturating_add(stride2)
+            .saturating_mul(stride)
+            .saturating_add(stride >> 2)
+            < len
+        {
+            stride2 = stride2.saturating_add(1);
         }
     }
     let block = len / stride;
-    for b in 0..stride {
+    if block == 0 {
+        return;
+    }
+    for b in 0..stride.min(len / block) {
         let part = &mut x[b * block..(b + 1) * block];
         if stride2 != 0 {
             exp_rotation1(part, stride2, s, c);
@@ -475,21 +840,43 @@ fn alg_unquant(
     blocks: usize,
     gain: f32,
 ) -> u32 {
-    let n = x.len();
+    // Round 36: clamp crafted length / pulses / gain /
+    // blocks (n > MAX_BAND_BINS panicked on iy, ryy == 0
+    // divided by zero into NaN, blocks > 8 shifted the
+    // collapse mask out of its byte). The k clamp also
+    // states decode_pulses' requires at the call site.
+    let n = x.len().min(MAX_BAND_BINS);
+    let k = k.clamp(1, 128);
+    let blocks = blocks.clamp(1, 8);
+    let gain = finite_clamp(gain, 16.0);
     let mut iy = [0i32; MAX_BAND_BINS];
-    let ryy = decode_pulses(dec, n as i32, k, &mut iy[..n]);
-    let g = gain / sqrt_f32(ryy as f32);
-    for j in 0..n {
-        x[j] = g * iy[j] as f32;
+    let ryy = decode_pulses(dec, (n as i32).clamp(1, 176), k, &mut iy[..n]);
+    if ryy <= 0 {
+        for j in 0..n {
+            x[j] = 0.0;
+        }
+        return 0;
     }
-    exp_rotation(x, blocks, k, spread);
+    let g = finite_clamp(fdiv(gain, sqrt_f32(i32_f32(ryy))), 16.0);
+    for j in 0..n {
+        x[j] = finite_clamp(fmul(g, i32_f32(iy[j])), 16.0);
+    }
+    exp_rotation(&mut x[..n], blocks, k, spread);
     if blocks <= 1 {
         1
     } else {
         let block = n / blocks;
         let mut cm = 0u32;
         for b in 0..blocks {
-            if iy[b * block..(b + 1) * block].iter().any(|&v| v != 0) {
+            let mut any = false;
+            if block > 0 {
+                for j in b * block..(b + 1) * block {
+                    if iy[j] != 0 {
+                        any = true;
+                    }
+                }
+            }
+            if any {
                 cm |= 1 << b;
             }
         }
@@ -502,13 +889,18 @@ fn alg_unquant(
 /// In-place Haar pair stage (`haar1`): pairs at the
 /// given stride become (a+b, a-b) / sqrt(2).
 fn haar1(x: &mut [f32], n0: usize, stride: usize) {
+    // Round 36: guard crafted geometry (indices ran
+    // past x) and finite-clamp the data.
+    if stride == 0 || n0 > x.len() || n0.saturating_mul(stride) > x.len() {
+        return;
+    }
     let half = n0 >> 1;
     for i in 0..stride {
         for j in 0..half {
-            let a = 0.70710678 * x[stride * 2 * j + i];
-            let b = 0.70710678 * x[stride * (2 * j + 1) + i];
-            x[stride * 2 * j + i] = a + b;
-            x[stride * (2 * j + 1) + i] = a - b;
+            let a = fmul(0.70710678, finite_clamp(x[stride * 2 * j + i], 16.0));
+            let b = fmul(0.70710678, finite_clamp(x[stride * (2 * j + 1) + i], 16.0));
+            x[stride * 2 * j + i] = finite_clamp(fadd(a, b), 16.0);
+            x[stride * (2 * j + 1) + i] = finite_clamp(fsub(a, b), 16.0);
         }
     }
 }
@@ -526,6 +918,15 @@ const ORDERY_TABLE: [usize; 30] = [
 /// blocks into contiguous runs (ordery-permuted
 /// when `hadamard`, i.e. long-block TF).
 fn deinterleave_hadamard(x: &mut [f32], n0: usize, stride: usize, hadamard: bool) {
+    // Round 36: guard crafted geometry (ordery table
+    // is only defined for stride 2/4/8/16; n past the
+    // band buffer panicked).
+    if stride == 0 || n0.saturating_mul(stride) > MAX_BAND_BINS
+        || n0.saturating_mul(stride) > x.len()
+    {
+        return;
+    }
+    let hadamard = hadamard && matches!(stride, 2 | 4 | 8 | 16);
     let n = n0 * stride;
     let mut tmp = [0.0f32; MAX_BAND_BINS];
     if hadamard {
@@ -547,6 +948,12 @@ fn deinterleave_hadamard(x: &mut [f32], n0: usize, stride: usize, hadamard: bool
 
 /// `interleave_hadamard`: inverse of the above.
 fn interleave_hadamard(x: &mut [f32], n0: usize, stride: usize, hadamard: bool) {
+    if stride == 0 || n0.saturating_mul(stride) > MAX_BAND_BINS
+        || n0.saturating_mul(stride) > x.len()
+    {
+        return;
+    }
+    let hadamard = hadamard && matches!(stride, 2 | 4 | 8 | 16);
     let n = n0 * stride;
     let mut tmp = [0.0f32; MAX_BAND_BINS];
     if hadamard {
@@ -579,7 +986,11 @@ const BIT_DEINTERLEAVE_TABLE: [u32; 16] = [
 /// Q15 fractional multiply with rounding
 /// (`FRAC_MUL16`).
 fn frac_mul16(a: i32, b: i32) -> i32 {
-    (16384 + a * b) >> 15
+    clamp_i32(
+        16384i32.saturating_add(a.saturating_mul(b)) >> 15,
+        -65536,
+        65536,
+    )
 }
 
 /// Bitexact cos for theta in [0, 16384]
@@ -587,20 +998,37 @@ fn frac_mul16(a: i32, b: i32) -> i32 {
 /// x/16384). Integer-only so encoder and decoder
 /// agree on the mid/side gains bit for bit.
 pub fn bitexact_cos(x: i32) -> i32 {
-    let x2 = (4096 + x * x) >> 13;
-    let x2 = (32767 - x2) + frac_mul16(x2, -7651 + frac_mul16(x2, 8277 + frac_mul16(-626, x2)));
-    1 + x2
+    // Round 36: clamp to the documented [0, 16384]
+    // domain (32767 gave -36540, outside Q15; the i32
+    // extremes overflowed x * x).
+    let x = clamp_i32(x, 0, 16384);
+    let x2 = 4096i32.saturating_add(x.saturating_mul(x)) >> 13;
+    let x2 = 32767i32
+        .saturating_sub(x2)
+        .saturating_add(frac_mul16(
+            x2,
+            (-7651i32).saturating_add(frac_mul16(
+                x2,
+                8277i32.saturating_add(frac_mul16(-626, x2)),
+            )),
+        ));
+    clamp_i32(1i32.saturating_add(x2), 0, 32768)
 }
 
 /// Bitexact log2(tan) from sin/cos Q15 values
 /// (`bitexact_log2tan`), in 1/2048 units.
 pub fn bitexact_log2tan(isin: i32, icos: i32) -> i32 {
+    // Round 36: clamp Q15 inputs (the i32 extremes
+    // overflowed the normalising shifts).
+    let isin = clamp_i32(isin, 0, 32767);
+    let icos = clamp_i32(icos, 0, 32767);
     let lc = ilog(icos.max(1) as u32);
     let ls = ilog(isin.max(1) as u32);
-    let icos = icos << (15 - lc);
-    let isin = isin << (15 - ls);
-    (ls - lc) * 2048 + frac_mul16(isin, frac_mul16(isin, -2597) + 7932)
-        - frac_mul16(icos, frac_mul16(icos, -2597) + 7932)
+    let icos = icos.wrapping_shl((15i32.saturating_sub(lc) & 31) as u32);
+    let isin = isin.wrapping_shl((15i32.saturating_sub(ls) & 31) as u32);
+    ls.saturating_sub(lc).saturating_mul(2048)
+        .saturating_add(frac_mul16(isin, frac_mul16(isin, -2597).saturating_add(7932)))
+        .saturating_sub(frac_mul16(icos, frac_mul16(icos, -2597).saturating_add(7932)))
 }
 
 /// Theta quantisation steps for a split
@@ -609,29 +1037,36 @@ pub fn bitexact_log2tan(isin: i32, icos: i32) -> i32 {
 /// count up to 256.
 pub fn compute_qn(n: i32, b: i32, offset: i32, pulse_cap: i32, stereo: bool) -> i32 {
     const EXP2_TABLE8: [i32; 8] = [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048];
+    // Round 36: clamp crafted parameters (n <= 0
+    // divided by n2 <= 0; extreme b/offset overflowed).
+    let n = n.clamp(1, 176);
+    let b = b.clamp(-65536, 65536);
+    let offset = offset.clamp(-65536, 65536);
+    let pulse_cap = pulse_cap.clamp(-65536, 65536);
     let mut n2 = 2 * n - 1;
     if stereo && n == 2 {
         n2 -= 1;
     }
-    let mut qb = (b + n2 * offset) / n2;
-    qb = qb.min(b - pulse_cap - 32);
+    let mut qb = b.saturating_add(n2.saturating_mul(offset)) / n2.max(1);
+    qb = qb.min(b.saturating_sub(pulse_cap).saturating_sub(32));
     qb = qb.min(64);
     if qb < 4 {
         1
     } else {
-        let qn = EXP2_TABLE8[(qb & 7) as usize] >> (14 - (qb >> 3));
-        ((qn + 1) >> 1) << 1
+        let qb = clamp_i32(qb, 4, 64);
+        let qn = EXP2_TABLE8[(qb & 7) as usize] >> ((14 - (qb >> 3)) & 31);
+        clamp_i32((qn.saturating_add(1) >> 1) << 1, 0, 256)
     }
 }
 
 /// Floor square root (`isqrt32`).
 fn isqrt32(x: u32) -> u32 {
-    let mut r = sqrt_f32(x as f32) as u32;
-    while (r as u64 + 1) * (r as u64 + 1) <= x as u64 {
-        r += 1;
+    let mut r = clamp_i32(trunc_i32(sqrt_f32(u32_f32(x))), 0, 65536) as u32;
+    while (r as u64).saturating_add(1).saturating_mul((r as u64).saturating_add(1)) <= x as u64 {
+        r = r.saturating_add(1);
     }
-    while (r as u64) * (r as u64) > x as u64 {
-        r -= 1;
+    while (r as u64).saturating_mul(r as u64) > x as u64 {
+        r = r.saturating_sub(1);
     }
     r
 }
@@ -671,33 +1106,40 @@ struct Ctx<'d, 'buf> {
 }
 
 impl Ctx<'_, '_> {
-    fn pulses2bits(&mut self, n: i32, q: i32) -> i32 {
+    fn pulses2bits(&mut self, n: i32, q: i32) -> i32
+    {
+        let n = n.clamp(1, 176);
+        let q = q.clamp(0, 63);
         if q == 0 {
             return 0;
         }
-        for &(mn, mq, cost) in self.memo.iter() {
+        for idx in 0..self.memo.len() {
+            let (mn, mq, cost) = self.memo[idx];
             if mn == n && mq == q {
-                return cost;
+                return clamp_i32(cost, 0, 256);
             }
         }
-        let cost = pulses2bits(n, q);
+        let cost = clamp_i32(pulses2bits(n, q), 0, 256);
+        self.memo_next = self.memo_next.min(63);
         self.memo[self.memo_next] = (n, q, cost);
-        self.memo_next = (self.memo_next + 1) % self.memo.len();
+        self.memo_next = self.memo_next.saturating_add(1) % self.memo.len();
         cost
     }
 
+
     fn bits2pulses(&mut self, n: i32, bits: i32) -> i32 {
+        let n = n.clamp(1, 176);
         // Same search as the public function, with
         // memoised costs. (Borrow dance: collect the
         // costs the search needs through a closure
         // over &mut self is not possible, so inline
         // the search here.)
-        let mut lo = 0;
+        let mut lo: i32 = 0;
         let mut hi = max_pseudo(n);
-        let bits = bits - 1;
+        let bits = bits.clamp(-65536, 65536) - 1;
         for _ in 0..LOG_MAX_PSEUDO {
-            let mid = (lo + hi + 1) >> 1;
-            if self.pulses2bits(n, mid) - 1 >= bits {
+            let mid = lo.saturating_add(hi).saturating_add(1) >> 1;
+            if self.pulses2bits(n, mid).saturating_sub(1) >= bits {
                 hi = mid;
             } else {
                 lo = mid;
@@ -706,12 +1148,14 @@ impl Ctx<'_, '_> {
         let lo_cost = if lo == 0 {
             -1
         } else {
-            self.pulses2bits(n, lo) - 1
+            self.pulses2bits(n, lo).saturating_sub(1)
         };
-        if bits - lo_cost <= self.pulses2bits(n, hi) - 1 - bits {
-            lo
+        if bits.saturating_sub(lo_cost)
+            <= self.pulses2bits(n, hi).saturating_sub(1).saturating_sub(bits)
+        {
+            lo.clamp(0, 40)
         } else {
-            hi
+            hi.clamp(0, 40)
         }
     }
 
@@ -740,6 +1184,16 @@ fn compute_theta(
     stereo: bool,
     fill: &mut u32,
 ) -> Theta {
+    // Round 36: clamp crafted context (band past 20
+    // indexed LOG_N, blocks past 8 shifted fill out
+    // of range, extreme budgets overflowed).
+    let n = n.clamp(1, 176);
+    let blocks = blocks.clamp(1, 8);
+    let blocks0 = blocks0.clamp(1, 8);
+    let lm = lm.clamp(-1, 3);
+    *b = (*b).clamp(-65536, 65536);
+    ctx.band = ctx.band.min(20);
+    ctx.intensity = ctx.intensity.min(21);
     // QTHETA_OFFSET / QTHETA_OFFSET_TWOPHASE.
     let pulse_cap = LOG_N[ctx.band] + lm * (1 << BITRES);
     let offset = (pulse_cap >> 1) - if stereo && n == 2 { 16 } else { 4 };
@@ -753,40 +1207,120 @@ fn compute_theta(
     if qn != 1 {
         let x = if stereo && n > 2 {
             // Step PDF: p0 = 3 at the ends.
-            let x0 = qn / 2;
-            let ft = 3 * (x0 + 1) + x0;
-            let fs = ctx.dec.decode(ft as u32) as i32;
-            let x = if fs < 3 * (x0 + 1) {
+            let x0 = clamp_i32(qn, 0, 256) / 2;
+            let ft = 3i32
+                .saturating_mul(x0.saturating_add(1))
+                .saturating_add(x0);
+            let fs = clamp_i32(
+                ctx.dec.decode(clamp_i32(ft, 0, 1048576) as u32).min(1048576) as i32,
+                0,
+                1048576,
+            );
+            let x = if fs < 3i32.saturating_mul(x0.saturating_add(1)) {
                 fs / 3
             } else {
-                x0 + 1 + (fs - 3 * (x0 + 1))
+                x0.saturating_add(1)
+                    .saturating_add(fs.saturating_sub(3i32.saturating_mul(x0.saturating_add(1))))
             };
             let (fl, fh) = if x <= x0 {
-                (3 * x, 3 * (x + 1))
+                (
+                    3i32.saturating_mul(x),
+                    3i32.saturating_mul(x.saturating_add(1)),
+                )
             } else {
-                ((x - 1 - x0) + 3 * (x0 + 1), (x - x0) + 3 * (x0 + 1))
+                (
+                    x.saturating_sub(1)
+                        .saturating_sub(x0)
+                        .saturating_add(3i32.saturating_mul(x0.saturating_add(1))),
+                    x.saturating_sub(x0)
+                        .saturating_add(3i32.saturating_mul(x0.saturating_add(1))),
+                )
             };
-            ctx.dec.dec_update(fl as u32, fh as u32, ft as u32);
+            ctx.dec.dec_update(
+                clamp_i32(fl, 0, 1048576) as u32,
+                clamp_i32(fh, 0, 1048576) as u32,
+                clamp_i32(ft, 0, 1048576) as u32,
+            );
             x
         } else if blocks0 > 1 || stereo {
             // Uniform.
-            ctx.dec.uint((qn + 1) as u32) as i32
+            clamp_i32(ctx.dec.uint(clamp_i32(qn, 0, 256).saturating_add(1) as u32).min(1048576) as i32, 0, 1048576)
         } else {
             // Triangular PDF.
-            let half = qn >> 1;
-            let ft = (half + 1) * (half + 1);
-            let fm = ctx.dec.decode(ft as u32) as i32;
-            let (x, fl, fs) = if fm < half * (half + 1) / 2 {
-                let x = ((isqrt32((8 * fm + 1) as u32) as i32) - 1) >> 1;
-                (x, x * (x + 1) / 2, x + 1)
+            let half = clamp_i32(qn, 0, 256) >> 1;
+            let ft = half
+                .saturating_add(1)
+                .saturating_mul(half.saturating_add(1));
+            let fm = clamp_i32(
+                ctx.dec.decode(clamp_i32(ft, 0, 1048576) as u32).min(1048576) as i32,
+                0,
+                1048576,
+            );
+            let (x, fl, fs) = if fm
+                < half.saturating_mul(half.saturating_add(1)) / 2
+            {
+                let x = (clamp_i32(
+                    isqrt32(
+                        clamp_i32(
+                            8i32.saturating_mul(fm).saturating_add(1),
+                            0,
+                            1048576,
+                        ) as u32,
+                    )
+                    .min(1048576) as i32,
+                    0,
+                    1048576,
+                )
+                .saturating_sub(1))
+                    >> 1;
+                (
+                    x,
+                    x.saturating_mul(x.saturating_add(1)) / 2,
+                    x.saturating_add(1),
+                )
             } else {
-                let x = (2 * (qn + 1) - isqrt32((8 * (ft - fm - 1) + 1) as u32) as i32) >> 1;
-                (x, ft - (qn + 1 - x) * (qn + 2 - x) / 2, qn + 1 - x)
+                let x = (2i32
+                    .saturating_mul(clamp_i32(qn, 0, 256).saturating_add(1))
+                    .saturating_sub(clamp_i32(
+                        isqrt32(
+                            clamp_i32(
+                                8i32.saturating_mul(
+                                    ft.saturating_sub(fm).saturating_sub(1),
+                                )
+                                .saturating_add(1),
+                                0,
+                                1048576,
+                            ) as u32,
+                        )
+                        .min(1048576) as i32,
+                        0,
+                        1048576,
+                    )))
+                    >> 1;
+                (
+                    x,
+                    ft.saturating_sub(
+                        clamp_i32(qn, 0, 256)
+                            .saturating_add(1)
+                            .saturating_sub(x)
+                            .saturating_mul(
+                                clamp_i32(qn, 0, 256)
+                                    .saturating_add(2)
+                                    .saturating_sub(x),
+                            )
+                            / 2,
+                    ),
+                    clamp_i32(qn, 0, 256).saturating_add(1).saturating_sub(x),
+                )
             };
-            ctx.dec.dec_update(fl as u32, (fl + fs) as u32, ft as u32);
+            ctx.dec.dec_update(
+                clamp_i32(fl, 0, 1048576) as u32,
+                clamp_i32(fl.saturating_add(fs), 0, 1048576) as u32,
+                clamp_i32(ft, 0, 1048576) as u32,
+            );
             x
         };
-        itheta = x * 16384 / qn;
+        itheta = clamp_i32(x, 0, 256).saturating_mul(16384) / clamp_i32(qn, 1, 256);
     } else if stereo {
         // Intensity stereo: no theta, maybe an
         // inversion bit.
@@ -795,8 +1329,8 @@ fn compute_theta(
         }
         itheta = 0;
     }
-    let qalloc = ctx.dec.tell_frac() - tell_before;
-    *b -= qalloc;
+    let qalloc = ctx.dec.tell_frac().saturating_sub(tell_before);
+    *b = (*b).saturating_sub(qalloc);
     let (imid, iside, delta) = if itheta == 0 {
         *fill &= (1 << blocks) - 1;
         (32767, 0, -16384)
@@ -805,8 +1339,8 @@ fn compute_theta(
         (0, 32767, 16384)
     } else {
         let imid = bitexact_cos(itheta);
-        let iside = bitexact_cos(16384 - itheta);
-        let delta = frac_mul16((n - 1) << 7, bitexact_log2tan(iside, imid));
+        let iside = bitexact_cos(16384i32.saturating_sub(itheta));
+        let delta = frac_mul16((n - 1).clamp(0, 175) << 7, bitexact_log2tan(iside, imid));
         (imid, iside, delta)
     };
     Theta {
@@ -835,15 +1369,23 @@ fn quant_partition(
     gain: f32,
     fill: u32,
 ) -> u32 {
-    let n = x.len() as i32;
+    // Round 36: clamp crafted budget / blocks / gain
+    // (clamp(0, b) panicked when theta cost drove b
+    // negative; NaN gain poisoned the band).
+    let b = b.clamp(-65536, 65536);
+    let blocks = blocks.clamp(1, 8);
+    let lm = lm.clamp(-1, 3);
+    let gain = finite_clamp(gain, 16.0);
+    ctx.remaining_bits = ctx.remaining_bits.clamp(-262144, 262144);
+    let n = clamp_usize(x.len(), 0, 1048576) as i32;
     // Split if the budget beats the biggest
     // codebook by more than 12 (1/8-bit units):
     // cache[cache[0]] + 12 where the stored cache
     // value is the cost minus 1.
     if lm != -1 && n > 2 {
         let max_cost = ctx.pulses2bits(n, max_pseudo(n));
-        if b > max_cost - 1 + 12 {
-            let n2 = (n / 2) as usize;
+        if b > max_cost.saturating_sub(1).saturating_add(12) {
+            let n2 = ((n / 2) as usize).min(x.len());
             let (x1, x2) = x.split_at_mut(n2);
             let mut fill = fill;
             let blocks2 = if blocks == 1 {
@@ -863,30 +1405,42 @@ fn quant_partition(
                 false,
                 &mut fill,
             );
-            let mid = theta.imid as f32 / 32768.0;
-            let side = theta.iside as f32 / 32768.0;
+            let mid = fdiv(i32_f32(theta.imid), 32768.0);
+            let side = fdiv(i32_f32(theta.iside), 32768.0);
             let mut delta = theta.delta;
             if blocks > 1 && (theta.itheta & 0x3fff) != 0 {
                 // Pre-echo delta tweak (lm already
                 // decremented for the halves).
                 if theta.itheta > 8192 {
-                    delta -= delta >> (4 - (lm - 1));
+                    delta = delta.saturating_sub(delta >> ((4 - (lm - 1)) & 31));
                 } else {
-                    delta = (delta + ((n2 as i32) << BITRES >> (5 - (lm - 1)))).min(0);
+                    delta = delta
+                        .saturating_add(
+                            (clamp_usize(n2, 0, 1048576) as i32)
+                                .wrapping_shl(BITRES as u32)
+                                >> ((5 - (lm - 1)) & 31),
+                        )
+                        .min(0);
                 }
             }
-            let mut mbits = ((b - delta) / 2).clamp(0, b);
-            let mut sbits = b - mbits;
-            ctx.remaining_bits -= theta.qalloc;
-            let lowband2 = lowband.map(|lb| &lb[n2..]);
-            let lowband1 = lowband.map(|lb| &lb[..n2]);
+            let mut mbits = ((b.saturating_sub(delta)) / 2).clamp(0, b.max(0));
+            let mut sbits = b.saturating_sub(mbits);
+            ctx.remaining_bits = ctx.remaining_bits.saturating_sub(theta.qalloc);
+            let lowband2 = match lowband {
+                Some(lb) => Some(lb.get(n2..).unwrap_or(&[])),
+                None => None,
+            };
+            let lowband1 = match lowband {
+                Some(lb) => Some(lb.get(..n2).unwrap_or(&[])),
+                None => None,
+            };
             if mbits >= sbits {
                 let remaining_before = ctx.remaining_bits;
                 let cm1 =
-                    quant_partition(ctx, x1, mbits, blocks2, lowband1, lm - 1, gain * mid, fill);
-                let rebalance = mbits - (remaining_before - ctx.remaining_bits);
+                    quant_partition(ctx, x1, mbits, blocks2, lowband1, lm - 1, fmul(gain, mid), fill);
+                let rebalance = mbits.saturating_sub(remaining_before.saturating_sub(ctx.remaining_bits));
                 if rebalance > 24 && theta.itheta != 0 {
-                    sbits += rebalance - 24;
+                    sbits = sbits.saturating_add(rebalance - 24);
                 }
                 let cm2 = quant_partition(
                     ctx,
@@ -895,7 +1449,7 @@ fn quant_partition(
                     blocks2,
                     lowband2,
                     lm - 1,
-                    gain * side,
+                    fmul(gain, side),
                     fill >> blocks2,
                 );
                 return cm1 | (cm2 << (blocks >> 1));
@@ -908,15 +1462,15 @@ fn quant_partition(
                     blocks2,
                     lowband2,
                     lm - 1,
-                    gain * side,
+                    fmul(gain, side),
                     fill >> blocks2,
                 );
-                let rebalance = sbits - (remaining_before - ctx.remaining_bits);
+                let rebalance = sbits.saturating_sub(remaining_before.saturating_sub(ctx.remaining_bits));
                 if rebalance > 24 && theta.itheta != 16384 {
-                    mbits += rebalance - 24;
+                    mbits = mbits.saturating_add(rebalance - 24);
                 }
                 let cm1 =
-                    quant_partition(ctx, x1, mbits, blocks2, lowband1, lm - 1, gain * mid, fill);
+                    quant_partition(ctx, x1, mbits, blocks2, lowband1, lm - 1, fmul(gain, mid), fill);
                 return cm1 | (cm2 << (blocks >> 1));
             }
         }
@@ -925,12 +1479,12 @@ fn quant_partition(
     // frame budget is overdrawn.
     let mut q = ctx.bits2pulses(n, b);
     let mut curr_bits = ctx.pulses2bits(n, q);
-    ctx.remaining_bits -= curr_bits;
+    ctx.remaining_bits = ctx.remaining_bits.saturating_sub(curr_bits);
     while ctx.remaining_bits < 0 && q > 0 {
-        ctx.remaining_bits += curr_bits;
+        ctx.remaining_bits = ctx.remaining_bits.saturating_add(curr_bits);
         q -= 1;
         curr_bits = ctx.pulses2bits(n, q);
-        ctx.remaining_bits -= curr_bits;
+        ctx.remaining_bits = ctx.remaining_bits.saturating_sub(curr_bits);
     }
     if q != 0 {
         let k = get_pulses(q);
@@ -940,26 +1494,34 @@ fn quant_partition(
     // lowband, per the collapse-mask fill.
     let fill = fill & ((1 << blocks) - 1);
     let cm = if fill == 0 {
-        for v in x.iter_mut() {
-            *v = 0.0;
+        for j in 0..x.len() {
+            x[j] = 0.0;
         }
         0
     } else if lowband.is_none() {
-        for v in x.iter_mut() {
+        for j in 0..x.len() {
             let seed = ctx.lcg();
-            *v = ((seed as i32) >> 20) as f32;
+            let s = if seed >> 31 == 1 {
+                ((seed >> 20).min(4095) as i32).saturating_sub(4096)
+            } else {
+                (seed >> 20).min(4095) as i32
+            };
+            x[j] = i32_f32(clamp_i32(s, -2048, 2047));
         }
         (1 << blocks) - 1
     } else {
-        let lb = lowband.expect("folding source present");
-        for (j, v) in x.iter_mut().enumerate() {
+        let lb = match lowband {
+            Some(lb) => lb,
+            None => &[],
+        };
+        for j in 0..x.len() {
             let seed = ctx.lcg();
             let tmp = if seed & 0x8000 != 0 {
                 1.0 / 256.0
             } else {
                 -1.0 / 256.0
             };
-            *v = lb[j] + tmp;
+            x[j] = fadd(finite_clamp(lb.get(j).copied().unwrap_or(0.0), 16.0), tmp);
         }
         fill
     };
@@ -976,22 +1538,29 @@ fn quant_band_n1(
     y: Option<&mut [f32]>,
     lowband_out: Option<&mut [f32]>,
 ) -> u32 {
+    if x.is_empty() {
+        return 0;
+    }
     let mut sign = false;
     if ctx.remaining_bits >= 1 << BITRES {
         sign = ctx.dec.bits(1) != 0;
-        ctx.remaining_bits -= 1 << BITRES;
+        ctx.remaining_bits = ctx.remaining_bits.saturating_sub(1 << BITRES);
     }
     x[0] = if sign { -1.0 } else { 1.0 };
     if let Some(y) = y {
-        let mut sign = false;
-        if ctx.remaining_bits >= 1 << BITRES {
-            sign = ctx.dec.bits(1) != 0;
-            ctx.remaining_bits -= 1 << BITRES;
+        if !y.is_empty() {
+            let mut sign = false;
+            if ctx.remaining_bits >= 1 << BITRES {
+                sign = ctx.dec.bits(1) != 0;
+                ctx.remaining_bits = ctx.remaining_bits.saturating_sub(1 << BITRES);
+            }
+            y[0] = if sign { -1.0 } else { 1.0 };
         }
-        y[0] = if sign { -1.0 } else { 1.0 };
     }
     if let Some(out) = lowband_out {
-        out[0] = x[0];
+        if !out.is_empty() {
+            out[0] = x[0];
+        }
     }
     1
 }
@@ -1016,49 +1585,63 @@ fn quant_band(
     gain: f32,
     fill: u32,
 ) -> u32 {
-    let n = x.len();
-    if n == 1 {
-        return quant_band_n1(ctx, x, None, lowband_out);
+    // Round 36: clamp crafted tf_change / blocks /
+    // length (tf_res at the i32 extremes shifted and
+    // indexed out of range; blocks == 0 divided).
+    let n = x.len().min(MAX_BAND_BINS);
+    if n == 0 {
+        return 0;
     }
-    let tf_change = ctx.tf_change;
+    if n == 1 {
+        return quant_band_n1(ctx, &mut x[..1], None, lowband_out);
+    }
+    let tf_change = ctx.tf_change.clamp(-3, 3);
+    let blocks = blocks.clamp(1, 8);
     let long_blocks = blocks == 1;
     let mut blocks = blocks;
     let mut n_b = n / blocks;
-    let recombine = tf_change.max(0) as usize;
+    let mut recombine = tf_change.max(0) as usize;
+    while recombine > 0 && blocks.wrapping_shr((recombine & 63) as u32) == 0 {
+        recombine = recombine.saturating_sub(1);
+    }
     let mut lb_buf = [0.0f32; MAX_BAND_BINS];
     let has_lowband = lowband.is_some();
     if let Some(lb) = lowband {
-        lb_buf[..n].copy_from_slice(&lb[..n]);
+        let m = n.min(lb.len());
+        lb_buf[..m].copy_from_slice(&lb[..m]);
+        for j in 0..n {
+            lb_buf[j] = finite_clamp(lb_buf[j], 16.0);
+        }
     }
     let mut fill = fill;
     for k in 0..recombine {
         if has_lowband {
-            haar1(&mut lb_buf[..n], n >> k, 1 << k);
+            haar1(&mut lb_buf[..n], n.wrapping_shr((k & 63) as u32), 1usize.wrapping_shl((k & 63) as u32));
         }
         fill = BIT_INTERLEAVE_TABLE[(fill & 0xF) as usize]
             | (BIT_INTERLEAVE_TABLE[((fill >> 4) & 0xF) as usize] << 2);
     }
-    blocks >>= recombine;
-    n_b <<= recombine;
+    blocks = blocks.wrapping_shr((recombine & 63) as u32);
+    n_b = n_b.wrapping_shl((recombine & 63) as u32);
     let mut time_divide = 0usize;
     let mut tf = tf_change;
     while (n_b & 1) == 0 && tf < 0 {
         if has_lowband {
             haar1(&mut lb_buf[..n], n_b, blocks);
         }
-        fill |= fill << blocks;
+        fill |= fill << blocks.min(31);
         blocks <<= 1;
         n_b >>= 1;
-        time_divide += 1;
-        tf += 1;
+        time_divide = time_divide.saturating_add(1);
+        tf = tf.saturating_add(1);
     }
     let blocks0 = blocks;
     let n_b0 = n_b;
     if blocks0 > 1 && has_lowband {
         deinterleave_hadamard(
             &mut lb_buf[..n],
-            n_b >> recombine,
-            blocks0 << recombine,
+            n_b.wrapping_shr((recombine & 63) as u32),
+            blocks0.wrapping_shl((recombine & 63) as u32),
             long_blocks,
         );
     }
@@ -1067,31 +1650,31 @@ fn quant_band(
     } else {
         None
     };
-    let mut cm = quant_partition(ctx, x, b, blocks, lowband_ref, lm, gain, fill);
+    let mut cm = quant_partition(ctx, &mut x[..n], b, blocks, lowband_ref, lm, gain, fill);
     if blocks0 > 1 {
-        interleave_hadamard(x, n_b >> recombine, blocks0 << recombine, long_blocks);
+        interleave_hadamard(&mut x[..n], n_b.wrapping_shr((recombine & 63) as u32), blocks0.wrapping_shl((recombine & 63) as u32), long_blocks);
     }
     // Undo time-divide, then recombine.
     let mut n_b = n_b0;
     let mut blocks = blocks0;
-    for _ in 0..time_divide {
+    for _step in 0..time_divide {
         blocks >>= 1;
         n_b <<= 1;
-        cm |= cm >> blocks;
-        haar1(x, n_b, blocks);
+        cm |= cm >> blocks.min(31);
+        haar1(&mut x[..n], n_b, blocks);
     }
     for k in 0..recombine {
         cm = BIT_DEINTERLEAVE_TABLE[(cm & 0xF) as usize];
-        haar1(x, n >> k, 1 << k);
+        haar1(&mut x[..n], n.wrapping_shr((k & 63) as u32), 1usize.wrapping_shl((k & 63) as u32));
     }
-    blocks <<= recombine;
+    blocks = blocks.wrapping_shl((recombine & 63) as u32);
     if let Some(out) = lowband_out {
-        let s = sqrt_f32(n as f32);
-        for j in 0..n {
-            out[j] = s * x[j];
+        let s = sqrt_f32(usize_f32(n));
+        for j in 0..n.min(out.len()) {
+            out[j] = finite_clamp(fmul(s, finite_clamp(x[j], 16.0)), 64.0);
         }
     }
-    cm & ((1 << blocks) - 1)
+    cm & (1u32 << blocks.min(30)).saturating_sub(1)
 }
 
 /// Mid/side to left/right with energy
@@ -1100,26 +1683,35 @@ fn quant_band(
 /// gain; both come out unit-norm (or y copies x
 /// when one side would nearly cancel).
 fn stereo_merge(x: &mut [f32], y: &mut [f32], mid: f32) {
+    // Round 36: finite-clamp crafted data / mid (NaN
+    // energies slipped past the cancellation check
+    // into NaN gains; mismatched lengths panicked).
+    let mid = finite_clamp(mid, 16.0);
+    let n = x.len().min(y.len());
     let mut xp = 0.0f32;
     let mut side_e = 0.0f32;
-    for j in 0..x.len() {
-        xp += x[j] * y[j];
-        side_e += y[j] * y[j];
+    for j in 0..n {
+        let xv = finite_clamp(x[j], 16.0);
+        let yv = finite_clamp(y[j], 16.0);
+        x[j] = xv;
+        y[j] = yv;
+        xp = finite_clamp(fadd(xp, fmul(xv, yv)), 1.0e6);
+        side_e = finite_clamp(fadd(side_e, fmul(yv, yv)), 1.0e6);
     }
-    xp *= mid;
-    let el = mid * mid + side_e - 2.0 * xp;
-    let er = mid * mid + side_e + 2.0 * xp;
-    if er < 6e-4 || el < 6e-4 {
-        y.copy_from_slice(x);
+    xp = finite_clamp(fmul(xp, mid), 1.0e6);
+    let el = finite_clamp(fsub(fadd(fmul(mid, mid), side_e), fmul(2.0, xp)), 1.0e6);
+    let er = finite_clamp(fadd(fadd(fmul(mid, mid), side_e), fmul(2.0, xp)), 1.0e6);
+    if !(er >= 6e-4) || !(el >= 6e-4) {
+        y[..n].copy_from_slice(&x[..n]);
         return;
     }
-    let lgain = 1.0 / sqrt_f32(el);
-    let rgain = 1.0 / sqrt_f32(er);
-    for j in 0..x.len() {
-        let l = mid * x[j];
-        let r = y[j];
-        x[j] = lgain * (l - r);
-        y[j] = rgain * (l + r);
+    let lgain = finite_clamp(fdiv(1.0, sqrt_f32(el)), 1.0e6);
+    let rgain = finite_clamp(fdiv(1.0, sqrt_f32(er)), 1.0e6);
+    for j in 0..n {
+        let l = fmul(mid, finite_clamp(x[j], 16.0));
+        let r = finite_clamp(y[j], 16.0);
+        x[j] = finite_clamp(fmul(lgain, fsub(l, r)), 16.0);
+        y[j] = finite_clamp(fmul(rgain, fadd(l, r)), 16.0);
     }
 }
 
@@ -1140,28 +1732,34 @@ fn quant_band_stereo(
     lowband_out: Option<&mut [f32]>,
     fill: u32,
 ) -> u32 {
-    let n = x.len();
+    // Round 36: clamp crafted geometry / budget.
+    let n = x.len().min(y.len()).min(MAX_BAND_BINS);
+    if n == 0 {
+        return 0;
+    }
+    let blocks = blocks.clamp(1, 8);
+    let lm = lm.clamp(-1, 3);
     if n == 1 {
-        return quant_band_n1(ctx, x, Some(y), lowband_out);
+        return quant_band_n1(ctx, &mut x[..1], Some(&mut y[..1]), lowband_out);
     }
     let orig_fill = fill;
     let mut b = b;
     let mut fill = fill;
     let theta = compute_theta(ctx, n as i32, &mut b, blocks, blocks, lm, true, &mut fill);
-    let mid = theta.imid as f32 / 32768.0;
-    let side = theta.iside as f32 / 32768.0;
+    let mid = fdiv(i32_f32(theta.imid), 32768.0);
+    let side = fdiv(i32_f32(theta.iside), 32768.0);
     if n == 2 {
         let sbits = if theta.itheta != 0 && theta.itheta != 16384 {
             1 << BITRES
         } else {
             0
         };
-        let mbits = b - sbits;
+        let mbits = b.saturating_sub(sbits);
         let c = theta.itheta > 8192;
-        ctx.remaining_bits -= theta.qalloc + sbits;
+        ctx.remaining_bits = ctx.remaining_bits.saturating_sub(theta.qalloc.saturating_add(sbits));
         let mut sign = 1.0f32;
         if sbits != 0 {
-            sign = 1.0 - 2.0 * ctx.dec.bits(1) as f32;
+            sign = fsub(1.0, fmul(2.0, u32_f32(ctx.dec.bits(1).min(1))));
         }
         // The larger of mid/side is decoded as a
         // mono band; the other is its rotation.
@@ -1191,50 +1789,50 @@ fn quant_band_stereo(
             )
         };
         if c {
-            x[0] = -sign * y[1];
-            x[1] = sign * y[0];
+            x[0] = fmul(fneg(sign), finite_clamp(y[1], 16.0));
+            x[1] = fmul(sign, finite_clamp(y[0], 16.0));
         } else {
-            y[0] = -sign * x[1];
-            y[1] = sign * x[0];
+            y[0] = fmul(fneg(sign), finite_clamp(x[1], 16.0));
+            y[1] = fmul(sign, finite_clamp(x[0], 16.0));
         }
         for j in 0..n {
-            let tmp = mid * x[j];
-            let yy = side * y[j];
-            x[j] = tmp - yy;
-            y[j] = tmp + yy;
+            let tmp = fmul(mid, finite_clamp(x[j], 16.0));
+            let yy = fmul(side, finite_clamp(y[j], 16.0));
+            x[j] = finite_clamp(fsub(tmp, yy), 16.0);
+            y[j] = finite_clamp(fadd(tmp, yy), 16.0);
         }
         if theta.inv {
-            for v in y.iter_mut() {
-                *v = -*v;
+            for j in 0..n {
+                y[j] = -y[j];
             }
         }
         return cm;
     }
-    let mut mbits = ((b - theta.delta) / 2).clamp(0, b);
-    let mut sbits = b - mbits;
-    ctx.remaining_bits -= theta.qalloc;
+    let mut mbits = ((b.saturating_sub(theta.delta)) / 2).clamp(0, b.max(0));
+    let mut sbits = b.saturating_sub(mbits);
+    ctx.remaining_bits = ctx.remaining_bits.saturating_sub(theta.qalloc);
     let cm;
     if mbits >= sbits {
         let remaining_before = ctx.remaining_bits;
-        cm = quant_band(ctx, x, mbits, blocks, lowband, lm, lowband_out, 1.0, fill);
-        let rebalance = mbits - (remaining_before - ctx.remaining_bits);
+        cm = quant_band(ctx, &mut x[..n], mbits, blocks, lowband, lm, lowband_out, 1.0, fill);
+        let rebalance = mbits.saturating_sub(remaining_before.saturating_sub(ctx.remaining_bits));
         if rebalance > 24 && theta.itheta != 0 {
-            sbits += rebalance - 24;
+            sbits = sbits.saturating_add(rebalance - 24);
         }
-        quant_band(ctx, y, sbits, blocks, None, lm, None, side, fill >> blocks);
+        quant_band(ctx, &mut y[..n], sbits, blocks, None, lm, None, side, fill >> blocks);
     } else {
         let remaining_before = ctx.remaining_bits;
-        quant_band(ctx, y, sbits, blocks, None, lm, None, side, fill >> blocks);
-        let rebalance = sbits - (remaining_before - ctx.remaining_bits);
+        quant_band(ctx, &mut y[..n], sbits, blocks, None, lm, None, side, fill >> blocks);
+        let rebalance = sbits.saturating_sub(remaining_before.saturating_sub(ctx.remaining_bits));
         if rebalance > 24 && theta.itheta != 16384 {
-            mbits += rebalance - 24;
+            mbits = mbits.saturating_add(rebalance - 24);
         }
-        cm = quant_band(ctx, x, mbits, blocks, lowband, lm, lowband_out, 1.0, fill);
+        cm = quant_band(ctx, &mut x[..n], mbits, blocks, lowband, lm, lowband_out, 1.0, fill);
     }
-    stereo_merge(x, y, mid);
+    stereo_merge(&mut x[..n], &mut y[..n], mid);
     if theta.inv {
-        for v in y.iter_mut() {
-            *v = -*v;
+        for j in 0..n {
+            y[j] = -y[j];
         }
     }
     cm
@@ -1251,6 +1849,12 @@ fn quant_band_stereo(
 /// `seed` is the persistent folding/noise LCG
 /// state, updated in place.
 #[allow(clippy::too_many_arguments)]
+/// Band edge as usize, clamped to the table
+/// domain (identity on EBANDS values 0..=100).
+fn eband(i: usize) -> usize {
+    clamp_i32(EBANDS[i.min(21)], 0, 100) as usize
+}
+
 pub fn decode_shape(
     dec: &mut RangeDecoder,
     start: usize,
@@ -1268,9 +1872,21 @@ pub fn decode_shape(
     total_bits: i32,
     seed: &mut u32,
 ) -> CeltShape {
+    // Round 36: clamp crafted parameters to the coded
+    // domain (identity on allocation outputs; lm >= 4,
+    // end > 21, spread >= 4 panicked, extreme
+    // pulses/balance/total_bits overflowed).
+    let lm = lm.min(3);
+    let channels = channels.clamp(1, 2);
+    let start = start.min(21);
+    let end = end.min(21).max(start);
+    let spread = spread.min(3);
+    let intensity = intensity.min(21);
+    let coded_bands = coded_bands.min(21);
+    let total_bits = total_bits.clamp(-262144, 262144);
     let m = 1usize << lm;
     let blocks = if transient { m } else { 1 };
-    let norm_offset = m * EBANDS[start] as usize;
+    let norm_offset = m.saturating_mul(eband(start));
     let mut coeffs = [[0.0f32; MAX_BINS]; 2];
     // Lowband folding sources (reference norm /
     // norm2), sqrt(N)-scaled band copies; the last
@@ -1278,7 +1894,7 @@ pub fn decode_shape(
     // reference sizes these to EBANDS[20] << LM.
     let mut norm = [[0.0f32; MAX_BINS]; 2];
     let mut collapse_masks = [[0u8; NB_EBANDS]; 2];
-    let mut balance = balance;
+    let mut balance = balance.clamp(-262144, 262144);
     let mut dual_stereo = dual_stereo;
     let mut update_lowband = true;
     let mut lowband_offset = 0usize;
@@ -1294,24 +1910,24 @@ pub fn decode_shape(
         memo_next: 0,
     };
     for i in start..end {
-        let n = m * (EBANDS[i + 1] - EBANDS[i]) as usize;
+        let n = clamp_usize(m.saturating_mul(eband(i + 1).saturating_sub(eband(i))), 0, 176);
         let tell = ctx.dec.tell_frac();
         if i != start {
-            balance -= tell;
+            balance = balance.saturating_sub(tell);
         }
-        let remaining_bits = total_bits - tell - 1;
+        let remaining_bits = total_bits.saturating_sub(tell).saturating_sub(1);
         ctx.remaining_bits = remaining_bits;
         ctx.band = i;
-        ctx.tf_change = tf_res[i];
+        ctx.tf_change = tf_res[i].clamp(-3, 3);
         let b = if i < coded_bands {
             let curr_balance = balance / 3.min(coded_bands - i) as i32;
-            (remaining_bits + 1)
-                .min(pulses[i] + curr_balance)
+            (remaining_bits.saturating_add(1))
+                .min(pulses[i].clamp(-65536, 65536).saturating_add(curr_balance))
                 .clamp(0, 16383)
         } else {
             0
         };
-        if m * EBANDS[i] as usize >= n + norm_offset && (update_lowband || lowband_offset == 0) {
+        if m.saturating_mul(eband(i)) >= n.saturating_add(norm_offset) && (update_lowband || lowband_offset == 0) {
             lowband_offset = i;
         }
         // Effective lowband and its collapse-mask
@@ -1320,7 +1936,7 @@ pub fn decode_shape(
         let mut eff_lowband: Option<usize> = None;
         let (mut x_cm, mut y_cm) = ((1u32 << blocks) - 1, (1u32 << blocks) - 1);
         if lowband_offset != 0 && (spread != SPREAD_AGGRESSIVE || blocks > 1 || tf_res[i] < 0) {
-            let eff = (m * EBANDS[lowband_offset] as usize).saturating_sub(norm_offset + n);
+            let eff = m.saturating_mul(eband(lowband_offset)).saturating_sub(norm_offset.saturating_add(n));
             eff_lowband = Some(eff);
             // Bands overlapping the folding source:
             // fold_start walks down to the first band
@@ -1330,59 +1946,79 @@ pub fn decode_shape(
             // the reference; EBANDS[0] = 0 and
             // EBANDS[21] bound them).
             let mut fold_start = lowband_offset;
-            loop {
+            while fold_start > 0 {
                 fold_start -= 1;
-                if m * EBANDS[fold_start] as usize <= eff + norm_offset {
+                if m.saturating_mul(eband(fold_start)) <= eff.saturating_add(norm_offset) {
                     break;
                 }
             }
             let mut fold_end = lowband_offset - 1;
-            loop {
+            while fold_end < 21 {
                 fold_end += 1;
-                if m * EBANDS[fold_end] as usize >= eff + norm_offset + n {
+                if m.saturating_mul(eband(fold_end)) >= eff.saturating_add(norm_offset).saturating_add(n) {
                     break;
                 }
             }
             x_cm = 0;
             y_cm = 0;
             for fold_i in fold_start..fold_end {
-                x_cm |= collapse_masks[0][fold_i] as u32;
-                y_cm |= collapse_masks[1][fold_i] as u32;
+                x_cm |= collapse_masks[0][fold_i.min(20)] as u32;
+                y_cm |= collapse_masks[1][fold_i.min(20)] as u32;
             }
         }
         if dual_stereo && i == intensity {
             dual_stereo = false;
             // Norm becomes the channel average.
-            for j in 0..(m * EBANDS[i] as usize - norm_offset) {
-                norm[0][j] = (norm[0][j] + norm[1][j]) / 2.0;
+            for j in 0..m.saturating_mul(eband(i)).saturating_sub(norm_offset).min(MAX_BINS) {
+                norm[0][j] = finite_clamp(
+                    fdiv(fadd(finite_clamp(norm[0][j], 64.0), finite_clamp(norm[1][j], 64.0)), 2.0),
+                    64.0,
+                );
             }
         }
-        let xoff = m * EBANDS[i] as usize;
+        let xoff = clamp_usize(m.saturating_mul(eband(i)), 0, 800usize.saturating_sub(n));
         let last = i == end - 1;
         // Copy folding sources out so the norm
         // buffers can be written in the same call.
         let mut lb0_buf = [0.0f32; MAX_BAND_BINS];
         let mut lb1_buf = [0.0f32; MAX_BAND_BINS];
-        let lb0 = eff_lowband.map(|eff| {
-            lb0_buf[..n].copy_from_slice(&norm[0][eff..eff + n]);
-            &lb0_buf[..n]
-        });
-        let lb1 = eff_lowband.map(|eff| {
-            lb1_buf[..n].copy_from_slice(&norm[1][eff..eff + n]);
-            &lb1_buf[..n]
-        });
+        let lb0 = match eff_lowband {
+            Some(eff) => {
+                let eff = clamp_usize(eff, 0, MAX_BINS.saturating_sub(n));
+                for j in 0..n {
+                    lb0_buf[j] = norm[0].get(eff.saturating_add(j)).copied().unwrap_or(0.0);
+                }
+                Some(&lb0_buf[..n])
+            }
+            None => None,
+        };
+        let lb1 = match eff_lowband {
+            Some(eff) => {
+                let eff = clamp_usize(eff, 0, MAX_BINS.saturating_sub(n));
+                for j in 0..n {
+                    lb1_buf[j] = norm[1].get(eff.saturating_add(j)).copied().unwrap_or(0.0);
+                }
+                Some(&lb1_buf[..n])
+            }
+            None => None,
+        };
         let (coeff0, coeff1) = coeffs.split_at_mut(1);
         let (norm0, norm1) = norm.split_at_mut(1);
+        let out_idx = clamp_usize(
+            xoff.saturating_sub(norm_offset),
+            0,
+            MAX_BINS.saturating_sub(n),
+        );
         let out0 = if last {
             None
         } else {
-            Some(&mut norm0[0][xoff - norm_offset..xoff - norm_offset + n])
+            Some(&mut norm0[0][out_idx..out_idx.saturating_add(n)])
         };
         if dual_stereo {
             let out1 = if last {
                 None
             } else {
-                Some(&mut norm1[0][xoff - norm_offset..xoff - norm_offset + n])
+                Some(&mut norm1[0][out_idx..out_idx.saturating_add(n)])
             };
             let cmx = quant_band(
                 &mut ctx,
@@ -1406,8 +2042,8 @@ pub fn decode_shape(
                 1.0,
                 y_cm,
             );
-            collapse_masks[0][i] = cmx as u8;
-            collapse_masks[1][i] = cmy as u8;
+            collapse_masks[0][i] = cmx.min(255) as u8;
+            collapse_masks[1][i] = cmy.min(255) as u8;
         } else if channels == 2 {
             let cm = quant_band_stereo(
                 &mut ctx,
@@ -1420,8 +2056,8 @@ pub fn decode_shape(
                 out0,
                 x_cm | y_cm,
             );
-            collapse_masks[0][i] = cm as u8;
-            collapse_masks[1][i] = cm as u8;
+            collapse_masks[0][i] = cm.min(255) as u8;
+            collapse_masks[1][i] = cm.min(255) as u8;
         } else {
             let cm = quant_band(
                 &mut ctx,
@@ -1434,11 +2070,11 @@ pub fn decode_shape(
                 1.0,
                 x_cm | y_cm,
             );
-            collapse_masks[0][i] = cm as u8;
-            collapse_masks[1][i] = cm as u8;
+            collapse_masks[0][i] = cm.min(255) as u8;
+            collapse_masks[1][i] = cm.min(255) as u8;
         }
-        update_lowband = b > (n as i32) << BITRES;
-        balance += pulses[i] + tell;
+        update_lowband = b > (clamp_usize(n, 0, 176) as i32).wrapping_shl(BITRES as u32);
+        balance = balance.saturating_add(pulses[i].clamp(-65536, 65536)).saturating_add(tell);
     }
     *seed = ctx.seed;
     if channels == 1 {

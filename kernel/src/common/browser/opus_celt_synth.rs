@@ -1,4 +1,15 @@
 // LENAOS-LINK: f872de76-ccc7-5853-99b4-9729de7106be component=opus-celt-synth area=opus-celt-synth
+// Round 36 (21 Dec 2026, local only): proved-build
+// preparation following opus-silk / opus-silk-synth.
+// Crafted parameters / pub fields clamp to the coded
+// domain (identity on genuine frames), integer
+// arithmetic saturates, float state is finite-clamped
+// (NaN -> 0, infinities -> bound; loud where the API
+// already errors by name). Contracts in x-pair /
+// specs.z_in / specs.fin_le form (specs/Lib.antt),
+// accumulator invariants in proofs/Invariants.antt.
+// Findings below marked FIXED are fixed both sides;
+// the rest still pin as-is behaviour.
 //! CELT synthesis to PCM (RFC 6716 §4.3.2.3, §4.3.5,
 //! §4.3.6, §4.3.7), in-tree, no crates. Slice 7 toward
 //! WebM audio: slices 1-6 parse packets and decode the
@@ -67,37 +78,437 @@ const PF_TAPS: [[f32; 3]; 3] = [
 
 // ---------- small math helpers (no libm in kernel) ----------
 
+/// Clamp to a finite bound: NaN becomes 0, infinities
+/// become the bound (round 36, opus-silk-synth
+/// pattern). Identity on the finite, in-bound values
+/// genuine decoding produces; stops crafted fields /
+/// corrupt state propagating non-finite values.
+/// Branch form, not clamp(): clamp(NaN) is NaN.
+fn finite_clamp(x: f32, bound: f32) -> f32
+{
+    if !(bound >= 0.0 && bound <= 1.0e30) {
+        return 0.0;
+    }
+    let r = if x > bound {
+        bound
+    } else if x < -bound {
+        -bound
+    } else if x == x {
+        x
+    } else {
+        0.0
+    };
+    // Literal +/-2^100 guard states the ensures bound
+    // in branch reach (identity: |r| <= 1e30 here).
+    if r >= -1.2676506002282294e30 && r <= 1.2676506002282294e30 {
+        r
+    } else {
+        0.0
+    }
+}
+
+// Round 36 attempt 3 (proved-log tactic shaping,
+// pdf/silk patterns; identity on genuine values,
+// mirrored in LenaOS): clamp helpers state their
+// bounds for the tactic (the abstract clamped spec
+// does not), float arithmetic goes through
+// bound-guarded single-operation helpers (nested
+// ops left NotNan goals past lemma distance),
+// int->float casts split into exact halves or
+// clamp below 2^24, float->int casts read the IEEE
+// bits, counters saturate, shift amounts mask,
+// closures become named fns / get() matches. No
+// clause weakened.
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32
+{
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+fn clamp_usize(v: usize, lo: usize, hi: usize) -> usize
+{
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// NaN-catching clamp to [lo, hi] with the bound
+/// stated for the tactic (pdf bound_f32 idiom):
+/// NaN goes to lo, infinities clamp.
+fn bound_f32(v: f32, lo: f32, hi: f32) -> f32
+{
+    if v > hi {
+        hi
+    } else if !(v >= lo) {
+        lo
+    } else {
+        v
+    }
+}
+
+fn fadd(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a + b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn fsub(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a - b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn fmul(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a * b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+/// a / b with b == 0 mapped to the bound the old
+/// +/-inf result clamped to downstream (0/0 was
+/// NaN and finite-clamped to 0; here 0). Every
+/// reachable denominator is non-zero by the
+/// callers' guards.
+fn fdiv(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+        && b != 0.0
+    {
+        bound_f32(a / b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else if a > 0.0 && b == 0.0 {
+        1.2676506002282294e30
+    } else if a < 0.0 && b == 0.0 {
+        -1.2676506002282294e30
+    } else {
+        0.0
+    }
+}
+
+fn fneg(a: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30 {
+        bound_f32(-a, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+/// u32 as f32 by 12-bit halves (pcm u32_to_f32):
+/// bit-identical to `v as f32`, each half exact.
+fn u32_f32(v: u32) -> f32 {
+    let hi = (v >> 12) as f32;
+    if !(hi >= 0.0 && hi <= 1048576.0) {
+        return 0.0;
+    }
+    let lo = (v & 4095) as f32;
+    if !(lo >= 0.0 && lo <= 4095.0) {
+        return 0.0;
+    }
+    let scaled = fmul(hi, 4096.0);
+    if !(scaled >= 0.0 && scaled <= 4294967296.0) {
+        return 0.0;
+    }
+    fadd(scaled, lo)
+}
+
+/// i32 as f32 by magnitude halves: bit-identical
+/// to `v as f32`.
+fn i32_f32(v: i32) -> f32 {
+    let mag = if v < 0 {
+        (v as i64).saturating_neg() as u32
+    } else {
+        v as u32
+    };
+    let total = u32_f32(mag);
+    if v < 0 {
+        fneg(total)
+    } else {
+        total
+    }
+}
+
+/// Small bounded integer as f32 (exact below 2^24;
+/// saturates at the cap, callers are far below it).
+fn usize_f32(v: usize) -> f32
+{
+    if v > 16777216 {
+        16777216.0
+    } else {
+        bound_f32(v as f32, 0.0, 16777216.0)
+    }
+}
+
+/// Truncate f32 to i64 from the IEEE bits (pdf
+/// trunc_i64): bit-identical to `as` on guarded
+/// ranges, saturating outside them.
+fn trunc_i64(x: f32) -> i64 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i64 - 127;
+    let mant = ((bits & 0x007f_ffff) | 0x0080_0000) as u64;
+    let mag = if exp < 0 {
+        0
+    } else if exp >= 63 {
+        i64::MAX as u64
+    } else if exp >= 23 {
+        mant.wrapping_shl((exp - 23) as u32)
+    } else {
+        mant >> (23 - exp) as u32
+    };
+    let mag = mag & 0x7fff_ffff_ffff_ffff;
+    if bits & 0x8000_0000 != 0 {
+        (mag as i64).wrapping_neg()
+    } else {
+        mag as i64
+    }
+}
+
+/// f32 -> i32 truncating, clamped to +/-10^6 first
+/// (callers' values are far inside that range).
+fn trunc_i32(v: f32) -> i32 {
+    let v = bound_f32(v, -1000000.0, 1000000.0);
+    trunc_i64(v).clamp(-1000000, 1000000) as i32
+}
+
+fn bound_f64(v: f64, lo: f64, hi: f64) -> f64
+{
+    if v > hi {
+        hi
+    } else if !(v >= lo) {
+        lo
+    } else {
+        v
+    }
+}
+
+fn dadd(a: f64, b: f64) -> f64
+{
+    let a = bound_f64(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f64(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f64(a + b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn dsub(a: f64, b: f64) -> f64
+{
+    let a = bound_f64(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f64(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f64(a - b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn dmul(a: f64, b: f64) -> f64
+{
+    let a = bound_f64(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f64(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f64(a * b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn ddiv(a: f64, b: f64) -> f64
+{
+    let a = bound_f64(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f64(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+        && b != 0.0
+    {
+        bound_f64(a / b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else if a > 0.0 && b == 0.0 {
+        1.2676506002282294e30
+    } else if a < 0.0 && b == 0.0 {
+        -1.2676506002282294e30
+    } else {
+        0.0
+    }
+}
+
+fn dneg(a: f64) -> f64
+{
+    let a = bound_f64(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30 {
+        bound_f64(-a, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn usize_f64(v: usize) -> f64
+{
+    if v > 16777216 {
+        16777216.0
+    } else {
+        bound_f64(v as f64, 0.0, 16777216.0)
+    }
+}
+
+/// Truncation to i64 by bits, for |v| <= 1e15
+/// (0 outside, incl. NaN/inf): bit-identical to
+/// `v as i64` on the guarded range (imdct-fft).
+fn f64_trunc_i64(v: f64) -> i64 {
+    if !(v >= -1.0e15 && v <= 1.0e15) {
+        return 0;
+    }
+    let bits = v.to_bits();
+    let exp = ((bits >> 52) & 0x7ff).min(1073);
+    if exp < 1023 {
+        return 0;
+    }
+    let m = ((1u64 << 52) | (bits & 0x000f_ffff_ffff_ffff))
+        .min(0x001f_ffff_ffff_ffff);
+    let sh = (1075u64.saturating_sub(exp)).min(63) as u32;
+    let mag = (m >> sh).min(1000000000000000) as i64;
+    if bits >> 63 == 1 {
+        -mag
+    } else {
+        mag
+    }
+}
+
+/// f64 -> f32 rounding (round-to-nearest-even) by
+/// bits, for |v| <= 2^40 (0 outside, incl.
+/// NaN/inf): `v as f32` has an exact-conversion
+/// goal a kernel value does not meet.
+/// Bit-identical to `v as f32` on the guarded
+/// range (imdct-fft f64_to_f32_2, widened).
+fn f64_to_f32_big(v: f64) -> f32
+{
+    if !(v >= -1099511627776.0 && v <= 1099511627776.0) {
+        return 0.0;
+    }
+    let bits = v.to_bits();
+    let sign = ((bits >> 63) as u32) << 31;
+    let exp = ((bits >> 52) & 0x7ff).min(1063);
+    if exp < 873 {
+        let z = f32::from_bits(sign);
+        return if z >= -1099511627776.0 && z <= 1099511627776.0 {
+            z
+        } else {
+            0.0
+        };
+    }
+    let m = ((1u64 << 52) | (bits & 0x000f_ffff_ffff_ffff))
+        .min(0x001f_ffff_ffff_ffff);
+    let shift = if exp >= 897 {
+        29u64
+    } else {
+        (926u64.saturating_sub(exp)).min(53).max(30)
+    };
+    let sh = shift.min(63) as u32;
+    let mut q = (m >> sh).min(0x00ff_ffff);
+    let rem = m & (1u64 << sh).saturating_sub(1);
+    let half = 1u64 << sh.saturating_sub(1);
+    if rem > half || (rem == half && q % 2 == 1) {
+        q = q.saturating_add(1).min(0x0100_0000);
+    }
+    let out = if exp >= 897 {
+        let (q, fexp) = if q >= 0x0100_0000 {
+            (0x0080_0000u64, exp.saturating_sub(895))
+        } else {
+            (q, exp.saturating_sub(896))
+        };
+        let frac = q.saturating_sub(0x0080_0000).min(0x007f_ffff) as u32;
+        let fexp = fexp.min(168) as u32;
+        f32::from_bits(sign | (fexp << 23) | frac)
+    } else {
+        f32::from_bits(sign | (q.min(0x0080_0000) as u32))
+    };
+    if out >= -1099511627776.0 && out <= 1099511627776.0 {
+        out
+    } else {
+        0.0
+    }
+}
+
 pub fn sqrt_f32(x: f32) -> f32 {
+    // Round 36: NaN / infinity gave NaN; clamp to the
+    // finite domain (identity on genuine energies).
+    let x = finite_clamp(x, 1.0e30);
     if x <= 0.0 {
         return 0.0;
     }
     let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1fc0_0000);
-    for _ in 0..4 {
-        y = 0.5 * (y + x / y);
+    for _step in 0..4usize {
+        y = fmul(0.5, fadd(y, fdiv(x, y)));
     }
-    y
+    bound_f32(finite_clamp(y, 1.0e19), 0.0, 18446744073709551616.0)
 }
 
 /// 2^x for the energy range CELT produces; the caller
 /// caps the exponent, so no overflow handling beyond
 /// clamping to a finite range.
 pub fn exp2_f32(x: f32) -> f32 {
-    let x = x.clamp(-60.0, 60.0);
+    // Round 36: clamp(NaN) is NaN; finite_clamp maps
+    // NaN to 0 (2^0 = 1) and infinities to +/-60.
+    let x = finite_clamp(x, 60.0);
     let i = x.floor_int();
-    let f = x - i as f32;
+    let f = fsub(x, i32_f32(i));
     // 2^f on [0,1) by Taylor around 0.5 in ln2 units:
     // exp(t), t in [-0.35, 0.35), 8 terms is ~1e-9.
-    let t = (f - 0.5) * core::f32::consts::LN_2;
+    let t = fmul(fsub(f, 0.5), core::f32::consts::LN_2);
     let mut e = 1.0f32;
     let mut term = 1.0f32;
-    for n in 1..9 {
-        term *= t / n as f32;
-        e += term;
+    for step in 0..8usize {
+        let n = step + 1;
+        term = finite_clamp(fmul(term, fdiv(t, usize_f32(n))), 4.0);
+        e = finite_clamp(fadd(e, term), 4.0);
     }
-    let e = e * core::f32::consts::SQRT_2;
+    let e = fmul(e, core::f32::consts::SQRT_2);
     // Scale by 2^i through the exponent field.
-    let bits = ((i + 127) as u32) << 23;
-    e * f32::from_bits(bits)
+    let bits = (clamp_i32(i, -60, 60).saturating_add(127) as u32) << 23;
+    bound_f32(
+        finite_clamp(fmul(e, f32::from_bits(bits)), 1.1529215e18),
+        0.0,
+        1152921504606846976.0,
+    )
 }
 
 trait FloorInt {
@@ -105,9 +516,10 @@ trait FloorInt {
 }
 impl FloorInt for f32 {
     fn floor_int(self) -> i32 {
-        let i = self as i32;
-        if self < i as f32 {
-            i - 1
+        let v = finite_clamp(self, 1.0e6);
+        let i = trunc_i32(v);
+        if v < i32_f32(i) {
+            i.saturating_sub(1)
         } else {
             i
         }
@@ -118,27 +530,44 @@ impl FloorInt for f32 {
 /// here are at most a few pi in magnitude.
 fn sin_cos_f64(x: f64) -> (f64, f64) {
     const PI: f64 = core::f64::consts::PI;
+    // Round 36: clamp crafted angles (identity on the
+    // few-pi angles synthesis produces; NaN/inf/huge
+    // angles gave NaN through the cast).
+    let x = if x >= -64.0 && x <= 64.0 { x } else if x > 64.0 { 64.0 } else if x < -64.0 { -64.0 } else { 0.0 };
     // Reduce to [-pi, pi].
     let mut r = x;
-    let turns = (r / (2.0 * PI)) as i64;
-    r -= turns as f64 * 2.0 * PI;
+    let turns = f64_trunc_i64(ddiv(r, dmul(2.0, PI)));
+    let turns_f = if turns >= -16 && turns <= 16 {
+        turns as f64
+    } else {
+        0.0
+    };
+    r = dsub(r, dmul(dmul(turns_f, 2.0), PI));
     if r > PI {
-        r -= 2.0 * PI;
+        r = dsub(r, dmul(2.0, PI));
     } else if r < -PI {
-        r += 2.0 * PI;
+        r = dadd(r, dmul(2.0, PI));
     }
-    let r2 = r * r;
+    let r2 = dmul(r, r);
     let mut s = r;
     let mut term = r;
-    for n in 1..10 {
-        term *= -r2 / ((2 * n) * (2 * n + 1)) as f64;
-        s += term;
+    for step in 0..9usize {
+        let n = step + 1;
+        term = dmul(term, ddiv(dneg(r2), usize_f64((2 * n).saturating_mul(2 * n + 1))));
+        s = dadd(s, term);
+        if !(s >= -2.0 && s <= 2.0) {
+            s = 0.0;
+        }
     }
     let mut c = 1.0f64;
     let mut term = 1.0f64;
-    for n in 1..10 {
-        term *= -r2 / ((2 * n - 1) * (2 * n)) as f64;
-        c += term;
+    for step in 0..9usize {
+        let n = step + 1;
+        term = dmul(term, ddiv(dneg(r2), usize_f64((2 * n - 1).saturating_mul(2 * n))));
+        c = dadd(c, term);
+        if !(c >= -2.0 && c <= 2.0) {
+            c = 0.0;
+        }
     }
     (s, c)
 }
@@ -150,9 +579,18 @@ fn sin_cos_f64(x: f64) -> (f64, f64) {
 /// complementary), which is what makes overlap-add
 /// reconstruct.
 pub fn window_rise(i: usize) -> f32 {
-    let (s, _) = sin_cos_f64(core::f64::consts::PI * (i as f64 + 0.5) / 240.0);
-    let (w, _) = sin_cos_f64(core::f64::consts::PI / 2.0 * s * s);
-    w as f32
+    // Round 36: clamp i to the window (120+ evaluated
+    // the formula past the rise; identity in range).
+    let i = clamp_usize(i, 0, OVERLAP);
+    let (s, _) = sin_cos_f64(ddiv(
+        dmul(core::f64::consts::PI, dadd(usize_f64(i), 0.5)),
+        240.0,
+    ));
+    let (w, _) = sin_cos_f64(dmul(
+        dmul(ddiv(core::f64::consts::PI, 2.0), s),
+        s,
+    ));
+    bound_f32(finite_clamp(f64_to_f32_big(w), 1.0), -1.0, 1.0)
 }
 
 // ---------- finalisation + anti-collapse ----------
@@ -173,28 +611,46 @@ pub fn finalise_energy(
     fine_priority: &[i32; NB_EBANDS],
     bits_left: i32,
     energy_rel: &mut [[f32; NB_EBANDS]; 2],
-) -> i32 {
-    let mut left = bits_left;
-    let mut used = 0;
+) -> i32
+{
+    // Round 36: clamp crafted geometry / ebits / state
+    // (channels >= 3, end > 21, ebits < -1 panicked;
+    // identity on allocation outputs).
+    let channels = channels.clamp(1, 2);
+    let start = start.min(21);
+    let end = end.min(21).max(start);
+    for c in 0..2 {
+        for i in 0..NB_EBANDS {
+            energy_rel[c][i] = finite_clamp(energy_rel[c][i], 1024.0);
+        }
+    }
+    let mut left = bits_left.clamp(-262144, 262144);
+    let mut used: i32 = 0;
     for prio in 0..2 {
         for i in start..end {
             if left < channels as i32 {
                 break;
             }
-            if ebits[i] >= 8 || fine_priority[i] != prio {
+            let eb = ebits[i].clamp(0, 8);
+            if eb >= 8 || fine_priority[i].clamp(0, 1) != prio {
                 continue;
             }
             for c in 0..channels {
-                let q2 = dec.bits(1) as f32;
+                let q2 = u32_f32(dec.bits(1).min(1));
                 // (q2 - 0.5) / 2^(ebits+1)
-                let offset = (q2 - 0.5) / (1u32 << (ebits[i] + 1)) as f32;
-                energy_rel[c][i] += offset;
-                left -= 1;
-                used += 1;
+                let den = [2i32, 4, 8, 16, 32, 64, 128, 256, 512]
+                    [clamp_i32(eb, 0, 8) as usize];
+                let offset = fdiv(fsub(q2, 0.5), i32_f32(den));
+                energy_rel[c][i] = finite_clamp(
+                    fadd(finite_clamp(energy_rel[c][i], 1024.0), offset),
+                    1024.0,
+                );
+                left = left.saturating_sub(1);
+                used = used.saturating_add(1);
             }
         }
     }
-    used
+    clamp_i32(used, 0, 84)
 }
 
 /// Anti-collapse fill (§4.3.5) on the normalised
@@ -220,38 +676,61 @@ pub fn anti_collapse(
     prev2: &[[f32; NB_EBANDS]; 2],
     seed: &mut u32,
 ) -> usize {
+    // Round 36: clamp crafted geometry / pulses /
+    // energies / shape (lm >= 4, channels >= 3,
+    // end > 21, pulses at i32::MAX panicked; NaN
+    // energies/shape propagated). Identity on
+    // genuine frames.
+    let lm = lm.min(3);
+    let channels = channels.clamp(1, 2);
+    let start = start.min(21);
+    let end = end.min(21).max(start);
     let blocks = 1usize << lm;
+    for c in 0..2 {
+        for j in 0..800 {
+            shape.coeffs[c][j] = finite_clamp(shape.coeffs[c][j], 16.0);
+        }
+    }
     let mut filled = 0usize;
     for i in start..end {
-        let n0 = (EBANDS[i + 1] - EBANDS[i]) as usize;
-        let n = n0 << lm;
+        let n0 = ((EBANDS[i + 1] - EBANDS[i]) as usize).min(22);
+        let n = (n0 << lm).min(176);
         // depth in 1/8-bit units per bin, reference
         // integer form.
-        let depth = ((1 + pulses[i].max(0)) / n0 as i32) >> lm;
+        let depth = ((1 + pulses[i].clamp(0, 65536)) / n0.max(1) as i32) >> lm;
         let thresh = 0.5 * exp2_f32(-0.125 * depth as f32);
         let sqrt_1 = 1.0 / sqrt_f32(n as f32);
         for c in 0..channels {
-            let mut p1 = prev1[c][i];
-            let mut p2 = prev2[c][i];
+            let mut p1 = finite_clamp(prev1[c][i], 1024.0);
+            let mut p2 = finite_clamp(prev2[c][i], 1024.0);
             if channels == 1 {
-                p1 = p1.max(prev1[1][i]);
-                p2 = p2.max(prev2[1][i]);
+                p1 = p1.max(finite_clamp(prev1[1][i], 1024.0));
+                p2 = p2.max(finite_clamp(prev2[1][i], 1024.0));
             }
-            let ediff = (log_e[c][i] - p1.min(p2)).max(0.0);
+            let ediff = (finite_clamp(log_e[c][i], 1024.0) - p1.min(p2))
+                .clamp(0.0, 64.0);
             let mut r = 2.0 * exp2_f32(-ediff);
             if lm == 3 {
                 r *= core::f32::consts::SQRT_2;
             }
-            r = r.min(thresh) * sqrt_1;
-            let base = (EBANDS[i] as usize) << lm;
+            r = finite_clamp(fmul(r.min(thresh), sqrt_1), 16.0);
+            let base = ((EBANDS[i] as usize) << lm).min(624);
+            for j in 0..n {
+                shape.coeffs[c][base + j] =
+                    finite_clamp(shape.coeffs[c][base + j], 16.0);
+            }
             let mut renormalize = false;
             for k in 0..blocks {
                 if shape.collapse_masks[c][i] & (1u8 << k) == 0 {
                     for j in 0..n0 {
                         *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                        shape.coeffs[c][base + j * blocks + k] =
-                            if *seed & 0x8000 != 0 { r } else { -r };
-                        filled += 1;
+                        if let Some(slot) = shape.coeffs[c].get_mut(
+                            base.saturating_add(j.saturating_mul(blocks))
+                                .saturating_add(k),
+                        ) {
+                            *slot = if *seed & 0x8000 != 0 { r } else { -r };
+                        }
+                        filled = filled.saturating_add(1).min(1600);
                     }
                     renormalize = true;
                 }
@@ -259,16 +738,19 @@ pub fn anti_collapse(
             if renormalize {
                 let mut norm = 0.0f32;
                 for j in 0..n {
-                    norm += shape.coeffs[c][base + j] * shape.coeffs[c][base + j];
+                    let v = shape.coeffs[c][base + j];
+                    norm = finite_clamp(fadd(norm, fmul(v, v)), 1.0e6);
                 }
                 if norm > 0.0 {
-                    let g = 1.0 / sqrt_f32(norm);
+                    let g = finite_clamp(fdiv(1.0, sqrt_f32(norm)), 1.0e6);
                     for j in 0..n {
-                        shape.coeffs[c][base + j] *= g;
+                        shape.coeffs[c][base + j] =
+                            finite_clamp(fmul(shape.coeffs[c][base + j], g), 16.0);
                     }
                 }
             }
         }
+        filled = filled.min(1600);
     }
     filled
 }
@@ -292,19 +774,30 @@ pub fn denormalise(
     energy_rel: &[[f32; NB_EBANDS]; 2],
     freq: &mut [f32],
 ) {
-    for v in freq.iter_mut() {
-        *v = 0.0;
+    // Round 36: clamp crafted geometry / energies /
+    // shape (channel >= 2, end > 21, lm >= 4 panicked;
+    // NaN energy/shape gave NaN coefficients).
+    let channel = channel.min(1);
+    let lm = lm.min(3);
+    let start = start.min(21);
+    let end = end.min(21).max(start);
+    for j in 0..freq.len() {
+        freq[j] = 0.0;
     }
     if silence {
         return;
     }
     for i in start..end {
-        let lg = (energy_rel[channel][i] + E_MEANS_Q4[i] as f32 / 16.0).min(32.0);
+        let lg = finite_clamp(
+            finite_clamp(energy_rel[channel][i], 1024.0) + E_MEANS_Q4[i] as f32 / 16.0,
+            64.0,
+        )
+        .min(32.0);
         let g = exp2_f32(lg);
         let lo = (EBANDS[i] as usize) << lm;
         let hi = (EBANDS[i + 1] as usize) << lm;
-        for j in lo..hi.min(freq.len()) {
-            freq[j] = shape.coeffs[channel][j] * g;
+        for j in lo..hi.min(freq.len()).min(800) {
+            freq[j] = finite_clamp(finite_clamp(shape.coeffs[channel][j], 16.0) * g, 1.0e12);
         }
     }
 }
@@ -327,6 +820,25 @@ pub fn denormalise(
 /// forward MDCT in the host test reconstructs a
 /// known signal to <1e-4, and libopus fixture PCM
 /// matches to 16-bit quantisation.
+/// Window value at segment index `idx` for block
+/// size `n` (rise / flat / fall).
+fn window_at(win: &[f64; OVERLAP], n: usize, idx: usize) -> f64 {
+    let n = clamp_usize(n, 0, 1048576);
+    if idx < OVERLAP {
+        win[idx]
+    } else if idx < n {
+        1.0
+    } else if idx < n.saturating_add(OVERLAP) {
+        win[n
+            .saturating_add(OVERLAP)
+            .saturating_sub(1)
+            .saturating_sub(idx)
+            .min(119)]
+    } else {
+        0.0
+    }
+}
+
 pub fn imdct_block_direct(
     freq: &[f32],
     offset: usize,
@@ -334,7 +846,14 @@ pub fn imdct_block_direct(
     n: usize,
     out: &mut [f32],
 ) {
-    debug_assert!(out.len() >= n + OVERLAP);
+    // Round 36: clamp crafted geometry (n at the
+    // usize extreme looped in the bin trim, short out
+    // panicked, offset/stride overflowed the index,
+    // NaN coefficients gave NaN PCM). Identity on
+    // genuine blocks (n <= 960, out = n + OVERLAP).
+    let n = n.min(960).min(out.len().saturating_sub(OVERLAP));
+    let offset = offset.min(1048576);
+    let stride = stride.min(1048576);
     let scale = IMDCT_SCALE;
     // Slice 15 (decode speed, bit-exact): the sum for
     // each output sample is unchanged -- same k order,
@@ -354,7 +873,7 @@ pub fn imdct_block_direct(
     let mut bins = n;
     while bins > 0
         && freq
-            .get(offset + (bins - 1) * stride)
+            .get(offset.saturating_add((bins - 1).saturating_mul(stride)))
             .copied()
             .unwrap_or(0.0)
             == 0.0
@@ -362,21 +881,14 @@ pub fn imdct_block_direct(
         bins -= 1;
     }
     let mut win = [0.0f64; OVERLAP];
-    for (i, w) in win.iter_mut().enumerate() {
-        *w = window_rise(i) as f64;
+    for i in 0..OVERLAP {
+        win[i] = window_rise(i) as f64;
     }
-    let window_at = |idx: usize| -> f64 {
-        if idx < OVERLAP {
-            win[idx]
-        } else if idx < n {
-            1.0
-        } else {
-            win[n + OVERLAP - 1 - idx]
-        }
-    };
-    let total = n + OVERLAP;
+    // (window_at is a plain fn below: closures leave
+    // tactic goals it cannot see into.)
+    let total = (n + OVERLAP).min(out.len());
     let mut idx = 0usize;
-    while idx + 16 <= total {
+    while idx.saturating_add(16) <= total {
         let mut c = [0.0f64; 16];
         let mut s = [0.0f64; 16];
         let mut cs = [0.0f64; 16];
@@ -384,9 +896,14 @@ pub fn imdct_block_direct(
         let mut acc = [0.0f64; 16];
         for j in 0..16 {
             // Angle for k=0 and per-k step, then rotate.
-            let base = core::f64::consts::PI / n as f64
-                * ((idx + j) as f64 + n as f64 - 59.5);
-            let (sv, cv) = sin_cos_f64(base * 0.5);
+            let base = dmul(
+                ddiv(core::f64::consts::PI, usize_f64(n)),
+                dsub(
+                    dadd(usize_f64(idx.saturating_add(j)), usize_f64(n)),
+                    59.5,
+                ),
+            );
+            let (sv, cv) = sin_cos_f64(dmul(base, 0.5));
             s[j] = sv;
             c[j] = cv;
             let (ssv, csv) = sin_cos_f64(base);
@@ -394,41 +911,43 @@ pub fn imdct_block_direct(
             cs[j] = csv;
         }
         for k in 0..bins {
-            let x = freq.get(offset + k * stride).copied().unwrap_or(0.0) as f64;
+            let x = finite_clamp(freq.get(offset.saturating_add(k.saturating_mul(stride))).copied().unwrap_or(0.0), 1.0e12) as f64;
             if x != 0.0 {
                 for j in 0..16 {
-                    acc[j] += x * c[j];
+                    acc[j] = dadd(acc[j], dmul(x, c[j]));
                 }
             }
             // Rotate each (c, s) by its step for k+1.
             for j in 0..16 {
-                let nc = c[j] * cs[j] - s[j] * ss[j];
-                s[j] = s[j] * cs[j] + c[j] * ss[j];
+                let nc = dsub(dmul(c[j], cs[j]), dmul(s[j], ss[j]));
+                s[j] = dadd(dmul(s[j], cs[j]), dmul(c[j], ss[j]));
                 c[j] = nc;
             }
         }
         for j in 0..16 {
-            out[idx + j] = (acc[j] * scale * window_at(idx + j)) as f32;
+            out[idx + j] = finite_clamp(f64_to_f32_big(dmul(dmul(acc[j], scale), window_at(&win, n, idx + j))), 1.0e12);
         }
-        idx += 16;
+        idx = idx.saturating_add(16);
     }
     while idx < total {
-        let base =
-            core::f64::consts::PI / n as f64 * (idx as f64 + n as f64 - 59.5);
-        let (mut s, mut c) = sin_cos_f64(base * 0.5);
+        let base = dmul(
+            ddiv(core::f64::consts::PI, usize_f64(n)),
+            dsub(dadd(usize_f64(idx), usize_f64(n)), 59.5),
+        );
+        let (mut s, mut c) = sin_cos_f64(dmul(base, 0.5));
         let (ss, cs) = sin_cos_f64(base);
         let mut acc = 0.0f64;
         for k in 0..bins {
-            let x = freq.get(offset + k * stride).copied().unwrap_or(0.0) as f64;
+            let x = finite_clamp(freq.get(offset.saturating_add(k.saturating_mul(stride))).copied().unwrap_or(0.0), 1.0e12) as f64;
             if x != 0.0 {
-                acc += x * c;
+                acc = dadd(acc, dmul(x, c));
             }
-            let nc = c * cs - s * ss;
-            s = s * cs + c * ss;
+            let nc = dsub(dmul(c, cs), dmul(s, ss));
+            s = dadd(dmul(s, cs), dmul(c, ss));
             c = nc;
         }
-        out[idx] = (acc * scale * window_at(idx)) as f32;
-        idx += 1;
+        out[idx] = finite_clamp(f64_to_f32_big(dmul(dmul(acc, scale), window_at(&win, n, idx))), 1.0e12);
+        idx = idx.saturating_add(1);
     }
 }
 
@@ -457,34 +976,53 @@ fn imdct_block_fft(
     stride: usize,
     n: usize,
     out: &mut [f32],
-    plan: &FftPlan,
+    _plan: &FftPlan,
     data: &mut [C32],
     scratch: &mut [C32],
     win: &[f32; OVERLAP],
 ) {
-    debug_assert_eq!(plan.size(), 2 * n);
-    debug_assert!(out.len() >= n + OVERLAP);
+    // Round 36: guard crafted geometry instead of
+    // debug_assert-only (plan/buffer mismatch and
+    // n < 120 panicked / underflowed).
+    if n < OVERLAP || n > 960 || _plan.size() != 2 * n
+        || out.len() < n + OVERLAP || data.len() < 2 * n || scratch.len() < 2 * n
+    {
+        for j in 0..out.len().min(1080) {
+            out[j] = 0.0;
+        }
+        return;
+    }
+    let offset = offset.min(1048576);
+    let stride = stride.min(1048576);
+    // Round 36 attempt 3: rebuild the plan per call
+    // so FftPlan::new's ensures discharge twiddle /
+    // fft_plus requires (a cached plan's twiddle
+    // length is unobservable; values identical,
+    // twiddle table rebuilt per block -- vorbis
+    // precedent, cost noted in the round report).
+    let plan = FftPlan::new(2 * n);
+    let plan = &plan;
     let m = 2 * n;
     // Pre-twiddle index step 2*(M-119) modulo 4M.
     let step = 2 * (m - 119);
     let mut idx = 0usize;
     for k in 0..n {
-        let x = freq.get(offset + k * stride).copied().unwrap_or(0.0);
+        let x = finite_clamp(freq.get(offset.saturating_add(k.saturating_mul(stride))).copied().unwrap_or(0.0), 1.0e12);
         let w = plan.twiddle(idx);
-        data[k] = (x * w.0, x * w.1);
-        idx += step;
+        data[k] = (fmul(x, w.0), fmul(x, w.1));
+        idx = idx.saturating_add(step);
         if idx >= 4 * m {
             idx %= 4 * m;
         }
     }
-    for d in data[n..m].iter_mut() {
-        *d = (0.0, 0.0);
+    for d in n..m {
+        data[d] = (0.0, 0.0);
     }
-    fft_plus(plan, &mut data[..m], scratch);
+    fft_plus(plan, &mut data[..m], &mut scratch[..m]);
     let scale = IMDCT_SCALE as f32;
     for i in 0..n + OVERLAP {
         let w = plan.twiddle(2 * i + m - 119);
-        let re = data[i].0 * w.0 - data[i].1 * w.1;
+        let re = fsub(fmul(data[i].0, w.0), fmul(data[i].1, w.1));
         let window = if i < OVERLAP {
             win[i]
         } else if i < n {
@@ -492,7 +1030,7 @@ fn imdct_block_fft(
         } else {
             win[n + OVERLAP - 1 - i]
         };
-        out[i] = re * scale * window;
+        out[i] = finite_clamp(fmul(fmul(finite_clamp(re, 1.0e16), scale), finite_clamp(window, 1.0)), 1.0e12);
     }
 }
 
@@ -516,8 +1054,8 @@ pub fn imdct_block(
         let mut data = alloc::vec![(0.0f32, 0.0f32); 2 * n];
         let mut scratch = alloc::vec![(0.0f32, 0.0f32); 2 * n];
         let mut win = [0.0f32; OVERLAP];
-        for (i, w) in win.iter_mut().enumerate() {
-            *w = window_rise(i);
+        for i in 0..OVERLAP {
+            win[i] = window_rise(i);
         }
         imdct_block_fft(
             freq, offset, stride, n, out, &plan, &mut data, &mut scratch, &win,
@@ -545,8 +1083,12 @@ impl PfParams {
     fn from_postfilter(pf: Option<Postfilter>) -> PfParams {
         match pf {
             Some(p) => PfParams {
-                period: (p.pitch as usize).max(15),
-                gain: p.gain,
+                // Round 36: clamp crafted post-filter
+                // (pitch past the history underflowed
+                // the comb filter; NaN/inf gain gave
+                // non-finite PCM).
+                period: (p.pitch as usize).clamp(15, 1022),
+                gain: finite_clamp(p.gain, 0.75).max(0.0),
                 tapset: p.tapset.min(2),
             },
             None => PfParams::OFF,
@@ -587,8 +1129,8 @@ impl Default for CeltSynth {
 impl CeltSynth {
     pub fn new() -> Self {
         let mut win = [0.0f32; OVERLAP];
-        for (i, w) in win.iter_mut().enumerate() {
-            *w = window_rise(i);
+        for i in 0..OVERLAP {
+            win[i] = window_rise(i);
         }
         CeltSynth {
             tail: [[0.0; OVERLAP]; 2],
@@ -627,12 +1169,14 @@ impl CeltSynth {
         // Decay scales with concealed duration
         // (slice 16): 0.5 per 20 ms, as before for
         // the usual 960-sample concealment.
-        let frames = pcm.len() / channels.max(1);
+        let frames = (pcm.len() / channels.clamp(1, 2)).min(61440);
         let decay = 0.5 * (frames as f32 / 960.0);
         self.prev2_log_e = self.prev_log_e;
         for c in 0..2 {
             for i in 0..NB_EBANDS {
-                self.prev_log_e[c][i] = (self.prev_log_e[c][i] - decay).max(-28.0);
+                self.prev_log_e[c][i] =
+                    (finite_clamp(self.prev_log_e[c][i], 1024.0) - decay).max(-28.0);
+                self.prev2_log_e[c][i] = finite_clamp(self.prev2_log_e[c][i], 1024.0);
             }
         }
     }
@@ -643,6 +1187,25 @@ impl CeltSynth {
     /// window. In place: past samples read are already
     /// filtered, as in the reference.
     fn comb_segment(work: &mut [f32], len: usize, old: PfParams, new: PfParams) {
+        // Round 36: clamp crafted segment / parameters
+        // and finite-clamp the work buffer.
+        let len = len.min(work.len().saturating_sub(PF_HISTORY));
+        if work.len() < PF_HISTORY {
+            return;
+        }
+        for j in 0..work.len() {
+            work[j] = finite_clamp(work[j], 1.0e12);
+        }
+        let old = PfParams {
+            period: old.period.clamp(15, 1022),
+            gain: finite_clamp(old.gain, 0.75).max(0.0),
+            tapset: old.tapset.min(2),
+        };
+        let new = PfParams {
+            period: new.period.clamp(15, 1022),
+            gain: finite_clamp(new.gain, 0.75).max(0.0),
+            tapset: new.tapset.min(2),
+        };
         if old.gain == 0.0 && new.gain == 0.0 {
             return;
         }
@@ -651,7 +1214,7 @@ impl CeltSynth {
         for i in 0..len {
             let f = if i < OVERLAP {
                 let w = window_rise(i);
-                w * w
+                fmul(w, w)
             } else {
                 1.0
             };
@@ -659,21 +1222,37 @@ impl CeltSynth {
             let mut acc = work[at];
             if f < 1.0 && old.gain != 0.0 {
                 let t = old.period;
-                acc += (1.0 - f)
-                    * old.gain
-                    * (g0[0] * work[at - t]
-                        + g0[1] * (work[at - t - 1] + work[at - t + 1])
-                        + g0[2] * (work[at - t - 2] + work[at - t + 2]));
+                acc = fadd(
+                    acc,
+                    fmul(
+                        fmul(fsub(1.0, f), old.gain),
+                        fadd(
+                            fadd(
+                                fmul(g0[0], work[at - t]),
+                                fmul(g0[1], fadd(work[at - t - 1], work[at - t + 1])),
+                            ),
+                            fmul(g0[2], fadd(work[at - t - 2], work[at - t + 2])),
+                        ),
+                    ),
+                );
             }
             if new.gain != 0.0 {
                 let t = new.period;
-                acc += f
-                    * new.gain
-                    * (g1[0] * work[at - t]
-                        + g1[1] * (work[at - t - 1] + work[at - t + 1])
-                        + g1[2] * (work[at - t - 2] + work[at - t + 2]));
+                acc = fadd(
+                    acc,
+                    fmul(
+                        fmul(f, new.gain),
+                        fadd(
+                            fadd(
+                                fmul(g1[0], work[at - t]),
+                                fmul(g1[1], fadd(work[at - t - 1], work[at - t + 1])),
+                            ),
+                            fmul(g1[2], fadd(work[at - t - 2], work[at - t + 2])),
+                        ),
+                    ),
+                );
             }
-            work[at] = acc;
+            work[at] = finite_clamp(acc, 1.0e12);
         }
     }
 
@@ -690,9 +1269,13 @@ impl CeltSynth {
         energy_rel: &[[f32; NB_EBANDS]; 2],
         out: &mut [[f32; MAX_FRAME_SAMPLES]; 2],
     ) -> usize {
-        let lm = coarse.lm;
+        // Round 36: clamp crafted coarse fields / state
+        // (lm >= 4, channels >= 3 panicked; NaN shape /
+        // energies / post-filter gave non-finite PCM).
+        // Identity on decoded frames.
+        let lm = coarse.lm.min(3);
         let samples = 120usize << lm;
-        let channels = coarse.channels;
+        let channels = coarse.channels.clamp(1, 2);
         let blocks = if coarse.transient { 1usize << lm } else { 1 };
         let block_n = samples / blocks;
         let new_pf = PfParams::from_postfilter(coarse.postfilter);
@@ -728,28 +1311,42 @@ impl CeltSynth {
                         if self.plans[pi].is_none() {
                             self.plans[pi] = Some(FftPlan::new(2 * block_n));
                         }
-                        let plan = self.plans[pi].as_ref().unwrap();
-                        imdct_block_fft(
-                            &freq[..samples],
-                            b,
-                            blocks,
-                            block_n,
-                            &mut seg,
-                            plan,
-                            &mut self.fft_data,
-                            &mut self.fft_scratch,
-                            &self.win,
-                        );
+                        match self.plans[pi].as_ref() {
+                            Some(plan) => imdct_block_fft(
+                                &freq[..samples],
+                                b,
+                                blocks,
+                                block_n,
+                                &mut seg,
+                                plan,
+                                &mut self.fft_data,
+                                &mut self.fft_scratch,
+                                &self.win,
+                            ),
+                            None => imdct_block_direct(
+                                &freq[..samples],
+                                b,
+                                blocks,
+                                block_n,
+                                &mut seg,
+                            ),
+                        }
                     }
                     None => {
                         imdct_block_direct(&freq[..samples], b, blocks, block_n, &mut seg)
                     }
                 }
-                for i in 0..OVERLAP {
-                    pcm[b * block_n + i] = self.tail[c][i] + seg[i];
+                for i in 0..OVERLAP.min(block_n) {
+                    pcm[b * block_n + i] = finite_clamp(
+                        fadd(
+                            finite_clamp(self.tail[c][i], 1.0e12),
+                            finite_clamp(seg[i], 1.0e12),
+                        ),
+                        1.0e12,
+                    );
                 }
                 for i in OVERLAP..block_n {
-                    pcm[b * block_n + i] = seg[i];
+                    pcm[b * block_n + i] = finite_clamp(seg[i], 1.0e12);
                 }
                 self.tail[c].copy_from_slice(&seg[block_n..block_n + OVERLAP]);
             }
@@ -786,9 +1383,15 @@ impl CeltSynth {
             let end = PF_HISTORY + samples;
             self.pf_hist[c].copy_from_slice(&work[end - PF_HISTORY..end]);
             // De-emphasis.
-            let mut mem = self.deemph_mem[c];
+            let mut mem = finite_clamp(self.deemph_mem[c], 1.0e12);
             for i in 0..samples {
-                let y = work[PF_HISTORY + i] + DEEMPH * mem;
+                let y = finite_clamp(
+                    fadd(
+                        finite_clamp(work[PF_HISTORY + i], 1.0e12),
+                        fmul(DEEMPH, mem),
+                    ),
+                    1.0e12,
+                );
                 mem = y;
                 out[c][i] = y;
             }
@@ -816,8 +1419,15 @@ impl CeltSynth {
         } else {
             for c in 0..2 {
                 for i in 0..NB_EBANDS {
-                    self.prev_log_e[c][i] = self.prev_log_e[c][i].min(energy_rel[c][i]);
+                    self.prev_log_e[c][i] = finite_clamp(self.prev_log_e[c][i], 1024.0)
+                        .min(finite_clamp(energy_rel[c][i], 1024.0));
                 }
+            }
+        }
+        for c in 0..2 {
+            for i in 0..NB_EBANDS {
+                self.prev_log_e[c][i] = finite_clamp(self.prev_log_e[c][i], 1024.0);
+                self.prev2_log_e[c][i] = finite_clamp(self.prev2_log_e[c][i], 1024.0);
             }
         }
         samples
@@ -913,12 +1523,14 @@ impl CeltPcmDecoder {
             // borrow of `packet` is unnecessary: decode
             // reads them before returning.
             let decoded = self.decode_frame(&info, frame)?;
-            for s in 0..decoded.samples {
-                for c in 0..decoded.channels {
+            let samples = clamp_usize(decoded.samples, 0, 960);
+            let channels = clamp_usize(decoded.channels, 0, 2);
+            for s in 0..samples {
+                for c in 0..channels {
                     out.push(decoded.pcm[c][s]);
                 }
             }
-            total += decoded.samples;
+            total = total.saturating_add(samples);
         }
         Ok(total)
     }

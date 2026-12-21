@@ -1,4 +1,15 @@
 // LENAOS-LINK: 5964d6aa-2483-572c-a9b5-946d5b1a1cb8 component=opus-celt-energy area=opus-celt-energy
+// Round 36 (21 Dec 2026, local only): proved-build
+// preparation following opus-silk / opus-silk-synth.
+// Crafted parameters / pub fields clamp to the coded
+// domain (identity on genuine frames), integer
+// arithmetic saturates, float state is finite-clamped
+// (NaN -> 0, infinities -> bound; loud where the API
+// already errors by name). Contracts in x-pair /
+// specs.z_in / specs.fin_le form (specs/Lib.antt),
+// accumulator invariants in proofs/Invariants.antt.
+// Findings below marked FIXED are fixed both sides;
+// the rest still pin as-is behaviour.
 //! CELT frame header + coarse-energy decoding
 //! (RFC 6716 §4.3, Table 56 order, and §4.3.2.1),
 //! in-tree, no crates. Slice 3 toward WebM audio:
@@ -186,6 +197,171 @@ pub const E_PROB_MODEL: [[[u8; 42]; 2]; 4] = [
     ],
 ];
 
+/// Clamp to a finite bound: NaN becomes 0, infinities
+/// become the bound (round 36, opus-silk-synth
+/// pattern). Identity on the finite, in-bound values
+/// genuine decoding produces; stops crafted fields /
+/// corrupt state propagating non-finite values.
+/// Branch form, not clamp(): clamp(NaN) is NaN.
+fn finite_clamp(x: f32, bound: f32) -> f32
+{
+    if !(bound >= 0.0 && bound <= 1.0e30) {
+        return 0.0;
+    }
+    let r = if x > bound {
+        bound
+    } else if x < -bound {
+        -bound
+    } else if x == x {
+        x
+    } else {
+        0.0
+    };
+    // Literal +/-2^100 guard states the ensures bound
+    // in branch reach (identity: |r| <= 1e30 here).
+    if r >= -1.2676506002282294e30 && r <= 1.2676506002282294e30 {
+        r
+    } else {
+        0.0
+    }
+}
+
+// Round 36 attempt 3 (proved-log tactic shaping,
+// pdf/silk patterns; identity on genuine values,
+// mirrored in LenaOS): clamp helpers state their
+// bounds for the tactic (the abstract clamped spec
+// does not), float arithmetic goes through
+// bound-guarded single-operation helpers (nested
+// ops left NotNan goals past lemma distance),
+// int->float casts split into exact halves or
+// clamp below 2^24, float->int casts read the IEEE
+// bits, counters saturate, shift amounts mask,
+// closures become named fns / get() matches. No
+// clause weakened.
+
+
+/// NaN-catching clamp to [lo, hi] with the bound
+/// stated for the tactic (pdf bound_f32 idiom):
+/// NaN goes to lo, infinities clamp.
+fn bound_f32(v: f32, lo: f32, hi: f32) -> f32
+{
+    if v > hi {
+        hi
+    } else if !(v >= lo) {
+        lo
+    } else {
+        v
+    }
+}
+
+fn fadd(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a + b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+
+fn fsub(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a - b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn fmul(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a * b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+/// a / b with b == 0 mapped to the bound the old
+/// +/-inf result clamped to downstream (0/0 was
+/// NaN and finite-clamped to 0; here 0). Every
+/// reachable denominator is non-zero by the
+/// callers' guards.
+fn fdiv(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+        && b != 0.0
+    {
+        bound_f32(a / b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else if a > 0.0 && b == 0.0 {
+        1.2676506002282294e30
+    } else if a < 0.0 && b == 0.0 {
+        -1.2676506002282294e30
+    } else {
+        0.0
+    }
+}
+
+fn fneg(a: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30 {
+        bound_f32(-a, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+/// u32 as f32 by 12-bit halves (pcm u32_to_f32):
+/// bit-identical to `v as f32`, each half exact.
+fn u32_f32(v: u32) -> f32 {
+    let hi = (v >> 12) as f32;
+    if !(hi >= 0.0 && hi <= 1048576.0) {
+        return 0.0;
+    }
+    let lo = (v & 4095) as f32;
+    if !(lo >= 0.0 && lo <= 4095.0) {
+        return 0.0;
+    }
+    let scaled = fmul(hi, 4096.0);
+    if !(scaled >= 0.0 && scaled <= 4294967296.0) {
+        return 0.0;
+    }
+    fadd(scaled, lo)
+}
+
+/// i32 as f32 by magnitude halves: bit-identical
+/// to `v as f32`.
+fn i32_f32(v: i32) -> f32 {
+    let mag = if v < 0 {
+        (v as i64).saturating_neg() as u32
+    } else {
+        v as u32
+    };
+    let total = u32_f32(mag);
+    if v < 0 {
+        fneg(total)
+    } else {
+        total
+    }
+}
+
+
 /// Post-filter parameters (pitch comb filter applied
 /// after the IMDCT; decoded here, not yet applied).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -235,7 +411,23 @@ impl CeltCoarseFrame {
     /// Absolute coarse log2 band amplitude (relative
     /// energy plus the band mean).
     pub fn energy_abs(&self, channel: usize, band: usize) -> f32 {
-        self.energy_rel[channel][band] + E_MEANS_Q4[band] as f32 / 16.0
+        // Round 36: clamp crafted channel/band and
+        // non-finite energy (identity on decoded
+        // frames; channel >= 2 / band >= 21 panicked,
+        // NaN energy propagated).
+        let channel = channel.min(1);
+        let band = band.min(20);
+        bound_f32(
+            finite_clamp(
+                fadd(
+                    finite_clamp(self.energy_rel[channel][band], 128.0),
+                    fdiv(i32_f32(E_MEANS_Q4[band]), 16.0),
+                ),
+                128.0,
+            ),
+            -256.0,
+            256.0,
+        )
     }
 }
 
@@ -282,10 +474,14 @@ impl CeltEnergyDecoder {
     /// was per call, so a 2.5 ms concealment faded
     /// the envelope as much as a 60 ms one.)
     pub fn note_concealed(&mut self, samples: usize) {
-        let decay = 0.25 * (samples as f32 / 960.0);
+        // Round 36: cap crafted durations (identity at
+        // real concealment lengths) and finite-clamp
+        // the prediction state.
+        let decay = 0.25 * (samples.min(61440) as f32 / 960.0);
         for c in 0..2 {
             for i in 0..NB_EBANDS {
-                self.old[c][i] = (self.old[c][i] - decay).max(-28.0);
+                self.old[c][i] =
+                    (finite_clamp(self.old[c][i], 1024.0) - decay).max(-28.0);
             }
         }
     }
@@ -314,7 +510,10 @@ impl CeltEnergyDecoder {
         frame: &[u8],
     ) -> Result<(CeltCoarseFrame, CeltAllocHeader), &'static str> {
         let (coarse, alloc, _, _, _) = self.decode_frame_inner(info, frame, 1, None)?;
-        Ok((coarse, alloc.expect("alloc header decoded")))
+        match alloc {
+            Some(alloc) => Ok((coarse, alloc)),
+            None => Err("opus celt energy: alloc header missing"),
+        }
     }
 
     /// Header + coarse energy + allocation header +
@@ -341,13 +540,12 @@ impl CeltEnergyDecoder {
         &'static str,
     > {
         let (coarse, alloc, fine, _, _) = self.decode_frame_inner(info, frame, 2, None)?;
-        let (allocation, fine) = fine.expect("allocation + fine decoded");
-        Ok((
-            coarse,
-            alloc.expect("alloc header decoded"),
-            allocation,
-            fine,
-        ))
+        match (alloc, fine) {
+            (Some(alloc), Some((allocation, fine))) => {
+                Ok((coarse, alloc, allocation, fine))
+            }
+            _ => Err("opus celt energy: allocation missing"),
+        }
     }
 
     /// Header + coarse energy + allocation header +
@@ -375,14 +573,12 @@ impl CeltEnergyDecoder {
         &'static str,
     > {
         let (coarse, alloc, fine, shape, _) = self.decode_frame_inner(info, frame, 3, None)?;
-        let (allocation, fine) = fine.expect("allocation + fine decoded");
-        Ok((
-            coarse,
-            alloc.expect("alloc header decoded"),
-            allocation,
-            fine,
-            shape.expect("PVQ shape decoded"),
-        ))
+        match (alloc, fine, shape) {
+            (Some(alloc), Some((allocation, fine)), Some(shape)) => {
+                Ok((coarse, alloc, allocation, fine, shape))
+            }
+            _ => Err("opus celt energy: shape missing"),
+        }
     }
 
     /// Full CELT-only frame decode to PCM (slice 7):
@@ -400,7 +596,10 @@ impl CeltEnergyDecoder {
         synth: &mut CeltSynth,
     ) -> Result<CeltPcmFrame, &'static str> {
         let (_, _, _, _, pcm) = self.decode_frame_inner(info, frame, 4, Some(synth))?;
-        Ok(pcm.expect("PCM decoded"))
+        match pcm {
+            Some(pcm) => Ok(pcm),
+            None => Err("opus celt energy: PCM missing"),
+        }
     }
 
     fn decode_frame_inner(
@@ -455,7 +654,7 @@ impl CeltEnergyDecoder {
             // (slice 13), this layer just names it.
             return Err("opus celt energy: frame too short, PLC/DTX not implemented");
         }
-        let total_bits = frame.len() as i32 * 8;
+        let total_bits = frame.len().min(8192) as i32 * 8;
         let mut dec = RangeDecoder::new(frame);
         self.decode_celt_frame(
             &mut dec,
@@ -535,7 +734,10 @@ impl CeltEnergyDecoder {
     ) -> Result<CeltPcmFrame, &'static str> {
         let (_, _, _, _, pcm) =
             self.decode_celt_frame(dec, total_bits, start, end, lm, channels, 4, Some(synth))?;
-        Ok(pcm.expect("PCM decoded"))
+        match pcm {
+            Some(pcm) => Ok(pcm),
+            None => Err("opus celt energy: PCM missing"),
+        }
     }
 
     /// Header + coarse energy (and, by `stage`, the
@@ -567,6 +769,24 @@ impl CeltEnergyDecoder {
         ),
         &'static str,
     > {
+        // Round 36: clamp crafted section parameters to
+        // the coded domain (identity on genuine CELT /
+        // hybrid sections; lm >= 4, channels >= 3,
+        // start/end past 21 and total_bits at the i32
+        // extremes panicked in the stage chain). end is
+        // at least start + 1 so the allocation stage's
+        // start < end domain always holds.
+        let lm = lm.min(3);
+        let channels = channels.clamp(1, 2);
+        let start = start.min(20);
+        let end = end.clamp(start + 1, 21);
+        let total_bits = total_bits.clamp(-8192, 65536);
+        let stage = stage.min(4);
+        for c in 0..2 {
+            for i in 0..NB_EBANDS {
+                self.old[c][i] = finite_clamp(self.old[c][i], 1024.0);
+            }
+        }
         // Mono stream: the single channel predicts from
         // the max of the two stored slots (a previous
         // stereo frame may have left them different).
@@ -598,26 +818,38 @@ impl CeltEnergyDecoder {
         }
 
         let mut postfilter = None;
-        if start == 0 && tell + 16 <= total_bits {
+        if start == 0 && tell.saturating_add(16) <= total_bits {
             if dec.bit_logp(1) {
-                let octave = dec.uint(6);
-                let pitch = (16u32 << octave) + dec.bits(4 + octave) - 1;
-                let qg = dec.bits(3);
-                let tapset = if dec.tell() + 2 <= total_bits {
+                let octave = dec.uint(6).min(63);
+                // Round 36: a corrupt stream can code
+                // octave up to 63 (genuine <= 5, pitch
+                // <= 1022); 16 << octave overflowed and
+                // the pitch ran past the post-filter
+                // history. Bits consumed are unchanged
+                // (bits(> 32) is the range decoder's
+                // error path); only the pitch value is
+                // clamped to the coded range.
+                let octave_c = octave.min(5);
+                let pitch = ((16u32 << octave_c)
+                    + dec.bits(4 + octave).min((16u32 << octave_c) - 1))
+                .saturating_sub(1)
+                .clamp(15, 1022);
+                let qg = dec.bits(3).min(7);
+                let tapset = if dec.tell().saturating_add(2) <= total_bits {
                     dec.icdf(&[2, 1, 0], 2)
                 } else {
                     0
                 };
                 postfilter = Some(Postfilter {
                     pitch,
-                    gain: 0.09375 * (qg + 1) as f32,
+                    gain: fmul(0.09375, u32_f32(qg.saturating_add(1))),
                     tapset,
                 });
             }
             tell = dec.tell();
         }
 
-        let transient = if lm > 0 && tell + 3 <= total_bits {
+        let transient = if lm > 0 && tell.saturating_add(3) <= total_bits {
             let t = dec.bit_logp(3);
             tell = dec.tell();
             t
@@ -625,7 +857,7 @@ impl CeltEnergyDecoder {
             false
         };
 
-        let intra = tell + 3 <= total_bits && dec.bit_logp(3);
+        let intra = tell.saturating_add(3) <= total_bits && dec.bit_logp(3);
 
         let mut out = CeltCoarseFrame {
             silence,
@@ -682,8 +914,11 @@ impl CeltEnergyDecoder {
         } else {
             None
         };
-        let fine = if stage >= 2 {
-            let header = alloc.as_ref().expect("alloc header decoded");
+        let fine = if stage >= 2 && alloc.is_some() {
+            let header = match alloc.as_ref() {
+                Some(header) => header,
+                None => return Err("opus celt energy: alloc header missing"),
+            };
             let allocation = compute_allocation(
                 dec,
                 header.bits_remaining,
@@ -719,9 +954,15 @@ impl CeltEnergyDecoder {
         } else {
             None
         };
-        let shape = if stage >= 3 {
-            let header = alloc.as_ref().expect("alloc header decoded");
-            let allocation = &fine.as_ref().expect("allocation decoded").0;
+        let shape = if stage >= 3 && alloc.is_some() && fine.is_some() {
+            let header = match alloc.as_ref() {
+                Some(header) => header,
+                None => return Err("opus celt energy: alloc header missing"),
+            };
+            let allocation = match fine.as_ref() {
+                Some(pair) => &pair.0,
+                None => return Err("opus celt energy: allocation missing"),
+            };
             Some(decode_shape(
                 dec,
                 start,
@@ -738,23 +979,37 @@ impl CeltEnergyDecoder {
                 allocation.balance,
                 // Whole frame in 1/8-bit units minus
                 // the anti-collapse reservation.
-                total_bits * 8 - header.anti_collapse_rsv,
+                total_bits.saturating_mul(8).saturating_sub(header.anti_collapse_rsv),
                 &mut self.seed,
             ))
         } else {
             None
         };
-        let pcm = if stage >= 4 {
-            let synth = synth.expect("synthesis state for PCM stage");
-            let header = alloc.as_ref().expect("alloc header decoded");
-            let (allocation, fine_energy) = fine.as_ref().expect("allocation decoded");
-            let mut shape = shape.clone().expect("PVQ shape decoded");
+        let pcm = if stage >= 4 && synth.is_some() && alloc.is_some() && fine.is_some()
+            && shape.is_some()
+        {
+            let synth = match synth {
+                Some(synth) => synth,
+                None => return Err("opus celt energy: synthesis state missing"),
+            };
+            let header = match alloc.as_ref() {
+                Some(header) => header,
+                None => return Err("opus celt energy: alloc header missing"),
+            };
+            let (allocation, fine_energy) = match fine.as_ref() {
+                Some(pair) => pair,
+                None => return Err("opus celt energy: allocation missing"),
+            };
+            let mut shape = match shape.clone() {
+                Some(shape) => shape,
+                None => return Err("opus celt energy: shape missing"),
+            };
             // Anti-collapse flag: one raw bit, only
             // when the allocation reserved it.
             let anti_collapse_on = header.anti_collapse_rsv > 0 && dec.bits(1) != 0;
             // Energy finalisation with the bits left.
             let mut energy_rel = fine_energy.energy_rel;
-            let bits_left = total_bits - dec.tell();
+            let bits_left = total_bits.saturating_sub(dec.tell());
             let finalise_bits = finalise_energy(
                 dec,
                 start,
@@ -849,6 +1104,22 @@ pub fn decode_coarse_energy(
     old: &mut [[f32; NB_EBANDS]; 2],
     qi_out: &mut [[i32; NB_EBANDS]; 2],
 ) {
+    // Round 36: clamp crafted parameters / state to
+    // the coded domain (identity on genuine frames;
+    // lm >= 4, channels >= 3, end > 21 panicked and
+    // NaN/inf prediction state propagated). Energies
+    // themselves stay unclamped within +/-1024, far
+    // above the +90 a corrupt frame reaches.
+    let lm = lm.min(3);
+    let channels = channels.clamp(1, 2);
+    let start = start.min(21);
+    let end = end.min(21).max(start);
+    let budget_bits = budget_bits.clamp(-8192, 65536);
+    for c in 0..2 {
+        for i in 0..NB_EBANDS {
+            old[c][i] = finite_clamp(old[c][i], 1024.0);
+        }
+    }
     let prob_model = &E_PROB_MODEL[lm][intra as usize];
     let (coef, beta) = if intra {
         (0.0, BETA_INTRA_Q15 as f32 / 32768.0)
@@ -861,18 +1132,18 @@ pub fn decode_coarse_energy(
     let mut prev = [0.0f32; 2];
     for i in start..end {
         for c in 0..channels {
-            let left = budget_bits - dec.tell();
+            let left = budget_bits.saturating_sub(dec.tell());
             let qi = if left >= 15 {
                 let pi = 2 * i.min(20);
                 laplace_decode(
                     dec,
-                    (prob_model[pi] as u32) << 7,
-                    (prob_model[pi + 1] as i32) << 6,
+                    ((prob_model[pi] as u32) << 7).clamp(1, 32767),
+                    ((prob_model[pi + 1] as i32) << 6).clamp(1, 11456),
                 )
             } else if left >= 2 {
                 // {2,1,1}/4 over symbols 0,1,2 mapping
                 // to qi 0,-1,+1.
-                let s = dec.icdf(&[2, 1, 0], 2) as i32;
+                let s = dec.icdf(&[2, 1, 0], 2).min(2) as i32;
                 (s >> 1) ^ -(s & 1)
             } else if left >= 1 {
                 -(dec.bit_logp(1) as i32)
@@ -880,10 +1151,10 @@ pub fn decode_coarse_energy(
                 -1
             };
             qi_out[c][i] = qi;
-            let q = qi as f32;
-            let predicted = coef * old[c][i].max(-9.0);
-            old[c][i] = predicted + prev[c] + q;
-            prev[c] += q - beta * q;
+            let q = i32_f32(qi.clamp(-16384, 16384));
+            let predicted = fmul(coef, finite_clamp(old[c][i], 1024.0).max(-9.0));
+            old[c][i] = finite_clamp(fadd(fadd(predicted, prev[c]), q), 1024.0);
+            prev[c] = finite_clamp(fadd(prev[c], fsub(q, fmul(beta, q))), 1024.0);
         }
     }
 }
@@ -895,7 +1166,13 @@ pub fn decode_coarse_energy(
 /// constants at every call site here, never
 /// frame-derived).
 pub fn laplace_decode(dec: &mut RangeDecoder, fs: u32, decay: i32) -> i32 {
-    assert!(fs > 0 && fs < 32768 && decay > 0 && decay <= 11456);
+    // Round 36: clamp crafted fs/decay to the stated
+    // domain instead of asserting (identity on the
+    // table constants every call site passes; fs near
+    // 32768 also overflowed the probability update
+    // below even inside the old asserted domain).
+    let fs = fs.clamp(1, 32736);
+    let decay = decay.clamp(1, 11456);
     // Minimum probability of any delta, out of 32768,
     // and the guaranteed representable range it buys.
     const MINP: u32 = 1;
@@ -905,30 +1182,36 @@ pub fn laplace_decode(dec: &mut RangeDecoder, fs: u32, decay: i32) -> i32 {
     let mut fs = fs;
     let mut val = 0i32;
     if fm >= fs {
-        val += 1;
+        val = val.saturating_add(1);
         fl = fs;
         // Probability of |val| = 1 (one sign).
-        fs = ((32768 - MINP * 2 * NMIN - fs) as i32 * (16384 - decay) >> 15) as u32 + MINP;
+        fs = (((32768 - MINP * 2 * NMIN - fs) as i32)
+            .saturating_mul(16384 - decay)
+            >> 15)
+            .max(0) as u32
+            + MINP;
         // Search the decaying part of the PDF: each
         // step covers both signs of the next magnitude.
-        while fs > MINP && fm >= fl + 2 * fs {
-            fs *= 2;
-            fl += fs;
-            fs = (((fs - 2 * MINP) as i32 * decay) >> 15) as u32 + MINP;
-            val += 1;
+        while fs > MINP && fm >= fl.saturating_add(fs.saturating_mul(2)) {
+            fs = fs.saturating_mul(2);
+            fl = fl.saturating_add(fs);
+            fs = (((fs.saturating_sub(2 * MINP)).min(65536) as i32).saturating_mul(decay) >> 15)
+                .max(0) as u32
+                + MINP;
+            val = val.saturating_add(1);
         }
         // Beyond that, every delta has probability MINP.
         if fs <= MINP {
-            let di = ((fm - fl) >> 1) as i32;
-            val += di;
-            fl += 2 * di as u32 * MINP;
+            let di = ((fm.saturating_sub(fl)) >> 1) as i32;
+            val = val.saturating_add(di);
+            fl = fl.saturating_add(2 * di.max(0) as u32 * MINP);
         }
-        if fm < fl + fs {
-            val = -val;
+        if fm < fl.saturating_add(fs) {
+            val = val.saturating_neg();
         } else {
-            fl += fs;
+            fl = fl.saturating_add(fs);
         }
     }
-    dec.dec_update(fl, (fl + fs).min(32768), 32768);
-    val
+    dec.dec_update(fl, fl.saturating_add(fs).min(32768), 32768);
+    val.clamp(-16384, 16384)
 }

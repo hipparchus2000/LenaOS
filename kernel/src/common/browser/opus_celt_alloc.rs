@@ -1,4 +1,15 @@
 // LENAOS-LINK: 39326562-b892-5ab2-b507-d3b36fafe1e0 component=opus-celt-alloc area=opus-celt-alloc
+// Round 36 (21 Dec 2026, local only): proved-build
+// preparation following opus-silk / opus-silk-synth.
+// Crafted parameters / pub fields clamp to the coded
+// domain (identity on genuine frames), integer
+// arithmetic saturates, float state is finite-clamped
+// (NaN -> 0, infinities -> bound; loud where the API
+// already errors by name). Contracts in x-pair /
+// specs.z_in / specs.fin_le form (specs/Lib.antt),
+// accumulator invariants in proofs/Invariants.antt.
+// Findings below marked FIXED are fixed both sides;
+// the rest still pin as-is behaviour.
 //! CELT time-frequency resolution, spreading, dynamic
 //! allocation boosts and allocation trim (RFC 6716
 //! §4.3, Table 56 order, and §4.3.3), in-tree, no
@@ -136,12 +147,62 @@ pub const CACHE_CAPS: [u8; 168] = [
     140, 66, 40,
 ];
 
+
+// Round 36 attempt 3 (proved-log tactic shaping,
+// pdf/silk patterns; identity on genuine values,
+// mirrored in LenaOS): clamp helpers state their
+// bounds for the tactic (the abstract clamped spec
+// does not), float arithmetic goes through
+// bound-guarded single-operation helpers (nested
+// ops left NotNan goals past lemma distance),
+// int->float casts split into exact halves or
+// clamp below 2^24, float->int casts read the IEEE
+// bits, counters saturate, shift amounts mask,
+// closures become named fns / get() matches. No
+// clause weakened.
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32
+{
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+
+fn clamp_usize(v: usize, lo: usize, hi: usize) -> usize
+{
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
 /// Allocation cap for one band, in 1/8-bit units
+
 /// (`init_caps`).
 pub fn band_cap(lm: usize, channels: usize, band: usize) -> i32 {
-    let n = (EBANDS[band + 1] - EBANDS[band]) << lm;
+    // Round 36: clamp crafted parameters to the coded
+    // domain (identity in it); attempt 3: ensures
+    // bound corrected 9152 -> 9792, the genuine
+    // maximum (LM3 stereo band 18; 9152 was band 20
+    // only, false as stated, differential rows pin
+    // it); unclamped, lm >= 4 /
+    // band >= 21 / channels == 0 panicked and
+    // channels == 3 read the next caps row.
+    let lm = lm.min(3);
+    let channels = channels.clamp(1, 2);
+    let band = band.min(20);
+    let n = clamp_i32((EBANDS[band + 1] - EBANDS[band]) << lm, 0, 176);
     let idx = (2 * lm + (channels - 1)) * NB_EBANDS + band;
-    (CACHE_CAPS[idx] as i32 + 64) * channels as i32 * n >> 2
+    let capv = clamp_i32(CACHE_CAPS[idx] as i32 + 64, 64, 319);
+    let ch = clamp_i32(channels as i32, 1, 2);
+    clamp_i32((capv * ch * n) >> 2, 1, 9792)
 }
 
 /// Dynalloc boost step for one band, in 1/8-bit
@@ -149,6 +210,9 @@ pub fn band_cap(lm: usize, channels: usize, band: usize) -> i32 {
 /// and no less than 1/8 bit/sample over the band's
 /// bins in all channels.
 pub fn boost_quanta(lm: usize, channels: usize, band: usize) -> i32 {
+    let lm = lm.min(3);
+    let channels = channels.clamp(1, 2);
+    let band = band.min(20);
     let width = channels as i32 * (EBANDS[band + 1] - EBANDS[band]) << lm;
     (width << 3).min((6 << 3).max(width))
 }
@@ -209,6 +273,17 @@ pub fn decode_alloc_header(
     channels: usize,
     transient: bool,
 ) -> CeltAllocHeader {
+    // Round 36: clamp crafted parameters to the coded
+    // domain (identity on genuine frames: lm <= 3,
+    // channels 1..=2, start <= end <= 21, frame bits
+    // far below the cap). start > end still decodes
+    // spread/trim with empty TF/dynalloc loops, as
+    // before; end is raised to start, not lowered.
+    let lm = lm.min(3);
+    let channels = channels.clamp(1, 2);
+    let start = start.min(21);
+    let end = end.min(21).max(start);
+    let total_bits = total_bits.clamp(-8192, 65536);
     // TF resolution. The select bit is reserved
     // before the per-band flags are read, shrinking
     // their budget by one bit whether or not it ends
@@ -218,15 +293,15 @@ pub fn decode_alloc_header(
         let mut budget = total_bits;
         let mut tell = dec.tell();
         let mut logp = if transient { 2 } else { 4 };
-        let tf_select_rsv = lm > 0 && tell + logp + 1 <= budget;
+        let tf_select_rsv = lm > 0 && tell.saturating_add(logp).saturating_add(1) <= budget;
         if tf_select_rsv {
             budget -= 1;
         }
         let mut curr = 0i32;
         let mut tf_changed = 0i32;
         for i in start..end {
-            if tell + logp <= budget {
-                curr ^= dec.bit_logp(logp as u32) as i32;
+            if tell.saturating_add(logp) <= budget {
+                curr ^= dec.bit_logp(clamp_i32(logp, 0, 5) as u32) as i32;
                 tell = dec.tell();
                 tf_changed |= curr;
             }
@@ -236,18 +311,29 @@ pub fn decode_alloc_header(
         let table = &TF_SELECT_TABLE[lm];
         let base = 4 * transient as usize;
         let mut tf_select = 0usize;
-        if tf_select_rsv && table[base + tf_changed as usize] != table[base + 2 + tf_changed as usize]
+        if tf_select_rsv
+            && table
+                .get(base + clamp_i32(tf_changed, 0, 1) as usize)
+                .copied()
+                .unwrap_or(0)
+                != table
+                    .get(base + 2 + clamp_i32(tf_changed, 0, 1) as usize)
+                    .copied()
+                    .unwrap_or(0)
         {
             tf_select = dec.bit_logp(1) as usize;
         }
         for i in start..end {
-            tf_res[i] = table[base + 2 * tf_select + tf_res[i] as usize];
+            tf_res[i] = table
+                .get(base + 2 * tf_select + clamp_i32(tf_res[i], 0, 1) as usize)
+                .copied()
+                .unwrap_or(0);
         }
     }
 
     // Spreading decision.
-    let spread = if dec.tell() + 4 <= total_bits {
-        dec.icdf(&SPREAD_ICDF, 5)
+    let spread = if dec.tell().saturating_add(4) <= total_bits {
+        clamp_usize(dec.icdf(&SPREAD_ICDF, 5), 0, 3)
     } else {
         SPREAD_NORMAL
     };
@@ -258,8 +344,8 @@ pub fn decode_alloc_header(
     // by every boost granted, and the trim gate
     // below reads the decremented value.
     let mut cap = [0i32; NB_EBANDS];
-    for (i, c) in cap.iter_mut().enumerate() {
-        *c = band_cap(lm, channels, i);
+    for i in 0..NB_EBANDS {
+        cap[i] = band_cap(lm, channels, i);
     }
     let mut offsets = [0i32; NB_EBANDS];
     let mut total_boost = 0i32;
@@ -270,34 +356,34 @@ pub fn decode_alloc_header(
         let quanta = boost_quanta(lm, channels, i);
         let mut loop_logp = dynalloc_logp;
         let mut boost = 0i32;
-        while tell_frac + (loop_logp << 3) < budget && boost < cap[i] {
-            let flag = dec.bit_logp(loop_logp as u32);
+        while tell_frac.saturating_add(loop_logp << 3) < budget && boost < cap[i] {
+            let flag = dec.bit_logp(clamp_i32(loop_logp, 0, 6) as u32);
             tell_frac = dec.tell_frac();
             if !flag {
                 break;
             }
-            boost += quanta;
-            budget -= quanta;
+            boost = clamp_i32(boost.saturating_add(quanta), 0, 10143);
+            budget = budget.saturating_sub(quanta);
             loop_logp = 1;
         }
         offsets[i] = boost;
-        total_boost += boost;
+        total_boost = clamp_i32(total_boost.saturating_add(boost), 0, 262144);
         if boost > 0 {
-            dynalloc_logp = (dynalloc_logp - 1).max(2);
+            dynalloc_logp = dynalloc_logp.saturating_sub(1).max(2);
         }
     }
 
     // Allocation trim, gated on the post-boost
     // budget.
-    let alloc_trim = if tell_frac + (6 << 3) <= budget {
-        dec.icdf(&TRIM_ICDF, 7)
+    let alloc_trim = if tell_frac.saturating_add(6 << 3) <= budget {
+        clamp_usize(dec.icdf(&TRIM_ICDF, 7), 0, 10)
     } else {
         5
     };
 
     // Bits for the allocation computation, with the
     // anti-collapse reservation taken out.
-    let mut bits = (total_bits << 3) - dec.tell_frac() - 1;
+    let mut bits = (total_bits << 3).saturating_sub(dec.tell_frac()).saturating_sub(1);
     let anti_collapse_rsv = if transient && lm >= 2 && bits >= ((lm as i32 + 2) << 3) {
         1 << 3
     } else {

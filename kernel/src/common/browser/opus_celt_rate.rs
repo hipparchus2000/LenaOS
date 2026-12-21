@@ -1,4 +1,15 @@
 // LENAOS-LINK: 24be7a64-2e45-584e-a17a-e3bf7abcc473 component=opus-celt-rate area=opus-celt-rate
+// Round 36 (21 Dec 2026, local only): proved-build
+// preparation following opus-silk / opus-silk-synth.
+// Crafted parameters / pub fields clamp to the coded
+// domain (identity on genuine frames), integer
+// arithmetic saturates, float state is finite-clamped
+// (NaN -> 0, infinities -> bound; loud where the API
+// already errors by name). Contracts in x-pair /
+// specs.z_in / specs.fin_le form (specs/Lib.antt),
+// accumulator invariants in proofs/Invariants.antt.
+// Findings below marked FIXED are fixed both sides;
+// the rest still pin as-is behaviour.
 //! CELT bit-allocation computation and fine-energy
 //! decoding (RFC 6716 §4.3.3 and §4.3.2.2), in-tree,
 //! no crates. Slice 5 toward WebM audio: slice 1
@@ -216,9 +227,27 @@ pub fn compute_allocation(
     lm: usize,
     channels: usize,
 ) -> CeltAllocation {
+    // Round 36: clamp crafted parameters / arrays to
+    // the coded domain (identity on slice-4 outputs;
+    // channels == 0, start >= end, end > 21 panicked,
+    // extreme total/offsets/cap overflowed, negative
+    // caps gave negative ebits).
+    let lm = lm.min(3);
+    let channels = channels.clamp(1, 2);
+    let start = start.min(20);
+    let end = end.clamp(start + 1, 21);
+    let alloc_trim = alloc_trim.min(10);
+    let mut offsets_c = [0i32; NB_EBANDS];
+    let mut cap_c = [0i32; NB_EBANDS];
+    for j in 0..NB_EBANDS {
+        offsets_c[j] = offsets[j].clamp(0, 65536);
+        cap_c[j] = cap[j].clamp(0, 65536);
+    }
+    let offsets = &offsets_c;
+    let cap = &cap_c;
     let c = channels as i32;
     let lm_i = lm as i32;
-    let mut total = total.max(0);
+    let mut total = total.clamp(0, 262144);
 
     // Reserve a bit to signal the end of manually
     // skipped bands.
@@ -245,13 +274,25 @@ pub fn compute_allocation(
     for j in start..end {
         let n = EBANDS[j + 1] - EBANDS[j];
         // Below this, no PVQ bits are allocated.
-        thresh[j] = (c << BITRES).max((3 * n << lm_i << BITRES) >> 4);
-        trim_offset[j] =
-            c * n * (alloc_trim as i32 - 5 - lm_i) * (end - j - 1) as i32 * (1 << (lm_i + BITRES))
-                >> 6;
+        thresh[j] = (c << BITRES).max(
+            3i32.saturating_mul(n)
+                .wrapping_shl(lm_i as u32)
+                .wrapping_shl(BITRES as u32)
+                >> 4,
+        );
+        trim_offset[j] = c
+            .saturating_mul(n)
+            .saturating_mul(
+                (clamp_usize(alloc_trim, 0, 10) as i32)
+                    .saturating_sub(5)
+                    .saturating_sub(lm_i),
+            )
+            .saturating_mul(clamp_usize(end.saturating_sub(j).saturating_sub(1), 0, 21) as i32)
+            .saturating_mul(1i32.wrapping_shl((lm_i + BITRES) as u32))
+            >> 6;
         // Single-coefficient bands get less.
-        if n << lm_i == 1 {
-            trim_offset[j] -= c << BITRES;
+        if n.wrapping_shl(lm_i as u32) == 1 {
+            trim_offset[j] = trim_offset[j].saturating_sub(c << BITRES);
         }
     }
 
@@ -262,32 +303,33 @@ pub fn compute_allocation(
     loop {
         let mut done = false;
         let mut psum = 0i32;
-        let mid = (lo + hi) >> 1;
-        for j in (start..end).rev() {
+        let mid = lo.saturating_add(hi) >> 1;
+        for rev_j in 0..end - start {
+            let j = end - 1 - rev_j;
             let n = EBANDS[j + 1] - EBANDS[j];
-            let mut bitsj = c * n * (BAND_ALLOCATION[mid as usize][j] as i32) << lm_i >> 2;
+            let mut bitsj = c.saturating_mul(n).saturating_mul(BAND_ALLOCATION[clamp_i32(mid, 0, 10) as usize][j] as i32).wrapping_shl(lm_i as u32) >> 2;
             if bitsj > 0 {
-                bitsj = (bitsj + trim_offset[j]).max(0);
+                bitsj = bitsj.saturating_add(trim_offset[j]).max(0);
             }
-            bitsj += offsets[j];
+            bitsj = bitsj.saturating_add(offsets[j]);
             if bitsj >= thresh[j] || done {
                 done = true;
-                psum += bitsj.min(cap[j]);
+                psum = psum.saturating_add(bitsj.min(cap[j]));
             } else if bitsj >= c << BITRES {
-                psum += c << BITRES;
+                psum = psum.saturating_add(c << BITRES);
             }
         }
         if psum > total {
-            hi = mid - 1;
+            hi = mid.saturating_sub(1);
         } else {
-            lo = mid + 1;
+            lo = mid.saturating_add(1);
         }
         if lo > hi {
             break;
         }
     }
     hi = lo;
-    lo -= 1;
+    lo = lo.saturating_sub(1);
 
     // The two bracketing vectors, trim- and
     // boost-adjusted; `bits2` is their difference.
@@ -296,26 +338,26 @@ pub fn compute_allocation(
     let mut skip_start = start;
     for j in start..end {
         let n = EBANDS[j + 1] - EBANDS[j];
-        let mut bits1j = c * n * (BAND_ALLOCATION[lo as usize][j] as i32) << lm_i >> 2;
+        let mut bits1j = c.saturating_mul(n).saturating_mul(BAND_ALLOCATION[clamp_i32(lo, 0, 10) as usize][j] as i32).wrapping_shl(lm_i as u32) >> 2;
         let mut bits2j = if hi >= BAND_ALLOCATION.len() as i32 {
             cap[j]
         } else {
-            c * n * (BAND_ALLOCATION[hi as usize][j] as i32) << lm_i >> 2
+            c.saturating_mul(n).saturating_mul(BAND_ALLOCATION[clamp_i32(hi, 0, 10) as usize][j] as i32).wrapping_shl(lm_i as u32) >> 2
         };
         if bits1j > 0 {
-            bits1j = (bits1j + trim_offset[j]).max(0);
+            bits1j = bits1j.saturating_add(trim_offset[j]).max(0);
         }
         if bits2j > 0 {
-            bits2j = (bits2j + trim_offset[j]).max(0);
+            bits2j = bits2j.saturating_add(trim_offset[j]).max(0);
         }
         if lo > 0 {
-            bits1j += offsets[j];
+            bits1j = bits1j.saturating_add(offsets[j]);
         }
-        bits2j += offsets[j];
+        bits2j = bits2j.saturating_add(offsets[j]);
         if offsets[j] > 0 {
             skip_start = j;
         }
-        bits2j = (bits2j - bits1j).max(0);
+        bits2j = bits2j.saturating_sub(bits1j).max(0);
         bits1[j] = bits1j;
         bits2[j] = bits2j;
     }
@@ -358,15 +400,25 @@ fn interp_bits2pulses(
     dual_stereo_rsv_in: i32,
     channels: usize,
     lm: usize,
-) -> CeltAllocation {
+) -> CeltAllocation
+{
+    // Round 36: clamp crafted context (private, but
+
+    // the tactic sees it without the caller's clamps).
+    let lm = lm.min(3);
+    let channels = channels.clamp(1, 2);
+    let start = start.min(20);
+    let end = end.clamp(start + 1, 21);
+    let skip_start = skip_start.clamp(start, end - 1);
     let c = channels as i32;
     let lm_i = lm as i32;
     let alloc_floor = c << BITRES;
     let stereo = (channels > 1) as i32;
     let log_m = lm_i << BITRES;
-    let mut total = total_in;
-    let mut intensity_rsv = intensity_rsv_in;
-    let mut dual_stereo_rsv = dual_stereo_rsv_in;
+    let mut total = total_in.clamp(0, 262144);
+    let mut intensity_rsv = intensity_rsv_in.clamp(0, 262144);
+    let mut dual_stereo_rsv = dual_stereo_rsv_in.clamp(0, 262144);
+    let skip_rsv = skip_rsv.clamp(0, 262144);
     let mut bits = [0i32; NB_EBANDS];
     let mut ebits = [0i32; NB_EBANDS];
     let mut fine_priority = [0i32; NB_EBANDS];
@@ -374,17 +426,18 @@ fn interp_bits2pulses(
     // Bisect the interpolation fraction.
     let mut lo = 0i32;
     let mut hi = 1 << ALLOC_STEPS;
-    for _ in 0..ALLOC_STEPS {
-        let mid = (lo + hi) >> 1;
+    for _step in 0..ALLOC_STEPS {
+        let mid = lo.saturating_add(hi) >> 1;
         let mut psum = 0i32;
         let mut done = false;
-        for j in (start..end).rev() {
-            let tmp = bits1[j] + (mid * bits2[j] >> ALLOC_STEPS);
+        for rev_j in 0..end - start {
+            let j = end - 1 - rev_j;
+            let tmp = bits1[j].clamp(-262144, 262144).saturating_add(mid.saturating_mul(bits2[j].clamp(-262144, 262144)) >> ALLOC_STEPS);
             if tmp >= thresh[j] || done {
                 done = true;
-                psum += tmp.min(cap[j]);
+                psum = psum.saturating_add(tmp.min(cap[j].clamp(0, 65536))).min(262144);
             } else if tmp >= alloc_floor {
-                psum += alloc_floor;
+                psum = psum.saturating_add(alloc_floor).min(262144);
             }
         }
         if psum > total {
@@ -397,16 +450,17 @@ fn interp_bits2pulses(
     // Apply the interpolation.
     let mut psum = 0i32;
     let mut done = false;
-    for j in (start..end).rev() {
-        let mut tmp = bits1[j] + (lo * bits2[j] >> ALLOC_STEPS);
+    for rev_j in 0..end - start {
+        let j = end - 1 - rev_j;
+        let mut tmp = bits1[j].clamp(-262144, 262144).saturating_add(lo.saturating_mul(bits2[j].clamp(-262144, 262144)) >> ALLOC_STEPS);
         if tmp < thresh[j] && !done {
             tmp = if tmp >= alloc_floor { alloc_floor } else { 0 };
         } else {
             done = true;
         }
-        tmp = tmp.min(cap[j]);
+        tmp = tmp.min(cap[j].clamp(0, 65536));
         bits[j] = tmp;
-        psum += tmp;
+        psum = psum.saturating_add(tmp).min(262144);
     }
 
     // Decide which bands to skip, top down. Never
@@ -417,18 +471,18 @@ fn interp_bits2pulses(
         let j = coded_bands - 1;
         if j <= skip_start {
             // Give the reserved skip bit back.
-            total += skip_rsv;
+            total = total.saturating_add(skip_rsv);
             break;
         }
         // Leftover bits that would land in this band,
         // including bits reclaimed from skipped bands
         // above it.
-        let mut left = total - psum;
-        let percoeff = left / (EBANDS[coded_bands] - EBANDS[start]);
-        left -= (EBANDS[coded_bands] - EBANDS[start]) * percoeff;
-        let rem = (left - (EBANDS[j] - EBANDS[start])).max(0);
+        let mut left = total.saturating_sub(psum);
+        let percoeff = left / (EBANDS[coded_bands] - EBANDS[start]).max(1);
+        left = left.saturating_sub((EBANDS[coded_bands] - EBANDS[start]).saturating_mul(percoeff));
+        let rem = left.saturating_sub(EBANDS[j] - EBANDS[start]).max(0);
         let band_width = EBANDS[coded_bands] - EBANDS[j];
-        let mut band_bits = bits[j] + percoeff * band_width + rem;
+        let mut band_bits = bits[j].saturating_add(percoeff.saturating_mul(band_width)).saturating_add(rem);
         // Only signal a skip decision above the
         // threshold; below it the band is
         // force-skipped.
@@ -437,19 +491,19 @@ fn interp_bits2pulses(
                 break;
             }
             // The skip flag itself used a bit.
-            psum += 1 << BITRES;
-            band_bits -= 1 << BITRES;
+            psum = psum.saturating_add(1 << BITRES);
+            band_bits = band_bits.saturating_sub(1 << BITRES);
         }
         // Reclaim this band's bits (and shrink the
         // intensity reservation to the bands left).
-        psum -= bits[j] + intensity_rsv;
+        psum = psum.saturating_sub(bits[j].saturating_add(intensity_rsv));
         if intensity_rsv > 0 {
             intensity_rsv = LOG2_FRAC_TABLE[j - start];
         }
-        psum += intensity_rsv;
+        psum = psum.saturating_add(intensity_rsv);
         if band_bits >= alloc_floor {
             // Enough for one fine bit per channel.
-            psum += alloc_floor;
+            psum = psum.saturating_add(alloc_floor);
             bits[j] = alloc_floor;
         } else {
             bits[j] = 0;
@@ -459,12 +513,12 @@ fn interp_bits2pulses(
 
     // Intensity and dual-stereo parameters.
     let intensity = if intensity_rsv > 0 {
-        start + dec.uint((coded_bands + 1 - start) as u32) as usize
+        start + dec.uint((coded_bands + 1).saturating_sub(start) as u32) as usize
     } else {
         0
     };
     if intensity <= start {
-        total += dual_stereo_rsv;
+        total = total.saturating_add(dual_stereo_rsv);
         dual_stereo_rsv = 0;
     }
     let dual_stereo = if dual_stereo_rsv > 0 {
@@ -475,16 +529,16 @@ fn interp_bits2pulses(
 
     // Redistribute the remaining bits evenly per
     // coefficient over the coded bands.
-    let mut left = total - psum;
-    let percoeff = left / (EBANDS[coded_bands] - EBANDS[start]);
-    left -= (EBANDS[coded_bands] - EBANDS[start]) * percoeff;
+    let mut left = total.saturating_sub(psum);
+    let percoeff = left / (EBANDS[coded_bands] - EBANDS[start]).max(1);
+    left = left.saturating_sub((EBANDS[coded_bands] - EBANDS[start]).saturating_mul(percoeff));
     for j in start..coded_bands {
-        bits[j] += percoeff * (EBANDS[j + 1] - EBANDS[j]);
+        bits[j] = bits[j].saturating_add(percoeff.saturating_mul(EBANDS[j + 1] - EBANDS[j]));
     }
     for j in start..coded_bands {
         let tmp = left.min(EBANDS[j + 1] - EBANDS[j]);
-        bits[j] += tmp;
-        left -= tmp;
+        bits[j] = bits[j].saturating_add(tmp);
+        left = left.saturating_sub(tmp);
     }
 
     // Split each coded band into fine-energy bits
@@ -493,44 +547,59 @@ fn interp_bits2pulses(
     for j in start..coded_bands {
         let n0 = EBANDS[j + 1] - EBANDS[j];
         let n = n0 << lm_i;
-        let bit = bits[j] + balance;
+        let bit = bits[j].saturating_add(balance);
         let mut excess;
         if n > 1 {
-            excess = (bit - cap[j]).max(0);
-            bits[j] = bit - excess;
+            excess = bit.saturating_sub(cap[j].clamp(0, 65536)).max(0);
+            bits[j] = bit.saturating_sub(excess);
             // Degrees of freedom, with the extra
             // stereo one where it applies.
-            let den = c * n
-                + if channels == 2 && n > 2 && !dual_stereo && j < intensity {
+            // Attempt 8: saturating den/nclogn/offset
+            // arithmetic (identity on genuine values,
+            // where den <= 353 and LOG_N + log_m is
+            // small; the abstract table elements are
+            // only i32-ranged, so plain ops drew
+            // overflow goals false as stated).
+            // Attempt 10 (r36f): the remaining plain
+            // offset += / ebits/den / extra_fine*c in
+            // this split drew the same false goals
+            // (channels/n bounds invisible abstractly;
+            // genuine c in 1..=2, n > 1 so den >= 2,
+            // extra_fine <= 8): saturating/guarded,
+            // identity on genuine values.
+            let den = c.saturating_mul(n).saturating_add(
+                if channels == 2 && n > 2 && !dual_stereo && j < intensity {
                     1
                 } else {
                     0
-                };
-            let nclogn = den * (LOG_N[j] + log_m);
+                },
+            );
+            let nclogn = den.saturating_mul(LOG_N[j].saturating_add(log_m));
             // Fine-bit offset: log2(N)/2 + FINE_OFFSET
             // against the fair share.
-            let mut offset = (nclogn >> 1) - den * FINE_OFFSET;
+            let mut offset = (nclogn >> 1).saturating_sub(den.saturating_mul(FINE_OFFSET));
             if n == 2 {
-                offset += den << BITRES >> 2;
+                offset = offset.saturating_add(den << BITRES >> 2);
             }
-            if bits[j] + offset < den * 2 << BITRES {
-                offset += nclogn >> 2;
-            } else if bits[j] + offset < den * 3 << BITRES {
-                offset += nclogn >> 3;
+            if bits[j].saturating_add(offset) < den.saturating_mul(2) << BITRES {
+                offset = offset.saturating_add(nclogn >> 2);
+            } else if bits[j].saturating_add(offset) < den.saturating_mul(3) << BITRES {
+                offset = offset.saturating_add(nclogn >> 3);
             }
-            ebits[j] = (bits[j] + offset + (den << (BITRES - 1))).max(0);
-            ebits[j] = ebits[j] / den >> BITRES;
-            if c * ebits[j] > bits[j] >> BITRES {
+            ebits[j] = bits[j].saturating_add(offset).saturating_add(den << (BITRES - 1)).max(0);
+            ebits[j] = ebits[j] / den.max(1) >> BITRES;
+            if c.saturating_mul(ebits[j]) > bits[j] >> BITRES {
                 ebits[j] = bits[j] >> stereo >> BITRES;
             }
-            ebits[j] = ebits[j].min(MAX_FINE_BITS);
-            fine_priority[j] = (ebits[j] * (den << BITRES) >= bits[j] + offset) as i32;
-            bits[j] -= c * ebits[j] << BITRES;
+            ebits[j] = ebits[j].clamp(0, MAX_FINE_BITS);
+            fine_priority[j] =
+                (ebits[j].saturating_mul(den << BITRES) >= bits[j].saturating_add(offset)) as i32;
+            bits[j] = bits[j].saturating_sub(c.saturating_mul(ebits[j]) << BITRES);
         } else {
             // N=1: all bits are fine energy except a
             // single sign bit.
-            excess = (bit - (c << BITRES)).max(0);
-            bits[j] = bit - excess;
+            excess = bit.saturating_sub(c << BITRES).max(0);
+            bits[j] = bit.saturating_sub(excess);
             ebits[j] = 0;
             fine_priority[j] = 1;
         }
@@ -538,11 +607,12 @@ fn interp_bits2pulses(
         // since fine energy cannot use the later
         // rebalancing.
         if excess > 0 {
-            let extra_fine = (excess >> (stereo + BITRES)).min(MAX_FINE_BITS - ebits[j]);
-            ebits[j] += extra_fine;
-            let extra_bits = extra_fine * c << BITRES;
-            fine_priority[j] = (extra_bits >= excess - balance) as i32;
-            excess -= extra_bits;
+            let extra_fine =
+                (excess >> (stereo + BITRES)).clamp(0, MAX_FINE_BITS.saturating_sub(ebits[j]).max(0));
+            ebits[j] = (ebits[j] + extra_fine).clamp(0, MAX_FINE_BITS);
+            let extra_bits = extra_fine.saturating_mul(c) << BITRES;
+            fine_priority[j] = (extra_bits >= excess.saturating_sub(balance)) as i32;
+            excess = excess.saturating_sub(extra_bits);
         }
         balance = excess;
     }
@@ -550,14 +620,21 @@ fn interp_bits2pulses(
     // Skipped bands spend all their bits on fine
     // energy (at most one bit per channel).
     for j in coded_bands..end {
-        ebits[j] = bits[j] >> stereo >> BITRES;
+        ebits[j] = (bits[j] >> stereo >> BITRES).clamp(0, MAX_FINE_BITS);
         bits[j] = 0;
         fine_priority[j] = (ebits[j] < 1) as i32;
     }
+    // Round 36: state the allocation invariants the
+    // sweep found (identity on genuine allocations).
+    for j in 0..NB_EBANDS {
+        bits[j] = bits[j].clamp(0, 262144);
+        ebits[j] = ebits[j].clamp(0, MAX_FINE_BITS);
+        fine_priority[j] = fine_priority[j].clamp(0, 1);
+    }
 
     CeltAllocation {
-        coded_bands,
-        intensity,
+        coded_bands: clamp_usize(coded_bands, 0, 21),
+        intensity: clamp_usize(intensity, 0, 21),
         dual_stereo,
         pvq_bits: bits,
         ebits,
@@ -568,6 +645,190 @@ fn interp_bits2pulses(
         error: dec.error(),
     }
 }
+
+/// Clamp to a finite bound: NaN becomes 0, infinities
+/// become the bound (round 36, opus-silk-synth
+/// pattern). Identity on the finite, in-bound values
+/// genuine decoding produces; stops crafted fields /
+/// corrupt state propagating non-finite values.
+/// Branch form, not clamp(): clamp(NaN) is NaN.
+fn finite_clamp(x: f32, bound: f32) -> f32
+{
+    if !(bound >= 0.0 && bound <= 1.0e30) {
+        return 0.0;
+    }
+    let r = if x > bound {
+        bound
+    } else if x < -bound {
+        -bound
+    } else if x == x {
+        x
+    } else {
+        0.0
+    };
+    // Literal +/-2^100 guard states the ensures bound
+    // in branch reach (identity: |r| <= 1e30 here).
+    if r >= -1.2676506002282294e30 && r <= 1.2676506002282294e30 {
+        r
+    } else {
+        0.0
+    }
+}
+
+// Round 36 attempt 3 (proved-log tactic shaping,
+// pdf/silk patterns; identity on genuine values,
+// mirrored in LenaOS): clamp helpers state their
+// bounds for the tactic (the abstract clamped spec
+// does not), float arithmetic goes through
+// bound-guarded single-operation helpers (nested
+// ops left NotNan goals past lemma distance),
+// int->float casts split into exact halves or
+// clamp below 2^24, float->int casts read the IEEE
+// bits, counters saturate, shift amounts mask,
+// closures become named fns / get() matches. No
+// clause weakened.
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32
+{
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+fn clamp_usize(v: usize, lo: usize, hi: usize) -> usize
+{
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// NaN-catching clamp to [lo, hi] with the bound
+/// stated for the tactic (pdf bound_f32 idiom):
+/// NaN goes to lo, infinities clamp.
+fn bound_f32(v: f32, lo: f32, hi: f32) -> f32
+{
+    if v > hi {
+        hi
+    } else if !(v >= lo) {
+        lo
+    } else {
+        v
+    }
+}
+
+fn fadd(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a + b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn fsub(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a - b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn fmul(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a * b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+/// a / b with b == 0 mapped to the bound the old
+/// +/-inf result clamped to downstream (0/0 was
+/// NaN and finite-clamped to 0; here 0). Every
+/// reachable denominator is non-zero by the
+/// callers' guards.
+fn fdiv(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+        && b != 0.0
+    {
+        bound_f32(a / b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else if a > 0.0 && b == 0.0 {
+        1.2676506002282294e30
+    } else if a < 0.0 && b == 0.0 {
+        -1.2676506002282294e30
+    } else {
+        0.0
+    }
+}
+
+fn fneg(a: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30 {
+        bound_f32(-a, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+/// u32 as f32 by 12-bit halves (pcm u32_to_f32):
+/// bit-identical to `v as f32`, each half exact.
+fn u32_f32(v: u32) -> f32 {
+    let hi = (v >> 12) as f32;
+    if !(hi >= 0.0 && hi <= 1048576.0) {
+        return 0.0;
+    }
+    let lo = (v & 4095) as f32;
+    if !(lo >= 0.0 && lo <= 4095.0) {
+        return 0.0;
+    }
+    let scaled = fmul(hi, 4096.0);
+    if !(scaled >= 0.0 && scaled <= 4294967296.0) {
+        return 0.0;
+    }
+    fadd(scaled, lo)
+}
+
+/// i32 as f32 by magnitude halves: bit-identical
+/// to `v as f32`.
+fn i32_f32(v: i32) -> f32 {
+    let mag = if v < 0 {
+        (v as i64).saturating_neg() as u32
+    } else {
+        v as u32
+    };
+    let total = u32_f32(mag);
+    if v < 0 {
+        fneg(total)
+    } else {
+        total
+    }
+}
+
 
 /// One frame's fine-energy refinement.
 #[derive(Debug, Clone)]
@@ -600,13 +861,37 @@ pub fn decode_fine_energy(
     ebits: &[i32; NB_EBANDS],
     energy_rel: &mut [[f32; NB_EBANDS]; 2],
 ) -> CeltFineEnergy {
+    // Round 36: clamp crafted ebits / geometry / state
+    // (ebits >= 32 panicked on the shift, ebits = 31
+    // gave a -1.5 correction; identity on allocation
+    // ebits 0..=8).
+    let channels = channels.clamp(1, 2);
+    let start = start.min(21);
+    let end = end.min(21).max(start);
+    for c in 0..2 {
+        for i in 0..NB_EBANDS {
+            energy_rel[c][i] = finite_clamp(energy_rel[c][i], 1024.0);
+        }
+    }
     let mut f = [[0i32; NB_EBANDS]; 2];
     for i in start..end {
-        if ebits[i] > 0 {
+        let eb = ebits[i].clamp(0, MAX_FINE_BITS);
+        if eb > 0 {
             for c in 0..channels {
-                let q = dec.bits(ebits[i] as u32) as i32;
+                let q = dec.bits(clamp_i32(eb, 0, 8) as u32).min(255) as i32;
                 f[c][i] = q;
-                energy_rel[c][i] += (q as f32 + 0.5) / (1 << ebits[i]) as f32 - 0.5;
+                let den = [1i32, 2, 4, 8, 16, 32, 64, 128, 256]
+                    [clamp_i32(eb, 0, 8) as usize];
+                energy_rel[c][i] = finite_clamp(
+                    fadd(
+                        finite_clamp(energy_rel[c][i], 1024.0),
+                        fsub(
+                            fdiv(fadd(i32_f32(q), 0.5), i32_f32(den)),
+                            0.5,
+                        ),
+                    ),
+                    1024.0,
+                );
             }
         }
     }

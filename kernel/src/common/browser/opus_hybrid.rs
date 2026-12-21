@@ -195,6 +195,253 @@ const PLC_QUIET_RMS: f32 = 0.003;
 /// Comfort-noise ceiling, RMS (-46 dBFS).
 const PLC_COMFORT_MAX_RMS: f32 = 0.005;
 
+// ---------- Bounded-arithmetic helpers (round 36) ----------
+// The proved build's tactic discharges a float goal
+// only from literal bound facts on the operands in
+// branch reach (opus-celt-merged / opus-silk-synth
+// pattern, helpers copied from opus-celt-merged).
+// Round-36 log: plc_tail_rms / plc_pitch_period /
+// plc_conceal / decode_hybrid_frame raw float ops
+// left NotNan/cast goals open -- history/PCM elements
+// carry no finiteness contract, so a NaN/inf sample
+// propagated through the hybrid sum, cross-fade and
+// PLC extrapolation into the output. Every guard is
+// identity on the finite, in-bound values genuine
+// decoding produces (history is clamped to
+// [-1.5, 1.5] in plc_record; gains/decay in [0, 1];
+// comfort RMS capped); non-finite operands now map
+// to 0 / the bound instead of propagating. Mirrored
+// in LenaOS opus_hybrid.rs.
+
+/// Clamp to a finite bound: NaN becomes 0, infinities
+/// become the bound. Branch form, not clamp():
+/// clamp(NaN) is NaN.
+fn finite_clamp(x: f32, bound: f32) -> f32
+{
+    if !(bound >= 0.0 && bound <= 1.0e30) {
+        return 0.0;
+    }
+    let r = if x > bound {
+        bound
+    } else if x < -bound {
+        -bound
+    } else if x == x {
+        x
+    } else {
+        0.0
+    };
+    if r >= -1.2676506002282294e30 && r <= 1.2676506002282294e30 {
+        r
+    } else {
+        0.0
+    }
+}
+
+/// NaN-catching clamp to [lo, hi] with the bound
+/// stated for the tactic: NaN goes to lo.
+fn bound_f32(v: f32, lo: f32, hi: f32) -> f32
+{
+    if v > hi {
+        hi
+    } else if !(v >= lo) {
+        lo
+    } else {
+        v
+    }
+}
+
+fn fadd(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a + b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn fsub(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a - b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn fmul(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a * b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+/// a / b with b == 0 mapped to the bound the old
+/// +/-inf result clamped to downstream (0/0 was
+/// NaN; here 0). Reachable denominators are
+/// non-zero by the callers' guards.
+fn fdiv(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+        && b != 0.0
+    {
+        bound_f32(a / b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else if a > 0.0 && b == 0.0 {
+        1.2676506002282294e30
+    } else if a < 0.0 && b == 0.0 {
+        -1.2676506002282294e30
+    } else {
+        0.0
+    }
+}
+
+fn bound_f64(v: f64, lo: f64, hi: f64) -> f64
+{
+    if v > hi {
+        hi
+    } else if !(v >= lo) {
+        lo
+    } else {
+        v
+    }
+}
+
+fn dadd(a: f64, b: f64) -> f64
+{
+    let a = bound_f64(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f64(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f64(a + b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn dmul(a: f64, b: f64) -> f64
+{
+    let a = bound_f64(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f64(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f64(a * b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn ddiv(a: f64, b: f64) -> f64
+{
+    let a = bound_f64(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f64(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+        && b != 0.0
+    {
+        bound_f64(a / b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else if a > 0.0 && b == 0.0 {
+        1.2676506002282294e30
+    } else if a < 0.0 && b == 0.0 {
+        -1.2676506002282294e30
+    } else {
+        0.0
+    }
+}
+
+/// usize as f32, clamped below 2^24 so the cast is
+/// exact (identity at every call site: channels,
+/// grain offsets, rng words, window positions).
+fn usize_f32(v: usize) -> f32
+{
+    if v > 16777216 {
+        16777216.0
+    } else {
+        bound_f32(v as f32, 0.0, 16777216.0)
+    }
+}
+
+fn usize_f64(v: usize) -> f64
+{
+    if v > 16777216 {
+        16777216.0
+    } else {
+        bound_f64(v as f64, 0.0, 16777216.0)
+    }
+}
+
+/// f64 -> f32 rounding (round-to-nearest-even) by
+/// bits, for |v| <= 2^40 (0 outside, incl.
+/// NaN/inf): `v as f32` has an exact-conversion
+/// goal a kernel value does not meet.
+/// Bit-identical to `v as f32` on the guarded
+/// range (opus-celt-merged f64_to_f32_big).
+fn f64_to_f32_big(v: f64) -> f32
+{
+    if !(v >= -1099511627776.0 && v <= 1099511627776.0) {
+        return 0.0;
+    }
+    let bits = v.to_bits();
+    let sign = ((bits >> 63) as u32) << 31;
+    let exp = ((bits >> 52) & 0x7ff).min(1063);
+    if exp < 873 {
+        let z = f32::from_bits(sign);
+        return if z >= -1099511627776.0 && z <= 1099511627776.0 {
+            z
+        } else {
+            0.0
+        };
+    }
+    let m = ((1u64 << 52) | (bits & 0x000f_ffff_ffff_ffff))
+        .min(0x001f_ffff_ffff_ffff);
+    let shift = if exp >= 897 {
+        29u64
+    } else {
+        (926u64.saturating_sub(exp)).min(53).max(30)
+    };
+    let sh = shift.min(63) as u32;
+    let mut q = (m >> sh).min(0x00ff_ffff);
+    let rem = m & (1u64 << sh).saturating_sub(1);
+    let half = 1u64 << sh.saturating_sub(1);
+    if rem > half || (rem == half && q % 2 == 1) {
+        q = q.saturating_add(1).min(0x0100_0000);
+    }
+    let out = if exp >= 897 {
+        let (q, fexp) = if q >= 0x0100_0000 {
+            (0x0080_0000u64, exp.saturating_sub(895))
+        } else {
+            (q, exp.saturating_sub(896))
+        };
+        let frac = q.saturating_sub(0x0080_0000).min(0x007f_ffff) as u32;
+        let fexp = fexp.min(168) as u32;
+        f32::from_bits(sign | (fexp << 23) | frac)
+    } else {
+        f32::from_bits(sign | (q.min(0x0080_0000) as u32))
+    };
+    if out >= -1099511627776.0 && out <= 1099511627776.0 {
+        out
+    } else {
+        0.0
+    }
+}
+
 /// What the most recent concealment actually did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlcKind {
@@ -573,12 +820,19 @@ impl OpusPcmDecoder {
         for i in start..self.plc_hist_len {
             let mut v = 0.0f32;
             for c in 0..ch {
-                v += self.plc_hist.get(c).and_then(|chan| chan.get(i).copied()).unwrap_or(0.0);
+                // Round 36: history is clamped to
+                // [-1.5, 1.5] in plc_record, so the
+                // finite_clamp is identity on genuine
+                // history; a non-finite element (no
+                // element contract) no longer poisons
+                // the RMS with NaN.
+                v = fadd(v, finite_clamp(self.plc_hist.get(c).and_then(|chan| chan.get(i).copied()).unwrap_or(0.0), 1.5));
             }
-            v /= ch as f32;
-            acc += (v as f64) * (v as f64);
+            v = fdiv(v, usize_f32(ch));
+            let v64 = finite_clamp(v, 2.0) as f64;
+            acc = dadd(acc, dmul(v64, v64));
         }
-        super::opus_celt_synth::sqrt_f32((acc / n as f64) as f32)
+        super::opus_celt_synth::sqrt_f32(f64_to_f32_big(ddiv(acc, usize_f64(n))))
     }
 
     /// Pitch period by normalised autocorrelation of
@@ -597,14 +851,14 @@ impl OpusPcmDecoder {
         for i in 0..avail {
             let mut v = 0.0f32;
             for c in 0..ch {
-                v += self
+                v = fadd(v, finite_clamp(self
                     .plc_hist
                     .get(c)
                     .and_then(|chan| chan.get(start.saturating_add(i)).copied())
-                    .unwrap_or(0.0);
+                    .unwrap_or(0.0), 1.5));
             }
             if let Some(slot) = mono.get_mut(i) {
-                *slot = v / ch as f32;
+                *slot = fdiv(v, usize_f32(ch));
             }
         }
         // Compare the last 20 ms against itself
@@ -613,8 +867,8 @@ impl OpusPcmDecoder {
         let base = avail.saturating_sub(win);
         let mut energy = 0.0f64;
         for i in 0..win {
-            let v = mono.get(base.saturating_add(i)).copied().unwrap_or(0.0) as f64;
-            energy += v * v;
+            let v = finite_clamp(mono.get(base.saturating_add(i)).copied().unwrap_or(0.0), 2.0) as f64;
+            energy = dadd(energy, dmul(v, v));
         }
         if energy <= 0.0 {
             return None;
@@ -622,20 +876,20 @@ impl OpusPcmDecoder {
         let max_lag = PLC_MAX_PERIOD.min(base);
         let mut best = 0.0f64;
         let mut corrs = [0.0f64; PLC_MAX_PERIOD + 1];
-        for lag in PLC_MIN_PERIOD..=max_lag {
+        for lag in PLC_MIN_PERIOD..max_lag.saturating_add(1) {
             let (mut xy, mut yy) = (0.0f64, 0.0f64);
             for i in 0..win {
-                let a = mono.get(base.saturating_add(i)).copied().unwrap_or(0.0) as f64;
-                let b = mono
+                let a = finite_clamp(mono.get(base.saturating_add(i)).copied().unwrap_or(0.0), 2.0) as f64;
+                let b = finite_clamp(mono
                     .get(base.saturating_add(i).saturating_sub(lag))
                     .copied()
-                    .unwrap_or(0.0) as f64;
-                xy += a * b;
-                yy += b * b;
+                    .unwrap_or(0.0), 2.0) as f64;
+                xy = dadd(xy, dmul(a, b));
+                yy = dadd(yy, dmul(b, b));
             }
             let corr = if yy > 0.0 {
-                xy / (super::opus_celt_synth::sqrt_f32(energy as f32) as f64
-                        * super::opus_celt_synth::sqrt_f32(yy as f32) as f64)
+                ddiv(xy, dmul(super::opus_celt_synth::sqrt_f32(f64_to_f32_big(energy)) as f64,
+                        super::opus_celt_synth::sqrt_f32(f64_to_f32_big(yy)) as f64))
             } else {
                 0.0
             };
@@ -647,8 +901,8 @@ impl OpusPcmDecoder {
         if best < 0.55 {
             return None;
         }
-        for lag in PLC_MIN_PERIOD..=max_lag {
-            if corrs.get(lag).copied().unwrap_or(0.0) >= 0.92 * best {
+        for lag in PLC_MIN_PERIOD..max_lag.saturating_add(1) {
+            if corrs.get(lag).copied().unwrap_or(0.0) >= dmul(0.92, best) {
                 return Some(lag);
             }
         }
@@ -751,7 +1005,7 @@ impl OpusPcmDecoder {
             if floor < 1.0 {
                 let mut g = 1.0f32;
                 for _ in 0..self.dtx_run.min(9600) {
-                    g *= decay_per_sample;
+                    g = fmul(g, decay_per_sample);
                 }
                 gain = g.max(floor);
             }
@@ -761,7 +1015,7 @@ impl OpusPcmDecoder {
             self.dtx_run = self.dtx_run.saturating_add(samples);
         } else {
             for _ in 0..self.plc_consecutive.min(PLC_MAX_CONSECUTIVE) {
-                gain *= decay_per_sample;
+                gain = fmul(gain, decay_per_sample);
             }
         }
 
@@ -825,7 +1079,7 @@ impl OpusPcmDecoder {
         // Calibrated so generated RMS ~= comfort_rms
         // (one-pole factor above: RMS ~= 0.233 of
         // scale for white input in [-1, 1]).
-        let comfort_scale = comfort_rms * 4.3;
+        let comfort_scale = fmul(finite_clamp(comfort_rms, 1.0), 4.3);
         let mut lp = [0.0f32; 2];
         let mut prev = [0.0f32; 2];
         if hist_len > 0 {
@@ -853,8 +1107,16 @@ impl OpusPcmDecoder {
                 }
                 grain_count = grain_count.saturating_add(1);
             }
-            for i in (1..grain_count).rev() {
-                let j = (self.plc_rng_next() as usize) % (i + 1);
+            // Counted descending loop (the rev()
+            // iterator has no counter field for the
+            // invariant, and i + 1 overflowed in the
+            // proof model at i = usize::MAX; here
+            // i < grain_count <= 16, saturating is
+            // identity). Same i sequence, same rng
+            // draws, same shuffle.
+            for k in 0..grain_count.saturating_sub(1) {
+                let i = grain_count.saturating_sub(1).saturating_sub(k);
+                let j = (self.plc_rng_next() as usize) % i.saturating_add(1);
                 grain_starts.swap(i, j);
             }
         }
@@ -863,13 +1125,13 @@ impl OpusPcmDecoder {
         for i in 0..samples {
             let g = if i < conceal { gain } else { 0.0 };
             if !dtx {
-                gain *= decay_per_sample;
+                gain = fmul(gain, decay_per_sample);
             }
             // Fade the last 2.5 ms of the concealed
             // run toward zero when the cap cuts it,
             // so the cap boundary does not click.
             let g = if conceal < samples && i.saturating_add(120) >= conceal && i < conceal {
-                g * conceal.saturating_sub(i) as f32 / 120.0
+                fdiv(fmul(g, usize_f32(conceal.saturating_sub(i))), 120.0)
             } else {
                 g
             };
@@ -884,9 +1146,9 @@ impl OpusPcmDecoder {
                         // is slightly duller, as a real
                         // decaying resonance would be.
                         let p = prev.get(c).copied().unwrap_or(0.0);
-                        let damped = 0.85 * raw + 0.15 * p;
+                        let damped = fadd(fmul(0.85, finite_clamp(raw, 2.0)), fmul(0.15, finite_clamp(p, 2.0)));
                         if let Some(slot) = prev.get_mut(c) { *slot = damped; }
-                        damped * g
+                        fmul(damped, g)
                     }
                     PlcKind::Grain => {
                         let grain_idx = (i / PLC_GRAIN) % grain_count.max(1);
@@ -913,18 +1175,18 @@ impl OpusPcmDecoder {
                                     .copied()
                                 })
                                 .unwrap_or(0.0);
-                            let w = within as f32 / PLC_GRAIN_XFADE as f32;
-                            raw = (1.0 - w) * prev_raw + w * raw;
+                            let w = fdiv(usize_f32(within), usize_f32(PLC_GRAIN_XFADE));
+                            raw = fadd(fmul(fsub(1.0, w), finite_clamp(prev_raw, 2.0)), fmul(w, finite_clamp(raw, 2.0)));
                         }
-                        raw * g
+                        fmul(finite_clamp(raw, 2.0), g)
                     }
                     PlcKind::Comfort => {
                         let white =
-                            (self.plc_rng_next() % 20001) as f32 / 10000.0 - 1.0;
+                            fsub(fdiv(usize_f32((self.plc_rng_next() % 20001) as usize), 10000.0), 1.0);
                         let cur = lp.get(c).copied().unwrap_or(0.0);
-                        let next = lp_a * cur + (1.0 - lp_a) * white;
+                        let next = fadd(fmul(lp_a, finite_clamp(cur, 2.0)), fmul(fsub(1.0, lp_a), white));
                         if let Some(slot) = lp.get_mut(c) { *slot = next; }
-                        next * comfort_scale * g
+                        fmul(fmul(next, comfort_scale), g)
                     }
                     _ => 0.0,
                 };
@@ -1171,7 +1433,12 @@ impl OpusPcmDecoder {
                     .get(c)
                     .and_then(|chan| chan.get(s).copied())
                     .unwrap_or(0.0);
-                pcm.push(silk_v + celt_v);
+                // Round 36: PCM elements carry no
+                // finiteness contract; a NaN/inf half
+                // no longer poisons the summed output
+                // (identity on genuine finite halves
+                // below the 2^100 helper bound).
+                pcm.push(fadd(silk_v, celt_v));
             }
         }
         // Redundancy cross-fade (slice 12, §4.5.1):
@@ -1207,13 +1474,13 @@ impl OpusPcmDecoder {
                 Some(red) => {
                     for i in 0..120usize {
                         let w0 = window_rise(i);
-                        let w = w0 * w0;
+                        let w = fmul(w0, w0);
                         for c in 0..channels {
                             if celt_to_silk {
                                 let idx = i.saturating_mul(channels).saturating_add(c);
                                 let red_v = red.pcm.get(c).and_then(|chan| chan.get(i).copied()).unwrap_or(0.0);
                                 if let Some(slot) = pcm.get_mut(idx) {
-                                    *slot = (1.0 - w) * red_v + w * *slot;
+                                    *slot = fadd(fmul(fsub(1.0, w), red_v), fmul(w, *slot));
                                 }
                             } else if silk_samples >= 120 {
                                 let idx = silk_samples
@@ -1227,7 +1494,7 @@ impl OpusPcmDecoder {
                                     .and_then(|chan| chan.get(120usize.saturating_add(i)).copied())
                                     .unwrap_or(0.0);
                                 if let Some(slot) = pcm.get_mut(idx) {
-                                    *slot = (1.0 - w) * *slot + w * red_v;
+                                    *slot = fadd(fmul(fsub(1.0, w), *slot), fmul(w, red_v));
                                 }
                             }
                         }

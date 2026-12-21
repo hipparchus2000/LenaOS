@@ -36,20 +36,20 @@
 //!
 //! Cropped inference (design §5a): the mel is NOT padded to 30 s.
 //! Frames cover the utterance plus 1 s of appended silence (the
-//! silence tail is what makes greedy decode emit EOS instead of
+//! silence tail is what makes beam decode emit EOS instead of
 //! repeating the transcript — verified host-side: 0 s pad repeats,
 //! 0.5 s ends with a worse transcript, 1 s is exact on the fixture),
 //! and encoder positional embeddings are sliced to the cropped
 //! length. Input is capped at 30 s (480k samples / 1500 encoder
 //! frames, the model's positional limit).
 //!
-//! Decode: greedy, prompt `[sot, transcribe, no-timestamps]`
+//! Decode: beam width 3, prompt `[sot, transcribe, no-timestamps]`
 //! (English-only model; a language token is inserted if the file
 //! claims lang-detect), metadata suppress lists applied, all
 //! special/timestamp tokens suppressed, plus one deliberate
 //! deviation from stock Whisper: no-repeat-trigram suppression
 //! (a token that would complete an already-emitted trigram is
-//! banned). Cropped greedy decode otherwise loops on some inputs
+//! banned). Cropped decode otherwise loops on some inputs
 //! (host-observed on a question fixture); for short appliance
 //! commands a repeated trigram is a loop, not speech. Max new
 //! tokens also scales with utterance duration as a backstop.
@@ -109,15 +109,66 @@ impl Config {
         if arch != "whisper" {
             return Err(format!("unsupported architecture: {} (want whisper)", arch));
         }
+        // Round 36: metadata is untrusted. A Uint above
+        // u32::MAX used to truncate in get_u32 (2^32 + 2
+        // read back as mel_bins 2); mel_bins 0 panicked
+        // on mel.len() / mel_bins; unbounded dims made
+        // every t * d / mel_bins * 201 product and
+        // allocation attacker-sized. Caps are generous
+        // vs tiny.en (d 384, heads 6, 4+4 layers,
+        // ffn 1536, mel 80, vocab 51864, src 1500,
+        // tgt 448) and zero layers stay accepted
+        // (degenerate but panic-free, pinned).
         let get = |k: &str| -> Result<usize, String> {
-            p.get_u32(k)
-                .map(|v| v as usize)
-                .ok_or_else(|| format!("missing metadata {}", k))
+            match p.get(k) {
+                Some(MetaValue::Uint(v)) if *v <= u32::MAX as u64 => {
+                    Ok(*v as usize)
+                }
+                Some(MetaValue::Uint(_)) => {
+                    Err(format!("metadata {} out of range", k))
+                }
+                _ => Err(format!("missing metadata {}", k)),
+            }
         };
         let d = get("stt.whisper.encoder.d_model")?;
         let heads = get("stt.whisper.encoder.n_heads")?;
-        if d == 0 || heads == 0 || d % heads != 0 {
+        if d == 0 || d > 4096 || heads == 0 || heads > 64 || d % heads != 0 {
             return Err(format!("bad d_model/heads {}/{}", d, heads));
+        }
+        let enc_layers = get("stt.whisper.encoder.n_layers")?;
+        let dec_layers = get("stt.whisper.decoder.n_layers")?;
+        let ffn = get("stt.whisper.encoder.ffn_dim")?;
+        let mel_bins = get("stt.whisper.encoder.num_mel_bins")?;
+        let vocab = get("stt.whisper.decoder.vocab_size")?;
+        let max_src = get("stt.whisper.encoder.max_source_positions")?;
+        let max_tgt = get("stt.whisper.decoder.max_target_positions")?;
+        if enc_layers > 64
+            || dec_layers > 64
+            || ffn == 0
+            || ffn > 32768
+            || mel_bins == 0
+            || mel_bins > 512
+            || vocab == 0
+            || vocab > 262144
+            || max_src == 0
+            || max_src > 8192
+            || max_tgt == 0
+            || max_tgt > 8192
+        {
+            return Err(format!(
+                "bad whisper dims enc {} dec {} ffn {} mel {} vocab {} src {} tgt {}",
+                enc_layers, dec_layers, ffn, mel_bins, vocab, max_src, max_tgt
+            ));
+        }
+        let sot = get("stt.whisper.sot_token_id")?;
+        let transcribe = get("stt.whisper.transcribe_token_id")?;
+        let no_timestamps = get("stt.whisper.no_timestamps_token_id")?;
+        let eos = get("tokenizer.ggml.eos_token_id")?;
+        if sot >= vocab || transcribe >= vocab || no_timestamps >= vocab || eos >= vocab {
+            return Err(format!(
+                "token id out of vocab {}: sot {} transcribe {} no_ts {} eos {}",
+                vocab, sot, transcribe, no_timestamps, eos
+            ));
         }
         let lang_detect = matches!(
             p.get("stt.capability.lang_detect"),
@@ -127,19 +178,17 @@ impl Config {
             d,
             heads,
             head_dim: d / heads,
-            enc_layers: get("stt.whisper.encoder.n_layers")?,
-            dec_layers: get("stt.whisper.decoder.n_layers")?,
-            ffn: get("stt.whisper.encoder.ffn_dim")?,
-            mel_bins: get("stt.whisper.encoder.num_mel_bins")?,
-            vocab: get("stt.whisper.decoder.vocab_size")?,
-            max_src: get("stt.whisper.encoder.max_source_positions")?,
-            max_tgt: get("stt.whisper.decoder.max_target_positions")?,
-            sot: get("stt.whisper.sot_token_id")? as u32,
-            transcribe: get("stt.whisper.transcribe_token_id")? as u32,
-            no_timestamps: get("stt.whisper.no_timestamps_token_id")? as u32,
-            eos: p
-                .get_u32("tokenizer.ggml.eos_token_id")
-                .ok_or("missing tokenizer.ggml.eos_token_id")?,
+            enc_layers,
+            dec_layers,
+            ffn,
+            mel_bins,
+            vocab,
+            max_src,
+            max_tgt,
+            sot: sot as u32,
+            transcribe: transcribe as u32,
+            no_timestamps: no_timestamps as u32,
+            eos: eos as u32,
             lang_detect,
         })
     }
@@ -148,23 +197,106 @@ impl Config {
 // ---------- small numeric helpers ----------
 
 fn tanh_f32(x: f32) -> f32 {
+    // Round 36: NaN guard (was NaN; the Rattle fin_le
+    // clause was false for NaN, as piper round 35).
+    // Literal guards + manual clamp are the proved
+    // piper shape; (e-1)/(e+1) is the same tanh.
+    if x != x {
+        return 0.0;
+    }
     if x > 10.0 {
         return 1.0;
     }
     if x < -10.0 {
         return -1.0;
     }
-    1.0 - 2.0 / (exp_f32(2.0 * x) + 1.0)
+    let e = exp_f32(2.0 * x);
+    if !(e >= 0.0 && e <= 1000000000.0) {
+        return 0.0;
+    }
+    let num = e - 1.0;
+    if !(num >= -2.0 && num <= 1000000000.0) {
+        return 0.0;
+    }
+    let denom = e + 1.0;
+    if !(denom >= 1.0 && denom <= 1000000001.0) {
+        return 0.0;
+    }
+    let r = num / denom;
+    if r > 1.0 {
+        1.0
+    } else if !(r >= -1.0) {
+        -1.0
+    } else {
+        r
+    }
 }
 
 /// GELU, tanh approximation (Whisper trains with exact erf GELU;
 /// the approximation differs by <1e-3, host-verified transcript-
 /// identical on the fixture).
 fn gelu(x: f32) -> f32 {
-    0.5 * x * (1.0 + tanh_f32(0.7978845608028654 * (x + 0.044715 * x * x * x)))
+    // Round 36: gelu(-inf) was NaN (0.5 * -inf * 0)
+    // and gelu(NaN) NaN; true values at |x| >= 10
+    // are x (above) and ~0 (below). Decomposed
+    // with literal guards (piper round-35 shape).
+    if x >= 10.0 {
+        return x;
+    }
+    if !(x > -10.0) {
+        return 0.0;
+    }
+    let c1 = 0.044715 * x;
+    if !(c1 >= -1.0 && c1 <= 1.0) {
+        return 0.0;
+    }
+    let c2 = c1 * x;
+    if !(c2 >= -10.0 && c2 <= 10.0) {
+        return 0.0;
+    }
+    let c3 = c2 * x;
+    if !(c3 >= -100.0 && c3 <= 100.0) {
+        return 0.0;
+    }
+    let inner = x + c3;
+    if !(inner >= -100.0 && inner <= 100.0) {
+        return 0.0;
+    }
+    let arg = 0.7978845608028654 * inner;
+    if !(arg >= -100.0 && arg <= 100.0) {
+        return 0.0;
+    }
+    let th = tanh_f32(arg);
+    if !(th >= -1.0 && th <= 1.0) {
+        return 0.0;
+    }
+    let factor = 1.0 + th;
+    if !(factor >= 0.0 && factor <= 2.0) {
+        return 0.0;
+    }
+    let xg = x;
+    if !(xg >= -10.0 && xg <= 10.0) {
+        return 0.0;
+    }
+    let half_x = 0.5 * xg;
+    if !(half_x >= -5.0 && half_x <= 5.0) {
+        return 0.0;
+    }
+    half_x * factor
 }
 
 fn layernorm_rows(xs: &[f32], rows: usize, d: usize, w: &[f32], b: &[f32], ys: &mut [f32]) {
+    // Round 36: short xs/w/b/ys or d = 0 used to
+    // panic on slicing / divide by zero. Callers
+    // pass exact shapes (read_vec); a mismatch is
+    // a no-op here and surfaces downstream.
+    let need = match rows.checked_mul(d) {
+        Some(n) => n,
+        None => return,
+    };
+    if d == 0 || xs.len() < need || ys.len() < need || w.len() < d || b.len() < d {
+        return;
+    }
     for r in 0..rows {
         let x = &xs[r * d..(r + 1) * d];
         let mut mean = 0.0f32;
@@ -198,6 +330,16 @@ fn find_idx(stream: &GgufStream, name: &str) -> Result<usize, String> {
 
 fn read_vec(stream: &mut GgufStream, name: &str, expect: usize) -> Result<Vec<f32>, String> {
     let idx = find_idx(stream, name)?;
+    // Round 36: exact element count checked
+    // before read_f32_tensor allocates (crafted
+    // dims otherwise sized the allocation).
+    let have = stream.parsed.tensors[idx].n_elements();
+    if have != expect as u64 {
+        return Err(format!(
+            "{}: {} elements, want {}",
+            name, have, expect
+        ));
+    }
     let mut out = Vec::new();
     read_f32_tensor(stream, idx, &mut out).map_err(|e| format!("{}: {}", name, e))?;
     if out.len() != expect {
@@ -230,12 +372,16 @@ fn linear_batch(
         // Row = one output channel: dims are innermost-first, so
         // in_dim is the product of all but the last dim (conv
         // weights are [3, cin, cout], linears [in, out]).
+        // Round 36: checked product (dims are
+        // untrusted u64s; the plain product wrapped)
+        // and exact last-dim compare in u64 (the
+        // `as usize` casts truncated on 32-bit).
         let row_elems: u64 = ten.dims[..ten.dims.len().saturating_sub(1)]
             .iter()
-            .product();
+            .fold(1u64, |a, &d| a.saturating_mul(d));
         if ten.dims.len() < 2
-            || row_elems as usize != in_dim
-            || *ten.dims.last().unwrap() as usize != out_dim
+            || row_elems != in_dim as u64
+            || ten.dims.last().copied().unwrap_or(0) != out_dim as u64
         {
             return Err(format!(
                 "{}: dims {:?}, want [{}, {}]",
@@ -250,7 +396,14 @@ fn linear_batch(
     let ty = stream.parsed.tensors[idx].ty;
     let rb = row_bytes(ty, in_dim)
         .ok_or_else(|| format!("{}: row of {} not dequantisable (type {})", name, in_dim, ty))?;
-    let mut ys = alloc::vec![0.0f32; t * out_dim];
+    // Round 36: xs must really hold t * in_dim
+    // (the frame slices panicked otherwise) and
+    // the output size is checked, not wrapped.
+    let ys_len = match t.checked_mul(out_dim) {
+        Some(n) if xs.len() >= t.saturating_mul(in_dim) => n,
+        _ => return Err(format!("{}: bad linear shape t {} in {} out {}", name, t, in_dim, out_dim)),
+    };
+    let mut ys = alloc::vec![0.0f32; ys_len];
     let mut row_buf = alloc::vec![0u8; rb];
     let mut deq = alloc::vec![0.0f32; in_dim];
     for r in 0..out_dim {
@@ -260,7 +413,7 @@ fn linear_batch(
         // Not matmul::read_dequant_row: that assumes dims[0] is the
         // row length, but conv rows span dims [3, cin].
         let n = stream
-            .read_tensor(idx, (r * rb) as u64, &mut row_buf)
+            .read_tensor(idx, (r as u64).saturating_mul(rb as u64), &mut row_buf)
             .map_err(|e| format!("{} row {}: {}", name, r, e))?;
         if n != rb {
             return Err(format!("{} row {}: short read {}/{}", name, r, n, rb));
@@ -325,8 +478,25 @@ fn attn_core(
     cfg: &Config,
 ) -> Vec<f32> {
     let (d, hd) = (cfg.d, cfg.head_dim);
+    // Round 36: shape guard (short q/k/v panicked
+    // on slicing; heads * head_dim != d read past
+    // rows). Exact shapes from callers; mismatch
+    // returns zeros and surfaces downstream.
+    let out_len = match tq.checked_mul(d) {
+        Some(n)
+            if d > 0
+                && hd > 0
+                && cfg.heads.checked_mul(hd) == Some(d)
+                && q.len() >= n
+                && k.len() >= tk.saturating_mul(d)
+                && v.len() >= tk.saturating_mul(d) =>
+        {
+            n
+        }
+        _ => return alloc::vec![0.0f32; tq.saturating_mul(d)],
+    };
     let scale = 1.0 / sqrt_f32(hd as f32);
-    let mut out = alloc::vec![0.0f32; tq * d];
+    let mut out = alloc::vec![0.0f32; out_len];
     let mut scores = alloc::vec![0.0f32; tk];
     for head in 0..cfg.heads {
         let off = head * hd;
@@ -341,9 +511,19 @@ fn attn_core(
                 }
             }
             let mut sum = 0.0f32;
-            for s in scores.iter_mut() {
-                *s = exp_f32(*s - max);
-                sum += *s;
+            // Round 36: max = -inf/+inf/NaN (crafted
+            // overflow) made exp(s - max) NaN and the
+            // whole row NaN. Non-finite max zeroes
+            // the row; finite scores are unchanged.
+            if max.is_finite() {
+                for s in scores.iter_mut() {
+                    *s = exp_f32(*s - max);
+                    sum += *s;
+                }
+            } else {
+                for s in scores.iter_mut() {
+                    *s = 0.0;
+                }
             }
             let inv = 1.0 / sum;
             for j in 0..tk {
@@ -400,20 +580,21 @@ fn add_into(dst: &mut [f32], src: &[f32]) {
 
 /// Reflect index into `[0, n)` (PyTorch `reflect` centre padding:
 /// -1 -> 1, n -> n-2; repeats for tiny n).
-fn reflect_idx(mut i: i64, n: usize) -> usize {
-    let n = n as i64;
+fn reflect_idx(i: i64, n: usize) -> usize {
     if n <= 1 {
         return 0;
     }
-    loop {
-        if i < 0 {
-            i = -i;
-        } else if i >= n {
-            i = 2 * n - 2 - i;
-        } else {
-            return i as usize;
-        }
-    }
+    // Round 36: i128 period arithmetic. The old
+    // reflection loop overflowed on i = i64::MIN
+    // (-i) and on n near usize::MAX (2 * n - 2 in
+    // i64 after a truncating cast). Same indices
+    // on every in-range input: period 2n - 2,
+    // fold the upper half back down.
+    let n = n as i128;
+    let period = 2 * n - 2;
+    let j = (i as i128).rem_euclid(period);
+    let r = if j >= n { period - j } else { j };
+    r as usize
 }
 
 /// Log-mel spectrogram, frame-major `[frames][mel_bins]`, frames =
@@ -421,6 +602,17 @@ fn reflect_idx(mut i: i64, n: usize) -> usize {
 /// `filterbank` is `[mel_bins][201]` row-major as stored in the
 /// GGUF; `window` is the 400-sample Hann window from the file.
 fn log_mel(samples: &[f32], filterbank: &[f32], window: &[f32], mel_bins: usize) -> Vec<f32> {
+    // Round 36: mel_bins 0 / short window /
+    // short filterbank panicked on indexing.
+    // Callers pass exact sizes (read_vec + Config
+    // caps); a mismatch returns empty and the
+    // caller errors on zero frames.
+    if mel_bins == 0
+        || window.len() < N_FFT
+        || filterbank.len() < mel_bins.saturating_mul(N_FFT / 2 + 1)
+    {
+        return Vec::new();
+    }
     let frames = samples.len() / HOP;
     let bins = N_FFT / 2 + 1; // 201
     // cos/sin table for angle 2*pi*i/400; DFT index steps mod 400.
@@ -431,7 +623,7 @@ fn log_mel(samples: &[f32], filterbank: &[f32], window: &[f32], mel_bins: usize)
         sin_t[i] = s;
         cos_t[i] = c;
     }
-    let mut mel = alloc::vec![0.0f32; frames * mel_bins];
+    let mut mel = alloc::vec![0.0f32; frames.saturating_mul(mel_bins)];
     let mut seg = [0.0f32; N_FFT];
     let mut power = alloc::vec![0.0f32; bins];
     let mut global_max = f32::NEG_INFINITY;
@@ -493,9 +685,18 @@ fn conv_stage(
     stride: usize,
     cfg: &Config,
 ) -> Result<(Vec<f32>, usize), String> {
+    // Round 36: t_in 0 underflowed (t_in - 1),
+    // stride 0 divided by zero, short input
+    // panicked on indexing.
+    if t_in == 0 || stride == 0 || cin == 0 || input.len() < t_in.saturating_mul(cin) {
+        return Err(format!(
+            "bad conv shape t_in {} cin {} stride {}",
+            t_in, cin, stride
+        ));
+    }
     let t_out = (t_in - 1) / stride + 1;
     let cols_dim = cin * 3;
-    let mut cols = alloc::vec![0.0f32; t_out * cols_dim];
+    let mut cols = alloc::vec![0.0f32; t_out.saturating_mul(cols_dim)];
     for to in 0..t_out {
         for c in 0..cin {
             for k in 0..3 {
@@ -546,14 +747,14 @@ fn encode(
         ));
     }
     // Learned positional embeddings, sliced to the cropped length.
-    let pos = read_vec(stream, "enc.pos_emb.weight", cfg.max_src * cfg.d)?;
-    add_into(&mut x, &pos[..t * cfg.d]);
+    let pos = read_vec(stream, "enc.pos_emb.weight", cfg.max_src.saturating_mul(cfg.d))?;
+    add_into(&mut x, &pos[..t.saturating_mul(cfg.d).min(pos.len())]);
     for layer in 0..cfg.enc_layers {
         let t0 = ticks();
         let p = format!("enc.blocks.{}", layer);
         let nw = read_vec(stream, &format!("{}.norm_attn.weight", p), cfg.d)?;
         let nb = read_vec(stream, &format!("{}.norm_attn.bias", p), cfg.d)?;
-        let mut y = alloc::vec![0.0f32; t * cfg.d];
+        let mut y = alloc::vec![0.0f32; t.saturating_mul(cfg.d)];
         layernorm_rows(&x, t, cfg.d, &nw, &nb, &mut y);
         let q = linear_batch(stream, &format!("{}.attn.q.weight", p),
             Some(&format!("{}.attn.q.bias", p)), &y, t, cfg.d, cfg.d)?;
@@ -574,7 +775,7 @@ fn encode(
     }
     let nw = read_vec(stream, "enc.final_norm.weight", cfg.d)?;
     let nb = read_vec(stream, "enc.final_norm.bias", cfg.d)?;
-    let mut out = alloc::vec![0.0f32; t * cfg.d];
+    let mut out = alloc::vec![0.0f32; t.saturating_mul(cfg.d)];
     layernorm_rows(&x, t, cfg.d, &nw, &nb, &mut out);
     Ok((out, t))
 }
@@ -668,7 +869,15 @@ impl Decoder {
         layernorm_rows(&x, 1, cfg.d, &nw, &nb, &mut y);
         // Tied output head.
         let logits = linear_one(stream, "dec.token_embd.weight", None, &y, cfg.vocab)?;
-        self.pos += 1;
+        // Round 36: non-finite logits are a loud
+        // error (round-31 policy), not a beam
+        // partial_cmp panic / NaN transcript.
+        // Weights are already finite-checked at
+        // load; this catches activation overflow.
+        if logits.iter().any(|v| !v.is_finite()) {
+            return Err(String::from("non-finite decoder logits"));
+        }
+        self.pos = self.pos.saturating_add(1);
         crate::drivers::timer::watchdog_kick();
         Ok(logits)
     }
@@ -723,7 +932,7 @@ pub fn transcribe_pcm(stream: &mut GgufStream, samples: &[i16]) -> Result<Transc
     }
     let mut bounds: Vec<usize> = alloc::vec![0];
     let mut start = 0usize;
-    while samples.len() - start > WINDOW && bounds.len() < 20 {
+    while samples.len().saturating_sub(start) > WINDOW && bounds.len() < 20 {
         // Quietest 0.5 s frame in [start+24s, start+29s].
         let lo = start + 24 * SAMPLE_RATE;
         let hi = start + WINDOW;
@@ -753,8 +962,9 @@ pub fn transcribe_pcm(stream: &mut GgufStream, samples: &[i16]) -> Result<Transc
     );
     let mut text = String::new();
     let mut ids: Vec<u32> = Vec::new();
-    let (mut mel_f, mut enc_f, mut mel_ms, mut enc_ms, mut dec_ms) = (0, 0, 0, 0, 0);
-    let mut truncated = bounds.len() - 1 >= 20 && samples.len() - start > WINDOW;
+    let (mut mel_f, mut enc_f, mut mel_ms, mut enc_ms, mut dec_ms) =
+        (0usize, 0usize, 0u64, 0u64, 0u64);
+    let mut truncated = bounds.len() - 1 >= 20 && samples.len().saturating_sub(start) > WINDOW;
     for w in bounds.windows(2) {
         let seg = &samples[w[0]..w[1]];
         if seg.len() < SAMPLE_RATE / 10 {
@@ -774,11 +984,11 @@ pub fn transcribe_pcm(stream: &mut GgufStream, samples: &[i16]) -> Result<Transc
         }
         text.push_str(tr.text.trim());
         ids.extend_from_slice(&tr.ids);
-        mel_f += tr.mel_frames;
-        enc_f += tr.enc_frames;
-        mel_ms += tr.mel_ms;
-        enc_ms += tr.enc_ms;
-        dec_ms += tr.dec_ms;
+        mel_f = mel_f.saturating_add(tr.mel_frames);
+        enc_f = enc_f.saturating_add(tr.enc_frames);
+        mel_ms = mel_ms.saturating_add(tr.mel_ms);
+        enc_ms = enc_ms.saturating_add(tr.enc_ms);
+        dec_ms = dec_ms.saturating_add(tr.dec_ms);
         truncated = truncated || tr.truncated;
     }
     Ok(Transcript {
@@ -809,6 +1019,23 @@ fn transcribe_segment(stream: &mut GgufStream, samples: &[i16]) -> Result<Transc
         Some(MetaValue::IntArray(v)) => v.clone(),
         _ => Vec::new(),
     };
+    // Round 36: token list validated before the
+    // expensive decode (was: after, and a short
+    // list silently dropped ids in detokenize).
+    let token_count = match stream.parsed.get("tokenizer.ggml.tokens") {
+        Some(MetaValue::StrArray(toks)) => toks.len(),
+        _ => {
+            return Err(String::from(
+                "tokenizer tokens not captured (open_with_arrays required)",
+            ))
+        }
+    };
+    if token_count < cfg.vocab {
+        return Err(format!(
+            "tokenizer tokens {} fewer than vocab {}",
+            token_count, cfg.vocab
+        ));
+    }
     let mut prompt = alloc::vec![cfg.sot];
     if cfg.lang_detect {
         // Multilingual file: force English. (tiny.en is not
@@ -832,10 +1059,17 @@ fn transcribe_segment(stream: &mut GgufStream, samples: &[i16]) -> Result<Transc
     for i in 0..n {
         audio[i] = samples[i] as f32 / 32768.0;
     }
-    let filterbank = read_vec(stream, "frontend.mel_filterbank", cfg.mel_bins * (N_FFT / 2 + 1))?;
+    let filterbank = read_vec(
+        stream,
+        "frontend.mel_filterbank",
+        cfg.mel_bins.saturating_mul(N_FFT / 2 + 1),
+    )?;
     let window = read_vec(stream, "frontend.window", N_FFT)?;
     let t0 = ticks();
     let mel = log_mel(&audio, &filterbank, &window, cfg.mel_bins);
+    if mel.is_empty() {
+        return Err(String::from("mel front end produced no frames"));
+    }
     let mel_frames = mel.len() / cfg.mel_bins;
     let mel_ms = ticks().saturating_sub(t0);
     crate::println!("[whisper] mel {} frames in {} ms", mel_frames, mel_ms);
@@ -857,7 +1091,16 @@ fn transcribe_segment(stream: &mut GgufStream, samples: &[i16]) -> Result<Transc
             suppressed[s as usize] = true;
         }
     }
-    let max_new = (16 + (n / SAMPLE_RATE) * 8).min(cfg.max_tgt - prompt.len());
+    // Round 36: begin-suppress as a bool vec too
+    // (contains() per candidate was O(vocab *
+    // list) on a crafted metadata list).
+    let mut begin_suppressed = alloc::vec![false; cfg.vocab];
+    for &s in &begin_suppress {
+        if s >= 0 && (s as usize) < cfg.vocab {
+            begin_suppressed[s as usize] = true;
+        }
+    }
+    let max_new = (16 + (n / SAMPLE_RATE) * 8).min(cfg.max_tgt.saturating_sub(prompt.len()));
     // Stage 77 beam search. Each beam owns a cloned decoder
     // (cross-KV included — ~1-2 MB for tiny.en, cloned once
     // per expansion step for the survivors only).
@@ -891,36 +1134,58 @@ fn transcribe_segment(stream: &mut GgufStream, samples: &[i16]) -> Result<Transc
         // Expand: (normalised score, raw score, beam idx, token)
         let mut cands: Vec<(f32, f32, usize, u32)> = Vec::new();
         for (bi, beam) in beams.iter().enumerate() {
-            // log-sum-exp over the full vocab for true
-            // log-probabilities (suppression then removes
-            // candidates, as in stock Whisper).
-            let max = beam.logits.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v));
-            let lse = max
-                + ln_f32(
-                    beam.logits
-                        .iter()
-                        .map(|&v| exp_f32(v - max))
-                        .sum::<f32>(),
-                );
+            // Round 36: log-sum-exp over ALLOWED
+            // candidates only. The full-vocab LSE
+            // (stock Whisper shape) let a huge logit
+            // on a token that can never be emitted
+            // (id > eos, suppressed, trigram-banned)
+            // poison every allowed log-prob to ~-100,
+            // and length normalisation then favoured
+            // long hypotheses -- the transcript
+            // garbled instead of stopping. Allowed
+            // log-probs now sum to 1 over the
+            // candidate set. Non-finite logits are
+            // filtered here too (Decoder::step also
+            // errors on them), and top-8 selection
+            // uses total_cmp: the old partial_cmp
+            // unwrap panicked on NaN with >8
+            // candidates.
             let banned = trigram_forbidden(&beam.ids);
-            // Top-8 allowed tokens from this beam.
-            let mut top: Vec<(f32, u32)> = Vec::new();
+            let mut allowed: Vec<(f32, u32)> = Vec::new();
             for (i, &val) in beam.logits.iter().enumerate() {
                 let id = i as u32;
-                if suppressed[i] || id > cfg.eos || banned.contains(&id) {
-                    continue;
-                }
-                if beam.ids.is_empty()
-                    && (id == cfg.eos || begin_suppress.contains(&(id as i64)))
+                if !val.is_finite()
+                    || suppressed.get(i).copied().unwrap_or(true)
+                    || id > cfg.eos
+                    || banned.contains(&id)
                 {
                     continue;
                 }
+                if beam.ids.is_empty()
+                    && (id == cfg.eos
+                        || begin_suppressed.get(i).copied().unwrap_or(false))
+                {
+                    continue;
+                }
+                allowed.push((val, id));
+            }
+            if allowed.is_empty() {
+                continue;
+            }
+            let max = allowed.iter().fold(f32::NEG_INFINITY, |a, &(v, _)| a.max(v));
+            let lse = max
+                + ln_f32(allowed.iter().map(|&(v, _)| exp_f32(v - max)).sum::<f32>());
+            // Top-8 allowed tokens from this beam.
+            let mut top: Vec<(f32, u32)> = Vec::new();
+            for (val, id) in allowed {
                 let lp = val - lse;
+                if !lp.is_finite() {
+                    continue;
+                }
                 if top.len() < 8 {
                     top.push((lp, id));
-                } else if let Some(min) = top
-                    .iter_mut()
-                    .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
+                } else if let Some(min) =
+                    top.iter_mut().min_by(|a, b| a.0.total_cmp(&b.0))
                 {
                     if lp > min.0 {
                         *min = (lp, id);
@@ -935,7 +1200,7 @@ fn transcribe_segment(stream: &mut GgufStream, samples: &[i16]) -> Result<Transc
         if cands.is_empty() {
             return Err(String::from("no candidate token (all suppressed)"));
         }
-        cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(core::cmp::Ordering::Equal));
+        cands.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut next_beams: Vec<Beam> = Vec::new();
         for (_, raw, bi, id) in cands {
             if next_beams.len() >= BEAM_WIDTH {
@@ -977,17 +1242,15 @@ fn transcribe_segment(stream: &mut GgufStream, samples: &[i16]) -> Result<Transc
             }
         }
     }
-    let ids = if let Some((ids, _)) = finished.iter().max_by(|a, b| {
-        norm(a.1, a.0.len())
-            .partial_cmp(&norm(b.1, b.0.len()))
-            .unwrap_or(core::cmp::Ordering::Equal)
-    }) {
+    let ids = if let Some((ids, _)) = finished
+        .iter()
+        .max_by(|a, b| norm(a.1, a.0.len()).total_cmp(&norm(b.1, b.0.len())))
+    {
         ids.clone()
-    } else if let Some(beam) = beams.iter().max_by(|a, b| {
-        norm(a.score, a.ids.len())
-            .partial_cmp(&norm(b.score, b.ids.len()))
-            .unwrap_or(core::cmp::Ordering::Equal)
-    }) {
+    } else if let Some(beam) = beams
+        .iter()
+        .max_by(|a, b| norm(a.score, a.ids.len()).total_cmp(&norm(b.score, b.ids.len())))
+    {
         beam.ids.clone()
     } else {
         Vec::new()
@@ -1072,27 +1335,88 @@ fn detokenize(tokens: &[String], ids: &[u32]) -> String {
 /// rates use linear interpolation (aliasing accepted for file
 /// fixtures — the capture path is natively 48k->16k FIR).
 pub fn parse_wav_16k_mono(data: &[u8]) -> Result<Vec<i16>, String> {
-    if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+    // Round 36: strict RIFF walk. The permissive
+    // reader ignored the RIFF size, clamped chunk
+    // sizes to the file (truncated data/fmt
+    // accepted), took duplicate fmt/data
+    // last-wins, accepted data before fmt, and
+    // silently ignored a fmt chunk under 16
+    // bytes -- a crafted file could make the
+    // transcript come from bytes the header
+    // disowned. Now: RIFF size must match the
+    // file exactly, every chunk (plus its pad
+    // byte) must fit, fmt precedes data, each
+    // appears once, fmt is at least 16 bytes
+    // with consistent byte_rate/block_align,
+    // data is a whole number of frames, and no
+    // trailing bytes remain. Unknown chunks are
+    // still skipped (LIST/JUNK in real files).
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
         return Err(String::from("not a RIFF/WAVE file"));
+    }
+    let riff_size =
+        u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    if riff_size.checked_add(8) != Some(data.len()) {
+        return Err(format!(
+            "WAV RIFF size {} does not match file length {}",
+            riff_size,
+            data.len()
+        ));
     }
     let mut fmt: Option<(u16, u16, u32, u16)> = None; // format, channels, rate, bits
     let mut pcm: Option<&[u8]> = None;
     let mut off = 12usize;
-    while off + 8 <= data.len() {
+    while off < data.len() {
+        if off + 8 > data.len() {
+            return Err(String::from("WAV trailing bytes after last chunk"));
+        }
         let id = &data[off..off + 4];
         let size = u32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap()) as usize;
         let start = off + 8;
-        let end = start.saturating_add(size).min(data.len());
-        if id == b"fmt " && end - start >= 16 {
+        let end = match start.checked_add(size) {
+            Some(e) if e <= data.len() => e,
+            _ => return Err(String::from("WAV chunk extends past end of file")),
+        };
+        // Odd-sized chunks carry one pad byte,
+        // which must also be inside the file.
+        let next = end + (size & 1);
+        if next > data.len() {
+            return Err(String::from("WAV chunk pad byte past end of file"));
+        }
+        if id == b"fmt " {
+            if fmt.is_some() {
+                return Err(String::from("WAV duplicate fmt chunk"));
+            }
+            if size < 16 {
+                return Err(String::from("WAV fmt chunk too small"));
+            }
             let format = u16::from_le_bytes(data[start..start + 2].try_into().unwrap());
             let channels = u16::from_le_bytes(data[start + 2..start + 4].try_into().unwrap());
             let rate = u32::from_le_bytes(data[start + 4..start + 8].try_into().unwrap());
+            let byte_rate =
+                u32::from_le_bytes(data[start + 8..start + 12].try_into().unwrap());
+            let block_align =
+                u16::from_le_bytes(data[start + 12..start + 14].try_into().unwrap());
             let bits = u16::from_le_bytes(data[start + 14..start + 16].try_into().unwrap());
+            if block_align as u32 != channels as u32 * 2
+                || byte_rate != rate.saturating_mul(channels as u32 * 2)
+            {
+                return Err(format!(
+                    "unsupported WAV: byte_rate {} block_align {} for {} channels at {} Hz",
+                    byte_rate, block_align, channels, rate
+                ));
+            }
             fmt = Some((format, channels, rate, bits));
         } else if id == b"data" {
+            if fmt.is_none() {
+                return Err(String::from("WAV data chunk before fmt chunk"));
+            }
+            if pcm.is_some() {
+                return Err(String::from("WAV duplicate data chunk"));
+            }
             pcm = Some(&data[start..end]);
         }
-        off = start + size + (size & 1);
+        off = next;
     }
     let (format, channels, rate, bits) = fmt.ok_or("WAV has no fmt chunk")?;
     let pcm = pcm.ok_or("WAV has no data chunk")?;
@@ -1104,6 +1428,9 @@ pub fn parse_wav_16k_mono(data: &[u8]) -> Result<Vec<i16>, String> {
     }
     if !(8_000..=48_000).contains(&rate) {
         return Err(format!("unsupported WAV sample rate {}", rate));
+    }
+    if pcm.len() % (2 * channels as usize) != 0 {
+        return Err(String::from("WAV data is not a whole number of frames"));
     }
     let frames = pcm.len() / (2 * channels as usize);
     let sample = |f: usize, c: usize| -> i16 {
@@ -1127,7 +1454,7 @@ pub fn parse_wav_16k_mono(data: &[u8]) -> Result<Vec<i16>, String> {
         };
         mono.push(v as i16);
     }
-    if rate == SAMPLE_RATE as u32 {
+    if rate == SAMPLE_RATE as u32 || frames == 0 {
         return Ok(mono);
     }
     // Linear resample to 16 kHz.
@@ -1148,10 +1475,14 @@ pub fn parse_wav_16k_mono(data: &[u8]) -> Result<Vec<i16>, String> {
 
 fn load_source(arg: &str) -> Result<Vec<i16>, String> {
     if arg == "record" || arg.starts_with("record:") {
+        // Round 36: cap capture at 5 minutes
+        // (record:4294967295 asked the mic/VAD
+        // path for 49 days).
         let ms: u32 = arg
             .strip_prefix("record:")
             .and_then(|s| s.parse().ok())
-            .unwrap_or(5000);
+            .unwrap_or(5000)
+            .min(300_000);
         crate::println!("[whisper] capturing {} ms via HDA + VAD...", ms);
         return crate::drivers::audio::capture_utterance_ms(ms)
             .map_err(|e| format!("capture failed: {}", e));
@@ -1337,7 +1668,11 @@ pub fn cmd_listen(rest: &str) {
     let _ = parts.next(); // "listen"
     match parts.next() {
         Some(model) => {
-            let ms: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(5000);
+            let ms: u32 = parts
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(5000)
+                .min(300_000);
             run_transcribe(model, &format!("record:{}", ms));
         }
         None => crate::println!("[ai] Usage: ai listen <model.gguf> [ms]"),
@@ -1416,7 +1751,7 @@ pub fn cmd_whispertest() {
     let mel = log_mel(&sine, &fb_delta, &window, 80);
     let mid = &mel[50 * 80..51 * 80];
     let argmax = mid.iter().enumerate()
-        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(core::cmp::Ordering::Equal))
+        .max_by(|a, b| a.1.total_cmp(b.1))
         .map(|(i, _)| i).unwrap_or(0);
     leg("dft-1khz-bin25", argmax == 25, format!("argmax={}", argmax));
     // WAV round-trip at 16 kHz mono.
