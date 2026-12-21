@@ -36,6 +36,9 @@ pub struct GraphicsContext {
     pixels: Vec<u32>,
 }
 
+/// Largest canvas that gets a pixel buffer (8192x8192).
+const MAX_PIXELS: u64 = 1 << 26;
+
 impl GraphicsContext {
     /// Create new graphics context (lazy allocation)
     pub fn new(width: u32, height: u32) -> Self {
@@ -46,85 +49,123 @@ impl GraphicsContext {
             pixels: Vec::new(),
         }
     }
-    
-    /// Initialize pixel buffer when needed
+
+    /// Initialize pixel buffer when needed.
+    ///
+    /// Round 18 bug fix: width * height was u32 arithmetic --
+    /// 65536x65536 wrapped to 0 pixels and set_pixel then
+    /// panicked indexing the empty buffer (pinned in the
+    /// differential tests); 65537x65536 wrapped to 65536.
+    /// The area is now u64 and capped: a canvas over
+    /// MAX_PIXELS (8192x8192, 256 MiB of pixels) gets no
+    /// buffer and every draw is a no-op / get_pixel 0,
+    /// instead of a panic or a multi-gigabyte allocation.
     pub fn init_buffer(&mut self) {
         if self.pixels.is_empty() {
-            self.pixels = vec![0; (self.width * self.height) as usize];
+            let n = self.width as u64 * self.height as u64;
+            if n > 0 && n <= MAX_PIXELS {
+                self.pixels = vec![0; n as usize];
+            }
         }
     }
-    
+
     /// Get width
     pub fn width(&self) -> u32 {
         self.width
     }
-    
+
     /// Get height
     pub fn height(&self) -> u32 {
         self.height
     }
-    
+
     /// Clear with color
     pub fn clear(&mut self, color: u32) {
         self.init_buffer();
         self.pixels.fill(color);
     }
-    
-    /// Set pixel
-    pub fn set_pixel(&mut self, x: u32, y: u32, color: u32) {
-        if x < self.width && y < self.height {
+
+    /// Set pixel (i64 coordinates; off-canvas is a no-op).
+    fn set_pixel_i64(&mut self, x: i64, y: i64, color: u32) {
+        if x >= 0 && y >= 0 && x < self.width as i64 && y < self.height as i64 {
             self.init_buffer();
-            self.pixels[(y * self.width + x) as usize] = color;
+            let idx = (y as u64 * self.width as u64 + x as u64) as usize;
+            if let Some(p) = self.pixels.get_mut(idx) {
+                *p = color;
+            }
         }
     }
-    
+
+    /// Set pixel
+    pub fn set_pixel(&mut self, x: u32, y: u32, color: u32) {
+        self.set_pixel_i64(x as i64, y as i64, color);
+    }
+
     /// Get pixel
     pub fn get_pixel(&self, x: u32, y: u32) -> u32 {
-        if x < self.width && y < self.height && !self.pixels.is_empty() {
-            self.pixels[(y * self.width + x) as usize]
+        if x < self.width && y < self.height {
+            let idx = (y as u64 * self.width as u64 + x as u64) as usize;
+            self.pixels.get(idx).copied().unwrap_or(0)
         } else {
             0
         }
     }
-    
-    /// Draw filled rectangle
+
+    /// Draw filled rectangle (clipped to the canvas first, so
+    /// a huge w/h -- previously cast to a negative i32 and
+    /// silently drawing nothing, or billions of off-canvas
+    /// iterations -- costs only the visible area).
     pub fn fill_rect(&mut self, x: i32, y: i32, w: u32, h: u32, color: u32) {
-        for dy in 0..h as i32 {
-            for dx in 0..w as i32 {
-                self.set_pixel((x + dx) as u32, (y + dy) as u32, color);
+        let x0 = (x as i64).max(0);
+        let y0 = (y as i64).max(0);
+        let x1 = (x as i64 + w as i64).min(self.width as i64);
+        let y1 = (y as i64 + h as i64).min(self.height as i64);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                self.set_pixel_i64(px, py, color);
             }
         }
     }
-    
-    /// Draw rectangle outline
+
+    /// Draw rectangle outline. The w/h == 0 far-edge quirk
+    /// (draws the x-1 / y-1 line too) is preserved; ranges
+    /// are clipped to the canvas in i64.
     pub fn draw_rect(&mut self, x: i32, y: i32, w: u32, h: u32, color: u32) {
-        for dx in 0..w as i32 {
-            self.set_pixel((x + dx) as u32, y as u32, color);
-            self.set_pixel((x + dx) as u32, (y + h as i32 - 1) as u32, color);
+        let (x, y, w, h) = (x as i64, y as i64, w as i64, h as i64);
+        let dx0 = (-x).max(0);
+        let dx1 = w.min(self.width as i64 - x);
+        for dx in dx0..dx1 {
+            self.set_pixel_i64(x + dx, y, color);
+            self.set_pixel_i64(x + dx, y + h - 1, color);
         }
-        for dy in 0..h as i32 {
-            self.set_pixel(x as u32, (y + dy) as u32, color);
-            self.set_pixel((x + w as i32 - 1) as u32, (y + dy) as u32, color);
+        let dy0 = (-y).max(0);
+        let dy1 = h.min(self.height as i64 - y);
+        for dy in dy0..dy1 {
+            self.set_pixel_i64(x, y + dy, color);
+            self.set_pixel_i64(x + w - 1, y + dy, color);
         }
     }
-    
-    /// Draw line (Bresenham)
+
+    /// Draw line (Bresenham, i64 throughout: (x1 - x0).abs()
+    /// panicked for i32::MIN endpoints and 2 * err could
+    /// overflow i32; the counted step bound is max(dx, dy)).
     pub fn draw_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: u32) {
+        self.draw_line_i64(x0 as i64, y0 as i64, x1 as i64, y1 as i64, color);
+    }
+
+    fn draw_line_i64(&mut self, x0: i64, y0: i64, x1: i64, y1: i64, color: u32) {
         let dx = (x1 - x0).abs();
         let dy = (y1 - y0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let sy = if y0 < y1 { 1 } else { -1 };
+        let sx: i64 = if x0 < x1 { 1 } else { -1 };
+        let sy: i64 = if y0 < y1 { 1 } else { -1 };
         let mut err = dx - dy;
         let mut x = x0;
         let mut y = y0;
-
-        loop {
-            self.set_pixel(x as u32, y as u32, color);
-            
+        for _step in 0..=dx.max(dy) {
+            self.set_pixel_i64(x, y, color);
             if x == x1 && y == y1 {
                 break;
             }
-            
             let e2 = 2 * err;
             if e2 > -dy {
                 err -= dy;
@@ -136,23 +177,29 @@ impl GraphicsContext {
             }
         }
     }
-    
-    /// Draw circle (Bresenham)
+
+    /// Draw circle (Bresenham; i64 err/coords, counted by
+    /// radius: y rises by 1 each iteration and x only falls).
     pub fn draw_circle(&mut self, cx: i32, cy: i32, radius: i32, color: u32) {
-        let mut x = radius;
-        let mut y = 0;
-        let mut err = 0;
-
-        while x >= y {
-            self.set_pixel((cx + x) as u32, (cy + y) as u32, color);
-            self.set_pixel((cx + y) as u32, (cy + x) as u32, color);
-            self.set_pixel((cx - y) as u32, (cy + x) as u32, color);
-            self.set_pixel((cx - x) as u32, (cy + y) as u32, color);
-            self.set_pixel((cx - x) as u32, (cy - y) as u32, color);
-            self.set_pixel((cx - y) as u32, (cy - x) as u32, color);
-            self.set_pixel((cx + y) as u32, (cy - x) as u32, color);
-            self.set_pixel((cx + x) as u32, (cy - y) as u32, color);
-
+        if radius < 0 {
+            return;
+        }
+        let (cx, cy) = (cx as i64, cy as i64);
+        let mut x = radius as i64;
+        let mut y: i64 = 0;
+        let mut err: i64 = 0;
+        for _step in 0..=radius as i64 {
+            if x < y {
+                break;
+            }
+            self.set_pixel_i64(cx + x, cy + y, color);
+            self.set_pixel_i64(cx + y, cy + x, color);
+            self.set_pixel_i64(cx - y, cy + x, color);
+            self.set_pixel_i64(cx - x, cy + y, color);
+            self.set_pixel_i64(cx - x, cy - y, color);
+            self.set_pixel_i64(cx - y, cy - x, color);
+            self.set_pixel_i64(cx + y, cy - x, color);
+            self.set_pixel_i64(cx + x, cy - y, color);
             y += 1;
             err += 1 + 2 * y;
             if 2 * (err - x) + 1 > 0 {
@@ -161,59 +208,75 @@ impl GraphicsContext {
             }
         }
     }
-    
-    /// Fill circle (using integer sqrt)
+
+    /// Fill circle (using integer sqrt; i64 radius*radius --
+    /// i32 overflowed above radius 46340, and -radius
+    /// panicked at i32::MIN).
     pub fn fill_circle(&mut self, cx: i32, cy: i32, radius: i32, color: u32) {
-        for dy in -radius..=radius {
-            let dx = integer_sqrt(radius * radius - dy * dy);
-            self.draw_line(cx - dx, cy + dy, cx + dx, cy + dy, color);
+        if radius < 0 {
+            return;
+        }
+        let r = radius as i64;
+        for dy in -r..=r {
+            let dx = integer_sqrt_i64(r * r - dy * dy);
+            self.draw_line_i64(
+                cx as i64 - dx,
+                cy as i64 + dy,
+                cx as i64 + dx,
+                cy as i64 + dy,
+                color,
+            );
         }
     }
-    
+
     /// Blit another graphics context onto this one
     pub fn blit(&mut self, src: &GraphicsContext, x: i32, y: i32) {
         for sy in 0..src.height {
             for sx in 0..src.width {
                 let color = src.get_pixel(sx, sy);
-                self.set_pixel((x + sx as i32) as u32, (y + sy as i32) as u32, color);
+                self.set_pixel_i64(x as i64 + sx as i64, y as i64 + sy as i64, color);
             }
         }
     }
-    
-    /// Draw text (using bitmap font)
+
+    /// Draw text (using bitmap font; i64 cursor/advance --
+    /// 8 * scale overflowed u32 for a huge scale).
     pub fn draw_text(&mut self, text: &str, x: i32, y: i32, color: u32, scale: u32) {
-        let mut cx = x;
-        for ch in text.chars() {
-            self.draw_char(ch, cx, y, color, scale);
-            cx += (8 * scale) as i32;
+        let chars: Vec<char> = text.chars().collect();
+        let mut cx = x as i64;
+        for i in 0..chars.len() {
+            self.draw_char(chars[i], cx, y as i64, color, scale);
+            cx += 8 * scale as i64;
         }
     }
-    
-    /// Draw single character
-    fn draw_char(&mut self, ch: char, x: i32, y: i32, color: u32, scale: u32) {
+
+    /// Draw single character (scale blocks clipped to the
+    /// canvas, so a huge scale costs the visible area only).
+    fn draw_char(&mut self, ch: char, x: i64, y: i64, color: u32, scale: u32) {
         let bitmap = get_char_bitmap(ch);
-        for row in 0..8usize {
-            for col in 0..8usize {
-                if bitmap[row] & (1 << (7 - col)) != 0 {
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            self.set_pixel(
-                                (x + (col * scale as usize + sx as usize) as i32) as u32,
-                                (y + (row * scale as usize + sy as usize) as i32) as u32,
-                                color
-                            );
+        let scale = scale as i64;
+        for row in 0..8i64 {
+            for col in 0..8i64 {
+                if bitmap[row as usize] & (1 << (7 - col)) != 0 {
+                    let px0 = x + col * scale;
+                    let py0 = y + row * scale;
+                    let px1 = (px0 + scale).min(self.width as i64);
+                    let py1 = (py0 + scale).min(self.height as i64);
+                    for py in py0.max(0)..py1 {
+                        for px in px0.max(0)..px1 {
+                            self.set_pixel_i64(px, py, color);
                         }
                     }
                 }
             }
         }
     }
-    
+
     /// Get raw pixel buffer
     pub fn pixels(&self) -> &[u32] {
         &self.pixels
     }
-    
+
     /// Get mutable pixel buffer
     pub fn pixels_mut(&mut self) -> &mut [u32] {
         &mut self.pixels
@@ -373,26 +436,34 @@ pub fn print_info() {
         if ctx.pixels().is_empty() {
             println!("  Buffer size: 0 KB (not allocated yet)");
         } else {
-            println!("  Buffer size: {} KB", ctx.pixels().len() * 4 / 1024);
+            println!("  Buffer size: {} KB", ctx.pixels().len().saturating_mul(4) / 1024);
         }
     } else {
         println!("Graphics context not initialized");
     }
 }
 
-/// Integer square root (no_std compatible)
+/// Integer square root (no_std compatible). Counted Newton
+/// iteration (round 18; was an unbounded while).
 fn integer_sqrt(n: i32) -> i32 {
+    integer_sqrt_i64(n as i64) as i32
+}
+
+fn integer_sqrt_i64(n: i64) -> i64 {
     if n <= 0 {
         return 0;
     }
-    let n = n as u32;
+    let n = n as u64;
     let mut x = n;
     let mut y = (x + 1) / 2;
-    while y < x {
+    for _step in 0..64 {
+        if y >= x {
+            break;
+        }
         x = y;
         y = (x + n / x) / 2;
     }
-    x as i32
+    x as i64
 }
 
 /// Color utilities

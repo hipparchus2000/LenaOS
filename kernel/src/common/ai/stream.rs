@@ -213,11 +213,14 @@ impl GgufStream {
             .ok_or(StreamError::TensorTruncated)?;
         let want = (buf.len() as u64).min(size - offset) as usize;
         if let Some(cache) = &self.cache {
+            // Checked end: start + want overflowed for a
+            // crafted data_offset near u64::MAX (round 18).
             let start = file_off as usize;
-            if start + want > cache.len() {
-                return Err(StreamError::TensorTruncated);
-            }
-            buf[..want].copy_from_slice(&cache[start..start + want]);
+            let end = match start.checked_add(want) {
+                Some(e) if e <= cache.len() => e,
+                _ => return Err(StreamError::TensorTruncated),
+            };
+            buf[..want].copy_from_slice(&cache[start..end]);
             return Ok(want);
         }
         let n = self.file.read_at(file_off, &mut buf[..want])?;
@@ -254,7 +257,7 @@ impl GgufStream {
                 Ok(0) => { crate::println!("[ai] cache load EOF at {}/{}", off, data.len()); return false; }
                 Err(e) => { crate::println!("[ai] cache load error at {}/{}: {:?}", off, data.len(), e); return false; }
                 Ok(n) => {
-                    off += n;
+                    off = off.saturating_add(n).min(data.len());
                     if off % (256 * 1024 * 1024) < chunk && off < data.len() {
                         crate::println!("[ai] cache load {}/{} bytes", off, data.len());
                     }
@@ -315,8 +318,8 @@ impl GgufStream {
                 return Err(StreamError::TensorTruncated);
             }
             fold(&page[..n], &mut sum, &mut xor);
-            off += n as u64;
-            pages += 1;
+            off = off.saturating_add(n as u64);
+            pages = pages.saturating_add(1);
         }
         Ok((size, pages, sum, xor))
     }

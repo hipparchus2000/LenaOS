@@ -39,7 +39,7 @@ use crate::println;
 
 pub fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &b in bytes {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
@@ -190,13 +190,19 @@ pub fn tcp_send_all(id: crate::net::tcp::ConnectionId, data: &[u8]) -> bool {
 
 /// Drain whatever is currently buffered on a TCP connection.
 pub fn tcp_recv_available(id: crate::net::tcp::ConnectionId, into: &mut Vec<u8>) -> usize {
+    // Bounded drain (round 18): the loop was unbounded -- a
+    // peer that always fills the 4 KiB buffer looped forever
+    // growing `into`. Cap one call at 256 pages (1 MiB);
+    // every caller polls, so the rest drains next tick.
+    // Clamp n to the buffer before slicing.
     let mut buf = [0u8; 4096];
-    let mut total = 0;
-    loop {
+    let mut total = 0usize;
+    for _page in 0..256 {
         match crate::net::tcp::receive(id, &mut buf) {
             Ok(n) if n > 0 => {
+                let n = n.min(buf.len());
                 into.extend_from_slice(&buf[..n]);
-                total += n;
+                total = total.saturating_add(n);
                 if n < buf.len() {
                     break;
                 }

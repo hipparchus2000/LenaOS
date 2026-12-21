@@ -43,7 +43,8 @@ pub struct Ipv4Header {
 
 impl Ipv4Header {
     pub fn new(protocol: IpProtocol, src: Ipv4Address, dst: Ipv4Address, payload_len: u16) -> Self {
-        let total_len = 20 + payload_len;
+        // Saturating: 20 + payload_len overflowed for payload_len > 65515 (round 19).
+        let total_len = 20u16.saturating_add(payload_len);
         
         Self {
             ver_ihl: 0x45, // Version 4, IHL 5 (20 bytes)
@@ -159,7 +160,8 @@ pub fn process_ipv4_packet(data: &[u8]) {
 
     // Verify total length
     let total_len = header.total_len as usize;
-    if total_len > data.len() {
+    // total_len < header_len used to panic the payload slice (round 19).
+    if total_len < header_len || total_len > data.len() {
         return;
     }
 
@@ -197,14 +199,15 @@ pub fn send_ipv4_packet(
     // go through the tunnel with the tunnel address as source. The
     // outer UDP packet to the peer endpoint is excluded by
     // routes_to_tunnel, so this cannot recurse.
+    // Reject oversize before the u16 payload cast (round 19).
+    if payload.len() > 1480 {
+        return Err(());
+    }
     if crate::bundle2::wireguard::routes_to_tunnel(dst) {
         let src = crate::bundle2::wireguard::tunnel_ip();
         let mut header = Ipv4Header::new(protocol, src, dst, payload.len() as u16);
         header.checksum = header.calculate_checksum();
         let packet_len = 20 + payload.len();
-        if packet_len > 1500 {
-            return Err(());
-        }
         let mut packet = vec![0u8; packet_len];
         packet[0..20].copy_from_slice(&header.to_bytes());
         packet[20..].copy_from_slice(payload);
@@ -223,9 +226,6 @@ pub fn send_ipv4_packet(
 
     // Build complete packet
     let packet_len = 20 + payload.len();
-    if packet_len > 1500 {
-        return Err(()); // Too large
-    }
 
     let mut packet = vec![0u8; packet_len];
     packet[0..20].copy_from_slice(&header.to_bytes());
@@ -291,17 +291,18 @@ impl IcmpHeader {
 
     fn calculate_checksum(&self, data: &[u8]) -> u16 {
         let header_bytes = self.to_bytes();
-        let mut sum: u32 = 0;
+        // u64 accumulator: u32 overflowed past ~128 KiB (round 19).
+        let mut sum: u64 = 0;
 
         for i in (0..8).step_by(2) {
-            sum += u16::from_be_bytes([header_bytes[i], header_bytes[i + 1]]) as u32;
+            sum += u16::from_be_bytes([header_bytes[i], header_bytes[i + 1]]) as u64;
         }
 
         for i in (0..data.len()).step_by(2) {
             if i + 1 < data.len() {
-                sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+                sum += u16::from_be_bytes([data[i], data[i + 1]]) as u64;
             } else {
-                sum += (data[i] as u32) << 8;
+                sum += (data[i] as u64) << 8;
             }
         }
 
@@ -413,14 +414,15 @@ pub fn ping_host(dst: Ipv4Address, count: u32, timeout_ms: u64) -> Vec<PingReply
         let mut rtt = None;
         if ping_once(dst, id, seq).is_ok() {
             let start = crate::drivers::timer::elapsed_ms();
-            loop {
+            // Counted wait: one 10 ms sleep per step (round 19).
+            for _step in 0..=(timeout_ms / 10 + 2) {
                 if let Some((rid, rseq, at)) = *PING_REPLY.lock() {
                     if rid == id && rseq == seq {
                         rtt = Some(at.saturating_sub(sent_ms));
                         break;
                     }
                 }
-                if crate::drivers::timer::elapsed_ms() - start > timeout_ms {
+                if crate::drivers::timer::elapsed_ms().saturating_sub(start) > timeout_ms {
                     break;
                 }
                 super::poll();
