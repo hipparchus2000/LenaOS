@@ -42,6 +42,14 @@
 //! Limits: timezone is a stored name plus a fixed UTC offset from a small
 //! table, with no DST rules and the offset not yet applied to the
 //! desktop clock.
+//!
+//! Round 32: mutating `setup` commands require an admin/no-session
+//! caller and never write `state=done` on an absent image; save/load
+//! validate fields fail-safe (no newline injection, duplicate state
+//! or done-with-no-admin is pending, known-zone offsets recomputed);
+//! wizard usernames/timezone segments are validated; the wizard arms
+//! replace-all only just before use and proves SETUP.TXT writable
+//! before replacing accounts.
 
 use alloc::format;
 use alloc::string::String;
@@ -128,11 +136,31 @@ fn valid_hostname(s: &str) -> bool {
 }
 
 fn valid_timezone(s: &str) -> bool {
+    // Round 32: segments must be non-empty ("Europe/",
+    // "/London", "A//B" were accepted and stored).
     !s.is_empty()
         && s.len() <= 48
-        && (s == "UTC" || s.contains('/'))
+        && (s == "UTC"
+            || (s.contains('/')
+                && !s.starts_with('/')
+                && !s.ends_with('/')
+                && !s.contains("//")))
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'+' | b'-'))
+}
+
+/// Admin username the wizard may create (round 32): the
+/// name becomes /home/<name> and the SETUP.TXT admin=
+/// value, so '/', '..', '=' and friends are refused
+/// (previously "a/b" and ".." were accepted).
+fn valid_admin_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && !s.starts_with('.')
+        && !s.starts_with('-')
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+        })
 }
 
 /// Load `/SETUP.TXT`. Absent file -> `SetupState::Absent` defaults.
@@ -149,17 +177,23 @@ pub fn load() -> SetupConfig {
         cfg.state = SetupState::Pending;
         return cfg;
     };
+    // Round 32: a BOM (Windows-edited file) must not
+    // hide the state= line.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut saw_state = false;
+    let mut duplicate_state = false;
     for line in text.lines() {
         let Some((k, v)) = line.trim().split_once('=') else {
             continue;
         };
         match (k.trim(), v.trim()) {
             ("state", "pending") => {
+                duplicate_state = duplicate_state || saw_state;
                 cfg.state = SetupState::Pending;
                 saw_state = true;
             }
             ("state", "done") => {
+                duplicate_state = duplicate_state || saw_state;
                 cfg.state = SetupState::Done;
                 saw_state = true;
             }
@@ -171,11 +205,17 @@ pub fn load() -> SetupConfig {
             }
             ("timezone", v) if valid_timezone(v) => cfg.timezone = String::from(v),
             ("tz_offset_min", v) => {
+                // Real UTC offsets are -12:00..=+14:00;
+                // anything else is not trusted (round 32).
                 if let Ok(n) = v.parse::<i32>() {
-                    cfg.tz_offset_min = n;
+                    if (-720..=840).contains(&n) {
+                        cfg.tz_offset_min = n;
+                    }
                 }
             }
-            ("admin", v) => cfg.admin = String::from(v),
+            ("admin", v) if valid_admin_name(v) => {
+                cfg.admin = String::from(v)
+            }
             ("welcome", "done") => cfg.welcome_done = true,
             ("welcome", "pending") => cfg.welcome_done = false,
             _ => {}
@@ -185,12 +225,50 @@ pub fn load() -> SetupConfig {
         println!("[setup] WARNING: {} has no state= line; treating as pending", SETUP_FILE);
         cfg.state = SetupState::Pending;
     }
+    // Round 32 fail-safe: duplicate state= lines (an
+    // appended state=done must not upgrade a pending
+    // image) and state=done with no valid admin (the
+    // wizard always records one) are treated as pending.
+    if duplicate_state
+        || (cfg.state == SetupState::Done && cfg.admin.is_empty())
+    {
+        println!("[setup] WARNING: {} has duplicate state= or done with no admin; treating as pending", SETUP_FILE);
+        cfg.state = SetupState::Pending;
+    }
+    // A known zone's offset comes from the table, not
+    // from the file (Tokyo stored with offset 0 loaded
+    // as-is before round 32).
+    if let Some(off) = tz_offset_min(&cfg.timezone) {
+        cfg.tz_offset_min = off;
+    }
     cfg
 }
 
 /// Persist the config. Returns false if the write failed (the caller
 /// must not claim setup completed in that case).
 pub fn save(cfg: &SetupConfig) -> bool {
+    // Round 32: never write a field verbatim that load()
+    // would obey as extra key=value lines (newline
+    // injection), and never persist done with no admin.
+    // Every field must already be in canonical form.
+    let locale_ok = crate::platform::Locale::from_name(&cfg.locale)
+        .map(|loc| loc.name() == cfg.locale)
+        .unwrap_or(false);
+    let offset_ok = (-720..=840).contains(&cfg.tz_offset_min)
+        && tz_offset_min(&cfg.timezone)
+            .map(|off| off == cfg.tz_offset_min)
+            .unwrap_or(true);
+    let admin_ok = valid_admin_name(&cfg.admin)
+        || (cfg.state == SetupState::Pending && cfg.admin.is_empty());
+    if !valid_hostname(&cfg.hostname)
+        || !valid_timezone(&cfg.timezone)
+        || !locale_ok
+        || !offset_ok
+        || !admin_ok
+    {
+        println!("[setup] ERROR: refusing to write invalid setup config");
+        return false;
+    }
     let state = match cfg.state {
         SetupState::Pending => "pending",
         SetupState::Done => "done",
@@ -273,29 +351,32 @@ impl WizardUi {
         if !driver.is_initialized() {
             return;
         }
+        // Round 32: clamp before casting (width as i32
+        // wrapped) and never let card sizes go negative
+        // on a <40px screen (huge u32 rects before).
         let (screen_w, screen_h) = {
             let info = driver.info();
-            (info.width as i32, info.height as i32)
+            (info.width.min(16384) as i32, info.height.min(16384) as i32)
         };
         driver.begin_frame();
         driver.clear(colors::rgb(38, 44, 66));
-        let card_w = 600i32.min(screen_w - 40);
-        let card_h = 520i32.min(screen_h - 40);
-        let card_x = (screen_w - card_w) / 2;
-        let card_y = (screen_h - card_h) / 2;
+        let card_w = 600i32.min(screen_w.saturating_sub(40).max(0));
+        let card_h = 520i32.min(screen_h.saturating_sub(40).max(0));
+        let card_x = screen_w.saturating_sub(card_w) / 2;
+        let card_y = screen_h.saturating_sub(card_h) / 2;
         driver.fill_rect(card_x, card_y, card_w as u32, card_h as u32, colors::WHITE);
-        driver.draw_text_prop(crate::platform::message("first_boot_setup"), card_x + 32, card_y + 24, colors::rgb(30, 30, 40), 3);
+        driver.draw_text_prop(crate::platform::message("first_boot_setup"), card_x.saturating_add(32), card_y.saturating_add(24), colors::rgb(30, 30, 40), 3);
         driver.draw_text_prop(
             crate::platform::message("setup_subtitle"),
-            card_x + 32,
-            card_y + 62,
+            card_x.saturating_add(32),
+            card_y.saturating_add(62),
             colors::rgb(90, 90, 100),
             1,
         );
-        let mut y = card_y + 96;
+        let mut y = card_y.saturating_add(96);
         for i in 0..5 {
-            driver.draw_text_prop(&field_label(i), card_x + 32, y, colors::rgb(50, 50, 60), 1);
-            y += 18;
+            driver.draw_text_prop(&field_label(i), card_x.saturating_add(32), y, colors::rgb(50, 50, 60), 1);
+            y = y.saturating_add(18);
             let focused = i == focus;
             let border = if focused {
                 colors::rgb(70, 110, 220)
@@ -307,10 +388,10 @@ impl WizardUi {
             } else {
                 colors::rgb(248, 248, 250)
             };
-            driver.fill_rect(card_x + 32, y, (card_w - 64) as u32, 34, field_bg);
-            driver.draw_rect(card_x + 32, y, (card_w - 64) as u32, 34, border);
+            driver.fill_rect(card_x.saturating_add(32), y, card_w.saturating_sub(64).max(0) as u32, 34, field_bg);
+            driver.draw_rect(card_x.saturating_add(32), y, card_w.saturating_sub(64).max(0) as u32, 34, border);
             if focused {
-                driver.draw_rect(card_x + 33, y + 1, (card_w - 66) as u32, 32, border);
+                driver.draw_rect(card_x.saturating_add(33), y.saturating_add(1), card_w.saturating_sub(66).max(0) as u32, 32, border);
             }
             let shown = if i >= 3 {
                 // Password fields: stars only, never the text.
@@ -330,27 +411,27 @@ impl WizardUi {
             if shown.is_empty() && !placeholder.is_empty() {
                 driver.draw_text_prop(
                     placeholder,
-                    card_x + 42,
-                    y + 10,
+                    card_x.saturating_add(42),
+                    y.saturating_add(10),
                     colors::rgb(160, 160, 165),
                     2,
                 );
             } else {
-                driver.draw_text_prop(&shown, card_x + 42, y + 10, colors::rgb(20, 20, 25), 2);
+                driver.draw_text_prop(&shown, card_x.saturating_add(42), y.saturating_add(10), colors::rgb(20, 20, 25), 2);
             }
             if focused {
                 let tw = driver.prop_text_width(&shown, 2);
-                driver.fill_rect(card_x + 44 + tw, y + 8, 2, 18, colors::rgb(70, 110, 220));
+                driver.fill_rect(card_x.saturating_add(44).saturating_add(tw), y.saturating_add(8), 2, 18, colors::rgb(70, 110, 220));
             }
-            y += 48;
+            y = y.saturating_add(48);
         }
         if !self.error.is_empty() {
-            driver.draw_text_prop(&self.error, card_x + 32, y + 4, colors::rgb(190, 30, 30), 1);
+            driver.draw_text_prop(&self.error, card_x.saturating_add(32), y.saturating_add(4), colors::rgb(190, 30, 30), 1);
         }
         driver.draw_text_prop(
             "Tab/Enter: next field    Ctrl-A: select all    Ctrl-V: paste    Ctrl-C: restart",
-            card_x + 32,
-            card_y + card_h - 30,
+            card_x.saturating_add(32),
+            card_y.saturating_add(card_h).saturating_sub(30),
             colors::rgb(110, 110, 120),
             1,
         );
@@ -374,52 +455,54 @@ impl WizardUi {
         }
         let (screen_w, screen_h) = {
             let info = driver.info();
-            (info.width as i32, info.height as i32)
+            (info.width.min(16384) as i32, info.height.min(16384) as i32)
         };
         driver.begin_frame();
         driver.clear(colors::rgb(38, 44, 66));
-        let card_w = 780i32.min(screen_w - 40);
-        let card_h = 580i32.min(screen_h - 40);
-        let card_x = (screen_w - card_w) / 2;
-        let card_y = (screen_h - card_h) / 2;
+        let card_w = 780i32.min(screen_w.saturating_sub(40).max(0));
+        let card_h = 580i32.min(screen_h.saturating_sub(40).max(0));
+        let card_x = screen_w.saturating_sub(card_w) / 2;
+        let card_y = screen_h.saturating_sub(card_h) / 2;
         driver.fill_rect(card_x, card_y, card_w as u32, card_h as u32, colors::WHITE);
         driver.draw_text_prop(
             crate::platform::message("choose_language"),
-            card_x + 32, card_y + 24, colors::rgb(30, 30, 40), 3);
+            card_x.saturating_add(32), card_y.saturating_add(24), colors::rgb(30, 30, 40), 3);
         driver.draw_text_prop(
             "Language - Sprache - Langue - Idioma - Lingua - Taal - Jezyk",
-            card_x + 32, card_y + 62, colors::rgb(90, 90, 100), 1);
+            card_x.saturating_add(32), card_y.saturating_add(62), colors::rgb(90, 90, 100), 1);
         let current = crate::platform::locale();
-        let col_w = (card_w - 80) / 2;
+        let col_w = card_w.saturating_sub(80).max(0) / 2;
         for (i, loc) in crate::platform::Locale::ALL.iter().enumerate() {
-            let cx = card_x + 32 + (i as i32 % 2) * (col_w + 16);
-            let cy = card_y + 92 + (i as i32 / 2) * 52;
+            let cx = card_x.saturating_add(32).saturating_add(
+                (i.min(1000) as i32 % 2).saturating_mul(col_w.saturating_add(16)));
+            let cy = card_y.saturating_add(92).saturating_add(
+                (i.min(1000) as i32 / 2).saturating_mul(52));
             let selected = *loc == current;
             let bg = if selected { colors::rgb(220, 232, 255) } else { colors::rgb(248, 248, 250) };
             let border = if selected { colors::rgb(70, 110, 220) } else { colors::rgb(205, 205, 210) };
             driver.fill_rect(cx, cy, col_w as u32, 44, bg);
             driver.draw_rect(cx, cy, col_w as u32, 44, border);
             if selected {
-                driver.draw_rect(cx + 1, cy + 1, (col_w - 2) as u32, 42, border);
+                driver.draw_rect(cx.saturating_add(1), cy.saturating_add(1), col_w.saturating_sub(2).max(0) as u32, 42, border);
             }
-            crate::desktop::ui::draw_flag(&mut driver, cx + 12, cy + 14, *loc);
+            crate::desktop::ui::draw_flag(&mut driver, cx.saturating_add(12), cy.saturating_add(14), *loc);
             driver.draw_text_prop(
-                &format!("{}. {}", i + 1, loc.native_name()),
-                cx + 48, cy + 8, colors::rgb(20, 20, 25), 2);
+                &format!("{}. {}", i.saturating_add(1), loc.native_name()),
+                cx.saturating_add(48), cy.saturating_add(8), colors::rgb(20, 20, 25), 2);
             driver.draw_text_prop(
-                loc.name(), cx + col_w - 52, cy + 16, colors::rgb(110, 110, 120), 1);
+                loc.name(), cx.saturating_add(col_w).saturating_sub(52), cy.saturating_add(16), colors::rgb(110, 110, 120), 1);
         }
-        let iy = card_y + card_h - 76;
+        let iy = card_y.saturating_add(card_h).saturating_sub(76);
         if !self.error.is_empty() {
-            driver.draw_text_prop(&self.error, card_x + 32, iy - 22,
+            driver.draw_text_prop(&self.error, card_x.saturating_add(32), iy.saturating_sub(22),
                 colors::rgb(190, 30, 30), 1);
         }
         driver.draw_text_prop(
             &format!("{}: {}_", crate::platform::message("language"), input),
-            card_x + 32, iy, colors::rgb(20, 20, 25), 2);
+            card_x.saturating_add(32), iy, colors::rgb(20, 20, 25), 2);
         driver.draw_text_prop(
             "Type a number or code, Enter to continue    Ctrl-C: restart setup",
-            card_x + 32, card_y + card_h - 30, colors::rgb(110, 110, 120), 1);
+            card_x.saturating_add(32), card_y.saturating_add(card_h).saturating_sub(30), colors::rgb(110, 110, 120), 1);
         driver.present();
     }
 
@@ -429,12 +512,12 @@ impl WizardUi {
             let current = crate::platform::locale();
             println!("[setup] {}:", crate::platform::message("choose_language"));
             for (i, loc) in Locale::ALL.iter().enumerate() {
-                println!("[setup]  {:>2}. {} ({})", i + 1, loc.native_name(), loc.name());
+                println!("[setup]  {:>2}. {} ({})", i.saturating_add(1), loc.native_name(), loc.name());
             }
             if self.graphical {
                 self.draw_language("");
             }
-            print!("Language [{} {}]: ", current.index() + 1, current.native_name());
+            print!("Language [{} {}]: ", current.index().saturating_add(1), current.native_name());
             let mut input = String::new();
             let line = loop {
                 crate::drivers::timer::watchdog_kick();
@@ -509,6 +592,9 @@ impl WizardUi {
     /// (the harness matches on it) and drawing the form when
     /// graphical. Returns None on Ctrl-C/Ctrl-D.
     fn prompt(&mut self, idx: usize, prompt: &str, masked: bool) -> Option<String> {
+        if idx >= self.values.len() {
+            return None;
+        }
         self.values[idx].clear();
         self.selected_all = false;
         if self.graphical {
@@ -621,11 +707,12 @@ impl WizardUi {
 /// command may leave an aborted attempt behind (the operator is
 /// already authenticated then, and setup stays pending).
 pub fn run_wizard() -> bool {
-    // Arm the one-shot replace-all gate (round 29). A
-    // logged-in normal user cannot arm setup, so `setup run`
-    // from their shell stops here; at boot there is no
-    // session yet and arming always succeeds.
-    if !crate::users::begin_setup() {
+    // Round 29 gate, round 32 timing: a logged-in normal
+    // user stops here, but the one-shot replace-all gate
+    // is armed only just before use (below) -- arming
+    // before prompting left it armed after an abort, and
+    // there is no disarm. At boot there is no session yet.
+    if !crate::users::session_can_administer() {
         println!("[setup] ERROR: setup requires an admin session.");
         return false;
     }
@@ -704,8 +791,8 @@ pub fn run_wizard() -> bool {
             return false;
         };
         let user = user.trim();
-        if user.is_empty() || user.len() > 32 || user.contains(':') || user.contains(char::is_whitespace) {
-            ui.set_error("Username must be 1-32 chars with no spaces or ':'.");
+        if !valid_admin_name(user) {
+            ui.set_error("Username must be 1-32 chars of a-z, A-Z, 0-9, '.', '_' or '-' (not leading '.'/'-').");
             continue;
         }
         let pw_prompt = format!("{} (min 8 chars): ", crate::platform::message("admin_password"));
@@ -715,6 +802,12 @@ pub fn run_wizard() -> bool {
         };
         if pw1.len() < 8 {
             ui.set_error("Password too short (min 8 chars).");
+            continue;
+        }
+        // Prompt fields cap at 64 chars; refuse anything
+        // longer rather than silently truncating it.
+        if pw1.len() > 64 {
+            ui.set_error("Password too long (max 64 chars).");
             continue;
         }
         let confirm_prompt = format!("{}: ", crate::platform::message("confirm_password"));
@@ -733,14 +826,7 @@ pub fn run_wizard() -> bool {
     if ui.graphical {
         ui.draw(usize::MAX);
     }
-    // Create the admin, replacing ALL existing accounts. This
-    // writes /users.txt and disarms the setup gate.
-    if let Err(e) = crate::users::replace_all_with_admin(&admin, &password) {
-        println!("[setup] ERROR: could not create admin user: {:?}; setup remains pending.", e);
-        return false;
-    }
-
-    let cfg = SetupConfig {
+    let mut cfg = SetupConfig {
         state: SetupState::Done,
         hostname,
         locale: String::from(locale.name()),
@@ -749,6 +835,34 @@ pub fn run_wizard() -> bool {
         admin: admin.clone(),
         welcome_done: false,
     };
+    // Round 32: prove SETUP.TXT is writable (as pending)
+    // before replacing any account; previously accounts
+    // were replaced first and a failed write left setup
+    // pending with the old accounts already gone.
+    cfg.state = SetupState::Pending;
+    if !save(&cfg) {
+        println!("[setup] ERROR: {} could not be written; accounts unchanged, setup remains pending.", SETUP_FILE);
+        return false;
+    }
+    cfg.state = SetupState::Done;
+    // Re-check the password bound at the point of use
+    // (prompt fields cap at 64; never arm the gate for
+    // an out-of-range password).
+    if password.len() > 64 {
+        println!("[setup] ERROR: password too long (max 64 chars); accounts unchanged, setup remains pending.");
+        return false;
+    }
+    // Arm the one-shot gate only now (round 29/32), then
+    // create the admin, replacing ALL existing accounts.
+    // This writes /users.txt and disarms the gate.
+    if !crate::users::begin_setup() {
+        println!("[setup] ERROR: setup requires an admin session.");
+        return false;
+    }
+    if let Err(e) = crate::users::replace_all_with_admin(&admin, &password) {
+        println!("[setup] ERROR: could not create admin user: {:?}; setup remains pending.", e);
+        return false;
+    }
     if !save(&cfg) {
         println!("[setup] ERROR: admin created but {} could not be written; setup remains pending.", SETUP_FILE);
         return false;
@@ -838,6 +952,10 @@ pub fn handle_command(rest: &str) {
             }
         }
         Some("welcome") => {
+            if !crate::users::session_can_administer() {
+                println!("[setup] ERROR: setup requires an admin session.");
+                return;
+            }
             // Optional second phase. Deliberately non-blocking and
             // choice-preserving: it reports current bundle2 state,
             // keeps every network service at its safe default unless
@@ -854,7 +972,11 @@ pub fn handle_command(rest: &str) {
             println!("[setup]   face+PIN: optional, both required (facepin status); photo-spoof caveat in docs/BUNDLE2.md");
             let mut cfg = load();
             if cfg.state == SetupState::Absent {
-                cfg.state = SetupState::Done;
+                // Round 32: never write state=done with no
+                // admin created (legacy accounts would stay
+                // live and the wizard would never run).
+                println!("[setup] Setup has not run; welcome not persisted. Run 'setup run' first.");
+                return;
             }
             cfg.welcome_done = true;
             if save(&cfg) {
@@ -865,9 +987,14 @@ pub fn handle_command(rest: &str) {
         }
         Some("hostname") => match parts.next() {
             Some(name) if valid_hostname(name) => {
+            if !crate::users::session_can_administer() {
+                println!("[setup] ERROR: setup requires an admin session.");
+                return;
+            }
                 let mut cfg = load();
                 if cfg.state == SetupState::Absent {
-                    cfg.state = SetupState::Done;
+                    println!("[setup] Setup has not run; hostname not persisted. Run 'setup run' first.");
+                    return;
                 }
                 cfg.hostname = String::from(name);
                 if save(&cfg) {
@@ -880,9 +1007,14 @@ pub fn handle_command(rest: &str) {
         },
         Some("timezone") => match parts.next() {
             Some(name) if valid_timezone(name) => {
+            if !crate::users::session_can_administer() {
+                println!("[setup] ERROR: setup requires an admin session.");
+                return;
+            }
                 let mut cfg = load();
                 if cfg.state == SetupState::Absent {
-                    cfg.state = SetupState::Done;
+                    println!("[setup] Setup has not run; timezone not persisted. Run 'setup run' first.");
+                    return;
                 }
                 cfg.timezone = String::from(name);
                 cfg.tz_offset_min = tz_offset_min(name).unwrap_or(0);
@@ -897,11 +1029,17 @@ pub fn handle_command(rest: &str) {
         Some("language") => match parts.next() {
             Some(code) => match crate::platform::Locale::from_name(code) {
                 Some(loc) => {
+            if !crate::users::session_can_administer() {
+                println!("[setup] ERROR: setup requires an admin session.");
+                return;
+            }
                     crate::platform::apply_locale_with_defaults(loc);
                     let mut cfg = load();
                     if cfg.state != SetupState::Absent {
                         cfg.locale = String::from(loc.name());
-                        let _ = save(&cfg);
+                        if !save(&cfg) {
+                            println!("[setup] ERROR: could not write {}.", SETUP_FILE);
+                        }
                     }
                     println!("[setup] locale={} layout={} timezone-default={}",
                         loc.name(), loc.default_keyboard_layout().name(),
@@ -911,7 +1049,7 @@ pub fn handle_command(rest: &str) {
             },
             None => {
                 for (i, loc) in crate::platform::Locale::ALL.iter().enumerate() {
-                    println!("[setup]  {:>2}. {} ({})", i + 1, loc.native_name(), loc.name());
+                    println!("[setup]  {:>2}. {} ({})", i.saturating_add(1), loc.native_name(), loc.name());
                 }
             }
         },

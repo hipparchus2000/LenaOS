@@ -1,7 +1,7 @@
 // LENAOS-LINK: e29019ec-ea7f-5564-a627-584fc6c6707c component=http-client area=http-client
 //! HTTP/HTTPS Client
 //!
-//! HTTP/1.1 and HTTP/2 client implementation for WebbOS.
+//! HTTP/1.1 client implementation for LenaOS (Version::Http2 is parse-only).
 //!
 //! Stage 73: `Content-Encoding: gzip` / `deflate` response
 //! bodies are decoded transparently in `Response::parse`
@@ -142,79 +142,119 @@ impl Request {
         Ok(req)
     }
 
-    /// Add header
+    /// Add header. Client-owned headers (Host, Content-Length,
+    /// Connection, Transfer-Encoding) and Cookie (owned by the
+    /// cookie jar, recomputed per redirect hop) are refused, as
+    /// are names/values that could inject extra header lines.
     pub fn header(&mut self, name: &str, value: &str) -> &mut Self {
-        self.headers.insert(name.to_string(), value.to_string());
+        if valid_header_name(name)
+            && valid_header_value(value)
+            && !client_owned_header(name)
+            && !name.eq_ignore_ascii_case("cookie")
+        {
+            self.headers.insert(name.to_string(), value.to_string());
+        }
         self
     }
 
-    /// Build request line and headers
+    /// Build request line and headers. Caller headers that are
+    /// invalid or client-owned are skipped even if inserted
+    /// directly into the map; defaults are suppressed when the
+    /// caller supplies its own User-Agent/Accept/Accept-Language/
+    /// Accept-Encoding, so no header is ever duplicated.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut result = Vec::new();
-        
-        // Request line
+        let caller = |want: &str| {
+            self.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case(want)
+                    && valid_header_name(k)
+                    && valid_header_value(v)
+            })
+        };
+
+        // Request line. This client speaks HTTP/1.1 on the wire;
+        // Version::Http2 is parse-only and must not be emitted.
         result.extend_from_slice(self.method.as_str().as_bytes());
         result.push(b' ');
-        result.extend_from_slice(self.url.path.as_bytes());
+        if self.url.path.is_empty() {
+            result.push(b'/');
+        } else {
+            result.extend_from_slice(self.url.path.as_bytes());
+        }
         if !self.url.query.is_empty() {
             result.push(b'?');
             result.extend_from_slice(self.url.query.as_bytes());
         }
         result.push(b' ');
-        result.extend_from_slice(self.version.as_str().as_bytes());
+        result.extend_from_slice(match self.version {
+            Version::Http10 => b"HTTP/1.0".as_slice(),
+            _ => b"HTTP/1.1".as_slice(),
+        });
         result.extend_from_slice(b"\r\n");
-        
-        // Host header (required for HTTP/1.1)
+
+        // Host header (required for HTTP/1.1); the port is
+        // omitted only when it is this scheme's default.
         result.extend_from_slice(b"Host: ");
-        result.extend_from_slice(self.url.host.as_bytes());
-        if self.url.port != 80 && self.url.port != 443 {
+        if self.url.host.contains(':') {
+            result.push(b'[');
+            result.extend_from_slice(self.url.host.as_bytes());
+            result.push(b']');
+        } else {
+            result.extend_from_slice(self.url.host.as_bytes());
+        }
+        if self.url.port != default_port(&self.url.scheme) {
             result.push(b':');
             result.extend_from_slice(self.url.port.to_string().as_bytes());
         }
         result.extend_from_slice(b"\r\n");
-        
-        // Connection header
+
         result.extend_from_slice(b"Connection: close\r\n");
-        
-        // User-Agent
-        result.extend_from_slice(b"User-Agent: LenaOS/1.0\r\n");
-        
-        // Accept
-        result.extend_from_slice(b"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n");
-        result.extend_from_slice(b"Accept-Language: en-US,en;q=0.5\r\n");
+        if !caller("user-agent") {
+            result.extend_from_slice(b"User-Agent: LenaOS/1.0\r\n");
+        }
+        if !caller("accept") {
+            result.extend_from_slice(b"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n");
+        }
+        if !caller("accept-language") {
+            result.extend_from_slice(b"Accept-Language: en-US,en;q=0.5\r\n");
+        }
         // Stage 73/74: gzip/deflate/br bodies are decoded in
         // Response::parse. A caller-supplied Accept-Encoding
-        // header (below) replaces this default rather than
-        // duplicating it.
-        if !self
-            .headers
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("accept-encoding"))
-        {
+        // header (below) replaces this default.
+        if !caller("accept-encoding") {
             result.extend_from_slice(b"Accept-Encoding: gzip, deflate, br\r\n");
         }
-        
-        // Content-Length if body exists
-        if !self.body.is_empty() {
+
+        // Content-Length: always when a body is present, and
+        // explicitly zero for body-bearing methods with an
+        // empty body (a POST with no length is ambiguous).
+        if !self.body.is_empty()
+            || matches!(
+                self.method,
+                Method::Post | Method::Put | Method::Patch
+                    | Method::Report | Method::Propfind
+            )
+        {
             result.extend_from_slice(b"Content-Length: ");
             result.extend_from_slice(self.body.len().to_string().as_bytes());
             result.extend_from_slice(b"\r\n");
         }
-        
-        // Custom headers
+
         for (name, value) in &self.headers {
+            if !valid_header_name(name)
+                || !valid_header_value(value)
+                || client_owned_header(name)
+            {
+                continue;
+            }
             result.extend_from_slice(name.as_bytes());
             result.extend_from_slice(b": ");
             result.extend_from_slice(value.as_bytes());
             result.extend_from_slice(b"\r\n");
         }
-        
-        // Empty line to end headers
+
         result.extend_from_slice(b"\r\n");
-        
-        // Body
         result.extend_from_slice(&self.body);
-        
         result
     }
 }
@@ -234,56 +274,142 @@ pub struct Response {
 }
 
 impl Response {
-    /// Parse response from bytes
+    /// Parse response from bytes. The returned length is the
+    /// wire bytes consumed (headers + framed body), so a
+    /// caller can find a following message in the buffer.
     pub fn parse(data: &[u8]) -> Result<(Self, usize), HttpError> {
-        // Find end of headers
-        let header_end = data.windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or(HttpError::InvalidResponse)?;
-        
-        let header_data = &data[..header_end];
-        let body_start = header_end + 4;
-        
-        // Parse status line
-        let status_line_end = header_data.iter()
-            .position(|&b| b == b'\n')
-            .ok_or(HttpError::InvalidResponse)?;
-        let status_line = core::str::from_utf8(&header_data[..status_line_end])
-            .map_err(|_| HttpError::InvalidResponse)?;
-        
-        let parts: Vec<&str> = status_line.split_whitespace().collect();
-        if parts.len() < 3 {
-            return Err(HttpError::InvalidResponse);
-        }
-        
-        let version = match parts[0] {
-            "HTTP/1.0" => Version::Http10,
-            "HTTP/1.1" => Version::Http11,
-            "HTTP/2" => Version::Http2,
-            _ => return Err(HttpError::InvalidResponse),
-        };
-        
-        let status: u16 = parts[1].parse().map_err(|_| HttpError::InvalidResponse)?;
-        let status_text = parts[2..].join(" ");
-        
-        // Parse headers
-        let mut headers: BTreeMap<String, String> = BTreeMap::new();
-        let mut set_cookies: Vec<String> = Vec::new();
-        let header_lines = core::str::from_utf8(&header_data[status_line_end + 1..])
-            .map_err(|_| HttpError::InvalidResponse)?;
-        
-        for line in header_lines.lines() {
-            if let Some(pos) = line.find(':') {
-                let name = line[..pos].trim().to_lowercase();
+        Self::parse_inner(data, false)
+    }
+
+    /// Parse, knowing whether the request was HEAD (whose
+    /// response carries no body whatever Content-Length says).
+    /// Interim 1xx responses (100 Continue etc., except 101)
+    /// are skipped; a truncated body is an error, never a
+    /// silently empty one.
+    fn parse_inner(data: &[u8], head: bool) -> Result<(Self, usize), HttpError> {
+        let mut offset = 0usize;
+        let mut interim = 0u32;
+        loop {
+            let slice = &data[offset..];
+            // Header terminator: CRLF or bare-LF form, first wins.
+            let crlf = slice
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| (p, 4usize));
+            let lf = slice
+                .windows(2)
+                .position(|w| w == b"\n\n")
+                .map(|p| (p, 2usize));
+            let (header_end, term_len) = match (crlf, lf) {
+                (Some(a), Some(b)) => {
+                    if a.0 <= b.0 { a } else { b }
+                }
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => return Err(HttpError::InvalidResponse),
+            };
+            if header_end > MAX_HEADER_BYTES {
+                return Err(HttpError::InvalidResponse);
+            }
+            let body_start = offset + header_end + term_len;
+            let header_data = &data[offset..offset + header_end];
+
+            // Status line; a response with no headers at all
+            // has no newline inside header_data.
+            let status_line_end = header_data
+                .iter()
+                .position(|&b| b == b'\n')
+                .unwrap_or(header_data.len());
+            let status_line = core::str::from_utf8(&header_data[..status_line_end])
+                .map_err(|_| HttpError::InvalidResponse)?
+                .trim_end_matches('\r');
+            let parts: Vec<&str> = status_line.split_whitespace().collect();
+            if parts.len() < 2 {
+                return Err(HttpError::InvalidResponse);
+            }
+            let version = match parts[0] {
+                "HTTP/1.0" => Version::Http10,
+                "HTTP/1.1" => Version::Http11,
+                "HTTP/2" => Version::Http2,
+                _ => return Err(HttpError::InvalidResponse),
+            };
+            // Status is exactly three digits, 100..=599; the
+            // reason phrase is optional (RFC 9112).
+            let code = parts[1];
+            if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HttpError::InvalidResponse);
+            }
+            let status: u16 = code.parse().map_err(|_| HttpError::InvalidResponse)?;
+            if !(100..=599).contains(&status) {
+                return Err(HttpError::InvalidResponse);
+            }
+            let status_text = if parts.len() > 2 {
+                parts[2..].join(" ")
+            } else {
+                String::new()
+            };
+
+            if (100..200).contains(&status) && status != 101 {
+                interim += 1;
+                if interim > 8 || body_start >= data.len() {
+                    return Err(HttpError::InvalidResponse);
+                }
+                offset = body_start;
+                continue;
+            }
+
+            // Headers: a line without a colon, an invalid name
+            // (including space before the colon) or a control
+            // character in the value is malformed, not skipped.
+            let mut headers: BTreeMap<String, String> = BTreeMap::new();
+            let mut set_cookies: Vec<String> = Vec::new();
+            let header_lines = if status_line_end < header_data.len() {
+                core::str::from_utf8(&header_data[status_line_end + 1..])
+                    .map_err(|_| HttpError::InvalidResponse)?
+            } else {
+                ""
+            };
+            let mut header_count = 0usize;
+            for line in header_lines.lines() {
+                if line.is_empty() {
+                    continue;
+                }
+                header_count += 1;
+                if header_count > MAX_HEADERS {
+                    return Err(HttpError::InvalidResponse);
+                }
+                let pos = line.find(':').ok_or(HttpError::InvalidResponse)?;
+                let raw_name = &line[..pos];
+                if !valid_header_name(raw_name) {
+                    return Err(HttpError::InvalidResponse);
+                }
+                let name = raw_name.to_lowercase();
                 let value = line[pos + 1..].trim().to_string();
+                if !valid_header_value(&value) {
+                    return Err(HttpError::InvalidResponse);
+                }
                 if name == "set-cookie" {
                     set_cookies.push(value.clone());
+                }
+                if name == "content-length" {
+                    // Duplicates (or a comma list) must all
+                    // agree; differing lengths are a smuggling
+                    // shape and are rejected outright.
+                    let n = parse_content_length(&value)?;
+                    let norm = n.to_string();
+                    if let Some(existing) = headers.get(&name) {
+                        if *existing != norm {
+                            return Err(HttpError::InvalidResponse);
+                        }
+                        continue;
+                    }
+                    headers.insert(name, norm);
+                    continue;
                 }
                 if name == "content-encoding" {
                     // Repeated Content-Encoding headers are
                     // equivalent to one comma-joined header
-                    // (RFC 9110 §8.4); combining preserves the
-                    // full coding list for the decoder below.
+                    // (RFC 9110 section 8.4).
                     if let Some(existing) = headers.get_mut(&name) {
                         existing.push_str(", ");
                         existing.push_str(&value);
@@ -292,109 +418,170 @@ impl Response {
                 }
                 headers.insert(name, value);
             }
-        }
-        
-        // Wire body: chunked transfer coding wins over
-        // Content-Length when both are present (RFC 9112
-        // §6.3); otherwise Content-Length, else read to close.
-        let chunked = headers
-            .get("transfer-encoding")
-            .map(|v| {
-                v.split(',')
-                    .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
-            })
-            .unwrap_or(false);
-        let wire_body = if chunked {
-            Self::decode_chunked(&data[body_start..])?
-        } else if let Some(len_str) = headers.get("content-length") {
-            let content_len: usize = len_str.parse().map_err(|_| HttpError::InvalidResponse)?;
-            if data.len() >= body_start + content_len {
-                data[body_start..body_start + content_len].to_vec()
-            } else {
-                // Incomplete body
-                Vec::new()
-            }
-        } else {
-            // Read rest of data
-            data[body_start..].to_vec()
-        };
-        let body_len = wire_body.len();
 
-        // Stage 73: decode Content-Encoding (gzip/deflate)
-        // transparently. Headers are left as received (fetch
-        // exposes them); only the body changes. A redirect's
-        // body is never rendered, so an undecodable one is
-        // discarded rather than failing the redirect — its
-        // Set-Cookie headers are still stored by the caller.
-        let body = match decode_content_encoding(&headers, wire_body) {
-            Ok(decoded) => decoded,
-            Err(e) if is_redirect(status) => {
-                println!(
-                    "[http] discarding undecodable {} redirect body ({:?})",
-                    status, e
-                );
-                Vec::new()
+            // Body framing (RFC 9112 section 6.3). HEAD, 204
+            // and 304 carry no body; chunked must be the final
+            // transfer coding; any other Transfer-Encoding
+            // makes the body close-delimited and Content-Length
+            // is ignored (and removed, so nothing downstream
+            // frames by it).
+            let te = headers.get("transfer-encoding").cloned();
+            let chunked = te
+                .as_deref()
+                .map(|v| {
+                    v.rsplit(',')
+                        .next()
+                        .map(|t| t.trim().eq_ignore_ascii_case("chunked"))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if te.is_some() {
+                headers.remove("content-length");
             }
-            Err(e) => return Err(e),
-        };
-        
-        Ok((Self {
-            version,
-            status,
-            status_text,
-            headers,
-            set_cookies,
-            body,
-        }, body_start + body_len))
+            let no_body = head || status == 204 || status == 304;
+            let (wire_body, consumed) = if no_body {
+                (Vec::new(), body_start)
+            } else if chunked {
+                let (body, wire) = Self::decode_chunked(&data[body_start..])?;
+                (body, body_start + wire)
+            } else if te.is_some() {
+                let body = data[body_start..].to_vec();
+                if body.len() > MAX_RESPONSE_BYTES {
+                    return Err(HttpError::InvalidResponse);
+                }
+                let consumed = data.len();
+                (body, consumed)
+            } else if let Some(len_str) = headers.get("content-length") {
+                let content_len: u64 =
+                    len_str.parse().map_err(|_| HttpError::InvalidResponse)?;
+                if content_len > MAX_RESPONSE_BYTES as u64 {
+                    return Err(HttpError::InvalidResponse);
+                }
+                let content_len = content_len as usize;
+                if data.len() - body_start < content_len {
+                    // Truncated body: an error, not empty.
+                    return Err(HttpError::InvalidResponse);
+                }
+                (
+                    data[body_start..body_start + content_len].to_vec(),
+                    body_start + content_len,
+                )
+            } else {
+                let body = data[body_start..].to_vec();
+                if body.len() > MAX_RESPONSE_BYTES {
+                    return Err(HttpError::InvalidResponse);
+                }
+                let consumed = data.len();
+                (body, consumed)
+            };
+
+            // Stage 73: decode Content-Encoding transparently.
+            // A redirect's body is never rendered, so an
+            // undecodable one is discarded rather than failing
+            // the redirect (its Set-Cookie headers survive).
+            let body = match decode_content_encoding(&headers, wire_body) {
+                Ok(decoded) => decoded,
+                Err(e) if is_redirect(status) => {
+                    println!(
+                        "[http] discarding undecodable {} redirect body ({:?})",
+                        status, e
+                    );
+                    Vec::new()
+                }
+                Err(e) => return Err(e),
+            };
+
+            return Ok((
+                Self {
+                    version,
+                    status,
+                    status_text,
+                    headers,
+                    set_cookies,
+                    body,
+                },
+                consumed,
+            ));
+        }
     }
-    
-    /// Decode chunked transfer encoding
-    fn decode_chunked(data: &[u8]) -> Result<Vec<u8>, HttpError> {
+
+    /// Decode chunked transfer encoding, returning the body
+    /// and the wire bytes consumed (chunk headers, trailers
+    /// and all). The terminal zero chunk is required; a
+    /// stream that simply stops is truncated, not complete.
+    fn decode_chunked(data: &[u8]) -> Result<(Vec<u8>, usize), HttpError> {
         let mut result = Vec::new();
-        let mut pos = 0;
-        
+        let mut pos = 0usize;
         loop {
-            if pos >= data.len() {
-                break;
-            }
-            // Find end of chunk size line
-            let line_end = data[pos..].iter()
+            let line_end = data[pos..]
+                .iter()
                 .position(|&b| b == b'\n')
                 .ok_or(HttpError::InvalidResponse)?;
-            
-            // Parse chunk size (hex; ignore chunk extensions)
             let size_line = core::str::from_utf8(&data[pos..pos + line_end])
                 .map_err(|_| HttpError::InvalidResponse)?
                 .trim();
             let size_str = size_line.split(';').next().unwrap_or("").trim();
+            if size_str.is_empty()
+                || size_str.len() > 16
+                || !size_str.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(HttpError::InvalidResponse);
+            }
             let chunk_size = usize::from_str_radix(size_str, 16)
                 .map_err(|_| HttpError::InvalidResponse)?;
-            
+            pos += line_end + 1;
+
             if chunk_size == 0 {
+                // Trailer section: header-shaped lines up to a
+                // blank line; EOF right after the terminal
+                // chunk line is also complete.
+                let mut trailer_bytes = 0usize;
+                loop {
+                    if pos >= data.len() {
+                        break;
+                    }
+                    let end = data[pos..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .ok_or(HttpError::InvalidResponse)?;
+                    let line = core::str::from_utf8(&data[pos..pos + end])
+                        .map_err(|_| HttpError::InvalidResponse)?
+                        .trim_end_matches('\r');
+                    pos += end + 1;
+                    trailer_bytes += end + 1;
+                    if trailer_bytes > MAX_HEADER_BYTES {
+                        return Err(HttpError::InvalidResponse);
+                    }
+                    if line.is_empty() {
+                        break;
+                    }
+                    let colon = line.find(':').ok_or(HttpError::InvalidResponse)?;
+                    if !valid_header_name(&line[..colon])
+                        || !valid_header_value(line[colon + 1..].trim())
+                    {
+                        return Err(HttpError::InvalidResponse);
+                    }
+                }
                 break;
             }
-            
-            pos += line_end + 1;
-            
-            // Copy chunk data
-            if pos + chunk_size > data.len() {
+
+            if chunk_size > MAX_RESPONSE_BYTES - result.len() {
+                return Err(HttpError::InvalidResponse);
+            }
+            if chunk_size > data.len() - pos {
                 return Err(HttpError::InvalidResponse);
             }
             result.extend_from_slice(&data[pos..pos + chunk_size]);
             pos += chunk_size;
-            // Skip the trailing CRLF; a stream that ends right
-            // after the chunk data (close-delimited) is
-            // tolerated instead of slicing past the end.
-            if pos + 2 <= data.len() && &data[pos..pos + 2] == b"\r\n" {
+            if data[pos..].starts_with(b"\r\n") {
                 pos += 2;
-            } else if pos >= data.len() {
-                break;
+            } else if data[pos..].starts_with(b"\n") {
+                pos += 1;
             } else {
                 return Err(HttpError::InvalidResponse);
             }
         }
-        
-        Ok(result)
+        Ok((result, pos))
     }
 }
 
@@ -409,45 +596,73 @@ pub struct Url {
 }
 
 impl Url {
-    /// Parse URL string
+    /// Parse URL string. Only http/https are accepted (any
+    /// other scheme used to fall through to plaintext HTTP
+    /// when it carried an explicit port); the scheme and host
+    /// are normalised to lower case, a fragment is stripped
+    /// (never sent to a server), userinfo is rejected, and
+    /// empty hosts, port 0 and control/space characters are
+    /// invalid. IPv6 literals parse (host stored bare) but
+    /// connecting to one still needs an IPv6 stack this
+    /// client does not have yet, so it fails at resolve.
     pub fn parse(url: &str) -> Result<Self, HttpError> {
-        // Find scheme
-        let scheme_end = url.find("://")
-            .ok_or(HttpError::InvalidUrl)?;
-        let scheme = url[..scheme_end].to_string();
-        
+        if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(HttpError::InvalidUrl);
+        }
+        let scheme_end = url.find("://").ok_or(HttpError::InvalidUrl)?;
+        let scheme_raw = &url[..scheme_end];
+        let scheme = if scheme_raw.eq_ignore_ascii_case("https") {
+            "https"
+        } else if scheme_raw.eq_ignore_ascii_case("http") {
+            "http"
+        } else {
+            return Err(HttpError::InvalidUrl);
+        }
+        .to_string();
+
         let rest = &url[scheme_end + 3..];
-        
-        // Find path
-        let (host_port, path_query) = if let Some(pos) = rest.find('/') {
-            (&rest[..pos], &rest[pos..])
-        } else {
-            (rest, "/")
-        };
-        
-        // Parse host and port
-        let (host, port) = if let Some(pos) = host_port.find(':') {
-            let host = host_port[..pos].to_string();
-            let port: u16 = host_port[pos + 1..].parse()
-                .map_err(|_| HttpError::InvalidUrl)?;
-            (host, port)
-        } else {
-            let host = host_port.to_string();
-            let port = match scheme.as_str() {
-                "http" => 80,
-                "https" => 443,
-                _ => return Err(HttpError::InvalidUrl),
+        let rest = rest.split('#').next().unwrap_or("");
+        let auth_end = rest
+            .find(|c| c == '/' || c == '?')
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        let tail = &rest[auth_end..];
+        if authority.contains('@') {
+            return Err(HttpError::InvalidUrl);
+        }
+
+        let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+            let close = after_bracket.find(']').ok_or(HttpError::InvalidUrl)?;
+            let host = after_bracket[..close].to_lowercase();
+            let after = &after_bracket[close + 1..];
+            let port = if after.is_empty() {
+                default_port(&scheme)
+            } else if let Some(p) = after.strip_prefix(':') {
+                parse_port(p)?
+            } else {
+                return Err(HttpError::InvalidUrl);
             };
             (host, port)
-        };
-        
-        // Parse path and query
-        let (path, query) = if let Some(pos) = path_query.find('?') {
-            (path_query[..pos].to_string(), path_query[pos + 1..].to_string())
+        } else if let Some(pos) = authority.find(':') {
+            (
+                authority[..pos].to_lowercase(),
+                parse_port(&authority[pos + 1..])?,
+            )
         } else {
-            (path_query.to_string(), String::new())
+            (authority.to_lowercase(), default_port(&scheme))
         };
-        
+        if !valid_host(&host) {
+            return Err(HttpError::InvalidUrl);
+        }
+
+        let (path, query) = if tail.is_empty() {
+            ("/".to_string(), String::new())
+        } else if let Some(q) = tail.strip_prefix('?') {
+            ("/".to_string(), q.to_string())
+        } else {
+            split_path_query(tail)
+        };
+
         Ok(Self {
             scheme,
             host,
@@ -456,10 +671,24 @@ impl Url {
             query,
         })
     }
-    
+
     /// Check if HTTPS
     pub fn is_https(&self) -> bool {
         self.scheme == "https"
+    }
+
+    /// Re-validate a URL that may have been built by hand
+    /// through the public fields, before it reaches the wire.
+    pub fn validate(&self) -> bool {
+        (self.scheme == "http" || self.scheme == "https")
+            && self.port != 0
+            && valid_host(&self.host)
+            && self.path.starts_with('/')
+            && !self
+                .path
+                .bytes()
+                .chain(self.query.bytes())
+                .any(|b| b <= 0x20 || b == 0x7f)
     }
 
     /// Resolve a `Location` header value against this URL (RFC 3986
@@ -517,9 +746,13 @@ impl Url {
 
 impl core::fmt::Display for Url {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}://{}", self.scheme, self.host)?;
-        let default_port = if self.scheme == "https" { 443 } else { 80 };
-        if self.port != default_port {
+        write!(f, "{}://", self.scheme)?;
+        if self.host.contains(':') {
+            write!(f, "[{}]", self.host)?;
+        } else {
+            write!(f, "{}", self.host)?;
+        }
+        if self.port != default_port(&self.scheme) {
             write!(f, ":{}", self.port)?;
         }
         write!(f, "{}", self.path)?;
@@ -564,7 +797,6 @@ fn normalize_dot_segments(path: &str) -> String {
 
 /// HTTP client
 pub struct Client {
-    timeout_ms: u64,
     follow_redirects: bool,
     max_redirects: u32,
 }
@@ -573,12 +805,29 @@ impl Client {
     /// Create new HTTP client
     pub fn new() -> Self {
         Self {
-            timeout_ms: 30000,
             follow_redirects: true,
             max_redirects: 10,
         }
     }
-    
+
+    pub fn set_follow_redirects(&mut self, follow: bool) {
+        self.follow_redirects = follow;
+    }
+
+    pub fn follow_redirects(&self) -> bool {
+        self.follow_redirects
+    }
+
+    /// Redirect budget, clamped to a hard cap so the hop
+    /// counter can never approach overflow.
+    pub fn set_max_redirects(&mut self, max: u32) {
+        self.max_redirects = max.min(MAX_REDIRECTS_CAP);
+    }
+
+    pub fn max_redirects(&self) -> u32 {
+        self.max_redirects
+    }
+
     /// Send HTTP request
     pub fn request(&self, req: &Request) -> Result<Response, HttpError> {
         self.request_depth(req, 0)
@@ -589,8 +838,11 @@ impl Client {
     /// fallback to plain HTTP in `request_https` recursed forever and
     /// would overflow the stack.
     fn request_depth(&self, req: &Request, depth: u32) -> Result<Response, HttpError> {
-        if depth > self.max_redirects {
+        if depth > self.max_redirects.min(MAX_REDIRECTS_CAP) {
             return Err(HttpError::TooManyRedirects);
+        }
+        if !req.url.validate() {
+            return Err(HttpError::InvalidUrl);
         }
         // Stage 72 (cookies): the jar owns the Cookie header.
         // Strip any Cookie header carried over from the previous
@@ -644,98 +896,56 @@ impl Client {
 
     /// Send HTTP request (plaintext)
     fn request_http(&self, req: &Request, depth: u32) -> Result<Response, HttpError> {
-        // Resolve host
         let ip = resolve_host(&req.url.host)?;
-        if let Some(principal) = &req.principal {
-            if crate::platform::permissions::check_resolved_ip(
-                principal,
-                &req.url.host,
-                *ip.as_bytes(),
-                req.user_navigation,
-            )
-            .is_err()
-            {
-                println!("[http] {} resolved to a private address — blocked", req.url.host);
-                return Err(HttpError::ConnectionFailed);
-            }
-        }
-        
-        // Create socket
+        check_principal_resolved(req, ip)?;
+
         let fd = socket::socket(SocketDomain::Inet, SocketType::Stream, SocketProtocol::Tcp)
             .map_err(|_| HttpError::ConnectionFailed)?;
-        
-        // Connect
-        let _addr = crate::net::SocketAddr::new_v4(ip, Port::new(req.url.port));
+        let result = self.request_http_on(fd, req, depth, ip);
+        let _ = socket::close(fd);
+        result
+    }
+
+    fn request_http_on(
+        &self,
+        fd: usize,
+        req: &Request,
+        depth: u32,
+        ip: Ipv4Address,
+    ) -> Result<Response, HttpError> {
         socket::connect(fd, ip, Port::new(req.url.port))
             .map_err(|_| HttpError::ConnectionFailed)?;
-        
-        // Send request
-        let request_data = req.to_bytes();
-        socket::send(fd, &request_data, 0)
-            .map_err(|_| HttpError::ConnectionFailed)?;
+        send_all(fd, &req.to_bytes())?;
 
-        // Receive response
+        // Receive until close. A recv error is an error (the
+        // partial response is not parsed as if complete), and
+        // the wire size is capped so a hostile or broken
+        // server cannot grow the buffer without bound.
         let mut response_data = Vec::new();
         let mut buffer = [0u8; 4096];
-
         loop {
             match socket::recv(fd, &mut buffer, 0) {
-                Ok(n) if n > 0 => response_data.extend_from_slice(&buffer[..n]),
-                _ => break,
-            }
-        }
-        
-        // Close socket
-        let _ = socket::close(fd);
-
-        // Parse response
-        let (response, _) = Response::parse(&response_data)?;
-        // Stage 72: store cookies even on redirect responses,
-        // before following the redirect.
-        if let Some(principal) = &req.principal {
-            crate::platform::permissions::record_network_bytes(principal, response.body.len() as u64);
-        }
-        if !req.no_cookies {
-            let partition = req
-                .principal
-                .as_ref()
-                .map(|p| p.storage_partition())
-                .unwrap_or_else(|| String::from("browser"));
-            cookies::store_from_response(&req.url, &response.set_cookies, &partition);
-        }
-
-        // Handle redirects: resolve the Location against the
-        // request URL (TK-08) — a relative Location is not a URL.
-        if self.follow_redirects && is_redirect(response.status) {
-            if let Some(location) = response.headers.get("location") {
-                let url = req.url.resolve(location)?;
-                // 303: switch to GET and drop the body (per RFC 9110);
-                // other redirects keep the method and body.
-                let (method, body) = if response.status == 303
-                    && req.method != Method::Get
-                    && req.method != Method::Head
-                {
-                    (Method::Get, Vec::new())
-                } else {
-                    (req.method, req.body.clone())
-                };
-                let headers = redirect_headers(req, &url);
-                let new_req = Request {
-                    method,
-                    initiator: redirect_initiator(req, &url),
-                    top_level: req.top_level,
-                    no_cookies: req.no_cookies,
-                    principal: req.principal.clone(),
-                    user_navigation: req.user_navigation,
-                    url,
-                    headers,
-                    body,
-                    version: req.version,
-                };
-                return self.request_depth(&new_req, depth + 1);
+                Ok(0) => break,
+                Ok(n) => {
+                    if n > buffer.len()
+                        || response_data.len() + n > MAX_RESPONSE_BYTES
+                    {
+                        return Err(HttpError::InvalidResponse);
+                    }
+                    response_data.extend_from_slice(&buffer[..n]);
+                }
+                Err(_) => return Err(HttpError::ConnectionFailed),
             }
         }
 
+        let (response, _) =
+            Response::parse_inner(&response_data, req.method == Method::Head)?;
+        self.after_response(req, &response);
+        if self.follow_redirects {
+            if let Some(next) = redirect_request(req, &response)? {
+                return self.request_depth(&next, depth + 1);
+            }
+        }
         Ok(response)
     }
 
@@ -748,42 +958,72 @@ impl Client {
     /// transport failure returns `HttpError::TlsError` and the
     /// request is never sent in the clear.
     fn request_https(&self, req: &Request, depth: u32) -> Result<Response, HttpError> {
-        let _ = depth;
-        // Resolve host
         let ip = resolve_host(&req.url.host)?;
+        // The resolved-IP private-address check the plaintext
+        // path always did; HTTPS used to skip it, so an app
+        // principal could reach a private address over TLS.
+        check_principal_resolved(req, ip)?;
 
-        // TLS handshake (SNI + hostname = the URL host). Fails loudly.
         let mut stream = TlsStream::connect(&req.url.host, ip, req.url.port)
             .map_err(|e| {
                 println!("[http] TLS handshake failed: {:?}", e);
                 HttpError::TlsError
             })?;
+        let result = self.request_https_on(&mut stream, req, depth);
+        stream.close();
+        result
+    }
 
-        // Send request inside the encrypted records.
-        let request_data = req.to_bytes();
+    fn request_https_on(
+        &self,
+        stream: &mut TlsStream,
+        req: &Request,
+        depth: u32,
+    ) -> Result<Response, HttpError> {
         stream
-            .write_all(&request_data)
+            .write_all(&req.to_bytes())
             .map_err(|_| HttpError::TlsError)?;
 
-        // Receive response until the server closes (close_notify or
-        // TCP close), exactly like the plaintext path.
         let mut response_data = Vec::new();
         let mut buffer = [0u8; 4096];
         loop {
             match stream.read(&mut buffer) {
-                Ok(n) if n > 0 => response_data.extend_from_slice(&buffer[..n]),
-                Ok(_) => break,
-                Err(_) => break,
+                Ok(0) => break,
+                Ok(n) => {
+                    if n > buffer.len()
+                        || response_data.len() + n > MAX_RESPONSE_BYTES
+                    {
+                        return Err(HttpError::InvalidResponse);
+                    }
+                    response_data.extend_from_slice(&buffer[..n]);
+                }
+                // A read error is not EOF: close_notify and a
+                // clean close both arrive as Ok(0) from
+                // TlsStream::read.
+                Err(_) => return Err(HttpError::TlsError),
             }
         }
-        stream.close();
 
-        // Parse response (redirects are handled by the caller loop in
-        // request_depth — a redirect to an https: URL re-enters here,
-        // a redirect to http: is server-directed, not a fallback).
-        let (response, _) = Response::parse(&response_data)?;
+        let (response, _) =
+            Response::parse_inner(&response_data, req.method == Method::Head)?;
+        self.after_response(req, &response);
+        if self.follow_redirects {
+            if let Some(next) = redirect_request(req, &response)? {
+                return self.request_depth(&next, depth + 1);
+            }
+        }
+        Ok(response)
+    }
+
+    /// Book-keeping shared by both transports: record bytes
+    /// against the app principal and store cookies (even on
+    /// redirect responses, before following the redirect).
+    fn after_response(&self, req: &Request, response: &Response) {
         if let Some(principal) = &req.principal {
-            crate::platform::permissions::record_network_bytes(principal, response.body.len() as u64);
+            crate::platform::permissions::record_network_bytes(
+                principal,
+                response.body.len() as u64,
+            );
         }
         if !req.no_cookies {
             let partition = req
@@ -793,36 +1033,6 @@ impl Client {
                 .unwrap_or_else(|| String::from("browser"));
             cookies::store_from_response(&req.url, &response.set_cookies, &partition);
         }
-
-        if self.follow_redirects && is_redirect(response.status) {
-            if let Some(location) = response.headers.get("location") {
-                let url = req.url.resolve(location)?;
-                let (method, body) = if response.status == 303
-                    && req.method != Method::Get
-                    && req.method != Method::Head
-                {
-                    (Method::Get, Vec::new())
-                } else {
-                    (req.method, req.body.clone())
-                };
-                let headers = redirect_headers(req, &url);
-                let new_req = Request {
-                    method,
-                    initiator: redirect_initiator(req, &url),
-                    top_level: req.top_level,
-                    no_cookies: req.no_cookies,
-                    principal: req.principal.clone(),
-                    user_navigation: req.user_navigation,
-                    url,
-                    headers,
-                    body,
-                    version: req.version,
-                };
-                return self.request_depth(&new_req, depth + 1);
-            }
-        }
-
-        Ok(response)
     }
 
     /// Send GET request
@@ -866,6 +1076,18 @@ pub enum HttpError {
 /// bodies keep their existing (uncapped, read-to-close)
 /// behaviour.
 const MAX_DECODED_BODY: usize = 16 * 1024 * 1024;
+
+/// Cap on a whole wire response (headers + body) and on a
+/// plain/chunked body: bounds a hostile or broken server
+/// well inside the guest heap, like MAX_DECODED_BODY does
+/// for compressed bodies.
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+/// Cap on a response header block (and chunk trailers).
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Cap on the number of response header lines.
+const MAX_HEADERS: usize = 256;
+/// Hard cap on followed redirects, whatever is configured.
+const MAX_REDIRECTS_CAP: u32 = 100;
 
 /// Decode a response body per its Content-Encoding header
 /// (Stage 73, Brotli Stage 74). Codings are listed in the
@@ -913,12 +1135,9 @@ fn decode_content_encoding(
 
 /// Resolve hostname to IP
 fn resolve_host(host: &str) -> Result<Ipv4Address, HttpError> {
-    // Check if it's already an IP address
     if let Some(ip) = parse_ipv4(host) {
         return Ok(ip);
     }
-
-    // Try DNS lookup
     use crate::net::dns;
     if let Some(ip) = dns::resolve(host) {
         Ok(ip)
@@ -927,19 +1146,241 @@ fn resolve_host(host: &str) -> Result<Ipv4Address, HttpError> {
     }
 }
 
-/// Parse IPv4 address
+/// Parse a dotted-quad IPv4 address strictly: four decimal
+/// octets, no sign, no leading zeros (an octal reading in
+/// some other parser must not disagree with the address the
+/// private-address check sees).
 fn parse_ipv4(s: &str) -> Option<Ipv4Address> {
     let parts: Vec<&str> = s.split('.').collect();
     if parts.len() != 4 {
         return None;
     }
-    
     let mut bytes = [0u8; 4];
     for (i, part) in parts.iter().enumerate() {
-        bytes[i] = part.parse().ok()?;
+        if part.is_empty()
+            || part.len() > 3
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
+            return None;
+        }
+        let v: u16 = part.parse().ok()?;
+        if v > 255 {
+            return None;
+        }
+        bytes[i] = v as u8;
     }
-    
     Some(Ipv4Address::new(bytes))
+}
+
+/// Default port for a scheme (80 for anything but https,
+/// which Url::parse now restricts to http/https anyway).
+fn default_port(scheme: &str) -> u16 {
+    if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    }
+}
+
+/// Parse a URL port: decimal digits only, 1..=65535.
+fn parse_port(s: &str) -> Result<u16, HttpError> {
+    if s.is_empty() || s.len() > 5 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HttpError::InvalidUrl);
+    }
+    let v: u32 = s.parse().map_err(|_| HttpError::InvalidUrl)?;
+    if v == 0 || v > 65535 {
+        return Err(HttpError::InvalidUrl);
+    }
+    Ok(v as u16)
+}
+
+/// Host validation: a DNS name (labels of alphanumerics,
+/// '-' and '_', total at most 253 chars) or a bare IPv6
+/// literal (hex groups and colons, stored without brackets).
+fn valid_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.contains(':') {
+        // IPv6 literal: groups of 1-4 hex digits separated by
+        // single colons, with at most one "::" compression
+        // and an optional dotted-quad tail.
+        if host.matches("::").count() > 1 || host.contains(":::") {
+            return false;
+        }
+        for group in host.split(':') {
+            if group.is_empty() {
+                continue;
+            }
+            if group.contains('.') {
+                if parse_ipv4(group).is_none() {
+                    return false;
+                }
+            } else if group.len() > 4
+                || !group.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    if host.starts_with('.') || host.contains("..") {
+        return false;
+    }
+    for (i, label) in host.split('.').enumerate() {
+        // A single trailing dot (FQDN root) is allowed.
+        if label.is_empty() {
+            if i == 0 || !host.ends_with('.') {
+                return false;
+            }
+            continue;
+        }
+        if label.len() > 63
+            || !label
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// RFC 9110 token characters, for header field names.
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-'
+                | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(is_token_char)
+}
+
+/// Header values: visible ASCII, tab and obs-text only — no
+/// CR/LF, so a value can never inject another header line.
+fn valid_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80)
+}
+
+/// Headers the client itself owns; a caller-supplied copy
+/// would duplicate or contradict the real one.
+fn client_owned_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+}
+
+/// Parse a Content-Length value: one decimal number, or a
+/// comma list whose entries all agree.
+fn parse_content_length(value: &str) -> Result<u64, HttpError> {
+    let mut agreed: Option<u64> = None;
+    for part in value.split(',') {
+        let p = part.trim();
+        if p.is_empty() || p.len() > 19 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(HttpError::InvalidResponse);
+        }
+        let n: u64 = p.parse().map_err(|_| HttpError::InvalidResponse)?;
+        match agreed {
+            None => agreed = Some(n),
+            Some(a) if a != n => return Err(HttpError::InvalidResponse),
+            _ => {}
+        }
+    }
+    agreed.ok_or(HttpError::InvalidResponse)
+}
+
+/// App-principal check on the resolved address, shared by
+/// the plaintext and TLS paths.
+fn check_principal_resolved(req: &Request, ip: Ipv4Address) -> Result<(), HttpError> {
+    if let Some(principal) = &req.principal {
+        if crate::platform::permissions::check_resolved_ip(
+            principal,
+            &req.url.host,
+            *ip.as_bytes(),
+            req.user_navigation,
+        )
+        .is_err()
+        {
+            println!(
+                "[http] {} resolved to a private address — blocked",
+                req.url.host
+            );
+            return Err(HttpError::ConnectionFailed);
+        }
+    }
+    Ok(())
+}
+
+/// Send the whole buffer, looping over partial sends; a
+/// zero-progress or overshooting send is an error rather
+/// than a silently truncated request.
+fn send_all(fd: usize, data: &[u8]) -> Result<(), HttpError> {
+    let mut sent = 0usize;
+    while sent < data.len() {
+        match socket::send(fd, &data[sent..], 0) {
+            Ok(0) => return Err(HttpError::ConnectionFailed),
+            Ok(n) => {
+                if n > data.len() - sent {
+                    return Err(HttpError::ConnectionFailed);
+                }
+                sent += n;
+            }
+            Err(_) => return Err(HttpError::ConnectionFailed),
+        }
+    }
+    Ok(())
+}
+
+/// The next request for a redirect response, or None when
+/// the response is not a followable redirect. 303 converts
+/// any method but GET/HEAD to GET; 301/302 convert POST to
+/// GET (fetch behaviour); 307/308 keep method and body.
+/// Dropping the body also drops its Content-Type.
+fn redirect_request(
+    req: &Request,
+    response: &Response,
+) -> Result<Option<Request>, HttpError> {
+    if !is_redirect(response.status) {
+        return Ok(None);
+    }
+    let Some(location) = response.headers.get("location") else {
+        return Ok(None);
+    };
+    let url = req.url.resolve(location)?;
+    let convert = (response.status == 303
+        && req.method != Method::Get
+        && req.method != Method::Head)
+        || ((response.status == 301 || response.status == 302)
+            && req.method == Method::Post);
+    let (method, body) = if convert {
+        (Method::Get, Vec::new())
+    } else {
+        (req.method, req.body.clone())
+    };
+    let mut headers = redirect_headers(req, &url);
+    if convert {
+        headers.retain(|k, _| !k.eq_ignore_ascii_case("content-type"));
+    }
+    Ok(Some(Request {
+        method,
+        initiator: redirect_initiator(req, &url),
+        top_level: req.top_level,
+        no_cookies: req.no_cookies,
+        principal: req.principal.clone(),
+        user_navigation: req.user_navigation,
+        url,
+        headers,
+        body,
+        version: req.version,
+    }))
 }
 
 /// Check if status code is redirect
@@ -964,14 +1405,20 @@ fn redirect_initiator(req: &Request, next: &Url) -> Option<String> {
 }
 
 
-/// Headers for a redirect hop: Authorization is stripped
-/// when the hop crosses to a different host (Bundle 1:
-/// CalDAV Basic credentials must never follow a redirect
-/// off-server; same rule browsers apply to fetch).
+/// Headers for a redirect hop: Authorization (and
+/// Proxy-Authorization) are stripped when the hop crosses
+/// origin — scheme, host or port — so credentials never
+/// follow a redirect off-server or down to plaintext.
 fn redirect_headers(req: &Request, next: &Url) -> BTreeMap<String, String> {
     let mut headers = req.headers.clone();
-    if !req.url.host.eq_ignore_ascii_case(&next.host) {
-        headers.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
+    let same_origin = req.url.scheme.eq_ignore_ascii_case(&next.scheme)
+        && req.url.host.eq_ignore_ascii_case(&next.host)
+        && req.url.port == next.port;
+    if !same_origin {
+        headers.retain(|k, _| {
+            !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("proxy-authorization")
+        });
     }
     headers
 }

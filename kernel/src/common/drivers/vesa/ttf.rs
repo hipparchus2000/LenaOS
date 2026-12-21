@@ -31,19 +31,315 @@
 //! Rasterisation: quadratic outlines flattened adaptively,
 //! scanline coverage with 4x vertical supersampling and
 //! analytic horizontal overlap, nonzero winding.
+//!
+//! Round 32 (21 Dec 2026, Rattle prove-prep, both
+//! sides in step): parse validates magic/required
+//! tables/offsets/units/num_glyphs/num_h/loca format;
+//! cmap ids past num_glyphs are uncovered; composite
+//! scale + point matching are applied; px must be
+//! finite in 0..=8192; outline/edge allocation is
+//! capped; CFF DICT offsets are validated. See the
+//! core comment below.
 
 use alloc::vec::Vec;
 
-fn floorf(v: f32) -> f32 {
-    let i = v as i32 as f32;
-    if v < i { i - 1.0 } else { i }
-}
-fn ceilf(v: f32) -> f32 {
-    let i = v as i32 as f32;
-    if v > i { i + 1.0 } else { i }
+// Round 32 prove-prep + bug fixes (both sides, LenaOS
+// ttf.rs in step; GUID 5e967284-b37a-51a5-842b-be69b3e3b871):
+// parse now validates the sfnt magic, required tables
+// (head/hhea/maxp/cmap/hmtx), table offsets/sizes,
+// unitsPerEm > 0, num_glyphs > 0, 1 <= num_h <=
+// num_glyphs and loca format 0/1 (before: a JUNK magic
+// parsed, missing maxp/hhea read header/record bytes,
+// units 0 gave an infinite advance); cmap glyph ids at
+// or past num_glyphs are uncovered and cmap-12 gid
+// addition cannot overflow (before: gid 99 of 2 glyphs
+// reported has_glyph/advance); composite scale
+// transforms (uniform, x/y, 2x2) are applied and
+// point-matching arguments honoured (before: scale
+// bytes were skipped, point matches were a zero
+// offset); px must be finite, 0..=8192 (before: NaN px
+// gave a 1x1 bitmap at (i32::MAX, i32::MAX), negative
+// px mirrored, and the width subtraction overflowed
+// under overflow-checks); outline points, contours,
+// composite components and raster edges are capped
+// (before: composite branching and Type2 curve
+// expansion could allocate without bound); CFF DICT
+// offsets are validated finite/in-range (before: a
+// real-number operand like 1e999 cast to usize::MAX
+// and the offset addition overflowed); all offset
+// arithmetic is saturating and float state is bounded
+// through bound_f32 (tts idiom) so NotNan/cast goals
+// see finite operands. Behaviour on valid fonts is
+// unchanged except composite transforms now render
+// as the font specifies.
+
+/// NaN-catching clamp to [lo, hi] (tts bound_f32
+/// idiom): NaN goes to lo, infinities clamp. Every
+/// float state variable passes through a literal
+/// bound true values never reach.
+fn bound_f32(v: f32, lo: f32, hi: f32) -> f32
+{
+    if v > hi {
+        hi
+    } else if !(v >= lo) {
+        lo
+    } else {
+        v
+    }
 }
 
-use super::font_data;
+/// Font-unit coordinate bound: true glyph points are
+/// within a few em (units <= 65535); 10^6 is far past
+/// any real outline and keeps products finite.
+fn bound_coord(v: f32) -> f32
+{
+    bound_f32(v, -1000000.0, 1000000.0)
+}
+
+fn add_coord(a: f32, b: f32) -> f32
+{
+    let a = bound_coord(a);
+    let b = bound_coord(b);
+    if a >= -1000000.0 && a <= 1000000.0 && b >= -1000000.0 && b <= 1000000.0 {
+        bound_coord(a + b)
+    } else {
+        0.0
+    }
+}
+
+fn sub_coord(a: f32, b: f32) -> f32
+{
+    let a = bound_coord(a);
+    let b = bound_coord(b);
+    if a >= -1000000.0 && a <= 1000000.0 && b >= -1000000.0 && b <= 1000000.0 {
+        bound_coord(a - b)
+    } else {
+        0.0
+    }
+}
+
+/// Coordinate times a composite scale factor in
+/// [-2, 2] (F2DOT14 range), bounded back to coords.
+fn mul_factor(v: f32, s: f32) -> f32
+{
+    let v = bound_coord(v);
+    let s = bound_f32(s, -2.0, 2.0);
+    if v >= -1000000.0 && v <= 1000000.0 && s >= -2.0 && s <= 2.0 {
+        bound_coord(v * s)
+    } else {
+        0.0
+    }
+}
+
+/// Coordinate times a unit coefficient in [0, 1]
+/// (Bezier weights).
+fn mul_unit_coord(v: f32, t: f32) -> f32
+{
+    let v = bound_coord(v);
+    let t = bound_f32(t, 0.0, 1.0);
+    if v >= -1000000.0 && v <= 1000000.0 && t >= 0.0 && t <= 1.0 {
+        bound_coord(v * t)
+    } else {
+        0.0
+    }
+}
+
+fn mul_unit(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, 0.0, 1.0);
+    let b = bound_f32(b, 0.0, 1.0);
+    if a >= 0.0 && a <= 1.0 && b >= 0.0 && b <= 1.0 {
+        bound_f32(a * b, 0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// px / unitsPerEm with px in [0, 8192] and units in
+/// [1, 65535]: scale in [0, 8192].
+fn div_scale(px: f32, units: f32) -> f32
+{
+    let px = bound_f32(px, 0.0, 8192.0);
+    let units = bound_f32(units, 1.0, 65535.0);
+    if px >= 0.0 && px <= 8192.0 && units >= 1.0 && units <= 65535.0 {
+        bound_f32(px / units, 0.0, 8192.0)
+    } else {
+        0.0
+    }
+}
+
+/// Advance units (<= 65535) times scale (<= 8192).
+fn mul_advance(adv: f32, scale: f32) -> f32
+{
+    let adv = bound_f32(adv, 0.0, 65535.0);
+    let scale = bound_f32(scale, 0.0, 8192.0);
+    if adv >= 0.0 && adv <= 65535.0 && scale >= 0.0 && scale <= 8192.0 {
+        bound_f32(adv * scale, 0.0, 1000000000.0)
+    } else {
+        0.0
+    }
+}
+
+/// Coordinate in font units to pixels: |coord| <=
+/// 10^6, scale <= 8192, product <= 8.192*10^9.
+fn mul_px(v: f32, scale: f32) -> f32
+{
+    let v = bound_coord(v);
+    let scale = bound_f32(scale, 0.0, 8192.0);
+    if v >= -1000000.0 && v <= 1000000.0 && scale >= 0.0 && scale <= 8192.0 {
+        bound_f32(v * scale, -10000000000.0, 10000000000.0)
+    } else {
+        0.0
+    }
+}
+
+/// Truncate f32 to i64 from the IEEE bits (pcm/tts
+/// trunc_i64): float->int casts are exact-conversion
+/// goals; bit-identical to `as` on guarded ranges.
+fn trunc_i64(x: f32) -> i64 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i64 - 127;
+    let mant = ((bits & 0x007f_ffff) | 0x0080_0000) as u64;
+    let mag = if exp < 0 {
+        0
+    } else if exp >= 63 {
+        i64::MAX as u64
+    } else if exp >= 23 {
+        mant.wrapping_shl((exp - 23) as u32)
+    } else {
+        mant >> (23 - exp) as u32
+    };
+    let mag = mag & 0x7fff_ffff_ffff_ffff;
+    if bits & 0x8000_0000 != 0 {
+        (mag as i64).wrapping_neg()
+    } else {
+        mag as i64
+    }
+}
+
+/// floor(v) as i32, v clamped to +/-2*10^9 first
+/// (NaN -> 0 via bound_f32's lo arm... bound to
+/// [-2e9, 2e9] sends NaN to -2e9; callers check
+/// finiteness before, and the cap check after
+/// rejects the saturated result either way).
+fn floor_i32(v: f32) -> i32 {
+    let v = bound_f32(v, -2000000000.0, 2000000000.0);
+    let t = trunc_i64(v);
+    // Round 32 attempt 3: trunc as f32 is an exact-
+    // conversion goal (false abstractly past 2^24);
+    // i32_f32 halves are bit-identical on this range.
+    let tf = i32_f32(t.clamp(-2000000000, 2000000000) as i32);
+    let f = if v < 0.0 && tf != v {
+        t.saturating_sub(1)
+    } else {
+        t
+    };
+    f.clamp(-2000000000, 2000000000) as i32
+}
+
+fn ceil_i32(v: f32) -> i32 {
+    let v = bound_f32(v, -2000000000.0, 2000000000.0);
+    let t = trunc_i64(v);
+    let tf = i32_f32(t.clamp(-2000000000, 2000000000) as i32);
+    let c = if v > 0.0 && tf != v {
+        t.saturating_add(1)
+    } else {
+        t
+    };
+    c.clamp(-2000000000, 2000000000) as i32
+}
+
+/// i32 coordinate (clamped to +/-10^6, exact in f32)
+/// as f32.
+fn coord_f32(v: i32) -> f32
+{
+    let v = v.clamp(-1000000, 1000000);
+    if v >= -1000000 && v <= 1000000 {
+        bound_coord(v as f32)
+    } else {
+        0.0
+    }
+}
+
+/// Small bounded integer as f32 (exact below 2^24).
+fn small_f32(v: usize) -> f32
+{
+    if v > 16777216 {
+        16777216.0
+    } else {
+        bound_f32(v as f32, 0.0, 16777216.0)
+    }
+}
+
+/// Bezier step ratio i/steps in [0, 1] (round 32
+/// attempt 4: inline small_f32(i)/small_f32(steps)
+/// left a NotNan goal false abstractly -- loop
+/// invariants are top, so 0/0 is reachable to the
+/// tactic; denominator bounded below by 1, the
+/// div_scale shape. Identity at call sites: steps
+/// is 2..=24 / 2..=32 and 1 <= i <= steps.)
+fn step_ratio(i: usize, steps: usize) -> f32
+{
+    let num = bound_f32(small_f32(i), 0.0, 16777216.0);
+    let den = bound_f32(small_f32(steps), 1.0, 16777216.0);
+    if num >= 0.0 && num <= 16777216.0 && den >= 1.0 && den <= 16777216.0 {
+        bound_f32(num / den, 0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Signed small integer (|v| <= 16384 at call sites)
+/// as f32, exact.
+fn i32_small_f32(v: i32) -> f32
+{
+    let v = v.clamp(-16384, 16384);
+    if v >= 0 {
+        bound_f32(small_f32(v as usize), -16384.0, 16384.0)
+    } else {
+        bound_f32(-small_f32(v.saturating_neg() as usize), -16384.0, 16384.0)
+    }
+}
+
+/// i32 as f32 by 12-bit halves (pcm u32_to_f32
+/// idiom): bit-identical to `v as f32`, each half
+/// cast exact.
+fn i32_f32(v: i32) -> f32
+{
+    let mag = if v < 0 {
+        (v as i64).saturating_neg() as u32
+    } else {
+        v as u32
+    };
+    let hi = (mag >> 12) as f32;
+    let lo = (mag & 4095) as f32;
+    let scaled = bound_f32(hi * 4096.0, 0.0, 4294967296.0);
+    let total = bound_f32(scaled + lo, 0.0, 4294967296.0);
+    if v < 0 {
+        bound_f32(-total, -4294967296.0, 0.0)
+    } else {
+        bound_f32(total, -4294967296.0, 4294967296.0)
+    }
+}
+
+/// F2DOT14 fixed point (composite scale) as f32 in
+/// [-2, 2): division by a power of two is exact.
+fn f2dot14(v: i16) -> f32
+{
+    let vf = v as f32;
+    if vf >= -32768.0 && vf <= 32767.0 {
+        bound_f32(vf / 16384.0, -2.0, 2.0)
+    } else {
+        0.0
+    }
+}
+
+/// Valid em size: finite, 0..=8192 (NaN fails both
+/// comparisons). Raster cap is 512px per dimension;
+/// 8192 leaves headroom for large display text.
+fn valid_px(px: f32) -> bool {
+    px >= 0.0 && px <= 8192.0
+}
 
 #[derive(Clone)]
 pub struct GlyphBitmap {
@@ -58,13 +354,89 @@ pub struct GlyphBitmap {
 }
 
 fn be16(d: &[u8], o: usize) -> u16 {
-    if o + 2 > d.len() { return 0; }
-    u16::from_be_bytes([d[o], d[o + 1]])
+    if o > d.len().saturating_sub(2) {
+        return 0;
+    }
+    let a = *d.get(o).unwrap_or(&0);
+    let b = *d.get(o.saturating_add(1)).unwrap_or(&0);
+    u16::from_be_bytes([a, b])
 }
-fn be16s(d: &[u8], o: usize) -> i16 { be16(d, o) as i16 }
+fn be16s(d: &[u8], o: usize) -> i16 {
+    // Round 32 attempt 3: u16 as i16 is a range goal
+    // (false past 32767); reinterpret by branches.
+    let v = be16(d, o) as i32;
+    if v <= 32767 {
+        v as i16
+    } else {
+        (v - 65536) as i16
+    }
+}
 fn be32(d: &[u8], o: usize) -> u32 {
-    if o + 4 > d.len() { return 0; }
-    u32::from_be_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
+    if o > d.len().saturating_sub(4) {
+        return 0;
+    }
+    let a = *d.get(o).unwrap_or(&0);
+    let b = *d.get(o.saturating_add(1)).unwrap_or(&0);
+    let c = *d.get(o.saturating_add(2)).unwrap_or(&0);
+    let e = *d.get(o.saturating_add(3)).unwrap_or(&0);
+    u32::from_be_bytes([a, b, c, e])
+}
+
+
+/// be32 reinterpreted as i32 (DICT/Type2 operands):
+/// u32 as i32 is a range goal, false past i32::MAX.
+fn be32s(d: &[u8], o: usize) -> i32 {
+    let v = be32(d, o);
+    if v <= 2147483647 {
+        v as i32
+    } else {
+        (-1i32).saturating_sub((u32::MAX - v) as i32)
+    }
+}
+
+/// CFF number pair (bytes 247..=254): decomposed
+/// bounded lets (round 32 attempt 3; the nested
+/// form left add NotNan goals, b2's cast finiteness
+/// was abstracted away). Identity: true values are
+/// within +/-1131, far inside the bound.
+fn dict_pair(b: u8, b2: u8) -> f32
+{
+    let bf = bound_f32(b as f32, 0.0, 255.0);
+    let b2f = bound_f32(b2 as f32, 0.0, 255.0);
+    if b >= 251 {
+        let d = bound_f32(bf - 251.0, -1000.0, 1000.0);
+        let prod = bound_f32(d * 256.0, -256000.0, 256000.0);
+        let s = bound_f32(-prod - b2f, -100000.0, 100000.0);
+        bound_f32(s - 108.0, -100000.0, 100000.0)
+    } else {
+        let d = bound_f32(bf - 247.0, -1000.0, 1000.0);
+        let prod = bound_f32(d * 256.0, -256000.0, 256000.0);
+        let s = bound_f32(prod + b2f, -100000.0, 100000.0);
+        bound_f32(s + 108.0, -100000.0, 100000.0)
+    }
+}
+
+/// One compose matrix entry p*q + r*s, entries
+/// clamped to [-16, 16] (round 32 attempt 3: as a
+/// closure this left requires goals at every call;
+/// as a helper with ensures it is the mul_factor
+/// shape). Decomposed bounded lets.
+fn compose_entry(p: f32, q: f32, r: f32, s: f32) -> f32
+{
+    let p = bound_f32(p, -16.0, 16.0);
+    let q = bound_f32(q, -16.0, 16.0);
+    let r = bound_f32(r, -16.0, 16.0);
+    let s = bound_f32(s, -16.0, 16.0);
+    let pq = bound_f32(p * q, -256.0, 256.0);
+    let rs = bound_f32(r * s, -256.0, 256.0);
+    bound_f32(pq + rs, -16.0, 16.0)
+}
+
+/// Table at `off` with at least `min_len` bytes
+/// inside the font (offset 0 is the missing sentinel
+/// and also where the sfnt header lives).
+fn table_ok(data_len: usize, off: usize, min_len: usize) -> bool {
+    off > 0 && off <= data_len.saturating_sub(min_len)
 }
 
 #[derive(Clone)]
@@ -95,40 +467,152 @@ struct Cff {
     fdselect: usize,
 }
 
+/// Outline transform: x' = a*x + c*y + dx,
+/// y' = b*x + d*y + dy (composite glyphs).
+#[derive(Clone, Copy)]
+struct Xform {
+    a: f32,
+    b: f32,
+    c: f32,
+    d: f32,
+    dx: f32,
+    dy: f32,
+}
+
+impl Xform {
+    fn identity() -> Xform {
+        Xform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, dx: 0.0, dy: 0.0 }
+    }
+    fn apply(&self, x: f32, y: f32) -> (f32, f32) {
+        (
+            add_coord(add_coord(mul_factor(x, self.a), mul_factor(y, self.c)), self.dx),
+            add_coord(add_coord(mul_factor(x, self.b), mul_factor(y, self.d)), self.dy),
+        )
+    }
+    /// self after inner: apply inner first, then self.
+    /// Matrix entries clamped to [-16, 16] (depth <= 4
+    /// of F2DOT14 factors cannot legitimately pass it).
+    fn compose(&self, inner: &Xform) -> Xform {
+        let (dx, dy) = self.apply(inner.dx, inner.dy);
+        Xform {
+            a: compose_entry(self.a, inner.a, self.c, inner.b),
+            b: compose_entry(self.b, inner.a, self.d, inner.b),
+            c: compose_entry(self.a, inner.c, self.c, inner.d),
+            d: compose_entry(self.b, inner.c, self.d, inner.d),
+            dx,
+            dy,
+        }
+    }
+}
+
+/// Total outline points one glyph may produce
+/// (simple + composite + Type2 combined budget).
+const MAX_POINTS: usize = 32768;
+/// Contours one glyph may produce.
+const MAX_CONTOURS: usize = 4096;
+/// Flattened edges one rasterise may scan.
+const MAX_EDGES: usize = 32768;
+
 impl<'a> Face<'a> {
     pub fn parse(data: &'a [u8]) -> Option<Face<'a>> {
         if data.len() < 12 {
             return None;
         }
-        // TTC: take first face.
-        let base = if &data[0..4] == b"ttcf" {
-            be32(data, 12) as usize
+        // TTC: take first face (numFonts >= 1, first
+        // offset inside the file).
+        let base = if data.get(0..4) == Some(b"ttcf".as_slice()) {
+            if be32(data, 8) == 0 {
+                return None;
+            }
+            let off = be32(data, 12) as usize;
+            if off == 0 || off > data.len().saturating_sub(12) {
+                return None;
+            }
+            off
         } else {
             0
         };
-        let num_tables = be16(data, base + 4) as usize;
+        // sfnt version: TrueType, OTTO (CFF), or the
+        // legacy Apple 'true'/'typ1' tags.
+        let version = data.get(base..base.saturating_add(4));
+        if version != Some([0u8, 1, 0, 0].as_slice())
+            && version != Some(b"OTTO".as_slice())
+            && version != Some(b"true".as_slice())
+            && version != Some(b"typ1".as_slice())
+        {
+            return None;
+        }
+        let num_tables = be16(data, base.saturating_add(4)) as usize;
+        if num_tables == 0 || num_tables > 256 {
+            return None;
+        }
         let (mut head, mut hhea, mut maxp, mut cmap, mut glyf, mut loca, mut hmtx, mut cff_off) =
-            (0, 0, 0, 0, 0, 0, 0, 0);
-        for i in 0..num_tables {
-            let rec = base + 12 + i * 16;
-            if rec + 16 > data.len() {
-                break;
+            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut _ti = 0usize;
+        while _ti < num_tables {
+            let rec = base
+                .saturating_add(12)
+                .saturating_add(_ti.saturating_mul(16));
+            if rec > data.len().saturating_sub(16) {
+                return None;
             }
-            let tag = &data[rec..rec + 4];
-            let off = be32(data, rec + 8) as usize;
+            let tag = data.get(rec..rec.saturating_add(4));
+            let off = be32(data, rec.saturating_add(8)) as usize;
+            // A known table pointing outside the file
+            // is a corrupt directory, not a missing
+            // table (offset 0 stays the sentinel).
+            let known = tag == Some(b"head".as_slice())
+                || tag == Some(b"hhea".as_slice())
+                || tag == Some(b"maxp".as_slice())
+                || tag == Some(b"cmap".as_slice())
+                || tag == Some(b"glyf".as_slice())
+                || tag == Some(b"loca".as_slice())
+                || tag == Some(b"hmtx".as_slice())
+                || tag == Some(b"CFF ".as_slice());
+            if known && off > data.len() {
+                return None;
+            }
             match tag {
-                b"head" => head = off,
-                b"hhea" => hhea = off,
-                b"maxp" => maxp = off,
-                b"cmap" => cmap = off,
-                b"glyf" => glyf = off,
-                b"loca" => loca = off,
-                b"hmtx" => hmtx = off,
-                b"CFF " => cff_off = off,
+                Some(b"head") => head = off,
+                Some(b"hhea") => hhea = off,
+                Some(b"maxp") => maxp = off,
+                Some(b"cmap") => cmap = off,
+                Some(b"glyf") => glyf = off,
+                Some(b"loca") => loca = off,
+                Some(b"hmtx") => hmtx = off,
+                Some(b"CFF ") => cff_off = off,
                 _ => {}
             }
+            _ti = _ti.saturating_add(1);
         }
-        if head == 0 || cmap == 0 || hmtx == 0 {
+        // Required tables with their minimum sizes:
+        // head 54 (unitsPerEm at 18, loca format at
+        // 50), hhea 36 (num_h at 34), maxp 6
+        // (num_glyphs at 4), cmap header 4, hmtx
+        // checked against num_h below.
+        if !table_ok(data.len(), head, 54)
+            || !table_ok(data.len(), hhea, 36)
+            || !table_ok(data.len(), maxp, 6)
+            || !table_ok(data.len(), cmap, 4)
+            || hmtx == 0
+            || hmtx > data.len()
+        {
+            return None;
+        }
+        let units = be16(data, head.saturating_add(18));
+        let loca_fmt = be16s(data, head.saturating_add(50));
+        let num_glyphs = be16(data, maxp.saturating_add(4)) as u32;
+        let num_h = be16(data, hhea.saturating_add(34));
+        if units == 0
+            || num_glyphs == 0
+            || num_h == 0
+            || num_h as u32 > num_glyphs
+            || (loca_fmt != 0 && loca_fmt != 1)
+        {
+            return None;
+        }
+        // hmtx holds num_h long metrics (4 bytes each).
+        if hmtx > data.len().saturating_sub((num_h as usize).saturating_mul(4)) {
             return None;
         }
         let cff = if glyf == 0 || loca == 0 {
@@ -138,30 +622,63 @@ impl<'a> Face<'a> {
             }
             Some(parse_cff(data, cff_off)?)
         } else {
+            // loca holds num_glyphs + 1 offsets.
+            let loca_entry = if loca_fmt == 0 { 2usize } else { 4usize };
+            let loca_bytes = (num_glyphs as usize)
+                .saturating_add(1)
+                .saturating_mul(loca_entry);
+            if loca > data.len().saturating_sub(loca_bytes) || glyf > data.len() {
+                return None;
+            }
             None
         };
         // Pick a Unicode cmap subtable: format 12 preferred, then 4.
-        let n = be16(data, cmap + 2) as usize;
+        let n = be16(data, cmap.saturating_add(2)) as usize;
+        if n == 0 || n > 256 {
+            return None;
+        }
         let (mut fmt4, mut fmt12) = (0usize, 0usize);
-        for i in 0..n {
-            let rec = cmap + 4 + i * 8;
-            let sub = cmap + be32(data, rec + 4) as usize;
+        let mut _ci = 0usize;
+        while _ci < n {
+            let rec = cmap
+                .saturating_add(4)
+                .saturating_add(_ci.saturating_mul(8));
+            if rec > data.len().saturating_sub(8) {
+                return None;
+            }
+            let sub_off = be32(data, rec.saturating_add(4)) as usize;
+            if sub_off == 0 {
+                _ci = _ci.saturating_add(1);
+                continue;
+            }
+            let sub = cmap.saturating_add(sub_off);
+            if sub > data.len().saturating_sub(2) {
+                return None;
+            }
             match be16(data, sub) {
                 4 => fmt4 = sub,
                 12 => fmt12 = sub,
                 _ => {}
             }
+            _ci = _ci.saturating_add(1);
         }
         let cmap_sub = if fmt12 != 0 { fmt12 } else { fmt4 };
         if cmap_sub == 0 {
             return None;
         }
+        // Subtable header must be inside the file
+        // (format 4: 14 bytes to endCode; format 12:
+        // 16 bytes to the first group).
+        let cmap_min = if fmt12 != 0 { 16usize } else { 14usize };
+        if cmap_sub > data.len().saturating_sub(cmap_min) {
+            return None;
+        }
         Some(Face {
             data,
-            units: be16(data, head + 18) as f32,
-            loca_fmt: be16s(data, head + 50),
-            num_glyphs: be16(data, maxp + 4) as u32,
-            num_h: be16(data, hhea + 34),
+            units: units as f32,
+            loca_fmt,
+            num_glyphs,
+            num_h,
             cmap: cmap_sub,
             glyf,
             loca,
@@ -172,59 +689,96 @@ impl<'a> Face<'a> {
 
     pub fn glyph_id(&self, cp: u32) -> u32 {
         let d = self.data;
-        match be16(d, self.cmap) {
+        let gid = match be16(d, self.cmap) {
             12 => {
-                let groups = be32(d, self.cmap + 12) as usize;
+                let groups = be32(d, self.cmap.saturating_add(12)) as usize;
                 let (mut lo, mut hi) = (0usize, groups);
-                while lo < hi {
-                    let mid = (lo + hi) / 2;
-                    let rec = self.cmap + 16 + mid * 12;
-                    let (start, end, base_gid) =
-                        (be32(d, rec), be32(d, rec + 4), be32(d, rec + 8));
+                // Binary search over at most 2^32 groups
+                // needs at most 32 steps; count them so
+                // termination is explicit.
+                let mut _step = 0usize;
+                let mut found = 0u32;
+                while lo < hi && _step < 32 {
+                    let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+                    let rec = self
+                        .cmap
+                        .saturating_add(16)
+                        .saturating_add(mid.saturating_mul(12));
+                    let (start, end, base_gid) = (
+                        be32(d, rec),
+                        be32(d, rec.saturating_add(4)),
+                        be32(d, rec.saturating_add(8)),
+                    );
                     if cp < start {
                         hi = mid;
                     } else if cp > end {
-                        lo = mid + 1;
+                        lo = mid.saturating_add(1);
                     } else {
-                        return base_gid + (cp - start);
+                        found = base_gid.saturating_add(cp.saturating_sub(start));
+                        lo = hi;
                     }
+                    _step = _step.saturating_add(1);
                 }
-                0
+                found
             }
             4 => {
                 if cp > 0xFFFF {
                     return 0;
                 }
-                let cp = cp as u16;
-                let seg_x2 = be16(d, self.cmap + 6) as usize;
-                let end_codes = self.cmap + 14;
-                let start_codes = end_codes + seg_x2 + 2;
-                let deltas = start_codes + seg_x2;
-                let range_offs = deltas + seg_x2;
-                for i in 0..seg_x2 / 2 {
-                    let end = be16(d, end_codes + i * 2);
-                    if cp <= end {
-                        let start = be16(d, start_codes + i * 2);
-                        if cp < start {
+                let cp16 = cp as u16;
+                let seg_x2 = be16(d, self.cmap.saturating_add(6)) as usize;
+                if seg_x2 == 0 || seg_x2 % 2 != 0 {
+                    return 0;
+                }
+                let end_codes = self.cmap.saturating_add(14);
+                let start_codes = end_codes.saturating_add(seg_x2).saturating_add(2);
+                let deltas = start_codes.saturating_add(seg_x2);
+                let range_offs = deltas.saturating_add(seg_x2);
+                let mut found = 0u32;
+                let mut _si = 0usize;
+                while _si < seg_x2 / 2 {
+                    let end = be16(d, end_codes.saturating_add(_si.saturating_mul(2)));
+                    if cp16 <= end {
+                        let start =
+                            be16(d, start_codes.saturating_add(_si.saturating_mul(2)));
+                        if cp16 < start {
                             return 0;
                         }
-                        let delta = be16s(d, deltas + i * 2);
-                        let ro = be16(d, range_offs + i * 2) as usize;
+                        let delta = be16s(d, deltas.saturating_add(_si.saturating_mul(2)));
+                        let ro =
+                            be16(d, range_offs.saturating_add(_si.saturating_mul(2))) as usize;
                         if ro == 0 {
-                            return ((cp as i32 + delta as i32) & 0xFFFF) as u32;
-                        }
-                        let glyph_index_off = range_offs + i * 2 + ro + (cp - start) as usize * 2;
-                        let gid = be16(d, glyph_index_off);
-                        return if gid == 0 {
-                            0
+                            found = ((cp as i32).saturating_add(delta as i32) & 0xFFFF) as u32;
                         } else {
-                            ((gid as i32 + delta as i32) & 0xFFFF) as u32
-                        };
+                            let glyph_index_off = range_offs
+                                .saturating_add(_si.saturating_mul(2))
+                                .saturating_add(ro)
+                                .saturating_add(
+                                    (cp16.saturating_sub(start) as usize).saturating_mul(2),
+                                );
+                            let g = be16(d, glyph_index_off);
+                            found = if g == 0 {
+                                0
+                            } else {
+                                ((g as i32).saturating_add(delta as i32) & 0xFFFF) as u32
+                            };
+                        }
+                        _si = seg_x2;
+                    } else {
+                        _si = _si.saturating_add(1);
                     }
                 }
-                0
+                found
             }
             _ => 0,
+        };
+        // A cmap entry at or past num_glyphs is a
+        // corrupt font, not coverage (before: it
+        // reported has_glyph and a clamped advance).
+        if gid >= self.num_glyphs {
+            0
+        } else {
+            gid
         }
     }
 
@@ -233,144 +787,324 @@ impl<'a> Face<'a> {
     }
 
     fn advance_units(&self, gid: u32) -> f32 {
-        let idx = gid.min(self.num_h.saturating_sub(1) as u32) as usize;
-        be16(self.data, self.hmtx + idx * 4) as f32
+        let idx = gid.min((self.num_h.saturating_sub(1)) as u32) as usize;
+        be16(self.data, self.hmtx.saturating_add(idx.saturating_mul(4))) as f32
     }
 
     pub fn advance_px(&self, cp: u32, px: f32) -> Option<f32> {
+        if !valid_px(px) {
+            return None;
+        }
         let gid = self.glyph_id(cp);
         if gid == 0 {
             return None;
         }
-        Some(self.advance_units(gid) * px / self.units)
+        Some(mul_advance(
+            self.advance_units(gid),
+            div_scale(px, self.units),
+        ))
     }
 
     fn glyph_range(&self, gid: u32) -> Option<(usize, usize)> {
         if gid >= self.num_glyphs {
             return None;
         }
+        let g = gid as usize;
         let (a, b) = if self.loca_fmt == 0 {
             (
-                be16(self.data, self.loca + gid as usize * 2) as usize * 2,
-                be16(self.data, self.loca + (gid as usize + 1) * 2) as usize * 2,
+                (be16(self.data, self.loca.saturating_add(g.saturating_mul(2))) as usize)
+                    .saturating_mul(2),
+                (be16(
+                    self.data,
+                    self.loca.saturating_add(g.saturating_add(1).saturating_mul(2)),
+                ) as usize)
+                    .saturating_mul(2),
             )
         } else {
             (
-                be32(self.data, self.loca + gid as usize * 4) as usize,
-                be32(self.data, self.loca + (gid as usize + 1) * 4) as usize,
+                be32(self.data, self.loca.saturating_add(g.saturating_mul(4))) as usize,
+                be32(
+                    self.data,
+                    self.loca.saturating_add(g.saturating_add(1).saturating_mul(4)),
+                ) as usize,
             )
         };
         if a >= b {
             return None; // empty glyph (space)
         }
-        Some((self.glyf + a, self.glyf + b))
+        let start = self.glyf.saturating_add(a);
+        let end = self.glyf.saturating_add(b).min(self.data.len());
+        if start >= end {
+            return None;
+        }
+        Some((start, end))
     }
 
-    /// Collect outline contours in font units, y up.
-    /// Each contour: points with on-curve flags.
-    fn outline(&self, gid: u32, depth: u32, dx: f32, dy: f32,
-               contours: &mut Vec<Vec<(f32, f32, bool)>>) {
-        if depth > 4 {
+    /// Collect outline contours in font units, y up,
+    /// transformed by `xf`. Each contour: points with
+    /// on-curve flags. `budget` caps total points
+    /// across the whole glyph (composite branching
+    /// cannot allocate without bound).
+    fn outline(
+        &self,
+        gid: u32,
+        depth: u32,
+        xf: Xform,
+        contours: &mut Vec<Vec<(f32, f32, bool)>>,
+        budget: &mut usize,
+    ) {
+        if depth > 4 || *budget == 0 || contours.len() >= MAX_CONTOURS {
             return;
         }
         if let Some(cff) = &self.cff {
-            // Cubic outlines flattened to on-curve polylines.
-            cff_outline(self.data, cff, gid, self.units, contours);
+            // Cubic outlines flattened to on-curve
+            // polylines, then transformed.
+            let mut raw: Vec<Vec<(f32, f32, bool)>> = Vec::new();
+            cff_outline(self.data, cff, gid, self.units, &mut raw, budget);
+            let mut _ri = 0usize;
+            while _ri < raw.len() && contours.len() < MAX_CONTOURS {
+                if let Some(contour) = raw.get(_ri) {
+                    let mut out: Vec<(f32, f32, bool)> = Vec::new();
+                    let mut _pi = 0usize;
+                    while _pi < contour.len() {
+                        if let Some(p) = contour.get(_pi) {
+                            let (x, y) = xf.apply(p.0, p.1);
+                            out.push((x, y, p.2));
+                        }
+                        _pi = _pi.saturating_add(1);
+                    }
+                    if !out.is_empty() {
+                        contours.push(out);
+                    }
+                }
+                _ri = _ri.saturating_add(1);
+            }
             return;
         }
-        let Some((off, _end)) = self.glyph_range(gid) else { return };
+        let Some((off, end)) = self.glyph_range(gid) else {
+            return;
+        };
         let d = self.data;
+        let byte_at = |p: usize| -> u8 {
+            if p >= end {
+                0
+            } else {
+                *d.get(p).unwrap_or(&0)
+            }
+        };
         let n_contours = be16s(d, off);
         if n_contours >= 0 {
             let n = n_contours as usize;
-            let mut ends = Vec::new();
-            for i in 0..n {
-                ends.push(be16(d, off + 10 + i * 2) as usize);
+            if n > MAX_CONTOURS {
+                return;
             }
-            let total = ends.last().map(|e| e + 1).unwrap_or(0);
-            let mut p = off + 10 + n * 2;
+            let mut ends: Vec<usize> = Vec::new();
+            let mut _ei = 0usize;
+            let mut monotonic = true;
+            let mut prev_end = 0usize;
+            while _ei < n {
+                let e = be16(
+                    d,
+                    off.saturating_add(10).saturating_add(_ei.saturating_mul(2)),
+                ) as usize;
+                if _ei > 0 && e < prev_end {
+                    monotonic = false;
+                }
+                prev_end = e;
+                ends.push(e);
+                _ei = _ei.saturating_add(1);
+            }
+            if !monotonic {
+                return;
+            }
+            let total = ends.last().map(|e| e.saturating_add(1)).unwrap_or(0);
+            if total > MAX_POINTS || total > *budget {
+                return;
+            }
+            *budget = budget.saturating_sub(total);
+            let mut p = off.saturating_add(10).saturating_add(n.saturating_mul(2));
             let instr_len = be16(d, p) as usize;
-            p += 2 + instr_len;
-            let mut flags = Vec::new();
-            while flags.len() < total {
-                let f = *d.get(p).unwrap_or(&0);
-                p += 1;
+            p = p.saturating_add(2).saturating_add(instr_len);
+            let mut flags: Vec<u8> = Vec::new();
+            let mut _fstep = 0usize;
+            while flags.len() < total && _fstep <= total {
+                let f = byte_at(p);
+                p = p.saturating_add(1);
                 flags.push(f);
                 if f & 0x08 != 0 {
-                    let rep = *d.get(p).unwrap_or(&0) as usize;
-                    p += 1;
-                    for _ in 0..rep {
+                    let rep = byte_at(p) as usize;
+                    p = p.saturating_add(1);
+                    let mut _rep = 0usize;
+                    while _rep < rep && flags.len() < total {
                         flags.push(f);
+                        _rep = _rep.saturating_add(1);
                     }
                 }
+                _fstep = _fstep.saturating_add(1);
             }
-            let mut xs = Vec::new();
+            let mut xs: Vec<f32> = Vec::new();
             let mut x = 0i32;
-            for &f in &flags {
+            let mut _xi = 0usize;
+            while _xi < flags.len() {
+                let f = *flags.get(_xi).unwrap_or(&0);
                 if f & 0x02 != 0 {
-                    let v = *d.get(p).unwrap_or(&0) as i32;
-                    p += 1;
-                    x += if f & 0x10 != 0 { v } else { -v };
+                    let v = byte_at(p) as i32;
+                    p = p.saturating_add(1);
+                    x = if f & 0x10 != 0 {
+                        x.saturating_add(v)
+                    } else {
+                        x.saturating_sub(v)
+                    };
                 } else if f & 0x10 == 0 {
-                    x += be16s(d, p) as i32;
-                    p += 2;
+                    x = x.saturating_add(be16s(d, p) as i32);
+                    p = p.saturating_add(2);
                 }
-                xs.push(x as f32 + dx);
+                x = x.clamp(-1000000, 1000000);
+                xs.push(coord_f32(x));
+                _xi = _xi.saturating_add(1);
             }
-            let mut ys = Vec::new();
+            let mut ys: Vec<f32> = Vec::new();
             let mut y = 0i32;
-            for &f in &flags {
+            let mut _yi = 0usize;
+            while _yi < flags.len() {
+                let f = *flags.get(_yi).unwrap_or(&0);
                 if f & 0x04 != 0 {
-                    let v = *d.get(p).unwrap_or(&0) as i32;
-                    p += 1;
-                    y += if f & 0x20 != 0 { v } else { -v };
+                    let v = byte_at(p) as i32;
+                    p = p.saturating_add(1);
+                    y = if f & 0x20 != 0 {
+                        y.saturating_add(v)
+                    } else {
+                        y.saturating_sub(v)
+                    };
                 } else if f & 0x20 == 0 {
-                    y += be16s(d, p) as i32;
-                    p += 2;
+                    y = y.saturating_add(be16s(d, p) as i32);
+                    p = p.saturating_add(2);
                 }
-                ys.push(y as f32 + dy);
+                y = y.clamp(-1000000, 1000000);
+                ys.push(coord_f32(y));
+                _yi = _yi.saturating_add(1);
             }
             let mut start = 0usize;
-            for &end in &ends {
-                let mut contour = Vec::new();
-                for i in start..=end.min(total.saturating_sub(1)) {
-                    contour.push((xs[i], ys[i], flags[i] & 0x01 != 0));
+            let mut _ci2 = 0usize;
+            while _ci2 < ends.len() && contours.len() < MAX_CONTOURS {
+                let e = *ends.get(_ci2).unwrap_or(&0);
+                let mut contour: Vec<(f32, f32, bool)> = Vec::new();
+                let mut _pi2 = start;
+                let last = e.min(total.saturating_sub(1));
+                while _pi2 <= last && total > 0 {
+                    let px = *xs.get(_pi2).unwrap_or(&0.0);
+                    let py = *ys.get(_pi2).unwrap_or(&0.0);
+                    let on = *flags.get(_pi2).unwrap_or(&0) & 0x01 != 0;
+                    let (tx, ty) = xf.apply(px, py);
+                    contour.push((tx, ty, on));
+                    if _pi2 == last {
+                        break;
+                    }
+                    _pi2 = _pi2.saturating_add(1);
                 }
-                contours.push(contour);
-                start = end + 1;
+                if !contour.is_empty() {
+                    contours.push(contour);
+                }
+                start = e.saturating_add(1);
+                _ci2 = _ci2.saturating_add(1);
             }
         } else {
-            // Composite glyph.
-            let mut p = off + 10;
+            // Composite glyph: components with optional
+            // xy offset or point matching, and optional
+            // uniform / x-y / 2x2 scale (applied, round
+            // 32; before the scale bytes were skipped).
+            let mut p = off.saturating_add(10);
+            let mut _cstep = 0usize;
             loop {
+                if _cstep >= 1024 || *budget == 0 || contours.len() >= MAX_CONTOURS {
+                    break;
+                }
+                _cstep = _cstep.saturating_add(1);
+                *budget = budget.saturating_sub(1);
                 let flags = be16(d, p);
-                let comp_gid = be16(d, p + 2) as u32;
-                p += 4;
-                let (mut cdx, mut cdy) = (0f32, 0f32);
-                if flags & 0x0001 != 0 {
-                    if flags & 0x0002 != 0 {
-                        cdx = be16s(d, p) as f32;
-                        cdy = be16s(d, p + 2) as f32;
-                    }
-                    p += 4;
+                let comp_gid = be16(d, p.saturating_add(2)) as u32;
+                p = p.saturating_add(4);
+                let (arg1, arg2) = if flags & 0x0001 != 0 {
+                    let a1 = be16s(d, p) as i32;
+                    let a2 = be16s(d, p.saturating_add(2)) as i32;
+                    p = p.saturating_add(4);
+                    (a1, a2)
                 } else {
-                    if flags & 0x0002 != 0 {
-                        cdx = (*d.get(p).unwrap_or(&0) as i8) as f32;
-                        cdy = (*d.get(p + 1).unwrap_or(&0) as i8) as f32;
-                    }
-                    p += 2;
-                }
-                // Scale transforms: uniform scale only (0x0008);
-                // x/y scale and 2x2 are rare in text faces and
-                // skipped honestly (offset still applied).
+                    let b1 = byte_at(p) as i32;
+                    let b2 = byte_at(p.saturating_add(1)) as i32;
+                    p = p.saturating_add(2);
+                    (
+                        if b1 >= 128 { b1 - 256 } else { b1 },
+                        if b2 >= 128 { b2 - 256 } else { b2 },
+                    )
+                };
+                let mut comp = Xform::identity();
                 if flags & 0x0008 != 0 {
-                    p += 2;
+                    let s = f2dot14(be16s(d, p));
+                    comp.a = s;
+                    comp.d = s;
+                    p = p.saturating_add(2);
                 } else if flags & 0x0040 != 0 {
-                    p += 4;
+                    comp.a = f2dot14(be16s(d, p));
+                    comp.d = f2dot14(be16s(d, p.saturating_add(2)));
+                    p = p.saturating_add(4);
                 } else if flags & 0x0080 != 0 {
-                    p += 8;
+                    comp.a = f2dot14(be16s(d, p));
+                    comp.b = f2dot14(be16s(d, p.saturating_add(2)));
+                    comp.c = f2dot14(be16s(d, p.saturating_add(4)));
+                    comp.d = f2dot14(be16s(d, p.saturating_add(6)));
+                    p = p.saturating_add(8);
                 }
-                self.outline(comp_gid, depth + 1, dx + cdx, dy + cdy, contours);
+                if flags & 0x0002 != 0 {
+                    // xy offset in parent coordinates.
+                    comp.dx = coord_f32(arg1);
+                    comp.dy = coord_f32(arg2);
+                    let child = xf.compose(&comp);
+                    self.outline(comp_gid, depth.saturating_add(1), child, contours, budget);
+                } else {
+                    // Point matching: arg1 is a point
+                    // number in the points accumulated so
+                    // far in this composite, arg2 a point
+                    // number in the component; align them.
+                    let mut raw: Vec<Vec<(f32, f32, bool)>> = Vec::new();
+                    let scaled = xf.compose(&comp);
+                    self.outline(
+                        comp_gid,
+                        depth.saturating_add(1),
+                        scaled,
+                        &mut raw,
+                        budget,
+                    );
+                    let parent_pt = nth_point(contours, arg1);
+                    let comp_pt = nth_point(&raw, arg2);
+                    let (ox, oy) = match (parent_pt, comp_pt) {
+                        (Some(pp), Some(cp)) => {
+                            (sub_coord(pp.0, cp.0), sub_coord(pp.1, cp.1))
+                        }
+                        _ => (0.0, 0.0),
+                    };
+                    let mut _mi = 0usize;
+                    while _mi < raw.len() && contours.len() < MAX_CONTOURS {
+                        if let Some(contour) = raw.get(_mi) {
+                            let mut out: Vec<(f32, f32, bool)> = Vec::new();
+                            let mut _mj = 0usize;
+                            while _mj < contour.len() {
+                                if let Some(pt) = contour.get(_mj) {
+                                    out.push((
+                                        add_coord(pt.0, ox),
+                                        add_coord(pt.1, oy),
+                                        pt.2,
+                                    ));
+                                }
+                                _mj = _mj.saturating_add(1);
+                            }
+                            if !out.is_empty() {
+                                contours.push(out);
+                            }
+                        }
+                        _mi = _mi.saturating_add(1);
+                    }
+                }
                 if flags & 0x0020 == 0 {
                     break;
                 }
@@ -379,154 +1113,364 @@ impl<'a> Face<'a> {
     }
 
     /// Rasterise one codepoint at `px` em size. None if the
-    /// face has no glyph; empty bitmap for space-like glyphs.
+    /// face has no glyph or px is not finite in
+    /// 0..=8192; empty bitmap for space-like glyphs.
     pub fn rasterise(&self, cp: u32, px: f32) -> Option<GlyphBitmap> {
+        if !valid_px(px) {
+            return None;
+        }
         let gid = self.glyph_id(cp);
         if gid == 0 {
             return None;
         }
-        let scale = px / self.units;
-        let advance = self.advance_units(gid) * scale;
-        let mut contours = Vec::new();
-        self.outline(gid, 0, 0.0, 0.0, &mut contours);
-        if contours.is_empty() {
+        let scale = div_scale(px, self.units);
+        let advance = mul_advance(self.advance_units(gid), scale);
+        let mut contours: Vec<Vec<(f32, f32, bool)>> = Vec::new();
+        let mut budget = MAX_POINTS;
+        self.outline(gid, 0, Xform::identity(), &mut contours, &mut budget);
+        if contours.is_empty() || px == 0.0 {
             return Some(GlyphBitmap {
-                w: 0, h: 0, left: 0, top: 0, advance, alpha: Vec::new(),
+                w: 0,
+                h: 0,
+                left: 0,
+                top: 0,
+                advance,
+                alpha: Vec::new(),
             });
         }
         // Flatten quadratics to line segments in pixel space
         // (x right, y down from baseline).
         let mut edges: Vec<(f32, f32, f32, f32)> = Vec::new();
-        let (mut min_x, mut min_y, mut max_x, mut max_y) =
-            (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-        let mut push_edge = |edges: &mut Vec<(f32, f32, f32, f32)>,
-                             a: (f32, f32), b: (f32, f32)| {
-            edges.push((a.0, a.1, b.0, b.1));
-        };
-        for contour in &contours {
-            if contour.is_empty() {
+        let mut _ki = 0usize;
+        while _ki < contours.len() {
+            let contour = match contours.get(_ki) {
+                Some(c) => c,
+                None => break,
+            };
+            _ki = _ki.saturating_add(1);
+            if contour.is_empty() || edges.len() >= MAX_EDGES {
                 continue;
             }
             // Expand implied on-curve points between off-curves.
             let mut pts: Vec<(f32, f32, bool)> = Vec::new();
             let n = contour.len();
-            for i in 0..n {
-                let cur = contour[i];
-                let next = contour[(i + 1) % n];
+            let mut _ni = 0usize;
+            while _ni < n {
+                let cur = *contour.get(_ni).unwrap_or(&(0.0, 0.0, true));
+                let next = *contour
+                    .get((_ni.saturating_add(1)) % n.max(1))
+                    .unwrap_or(&(0.0, 0.0, true));
                 pts.push(cur);
                 if !cur.2 && !next.2 {
-                    pts.push(((cur.0 + next.0) / 2.0, (cur.1 + next.1) / 2.0, true));
+                    pts.push((
+                        bound_coord(add_coord(cur.0, next.0) * 0.5),
+                        bound_coord(add_coord(cur.1, next.1) * 0.5),
+                        true,
+                    ));
                 }
+                _ni = _ni.saturating_add(1);
             }
             // Start at an on-curve point.
-            let start_idx = pts.iter().position(|p| p.2).unwrap_or(0);
-            let to_px = |p: (f32, f32, bool)| (p.0 * scale, -p.1 * scale);
-            let mut cur = to_px(pts[start_idx]);
+            let mut start_idx = 0usize;
+            let mut _fi = 0usize;
+            while _fi < pts.len() {
+                if pts.get(_fi).map(|p| p.2).unwrap_or(false) {
+                    start_idx = _fi;
+                    break;
+                }
+                _fi = _fi.saturating_add(1);
+            }
+            let to_px = |p: (f32, f32, bool)| -> (f32, f32) {
+                (mul_px(p.0, scale), bound_f32(-mul_px(p.1, scale), -10000000000.0, 10000000000.0))
+            };
+            let start_pt = *pts.get(start_idx).unwrap_or(&(0.0, 0.0, true));
+            let mut cur = to_px(start_pt);
             let m = pts.len();
-            let mut i = 1usize;
-            while i <= m {
-                let p = pts[(start_idx + i) % m];
-                if p.2 {
-                    let end = to_px(p);
-                    push_edge(&mut edges, cur, end);
-                    cur = end;
-                    i += 1;
-                } else {
-                    let ctrl = to_px(p);
-                    let end = to_px(pts[(start_idx + i + 1) % m]);
-                    // Adaptive subdivision by control distance.
-                    let dist = ((ctrl.0 - cur.0).abs() + (ctrl.1 - cur.1).abs()
-                        + (end.0 - ctrl.0).abs() + (end.1 - ctrl.1).abs());
-                    let steps = ((dist / 4.0) as usize).clamp(2, 24);
-                    let mut prev = cur;
-                    for s in 1..=steps {
-                        let t = s as f32 / steps as f32;
-                        let mt = 1.0 - t;
-                        let q = (
-                            mt * mt * cur.0 + 2.0 * mt * t * ctrl.0 + t * t * end.0,
-                            mt * mt * cur.1 + 2.0 * mt * t * ctrl.1 + t * t * end.1,
-                        );
-                        push_edge(&mut edges, prev, q);
-                        prev = q;
-                    }
-                    cur = end;
-                    i += 2;
-                }
-            }
-        }
-        for e in &edges {
-            min_x = min_x.min(e.0).min(e.2);
-            max_x = max_x.max(e.0).max(e.2);
-            min_y = min_y.min(e.1).min(e.3);
-            max_y = max_y.max(e.1).max(e.3);
-        }
-        if !min_x.is_finite() {
-            return Some(GlyphBitmap {
-                w: 0, h: 0, left: 0, top: 0, advance, alpha: Vec::new(),
-            });
-        }
-        let left = floorf(min_x) as i32;
-        let top = floorf(min_y) as i32;
-        let w = (ceilf(max_x) as i32 - left).max(0) as u32;
-        let h = (ceilf(max_y) as i32 - top).max(0) as u32;
-        if w == 0 || h == 0 || w > 512 || h > 512 {
-            return Some(GlyphBitmap {
-                w: 0, h: 0, left, top, advance, alpha: Vec::new(),
-            });
-        }
-        // Scanline coverage, SS vertical supersamples.
-        const SS: usize = 4;
-        let mut cov = alloc::vec![0f32; (w * h) as usize];
-        let mut crossings: Vec<(f32, i32)> = Vec::new();
-        for sub in 0..(h as usize * SS) {
-            let y = top as f32 + (sub as f32 + 0.5) / SS as f32;
-            crossings.clear();
-            for e in &edges {
-                let (x0, y0, x1, y1) = *e;
-                if (y0 <= y && y1 > y) || (y1 <= y && y0 > y) {
-                    let t = (y - y0) / (y1 - y0);
-                    let x = x0 + t * (x1 - x0);
-                    crossings.push((x, if y1 > y0 { 1 } else { -1 }));
-                }
-            }
-            if crossings.is_empty() {
+            if m == 0 {
                 continue;
             }
-            crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal));
-            let row = sub / SS;
-            let mut winding = 0i32;
-            let mut span_start: Option<f32> = None;
-            for (x, dir) in &crossings {
-                let before = winding;
-                winding += dir;
-                if before == 0 && winding != 0 {
-                    span_start = Some(*x);
-                } else if before != 0 && winding == 0 {
-                    if let Some(sx) = span_start.take() {
-                        // Add analytic horizontal coverage.
-                        let x_lo = sx.max(left as f32);
-                        let x_hi = (*x).min((left + w as i32) as f32);
-                        if x_hi > x_lo {
-                            let mut px_i = floorf(x_lo) as i32;
-                            while (px_i as f32) < x_hi {
-                                let overlap = x_hi.min(px_i as f32 + 1.0)
-                                    - x_lo.max(px_i as f32);
-                                if overlap > 0.0 {
-                                    let col = (px_i - left) as usize;
-                                    cov[row * w as usize + col] += overlap / SS as f32;
+            let mut i = 1usize;
+            let mut _istep = 0usize;
+            while i <= m && _istep <= m.saturating_add(1) {
+                _istep = _istep.saturating_add(1);
+                let p = *pts
+                    .get((start_idx.saturating_add(i)) % m)
+                    .unwrap_or(&(0.0, 0.0, true));
+                if p.2 {
+                    let end = to_px(p);
+                    if edges.len() < MAX_EDGES {
+                        edges.push((cur.0, cur.1, end.0, end.1));
+                    }
+                    cur = end;
+                    i = i.saturating_add(1);
+                } else {
+                    let ctrl = to_px(p);
+                    let end_pt = *pts
+                        .get((start_idx.saturating_add(i).saturating_add(1)) % m)
+                        .unwrap_or(&(0.0, 0.0, true));
+                    let end = to_px(end_pt);
+                    // Adaptive subdivision by control distance.
+                    // cur comes through the loop variable, so
+                    // its finiteness is abstracted away; bound
+                    // it (identity: to_px/q already cap there)
+                    // before the sub/mul NotNan goals.
+                    let cur_b = (
+                        bound_f32(cur.0, -10000000000.0, 10000000000.0),
+                        bound_f32(cur.1, -10000000000.0, 10000000000.0),
+                    );
+                    let dist = bound_f32(
+                        bound_f32(
+                            bound_f32((ctrl.0 - cur_b.0).abs(), 0.0, 1000000.0)
+                                + bound_f32((ctrl.1 - cur_b.1).abs(), 0.0, 1000000.0),
+                            0.0,
+                            2000000.0,
+                        ) + bound_f32(
+                            bound_f32((end.0 - ctrl.0).abs(), 0.0, 1000000.0)
+                                + bound_f32((end.1 - ctrl.1).abs(), 0.0, 1000000.0),
+                            0.0,
+                            2000000.0,
+                        ),
+                        0.0,
+                        4000000.0,
+                    );
+                    let steps = if dist <= 8.0 {
+                        2usize
+                    } else if dist >= 96.0 {
+                        24usize
+                    } else {
+                        (trunc_i64(bound_f32(dist / 4.0, 0.0, 24.0)).clamp(2, 24)) as usize
+                    };
+                    let mut prev = cur;
+                    let mut _qi = 1usize;
+                    while _qi <= steps {
+                        let t = step_ratio(_qi, steps);
+                        let mt = bound_f32(1.0 - t, 0.0, 1.0);
+                        let w0 = mul_unit(mt, mt);
+                        let w1 = bound_f32(mul_unit(mt, t) * 2.0, 0.0, 1.0);
+                        let w2 = mul_unit(t, t);
+                        let q = (
+                            bound_f32(
+                                bound_f32(
+                                    bound_f32(w0 * cur_b.0, -10000000000.0, 10000000000.0)
+                                        + bound_f32(w1 * ctrl.0, -10000000000.0, 10000000000.0),
+                                    -10000000000.0,
+                                    10000000000.0,
+                                ) + bound_f32(w2 * end.0, -10000000000.0, 10000000000.0),
+                                -10000000000.0,
+                                10000000000.0,
+                            ),
+                            bound_f32(
+                                bound_f32(
+                                    bound_f32(w0 * cur_b.1, -10000000000.0, 10000000000.0)
+                                        + bound_f32(w1 * ctrl.1, -10000000000.0, 10000000000.0),
+                                    -10000000000.0,
+                                    10000000000.0,
+                                ) + bound_f32(w2 * end.1, -10000000000.0, 10000000000.0),
+                                -10000000000.0,
+                                10000000000.0,
+                            ),
+                        );
+                        if edges.len() < MAX_EDGES {
+                            edges.push((prev.0, prev.1, q.0, q.1));
+                        }
+                        prev = q;
+                        _qi = _qi.saturating_add(1);
+                    }
+                    cur = end;
+                    i = i.saturating_add(2);
+                }
+            }
+        }
+        if edges.is_empty() {
+            return Some(GlyphBitmap {
+                w: 0,
+                h: 0,
+                left: 0,
+                top: 0,
+                advance,
+                alpha: Vec::new(),
+            });
+        }
+        let (mut min_x, mut min_y, mut max_x, mut max_y) =
+            (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let mut _bi = 0usize;
+        while _bi < edges.len() {
+            if let Some(e) = edges.get(_bi) {
+                min_x = min_x.min(e.0).min(e.2);
+                max_x = max_x.max(e.0).max(e.2);
+                min_y = min_y.min(e.1).min(e.3);
+                max_y = max_y.max(e.1).max(e.3);
+            }
+            _bi = _bi.saturating_add(1);
+        }
+        if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+            return Some(GlyphBitmap {
+                w: 0,
+                h: 0,
+                left: 0,
+                top: 0,
+                advance,
+                alpha: Vec::new(),
+            });
+        }
+        let left = floor_i32(min_x);
+        let top = floor_i32(min_y);
+        let w_i = ceil_i32(max_x).saturating_sub(left);
+        let h_i = ceil_i32(max_y).saturating_sub(top);
+        if w_i <= 0 || h_i <= 0 || w_i > 512 || h_i > 512
+            || left < -16384 || left > 16384 || top < -16384 || top > 16384
+        {
+            return Some(GlyphBitmap {
+                w: 0,
+                h: 0,
+                left: left.clamp(-16384, 16384),
+                top: top.clamp(-16384, 16384),
+                advance,
+                alpha: Vec::new(),
+            });
+        }
+        let w = w_i as u32;
+        let h = h_i as u32;
+        // Scanline coverage, SS vertical supersamples.
+        // w, h <= 512 checked above, so w*h <= 262144.
+        const SS: usize = 4;
+        // preflight: allow alloc-mul-unchecked
+        let mut cov = alloc::vec![0f32; (w as usize).saturating_mul(h as usize)];
+        let mut crossings: Vec<(f32, i32)> = Vec::new();
+        let rows = (h as usize).saturating_mul(SS);
+        let mut _sub = 0usize;
+        while _sub < rows {
+            let y = bound_f32(
+                i32_small_f32(top)
+                    + bound_f32((small_f32(_sub) + 0.5) / 4.0, 0.0, 512.0),
+                -20000.0,
+                20000.0,
+            );
+            crossings.clear();
+            let mut _xi2 = 0usize;
+            while _xi2 < edges.len() {
+                if let Some(e) = edges.get(_xi2) {
+                    let (x0, y0, x1, y1) = *e;
+                    if (y0 <= y && y1 > y) || (y1 <= y && y0 > y) {
+                        let denom = bound_f32(y1 - y0, -40000.0, 40000.0);
+                        let t = if denom != 0.0 {
+                            bound_f32(bound_f32(y - y0, -40000.0, 40000.0) / denom, 0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        // Round 32 attempt 4: x0/x1 come from
+                        // the edges Vec (abstract to the
+                        // tactic), so x1-x0 and x0+.. left
+                        // NotNan goals false abstractly
+                        // (inf-inf). Bound first, sequential
+                        // lets; identity here -- the w/h/left/
+                        // top cap check above puts every edge
+                        // x within [left, left+512], |left|
+                        // <= 16384.
+                        let x0b = bound_f32(x0, -20000.0, 20000.0);
+                        let x1b = bound_f32(x1, -20000.0, 20000.0);
+                        let dx = bound_f32(x1b - x0b, -40000.0, 40000.0);
+                        let xoff = bound_f32(t * dx, -40000.0, 40000.0);
+                        let x = bound_f32(x0b + xoff, -20000.0, 20000.0);
+                        crossings.push((x, if y1 > y0 { 1 } else { -1 }));
+                    }
+                }
+                _xi2 = _xi2.saturating_add(1);
+            }
+            if !crossings.is_empty() {
+                crossings.sort_by(|a, b| {
+                    a.0.partial_cmp(&b.0).unwrap_or(core::cmp::Ordering::Equal)
+                });
+                let row = _sub / SS;
+                let mut winding = 0i32;
+                let mut span_start: Option<f32> = None;
+                let mut _wi = 0usize;
+                while _wi < crossings.len() {
+                    let (x, dir) = *crossings.get(_wi).unwrap_or(&(0.0, 0));
+                    _wi = _wi.saturating_add(1);
+                    let before = winding;
+                    winding = winding.saturating_add(dir);
+                    if before == 0 && winding != 0 {
+                        span_start = Some(x);
+                    } else if before != 0 && winding == 0 {
+                        if let Some(sx) = span_start.take() {
+                            // Analytic horizontal coverage.
+                            let left_f = i32_small_f32(left);
+                            let x_lo = sx.max(left_f);
+                            let x_hi = x.min(bound_f32(left_f + small_f32(w as usize), -20000.0, 20000.0));
+                            if x_hi > x_lo {
+                                let mut px_i = floor_i32(x_lo);
+                                let mut _pstep = 0usize;
+                                while coord_f32(px_i) < x_hi && _pstep <= (w as usize).saturating_add(2) {
+                                    _pstep = _pstep.saturating_add(1);
+                                    let px_f = i32_small_f32(px_i);
+                                    // min/max results lose finiteness
+                                    // abstractly; bound before the sub.
+                                    let hi_b = bound_f32(
+                                        x_hi.min(bound_f32(px_f + 1.0, -20000.0, 20000.0)),
+                                        -20000.0,
+                                        20000.0,
+                                    );
+                                    let lo_b = bound_f32(x_lo.max(px_f), -20000.0, 20000.0);
+                                    let overlap = bound_f32(hi_b - lo_b, 0.0, 1.0);
+                                    if overlap > 0.0 {
+                                        let col = px_i.saturating_sub(left);
+                                        if col >= 0 && (col as u32) < w {
+                                            let idx = row
+                                                .saturating_mul(w as usize)
+                                                .saturating_add(col as usize);
+                                            if let Some(cell) = cov.get_mut(idx) {
+                                                let cell_old = bound_f32(*cell, 0.0, 4.0);
+                                                *cell = bound_f32(
+                                                    cell_old + bound_f32(overlap / 4.0, 0.0, 1.0),
+                                                    0.0,
+                                                    4.0,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    px_i = px_i.saturating_add(1);
                                 }
-                                px_i += 1;
                             }
                         }
                     }
                 }
             }
+            _sub = _sub.saturating_add(1);
         }
-        let alpha = cov.iter()
-            .map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8)
-            .collect();
+        let mut alpha: Vec<u8> = Vec::new();
+        let mut _ai = 0usize;
+        while _ai < cov.len() {
+            let c = bound_f32(*cov.get(_ai).unwrap_or(&0.0), 0.0, 1.0);
+            let v = bound_f32(c * 255.0, 0.0, 255.0);
+            alpha.push(trunc_i64(v).clamp(0, 255) as u8);
+            _ai = _ai.saturating_add(1);
+        }
         Some(GlyphBitmap { w, h, left, top, advance, alpha })
     }
+}
+
+/// The `idx`-th point across contours (composite
+/// point matching), None if out of range.
+fn nth_point(contours: &[Vec<(f32, f32, bool)>], idx: i32) -> Option<(f32, f32)> {
+    if idx < 0 {
+        return None;
+    }
+    let mut want = idx as usize;
+    let mut _ci3 = 0usize;
+    while _ci3 < contours.len() {
+        if let Some(contour) = contours.get(_ci3) {
+            if want < contour.len() {
+                if let Some(p) = contour.get(want) {
+                    return Some((p.0, p.1));
+                }
+                return None;
+            }
+            want = want.saturating_sub(contour.len());
+        }
+        _ci3 = _ci3.saturating_add(1);
+    }
+    None
 }
 
 // ---- CFF (Type2 charstrings) ----
@@ -534,57 +1478,115 @@ impl<'a> Face<'a> {
 /// CFF INDEX item (start, end) absolute offsets.
 fn index_item(d: &[u8], off: usize, idx: usize) -> Option<(usize, usize)> {
     let count = be16(d, off) as usize;
-    if idx >= count {
+    if idx >= count || count > 65535 {
         return None;
     }
-    let off_size = *d.get(off + 2)? as usize;
+    let off_size = *d.get(off.saturating_add(2))? as usize;
     if !(1..=4).contains(&off_size) {
         return None;
     }
     let read_off = |i: usize| -> usize {
         let mut v = 0usize;
-        for k in 0..off_size {
-            v = (v << 8) | *d.get(off + 3 + i * off_size + k).unwrap_or(&0) as usize;
+        let mut _ki2 = 0usize;
+        while _ki2 < off_size {
+            let byte = *d
+                .get(
+                    off.saturating_add(3)
+                        .saturating_add(i.saturating_mul(off_size))
+                        .saturating_add(_ki2),
+                )
+                .unwrap_or(&0) as usize;
+            v = v.saturating_mul(256).saturating_add(byte);
+            _ki2 = _ki2.saturating_add(1);
         }
         v
     };
-    let data_start = off + 3 + (count + 1) * off_size - 1;
-    let (a, b) = (read_off(idx), read_off(idx + 1));
-    if a > b || data_start + b > d.len() {
+    let data_start = off
+        .saturating_add(3)
+        .saturating_add(count.saturating_add(1).saturating_mul(off_size))
+        .saturating_sub(1);
+    if data_start > d.len() {
         return None;
     }
-    Some((data_start + a, data_start + b))
+    let (a, b) = (read_off(idx), read_off(idx.saturating_add(1)));
+    if a > b || b > d.len().saturating_sub(data_start) {
+        return None;
+    }
+    Some((data_start.saturating_add(a), data_start.saturating_add(b)))
 }
 
 fn index_count(d: &[u8], off: usize) -> usize {
     be16(d, off) as usize
 }
 
-fn index_end(d: &[u8], off: usize) -> usize {
+/// End offset of a CFF INDEX, None if its structure
+/// runs past the data (round 32: before, a broken
+/// INDEX reported off+2 and parsing continued at a
+/// wrong position).
+fn index_end(d: &[u8], off: usize) -> Option<usize> {
+    if off > d.len().saturating_sub(2) {
+        return None;
+    }
     let count = index_count(d, off);
     if count == 0 {
-        return off + 2;
+        return Some(off.saturating_add(2));
     }
-    match index_item(d, off, count - 1) {
-        Some((_, end)) => end,
-        None => off + 2,
+    match index_item(d, off, count.saturating_sub(1)) {
+        Some((_, end)) => Some(end),
+        None => None,
+    }
+}
+
+/// DICT operand as an offset relative to the CFF
+/// table start: finite, non-negative, and the
+/// absolute offset inside the data (round 32:
+/// before, 1e999 cast to usize::MAX and overflowed).
+fn dict_offset(d_len: usize, cff: usize, v: f32) -> Option<usize> {
+    if !(v >= 0.0 && v <= 16777216.0) {
+        return None;
+    }
+    let rel = trunc_i64(v).clamp(0, 16777216) as usize;
+    let abs = cff.saturating_add(rel);
+    if abs > d_len {
+        None
+    } else {
+        Some(abs)
+    }
+}
+
+/// DICT operand as a size: finite, 0..=data length.
+fn dict_size(d_len: usize, v: f32) -> Option<usize> {
+    if !(v >= 0.0 && v <= 16777216.0) {
+        return None;
+    }
+    let size = trunc_i64(v).clamp(0, 16777216) as usize;
+    if size > d_len {
+        None
+    } else {
+        Some(size)
     }
 }
 
 /// Parse a CFF DICT into (operator, operands). Operator is the
 /// byte, or 0x0C00|byte for two-byte (12 xx) operators.
+/// Operands are bounded to +/-2^24 (offsets/sizes in
+/// a <= 64 MiB pack; larger values are corrupt).
 fn parse_dict(d: &[u8], start: usize, end: usize) -> Vec<(u16, Vec<f32>)> {
-    let mut out = Vec::new();
+    let mut out: Vec<(u16, Vec<f32>)> = Vec::new();
     let mut stack: Vec<f32> = Vec::new();
-    let mut p = start;
-    while p < end && p < d.len() {
-        let b = d[p];
-        p += 1;
+    let end = end.min(d.len());
+    let mut p = start.min(end);
+    let mut _dstep = 0usize;
+    let cap = end.saturating_sub(p).saturating_add(1);
+    while p < end && _dstep <= cap && out.len() < 4096 {
+        _dstep = _dstep.saturating_add(1);
+        let b = *d.get(p).unwrap_or(&0);
+        p = p.saturating_add(1);
         match b {
             0..=21 => {
                 let op = if b == 12 {
                     let b2 = *d.get(p).unwrap_or(&0);
-                    p += 1;
+                    p = p.saturating_add(1);
                     0x0C00 | b2 as u16
                 } else {
                     b as u16
@@ -593,42 +1595,53 @@ fn parse_dict(d: &[u8], start: usize, end: usize) -> Vec<(u16, Vec<f32>)> {
             }
             28 => {
                 stack.push(be16s(d, p) as f32);
-                p += 2;
+                p = p.saturating_add(2);
             }
             29 => {
-                stack.push(be32(d, p) as i32 as f32);
-                p += 4;
+                // i32 operand: offsets above 2^24 lose
+                // f32 precision, so bound first; the
+                // dict_offset check rejects the rest.
+                let v = be32s(d, p);
+                stack.push(bound_f32(i32_f32(v), -16777216.0, 16777216.0));
+                p = p.saturating_add(4);
             }
             30 => {
-                // Real number, nibble encoded.
+                // Real number, nibble encoded, at most
+                // 64 characters kept.
                 let mut s = alloc::string::String::new();
-                'real: while p < d.len() {
-                    let byte = d[p];
-                    p += 1;
-                    for nib in [byte >> 4, byte & 0x0F] {
-                        match nib {
-                            0..=9 => s.push((b'0' + nib) as char),
-                            0x0A => s.push('.'),
-                            0x0B => s.push('E'),
-                            0x0C => s.push_str("E-"),
-                            0x0E => s.push('-'),
-                            0x0F => break 'real,
-                            _ => {}
+                let mut _rstep = 0usize;
+                'real: while p < end && _rstep <= end {
+                    _rstep = _rstep.saturating_add(1);
+                    let byte = *d.get(p).unwrap_or(&0);
+                    p = p.saturating_add(1);
+                    let nibbles = [byte >> 4, byte & 0x0F];
+                    let mut _nib = 0usize;
+                    while _nib < 2 {
+                        let nib = *nibbles.get(_nib).unwrap_or(&0);
+                        _nib = _nib.saturating_add(1);
+                        if s.len() < 64 {
+                            match nib {
+                                0..=9 => s.push((b'0' + nib) as char),
+                                0x0A => s.push('.'),
+                                0x0B => s.push('E'),
+                                0x0C => s.push_str("E-"),
+                                0x0E => s.push('-'),
+                                0x0F => break 'real,
+                                _ => {}
+                            }
+                        } else if nib == 0x0F {
+                            break 'real;
                         }
                     }
                 }
-                stack.push(s.parse::<f32>().unwrap_or(0.0));
+                let v = s.parse::<f32>().unwrap_or(0.0);
+                stack.push(bound_f32(v, -16777216.0, 16777216.0));
             }
-            32..=246 => stack.push(b as f32 - 139.0),
-            247..=250 => {
-                let b2 = *d.get(p).unwrap_or(&0) as f32;
-                p += 1;
-                stack.push((b as f32 - 247.0) * 256.0 + b2 + 108.0);
-            }
-            251..=254 => {
-                let b2 = *d.get(p).unwrap_or(&0) as f32;
-                p += 1;
-                stack.push(-(b as f32 - 251.0) * 256.0 - b2 - 108.0);
+            32..=246 => stack.push(bound_f32(b as f32 - 139.0, -1000.0, 1000.0)),
+            247..=254 => {
+                let b2 = *d.get(p).unwrap_or(&0);
+                p = p.saturating_add(1);
+                stack.push(dict_pair(b, b2));
             }
             _ => {}
         }
@@ -640,46 +1653,102 @@ fn parse_dict(d: &[u8], start: usize, end: usize) -> Vec<(u16, Vec<f32>)> {
 }
 
 fn parse_cff(d: &[u8], cff: usize) -> Option<Cff> {
-    if cff + 4 > d.len() || d[cff] != 1 {
+    if cff > d.len().saturating_sub(4) || *d.get(cff).unwrap_or(&0) != 1 {
         return None; // CFF2 (major 2) not supported
     }
-    let hdr_size = d[cff + 2] as usize;
-    let mut pos = cff + hdr_size;
-    pos = index_end(d, pos); // Name INDEX
+    let hdr_size = *d.get(cff.saturating_add(2)).unwrap_or(&0) as usize;
+    let off_size = *d.get(cff.saturating_add(3)).unwrap_or(&0);
+    if hdr_size < 4 || hdr_size > 64 || !(1..=4).contains(&off_size) {
+        return None;
+    }
+    let mut pos = cff.saturating_add(hdr_size);
+    pos = index_end(d, pos)?; // Name INDEX
     let (top_start, top_end) = index_item(d, pos, 0)?;
-    pos = index_end(d, pos); // Top DICT INDEX
-    pos = index_end(d, pos); // String INDEX
-    let gsubr = if index_count(d, pos) > 0 { pos } else { 0 };
+    pos = index_end(d, pos)?; // Top DICT INDEX
+    pos = index_end(d, pos)?; // String INDEX
+    let gsubr = if index_count(d, pos) > 0 {
+        // Global Subr INDEX must be structurally sound.
+        index_end(d, pos)?;
+        pos
+    } else {
+        0
+    };
     let top = parse_dict(d, top_start, top_end);
-    let (mut charstrings, mut private, mut fdarray, mut fdselect) = (0, (0, 0), 0, 0);
-    for (op, args) in &top {
-        match *op {
-            17 => charstrings = cff + args.first().copied().unwrap_or(0.0) as usize,
-            18 if args.len() >= 2 => {
-                private = (cff + args[1] as usize, args[0] as usize);
+    let (mut charstrings, mut private, mut fdarray, mut fdselect) =
+        (0usize, (0usize, 0usize), 0usize, 0usize);
+    let mut _ti2 = 0usize;
+    while _ti2 < top.len() {
+        if let Some((op, args)) = top.get(_ti2) {
+            match *op {
+                17 => {
+                    charstrings = dict_offset(
+                        d.len(),
+                        cff,
+                        args.first().copied().unwrap_or(-1.0),
+                    )?;
+                }
+                18 if args.len() >= 2 => {
+                    let size = dict_size(d.len(), *args.get(0).unwrap_or(&-1.0))?;
+                    let off = dict_offset(d.len(), cff, *args.get(1).unwrap_or(&-1.0))?;
+                    if off > d.len().saturating_sub(size) {
+                        return None;
+                    }
+                    private = (off, size);
+                }
+                0x0C24 => {
+                    fdarray = dict_offset(
+                        d.len(),
+                        cff,
+                        args.first().copied().unwrap_or(-1.0),
+                    )?;
+                }
+                0x0C25 => {
+                    fdselect = dict_offset(
+                        d.len(),
+                        cff,
+                        args.first().copied().unwrap_or(-1.0),
+                    )?;
+                }
+                _ => {}
             }
-            0x0C24 => fdarray = cff + args.first().copied().unwrap_or(0.0) as usize,
-            0x0C25 => fdselect = cff + args.first().copied().unwrap_or(0.0) as usize,
-            _ => {}
         }
+        _ti2 = _ti2.saturating_add(1);
     }
     if charstrings == 0 || index_count(d, charstrings) == 0 {
         return None;
     }
-    let mut privates = Vec::new();
+    index_end(d, charstrings)?;
+    let mut privates: Vec<(usize, usize)> = Vec::new();
     if fdarray != 0 {
         // CID-keyed: each Font DICT carries its own Private.
-        for i in 0..index_count(d, fdarray) {
-            let (fs, fe) = index_item(d, fdarray, i)?;
-            let mut priv_i = (0, 0);
-            for (op, args) in parse_dict(d, fs, fe) {
-                if op == 18 && args.len() >= 2 {
-                    priv_i = (cff + args[1] as usize, args[0] as usize);
+        let fd_count = index_count(d, fdarray);
+        if fd_count == 0 || fd_count > 1024 {
+            return None;
+        }
+        let mut _fdi = 0usize;
+        while _fdi < fd_count {
+            let (fs, fe) = index_item(d, fdarray, _fdi)?;
+            let mut priv_i = (0usize, 0usize);
+            let dict = parse_dict(d, fs, fe);
+            let mut _pdi = 0usize;
+            while _pdi < dict.len() {
+                if let Some((op, args)) = dict.get(_pdi) {
+                    if *op == 18 && args.len() >= 2 {
+                        let size = dict_size(d.len(), *args.get(0).unwrap_or(&-1.0))?;
+                        let off =
+                            dict_offset(d.len(), cff, *args.get(1).unwrap_or(&-1.0))?;
+                        if off > d.len().saturating_sub(size) {
+                            return None;
+                        }
+                        priv_i = (off, size);
+                    }
                 }
+                _pdi = _pdi.saturating_add(1);
             }
             privates.push(priv_i);
+            _fdi = _fdi.saturating_add(1);
         }
-        if privates.is_empty() || fdselect == 0 {
+        if privates.is_empty() || fdselect == 0 || fdselect >= d.len() {
             return None;
         }
     } else {
@@ -694,25 +1763,35 @@ fn cff_fd_index(d: &[u8], cff: &Cff, gid: u32) -> usize {
     }
     let sel = cff.fdselect;
     let fd = match d.get(sel) {
-        Some(0) => *d.get(sel + 1 + gid as usize).unwrap_or(&0) as usize,
+        Some(0) => *d
+            .get(sel.saturating_add(1).saturating_add(gid as usize))
+            .unwrap_or(&0) as usize,
         Some(3) => {
-            let n_ranges = be16(d, sel + 1) as usize;
+            let n_ranges = be16(d, sel.saturating_add(1)) as usize;
             let mut found = 0usize;
-            for i in 0..n_ranges {
-                let rec = sel + 3 + i * 3;
+            let mut _rgi = 0usize;
+            while _rgi < n_ranges {
+                let rec = sel
+                    .saturating_add(3)
+                    .saturating_add(_rgi.saturating_mul(3));
+                if rec > d.len().saturating_sub(3) {
+                    break;
+                }
                 let first = be16(d, rec) as u32;
                 if gid >= first {
-                    found = *d.get(rec + 2).unwrap_or(&0) as usize;
+                    found = *d.get(rec.saturating_add(2)).unwrap_or(&0) as usize;
                 } else {
                     break;
                 }
+                _rgi = _rgi.saturating_add(1);
             }
             found
         }
         _ => 0,
     };
-    fd.min(cff.privates.len() - 1)
+    fd.min(cff.privates.len().saturating_sub(1))
 }
+
 
 struct Type2<'a> {
     d: &'a [u8],
@@ -728,11 +1807,18 @@ struct Type2<'a> {
     width_done: bool,
     ops: u32,
     done: bool,
+    points: usize,
 }
 
 impl<'a> Type2<'a> {
+    fn push_point(&mut self) {
+        if self.cur.len() < 20000 && self.points < MAX_POINTS {
+            self.points = self.points.saturating_add(1);
+            self.cur.push((bound_coord(self.x), bound_coord(self.y), true));
+        }
+    }
     fn close_contour(&mut self) {
-        if self.cur.len() >= 2 {
+        if self.cur.len() >= 2 && self.contours.len() < MAX_CONTOURS {
             self.contours.push(core::mem::take(&mut self.cur));
         } else {
             self.cur.clear();
@@ -740,42 +1826,71 @@ impl<'a> Type2<'a> {
     }
     fn move_to(&mut self, dx: f32, dy: f32) {
         self.close_contour();
-        self.x += dx;
-        self.y += dy;
-        self.cur.push((self.x, self.y, true));
+        self.x = add_coord(self.x, dx);
+        self.y = add_coord(self.y, dy);
+        self.push_point();
     }
     fn line_to(&mut self, dx: f32, dy: f32) {
         if self.cur.is_empty() {
-            self.cur.push((self.x, self.y, true));
+            self.push_point();
         }
-        self.x += dx;
-        self.y += dy;
-        if self.cur.len() < 20000 {
-            self.cur.push((self.x, self.y, true));
-        }
+        self.x = add_coord(self.x, dx);
+        self.y = add_coord(self.y, dy);
+        self.push_point();
     }
     fn curve_to(&mut self, dx1: f32, dy1: f32, dx2: f32, dy2: f32, dx3: f32, dy3: f32) {
         if self.cur.is_empty() {
-            self.cur.push((self.x, self.y, true));
+            self.push_point();
         }
-        let p0 = (self.x, self.y);
-        let p1 = (p0.0 + dx1, p0.1 + dy1);
-        let p2 = (p1.0 + dx2, p1.1 + dy2);
-        let p3 = (p2.0 + dx3, p2.1 + dy3);
-        let dist = dx1.abs() + dy1.abs() + dx2.abs() + dy2.abs() + dx3.abs() + dy3.abs();
-        let steps = ((dist / (self.units / 24.0).max(1.0)) as usize).clamp(2, 32);
-        for s in 1..=steps {
-            let t = s as f32 / steps as f32;
-            let mt = 1.0 - t;
-            let q = (
-                mt * mt * mt * p0.0 + 3.0 * mt * mt * t * p1.0
-                    + 3.0 * mt * t * t * p2.0 + t * t * t * p3.0,
-                mt * mt * mt * p0.1 + 3.0 * mt * mt * t * p1.1
-                    + 3.0 * mt * t * t * p2.1 + t * t * t * p3.1,
+        let p0 = (bound_coord(self.x), bound_coord(self.y));
+        let p1 = (add_coord(p0.0, dx1), add_coord(p0.1, dy1));
+        let p2 = (add_coord(p1.0, dx2), add_coord(p1.1, dy2));
+        let p3 = (add_coord(p2.0, dx3), add_coord(p2.1, dy3));
+        // Sequential bounded lets (round 32 attempt 3:
+        // the six-deep nested add left NotNan goals past
+        // grind's depth; cumulative caps are identity).
+        let d1 = bound_f32(dx1.abs(), 0.0, 1000000.0);
+        let d2 = bound_f32(dy1.abs(), 0.0, 1000000.0);
+        let d3 = bound_f32(dx2.abs(), 0.0, 1000000.0);
+        let d4 = bound_f32(dy2.abs(), 0.0, 1000000.0);
+        let d5 = bound_f32(dx3.abs(), 0.0, 1000000.0);
+        let d6 = bound_f32(dy3.abs(), 0.0, 1000000.0);
+        let s1 = bound_f32(d1 + d2, 0.0, 2000000.0);
+        let s2 = bound_f32(s1 + d3, 0.0, 3000000.0);
+        let s3 = bound_f32(s2 + d4, 0.0, 4000000.0);
+        let s4 = bound_f32(s3 + d5, 0.0, 5000000.0);
+        let dist = bound_f32(s4 + d6, 0.0, 6000000.0);
+        let unit_step = bound_f32(
+            bound_f32(self.units, 1.0, 65535.0) / 24.0,
+            0.0,
+            2731.0,
+        )
+        .max(1.0);
+        let steps = if dist <= unit_step * 2.0 {
+            2usize
+        } else if dist >= unit_step * 32.0 {
+            32usize
+        } else {
+            trunc_i64(bound_f32(dist / unit_step, 0.0, 32.0)).clamp(2, 32) as usize
+        };
+        let mut _csi = 1usize;
+        while _csi <= steps {
+            let t = step_ratio(_csi, steps);
+            let mt = bound_f32(1.0 - t, 0.0, 1.0);
+            let w0 = mul_unit(mul_unit(mt, mt), mt);
+            let w1 = bound_f32(mul_unit(mul_unit(mt, mt), t) * 3.0, 0.0, 1.0);
+            let w2 = bound_f32(mul_unit(mt, mul_unit(t, t)) * 3.0, 0.0, 1.0);
+            let w3 = mul_unit(mul_unit(t, t), t);
+            self.x = add_coord(
+                add_coord(mul_unit_coord(p0.0, w0), mul_unit_coord(p1.0, w1)),
+                add_coord(mul_unit_coord(p2.0, w2), mul_unit_coord(p3.0, w3)),
             );
-            if self.cur.len() < 20000 {
-                self.cur.push((q.0, q.1, true));
-            }
+            self.y = add_coord(
+                add_coord(mul_unit_coord(p0.1, w0), mul_unit_coord(p1.1, w1)),
+                add_coord(mul_unit_coord(p2.1, w2), mul_unit_coord(p3.1, w3)),
+            );
+            self.push_point();
+            _csi = _csi.saturating_add(1);
         }
         self.x = p3.0;
         self.y = p3.1;
@@ -802,46 +1917,52 @@ impl<'a> Type2<'a> {
             return;
         }
         let d = self.d;
-        let mut p = start;
-        while p < end && p < d.len() && !self.done {
-            self.ops += 1;
+        let end = end.min(d.len());
+        let mut p = start.min(end);
+        let mut _estep = 0usize;
+        while p < end && !self.done && _estep <= 200000 {
+            _estep = _estep.saturating_add(1);
+            self.ops = self.ops.saturating_add(1);
             if self.ops > 200_000 {
                 return;
             }
-            let b = d[p];
-            p += 1;
+            let b = *d.get(p).unwrap_or(&0);
+            p = p.saturating_add(1);
             match b {
                 28 => {
                     self.stack.push(be16s(d, p) as f32);
-                    p += 2;
+                    p = p.saturating_add(2);
                 }
-                32..=246 => self.stack.push(b as f32 - 139.0),
-                247..=250 => {
-                    let b2 = *d.get(p).unwrap_or(&0) as f32;
-                    p += 1;
-                    self.stack.push((b as f32 - 247.0) * 256.0 + b2 + 108.0);
-                }
-                251..=254 => {
-                    let b2 = *d.get(p).unwrap_or(&0) as f32;
-                    p += 1;
-                    self.stack.push(-(b as f32 - 251.0) * 256.0 - b2 - 108.0);
+                32..=246 => self
+                    .stack
+                    .push(bound_f32(b as f32 - 139.0, -1000.0, 1000.0)),
+                247..=254 => {
+                    let b2 = *d.get(p).unwrap_or(&0);
+                    p = p.saturating_add(1);
+                    self.stack.push(dict_pair(b, b2));
                 }
                 255 => {
-                    self.stack.push(be32(d, p) as i32 as f32 / 65536.0);
-                    p += 4;
+                    // 16.16 fixed point, |value| <= 32768.
+                    let v = be32s(d, p);
+                    self.stack.push(bound_f32(
+                        i32_f32(v) / 65536.0,
+                        -32768.0,
+                        32768.0,
+                    ));
+                    p = p.saturating_add(4);
                 }
                 1 | 3 | 18 | 23 => {
                     // hstem/vstem/hstemhm/vstemhm: hint pairs.
                     self.take_width(self.stack.len() % 2 == 1);
-                    self.stems += self.stack.len() / 2;
+                    self.stems = self.stems.saturating_add(self.stack.len() / 2);
                     self.stack.clear();
                 }
                 19 | 20 => {
                     // hintmask/cntrmask.
                     self.take_width(self.stack.len() % 2 == 1);
-                    self.stems += self.stack.len() / 2;
+                    self.stems = self.stems.saturating_add(self.stack.len() / 2);
                     self.stack.clear();
-                    p += (self.stems + 7) / 8;
+                    p = p.saturating_add(self.stems.saturating_add(7) / 8);
                 }
                 4 => {
                     self.take_width(self.stack.len() >= 2);
@@ -866,49 +1987,89 @@ impl<'a> Type2<'a> {
                 }
                 5 => {
                     let args = core::mem::take(&mut self.stack);
-                    for pair in args.chunks_exact(2) {
-                        self.line_to(pair[0], pair[1]);
+                    let mut _ai2 = 0usize;
+                    while _ai2.saturating_add(1) < args.len() {
+                        let dx = *args.get(_ai2).unwrap_or(&0.0);
+                        let dy = *args.get(_ai2.saturating_add(1)).unwrap_or(&0.0);
+                        self.line_to(dx, dy);
+                        _ai2 = _ai2.saturating_add(2);
                     }
                 }
                 6 | 7 => {
                     // hlineto / vlineto: alternating axes.
                     let args = core::mem::take(&mut self.stack);
                     let mut horiz = b == 6;
-                    for v in args {
+                    let mut _ai3 = 0usize;
+                    while _ai3 < args.len() {
+                        let v = *args.get(_ai3).unwrap_or(&0.0);
                         if horiz {
                             self.line_to(v, 0.0);
                         } else {
                             self.line_to(0.0, v);
                         }
                         horiz = !horiz;
+                        _ai3 = _ai3.saturating_add(1);
                     }
                 }
                 8 => {
                     let args = core::mem::take(&mut self.stack);
-                    for g in args.chunks_exact(6) {
-                        self.curve_to(g[0], g[1], g[2], g[3], g[4], g[5]);
+                    let mut _ai4 = 0usize;
+                    while _ai4.saturating_add(5) < args.len() {
+                        self.curve_to(
+                            *args.get(_ai4).unwrap_or(&0.0),
+                            *args.get(_ai4.saturating_add(1)).unwrap_or(&0.0),
+                            *args.get(_ai4.saturating_add(2)).unwrap_or(&0.0),
+                            *args.get(_ai4.saturating_add(3)).unwrap_or(&0.0),
+                            *args.get(_ai4.saturating_add(4)).unwrap_or(&0.0),
+                            *args.get(_ai4.saturating_add(5)).unwrap_or(&0.0),
+                        );
+                        _ai4 = _ai4.saturating_add(6);
                     }
                 }
                 24 => {
                     // rcurveline: curves, then a line.
                     let args = core::mem::take(&mut self.stack);
                     if args.len() >= 8 {
-                        let (curves, line) = args.split_at(args.len() - 2);
-                        for g in curves.chunks_exact(6) {
-                            self.curve_to(g[0], g[1], g[2], g[3], g[4], g[5]);
+                        let split = args.len().saturating_sub(2);
+                        let mut _ai5 = 0usize;
+                        while _ai5.saturating_add(5) < split {
+                            self.curve_to(
+                                *args.get(_ai5).unwrap_or(&0.0),
+                                *args.get(_ai5.saturating_add(1)).unwrap_or(&0.0),
+                                *args.get(_ai5.saturating_add(2)).unwrap_or(&0.0),
+                                *args.get(_ai5.saturating_add(3)).unwrap_or(&0.0),
+                                *args.get(_ai5.saturating_add(4)).unwrap_or(&0.0),
+                                *args.get(_ai5.saturating_add(5)).unwrap_or(&0.0),
+                            );
+                            _ai5 = _ai5.saturating_add(6);
                         }
-                        self.line_to(line[0], line[1]);
+                        self.line_to(
+                            *args.get(split).unwrap_or(&0.0),
+                            *args.get(split.saturating_add(1)).unwrap_or(&0.0),
+                        );
                     }
                 }
                 25 => {
                     // rlinecurve: lines, then a curve.
                     let args = core::mem::take(&mut self.stack);
                     if args.len() >= 8 {
-                        let (lines, curve) = args.split_at(args.len() - 6);
-                        for pair in lines.chunks_exact(2) {
-                            self.line_to(pair[0], pair[1]);
+                        let split = args.len().saturating_sub(6);
+                        let mut _ai6 = 0usize;
+                        while _ai6.saturating_add(1) < split {
+                            self.line_to(
+                                *args.get(_ai6).unwrap_or(&0.0),
+                                *args.get(_ai6.saturating_add(1)).unwrap_or(&0.0),
+                            );
+                            _ai6 = _ai6.saturating_add(2);
                         }
-                        self.curve_to(curve[0], curve[1], curve[2], curve[3], curve[4], curve[5]);
+                        self.curve_to(
+                            *args.get(split).unwrap_or(&0.0),
+                            *args.get(split.saturating_add(1)).unwrap_or(&0.0),
+                            *args.get(split.saturating_add(2)).unwrap_or(&0.0),
+                            *args.get(split.saturating_add(3)).unwrap_or(&0.0),
+                            *args.get(split.saturating_add(4)).unwrap_or(&0.0),
+                            *args.get(split.saturating_add(5)).unwrap_or(&0.0),
+                        );
                     }
                 }
                 26 | 27 => {
@@ -919,13 +2080,21 @@ impl<'a> Type2<'a> {
                     if args.len() % 4 == 1 && !args.is_empty() {
                         first_cross = args.remove(0);
                     }
-                    for (i, g) in args.chunks_exact(4).enumerate() {
-                        let cross = if i == 0 { first_cross } else { 0.0 };
+                    let mut _ai7 = 0usize;
+                    let mut group = 0usize;
+                    while _ai7.saturating_add(3) < args.len() {
+                        let cross = if group == 0 { first_cross } else { 0.0 };
+                        let g0 = *args.get(_ai7).unwrap_or(&0.0);
+                        let g1 = *args.get(_ai7.saturating_add(1)).unwrap_or(&0.0);
+                        let g2 = *args.get(_ai7.saturating_add(2)).unwrap_or(&0.0);
+                        let g3 = *args.get(_ai7.saturating_add(3)).unwrap_or(&0.0);
                         if b == 26 {
-                            self.curve_to(cross, g[0], g[1], g[2], 0.0, g[3]);
+                            self.curve_to(cross, g0, g1, g2, 0.0, g3);
                         } else {
-                            self.curve_to(g[0], cross, g[1], g[2], g[3], 0.0);
+                            self.curve_to(g0, cross, g1, g2, g3, 0.0);
                         }
+                        _ai7 = _ai7.saturating_add(4);
+                        group = group.saturating_add(1);
                     }
                 }
                 30 | 31 => {
@@ -939,18 +2108,25 @@ impl<'a> Type2<'a> {
                     } else {
                         0.0
                     };
-                    let groups: Vec<&[f32]> = args.chunks_exact(4).collect();
-                    let n = groups.len();
-                    for (i, g) in groups.into_iter().enumerate() {
-                        let last = i + 1 == n;
-                        let horiz_first = (b == 31) == (i % 2 == 0);
+                    let groups = args.len() / 4;
+                    let mut _ai8 = 0usize;
+                    let mut group = 0usize;
+                    while _ai8.saturating_add(3) < args.len() {
+                        let last = group.saturating_add(1) == groups;
+                        let horiz_first = (b == 31) == (group % 2 == 0);
+                        let g0 = *args.get(_ai8).unwrap_or(&0.0);
+                        let g1 = *args.get(_ai8.saturating_add(1)).unwrap_or(&0.0);
+                        let g2 = *args.get(_ai8.saturating_add(2)).unwrap_or(&0.0);
+                        let g3 = *args.get(_ai8.saturating_add(3)).unwrap_or(&0.0);
                         if horiz_first {
                             let dx3 = if last { extra } else { 0.0 };
-                            self.curve_to(g[0], 0.0, g[1], g[2], dx3, g[3]);
+                            self.curve_to(g0, 0.0, g1, g2, dx3, g3);
                         } else {
                             let dy3 = if last { extra } else { 0.0 };
-                            self.curve_to(0.0, g[0], g[1], g[2], g[3], dy3);
+                            self.curve_to(0.0, g0, g1, g2, g3, dy3);
                         }
+                        _ai8 = _ai8.saturating_add(4);
+                        group = group.saturating_add(1);
                     }
                 }
                 10 | 29 => {
@@ -959,10 +2135,12 @@ impl<'a> Type2<'a> {
                     if idx_off != 0 {
                         if let Some(v) = self.stack.pop() {
                             let count = index_count(d, idx_off);
-                            let idx = v as i32 + Self::subr_bias(count);
+                            let vi = trunc_i64(bound_f32(v, -40000.0, 40000.0))
+                                .clamp(-40000, 40000) as i32;
+                            let idx = vi.saturating_add(Self::subr_bias(count));
                             if idx >= 0 {
                                 if let Some((s, e)) = index_item(d, idx_off, idx as usize) {
-                                    self.exec(s, e, depth + 1);
+                                    self.exec(s, e, depth.saturating_add(1));
                                 }
                             }
                         }
@@ -982,14 +2160,14 @@ impl<'a> Type2<'a> {
                 }
                 12 => {
                     let b2 = *d.get(p).unwrap_or(&0);
-                    p += 1;
+                    p = p.saturating_add(1);
                     let args = core::mem::take(&mut self.stack);
-                    let g = |i: usize| args.get(i).copied().unwrap_or(0.0);
+                    let g = |i: usize| -> f32 { *args.get(i).unwrap_or(&0.0) };
                     match b2 {
                         34 => {
                             // hflex
                             self.curve_to(g(0), 0.0, g(1), g(2), g(3), 0.0);
-                            self.curve_to(g(4), 0.0, g(5), -g(2), g(6), 0.0);
+                            self.curve_to(g(4), 0.0, g(5), bound_coord(-g(2)), g(6), 0.0);
                         }
                         35 => {
                             // flex (12 deltas + flex depth)
@@ -999,20 +2177,25 @@ impl<'a> Type2<'a> {
                         36 => {
                             // hflex1
                             self.curve_to(g(0), g(1), g(2), g(3), g(4), 0.0);
-                            self.curve_to(g(5), 0.0, g(6), g(7), g(8), -(g(1) + g(3) + g(7)));
+                            let dy = bound_coord(-add_coord(add_coord(g(1), g(3)), g(7)));
+                            self.curve_to(g(5), 0.0, g(6), g(7), g(8), dy);
                         }
                         37 => {
                             // flex1: final delta along the
                             // dominant axis.
-                            let (sx, sy) = (
-                                g(0) + g(2) + g(4) + g(6) + g(8),
-                                g(1) + g(3) + g(5) + g(7) + g(9),
+                            let sx = add_coord(
+                                add_coord(add_coord(g(0), g(2)), add_coord(g(4), g(6))),
+                                g(8),
+                            );
+                            let sy = add_coord(
+                                add_coord(add_coord(g(1), g(3)), add_coord(g(5), g(7))),
+                                g(9),
                             );
                             self.curve_to(g(0), g(1), g(2), g(3), g(4), g(5));
                             if sx.abs() > sy.abs() {
-                                self.curve_to(g(6), g(7), g(8), g(9), g(10), -sy);
+                                self.curve_to(g(6), g(7), g(8), g(9), g(10), bound_coord(-sy));
                             } else {
-                                self.curve_to(g(6), g(7), g(8), g(9), -sx, g(10));
+                                self.curve_to(g(6), g(7), g(8), g(9), bound_coord(-sx), g(10));
                             }
                         }
                         _ => {}
@@ -1035,6 +2218,7 @@ fn cff_outline(
     gid: u32,
     units: f32,
     contours: &mut Vec<Vec<(f32, f32, bool)>>,
+    budget: &mut usize,
 ) {
     let Some((start, end)) = index_item(d, cff.charstrings, gid as usize) else {
         return;
@@ -1042,20 +2226,37 @@ fn cff_outline(
     // Local subrs for this glyph's FD (Private DICT op 19,
     // offset relative to the Private DICT start).
     let fd = cff_fd_index(d, cff, gid);
-    let (priv_off, priv_size) = cff.privates[fd];
+    let (priv_off, priv_size) = *cff.privates.get(fd).unwrap_or(&(0, 0));
     let mut local_subrs = 0usize;
     if priv_off != 0 && priv_size > 0 {
-        for (op, args) in parse_dict(d, priv_off, priv_off + priv_size) {
-            if op == 19 {
-                local_subrs = priv_off + args.first().copied().unwrap_or(0.0) as usize;
+        let dict = parse_dict(d, priv_off, priv_off.saturating_add(priv_size));
+        let mut _lsi = 0usize;
+        while _lsi < dict.len() {
+            if let Some((op, args)) = dict.get(_lsi) {
+                if *op == 19 {
+                    if let Some(off) = dict_offset(
+                        d.len(),
+                        priv_off,
+                        args.first().copied().unwrap_or(-1.0),
+                    ) {
+                        if index_end(d, off).is_some() {
+                            local_subrs = off;
+                        }
+                    }
+                }
             }
+            _lsi = _lsi.saturating_add(1);
         }
     }
     let mut t2 = Type2 {
         d,
         cff,
         local_subrs,
-        units: if units > 0.0 { units } else { 1000.0 },
+        units: if units >= 1.0 && units <= 65535.0 {
+            units
+        } else {
+            1000.0
+        },
         stack: Vec::new(),
         x: 0.0,
         y: 0.0,
@@ -1065,14 +2266,26 @@ fn cff_outline(
         width_done: false,
         ops: 0,
         done: false,
+        points: 0,
     };
     t2.exec(start, end, 0);
     t2.close_contour();
-    contours.extend(t2.contours);
+    *budget = budget.saturating_sub(t2.points);
+    let mut _coi = 0usize;
+    while _coi < t2.contours.len() && contours.len() < MAX_CONTOURS {
+        if let Some(contour) = t2.contours.get(_coi) {
+            contours.push(contour.clone());
+        }
+        _coi = _coi.saturating_add(1);
+    }
 }
 
 /// True if `data` parses as a face with CFF outlines.
-pub fn is_cff(data: &[u8]) -> bool {
+pub fn is_cff(data: &[u8]) -> bool
+{
+    if data.len() == 0 {
+        return false;
+    }
     Face::parse(data).map(|f| f.cff.is_some()).unwrap_or(false)
 }
 
@@ -1085,28 +2298,43 @@ pub fn glyph_count(data: &[u8]) -> u32 {
 
 fn b64_decode(s: &str) -> Vec<u8> {
     let mut table = [255u8; 256];
-    for (i, c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-        .iter().enumerate()
-    {
-        table[*c as usize] = i as u8;
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut _abi = 0usize;
+    while _abi < alphabet.len() {
+        if let Some(c) = alphabet.get(_abi) {
+            if let Some(slot) = table.get_mut(*c as usize) {
+                *slot = _abi as u8;
+            }
+        }
+        _abi = _abi.saturating_add(1);
     }
-    let mut out = Vec::new();
+    let mut out: Vec<u8> = Vec::new();
     let mut acc = 0u32;
     let mut bits = 0u32;
-    for &c in s.as_bytes() {
-        let v = table[c as usize];
+    let bytes = s.as_bytes();
+    let mut _bbi = 0usize;
+    while _bbi < bytes.len() && out.len() < 16777216 {
+        let c = *bytes.get(_bbi).unwrap_or(&0);
+        _bbi = _bbi.saturating_add(1);
+        let v = *table.get(c as usize).unwrap_or(&255);
         if v == 255 {
             continue;
         }
-        acc = (acc << 6) | v as u32;
-        bits += 6;
+        acc = ((acc << 6) | v as u32) & 0x00ff_ffff;
+        // % 32 / % 256 are identity on reachable values
+        // (bits cycles 0,6,4,2; the cast truncated) and
+        // state the shift/cast ranges the loop invariant
+        // abstraction loses (round 32 attempt 3).
+        bits = bits.saturating_add(6) % 32;
         if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
+            bits = bits.saturating_sub(8) % 32;
+            out.push(((acc >> bits) % 256) as u8);
         }
     }
     out
 }
+
+use super::font_data;
 
 use spin::Mutex;
 static LATIN: Mutex<Option<&'static [u8]>> = Mutex::new(None);
@@ -1215,8 +2443,10 @@ pub fn load_font_pack_from_disk() -> Option<(&'static str, u32, bool)> {
             match install_font_pack(data) {
                 Ok(glyphs) => return Some((path, glyphs, cff)),
                 Err(e) => {
+                    // Round 32: keep trying later paths;
+                    // a corrupt first file must not hide
+                    // a good pack behind it.
                     crate::println!("[fonts] {} rejected: {}", path, e);
-                    return None;
                 }
             }
         }

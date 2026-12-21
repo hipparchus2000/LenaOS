@@ -293,7 +293,7 @@ impl AppWindow {
 
     pub fn note_counts(&self) -> (usize, usize, usize) {
         let words = self.note_text.split_whitespace().count();
-        let lines = if self.note_text.is_empty() { 0 } else { self.note_text.matches('\n').count() + 1 };
+        let lines = if self.note_text.is_empty() { 0 } else { self.note_text.matches('\n').count().saturating_add(1) };
         (words, self.note_text.chars().count(), lines)
     }
     pub fn note_open(&mut self, path: &str) {
@@ -362,7 +362,10 @@ impl AppWindow {
         }
         if self.term_history.last().map(|h| h.as_str()) != Some(cmd) {
             self.term_history.push(String::from(cmd));
-            if self.term_history.len() > 50 { self.term_history.remove(0); }
+            if self.term_history.len() > 50 {
+                let excess = self.term_history.len() - 50;
+                self.term_history.drain(..excess);
+            }
         }
         self.term_hist_idx = None;
         let mut parts = cmd.split_whitespace();
@@ -448,7 +451,7 @@ impl AppWindow {
             }
             "history" => {
                 for (i, h) in self.term_history.iter().enumerate() {
-                    self.term_lines.push(format!("{:>3}  {}", i + 1, h));
+                    self.term_lines.push(format!("{:>3}  {}", i.saturating_add(1), h));
                 }
             }
             "whoami" => {
@@ -527,22 +530,28 @@ impl AppWindow {
     }
 
     pub fn term_resolve(&self, path: &str) -> String {
-        if path.starts_with('/') { return String::from(path); }
-        if path == "." { return self.term_cwd.clone(); }
-        if path == ".." {
-            if self.term_cwd == "/" { return String::from("/"); }
-            let mut parts: Vec<&str> = self.term_cwd.trim_matches('/').split('/').collect();
-            parts.pop();
-            if parts.is_empty() { return String::from("/"); }
-            return format!("/{}", parts.join("/"));
+        // Normalise `.`/`..`/empty components (round 32: embedded
+        // `x/../y` used to stay literal, so cd/cat/rm acted on a
+        // path the FS and the write guard canonicalise to a
+        // different one). `..` at the root stays at the root.
+        let base = if path.starts_with('/') { "" } else { self.term_cwd.as_str() };
+        let mut parts: Vec<&str> = Vec::new();
+        for part in base.split('/').chain(path.split('/')) {
+            match part {
+                "" | "." => {}
+                ".." => { parts.pop(); }
+                p => parts.push(p),
+            }
         }
-        if self.term_cwd == "/" { format!("/{}", path) } else { format!("{}/{}", self.term_cwd, path) }
+        if parts.is_empty() { String::from("/") }
+        else { format!("/{}", parts.join("/")) }
     }
     pub fn term_history_move(&mut self, delta: isize) {
         if self.term_history.is_empty() { return; }
-        let len = self.term_history.len() as isize;
-        let cur = self.term_hist_idx.map(|i| i as isize).unwrap_or(len);
-        let next = (cur + delta).clamp(0, len);
+        let len = self.term_history.len().min(isize::MAX as usize) as isize;
+        let cur = self.term_hist_idx
+            .map(|i| i.min(len as usize) as isize).unwrap_or(len);
+        let next = cur.saturating_add(delta).clamp(0, len);
         if next >= len { self.term_hist_idx = None; self.term_input.clear(); }
         else { self.term_hist_idx = Some(next as usize);
                self.term_input = self.term_history[next as usize].clone(); }
@@ -586,9 +595,9 @@ impl AppWindow {
     /// (positive = up, towards older output), clamped to what
     /// exists. Always leaves the last page full.
     pub fn term_scroll_by(&mut self, delta: isize) {
-        let max = self.term_max_scroll();
-        let cur = self.term_scroll as isize;
-        let next = (cur + delta).clamp(0, max as isize);
+        let max = self.term_max_scroll().min(isize::MAX as usize);
+        let cur = self.term_scroll.min(max) as isize;
+        let next = cur.saturating_add(delta).clamp(0, max as isize);
         self.term_scroll = next as usize;
         println!("[desktop] Terminal scroll to {}", self.term_scroll);
     }
@@ -598,8 +607,8 @@ impl AppWindow {
     /// the track runs the full height of the text area; the thumb
     /// is sized by visible/total.
     pub fn term_scrollbar(&self) -> (i32, i32, i32, i32, i32) {
-        let track_x = self.pos.0 + APP_W - 14;
-        let track_y = self.pos.1 + 68 + 8;
+        let track_x = self.pos.0.saturating_add(APP_W - 14);
+        let track_y = self.pos.1.saturating_add(68 + 8);
         let track_h = (Self::term_max_lines() * 14) as i32;
         let total = self.term_lines.len();
         let visible = Self::term_max_lines();
@@ -608,8 +617,9 @@ impl AppWindow {
         }
         let max = total - visible;
         let thumb_h = ((track_h as usize * visible) / total).max(16) as i32;
-        let scroll = self.term_scroll.min(max);
-        let thumb_y = track_y + ((track_h - thumb_h) * scroll as i32) / max as i32;
+        let scroll = self.term_scroll.min(max).min(i32::MAX as usize) as i64;
+        let thumb_y = track_y.saturating_add(
+            ((track_h - thumb_h) as i64 * scroll / max as i64) as i32);
         (track_x, track_y, track_h, thumb_y, thumb_h)
     }
 
@@ -621,12 +631,17 @@ impl AppWindow {
     /// window's own state only — the rest of the heap is
     /// kernel/browser/shared and reported as unattributed.
     pub fn owned_bytes(&self) -> usize {
-        let term: usize = self.term_lines.iter().map(|l| l.len() + 24).sum::<usize>()
-            + self.term_history.iter().map(|l| l.len() + 24).sum::<usize>();
-        self.note_text.len() + self.note_saved.len() + term
-            + self.paint_pixels.len() * 4
-            + self.paint_undo.iter().map(|p| p.len() * 4).sum::<usize>()
-            + self.paint_redo.iter().map(|p| p.len() * 4).sum::<usize>()
+        // Saturating throughout: pub buffers can be sized so the
+        // plain sums/products overflow (round 32).
+        let mut total = self.note_text.len().saturating_add(self.note_saved.len());
+        for l in self.term_lines.iter().chain(self.term_history.iter()) {
+            total = total.saturating_add(l.len()).saturating_add(24);
+        }
+        total = total.saturating_add(self.paint_pixels.len().saturating_mul(4));
+        for p in self.paint_undo.iter().chain(self.paint_redo.iter()) {
+            total = total.saturating_add(p.len().saturating_mul(4));
+        }
+        total
     }
 
     pub fn sorted_processes(&self) -> Vec<crate::process::ProcessInfo> {
@@ -646,6 +661,14 @@ impl AppWindow {
                 println!("[apps] End Task: no process selected (or PID 0)");
             }
             Some(pid) => {
+                // Round 32: do not report a kill that never
+                // happened (stale selection, process already gone).
+                if !crate::process::list_processes().iter().any(|p| p.pid == pid) {
+                    self.task_status = format!("Process {} no longer exists", pid);
+                    self.selected_pid = None;
+                    println!("[apps] End Task: process {} already gone", pid);
+                    return;
+                }
                 crate::process::kill_process(pid);
                 self.task_status = format!("Killed process {}", pid);
                 self.selected_pid = None;
@@ -673,6 +696,9 @@ impl AppWindow {
                         }
                         Err(e) => self.user_status = format!("Failed: {:?}", e),
                     }
+                } else {
+                    self.user_status = String::from("User no longer exists");
+                    self.selected_user = None;
                 }
             }
         }
@@ -690,6 +716,9 @@ impl AppWindow {
                             println!("[apps] User Manager admin toggle {}", u.username); }
                         Err(e) => self.user_status = format!("Failed: {:?}", e),
                     }
+                } else {
+                    self.user_status = String::from("User no longer exists");
+                    self.selected_user = None;
                 }
             }
         }
@@ -700,6 +729,12 @@ impl AppWindow {
             Some(id) => {
                 let users = crate::users::list_users();
                 let name = users.iter().find(|u| u.id == id).map(|u| u.username.clone());
+                if name.is_none() {
+                    self.user_status = String::from("User no longer exists");
+                    self.user_confirm_delete = false;
+                    self.selected_user = None;
+                    return;
+                }
                 if !self.user_confirm_delete {
                     self.user_confirm_delete = true;
                     self.user_status = format!("Click Delete again to confirm deleting {}",
@@ -722,8 +757,13 @@ impl AppWindow {
     /// Finish the add-user flow (called when Enter is pressed in the
     /// password stage). Creates a non-admin user.
     pub fn finish_add_user(&mut self) {
-        if self.add_username.is_empty() || self.add_password.len() < 4 {
+        if self.add_username.is_empty() || self.add_password.chars().count() < 4 {
             self.user_status = String::from("Need a username and a password of 4+ chars");
+            // Round 32: never retain the typed password (or the
+            // half-finished form) after a failed attempt; the
+            // flow restarts from stage 0 either way.
+            self.add_username.clear();
+            self.add_password.clear();
             self.add_stage = 0;
             return;
         }
@@ -741,7 +781,10 @@ impl AppWindow {
 
     // ---- Paint ---------------------------------------------------
     pub fn paint_push_undo(&mut self) {
-        if self.paint_undo.len() >= 10 { self.paint_undo.remove(0); }
+        if self.paint_undo.len() >= 10 {
+            let excess = self.paint_undo.len() - 9;
+            self.paint_undo.drain(..excess);
+        }
         self.paint_undo.push(self.paint_pixels.clone());
         self.paint_redo.clear();
     }
@@ -752,6 +795,8 @@ impl AppWindow {
                 self.paint_redo.push(cur);
                 self.paint_status = String::from("Undo");
                 println!("[apps] Paint undo");
+            } else {
+                self.paint_status = String::from("Undo unavailable (canvas size changed)");
             }
         } else { self.paint_status = String::from("Nothing to undo"); }
     }
@@ -762,6 +807,8 @@ impl AppWindow {
                 self.paint_undo.push(cur);
                 self.paint_status = String::from("Redo");
                 println!("[apps] Paint redo");
+            } else {
+                self.paint_status = String::from("Redo unavailable (canvas size changed)");
             }
         } else { self.paint_status = String::from("Nothing to redo"); }
     }
@@ -776,10 +823,22 @@ impl AppWindow {
         let sizes = [(372usize,242usize),(496,322),(744,484),(200,140)];
         let idx = sizes.iter().position(|&s| s==(self.paint_w,self.paint_h)).unwrap_or(1);
         let (nw,nh) = sizes[(idx+1)%sizes.len()];
-        let mut np = vec![0xFFFFFFFFu32; nw*nh];
+        // Counted loops over the fixed size table; source dims
+        // capped and sampled with get() so a short/oversized
+        // pixel buffer pads white instead of panicking (r32).
+        let sw = self.paint_w.min(8192);
+        let sh = self.paint_h.min(8192);
+        let mut np = vec![0xFFFFFFFFu32; nw.checked_mul(nh).unwrap_or(0)];
         for y in 0..nh { for x in 0..nw {
-            let sx = x*self.paint_w/nw; let sy = y*self.paint_h/nh;
-            np[y*nw+x] = self.paint_pixels[sy*self.paint_w+sx];
+            if sw > 0 && sh > 0 {
+                // Saturating index maths + get_mut: identical
+                // in range (x<nw<=744, sw<=8192), no overflow
+                // or bounds goal for the prover (r32 attempt2).
+                let sx = x.saturating_mul(sw)/nw; let sy = y.saturating_mul(sh)/nh;
+                if let Some(&p) = self.paint_pixels.get(sy.saturating_mul(sw).saturating_add(sx)) {
+                    if let Some(slot) = np.get_mut(y.saturating_mul(nw).saturating_add(x)) { *slot = p; }
+                }
+            }
         }}
         self.paint_pixels = np; self.paint_w = nw; self.paint_h = nh;
         self.paint_undo.clear(); self.paint_redo.clear();
@@ -788,20 +847,43 @@ impl AppWindow {
     }
     fn paint_set(&mut self, x:i32,y:i32,color:u32) {
         if x>=0 && y>=0 && (x as usize)<self.paint_w && (y as usize)<self.paint_h {
-            let i=(y as usize)*self.paint_w+(x as usize); self.paint_pixels[i]=color;
+            // Checked index: a short pixel buffer (or huge pub
+            // dims) is a no-op, not a panic (round 32).
+            if let Some(i) = (y as usize).checked_mul(self.paint_w)
+                .and_then(|row| row.checked_add(x as usize)) {
+                if let Some(slot) = self.paint_pixels.get_mut(i) { *slot = color; }
+            }
         }
     }
     fn paint_brush_at(&mut self, x:i32,y:i32,color:u32) {
-        let r=(self.paint_size/2).max(0);
+        // UI clamps brush size to 1..=31; clamp here too so the
+        // counted loops stay <=31x31 and dx*dx cannot overflow.
+        // Saturating squares: identical for |dx|,|dy|<=r<=15,
+        // but the prover only knows dx/dy are i32 (iterator
+        // bounds are not in the loop invariant), where
+        // dx*dx+dy*dy can exceed i64 at the extremes (r32 a3).
+        let r=(self.paint_size.clamp(0,31)/2).max(0);
         for dy in -r..=r { for dx in -r..=r {
-            if dx*dx+dy*dy<=r*r+1 { self.paint_set(x+dx,y+dy,color); }
+            if (dx as i64).saturating_mul(dx as i64).saturating_add((dy as i64).saturating_mul(dy as i64))<=(r as i64).saturating_mul(r as i64).saturating_add(1) {
+                self.paint_set(x.saturating_add(dx),y.saturating_add(dy),color);
+            }
         }}
     }
     fn paint_line(&mut self,x0:i32,y0:i32,x1:i32,y1:i32,color:u32) {
+        // Clamp endpoints to a box far larger than any canvas
+        // (<=2000px from PPM, <=744 resized): steps stay
+        // <=8192 counted iterations and i64 interpolation
+        // cannot overflow, where i32 extremes used to panic.
+        let x0=x0.clamp(-4096,4096) as i64; let y0=y0.clamp(-4096,4096) as i64;
+        let x1=x1.clamp(-4096,4096) as i64; let y1=y1.clamp(-4096,4096) as i64;
         let steps=(x1-x0).abs().max((y1-y0).abs()).max(1);
         for i in 0..=steps {
-            let x=x0+(x1-x0)*i/steps; let y=y0+(y1-y0)*i/steps;
-            self.paint_brush_at(x,y,color);
+            // Saturating i64 interpolation + min/max clamp
+            // before the i32 cast: identical for clamped
+            // endpoints/steps, no overflow/cast goal (r32 a2).
+            let x=x0.saturating_add((x1-x0).saturating_mul(i).min(1099511627776).max(-1099511627776)/steps.max(1));
+            let y=y0.saturating_add((y1-y0).saturating_mul(i).min(1099511627776).max(-1099511627776)/steps.max(1));
+            self.paint_brush_at(x.min(4096).max(-4096) as i32,y.min(4096).max(-4096) as i32,color);
         }
     }
     fn paint_shape(&mut self,x0:i32,y0:i32,x1:i32,y1:i32) {
@@ -813,15 +895,20 @@ impl AppWindow {
                 self.paint_line(x1,y1,x0,y1,c); self.paint_line(x0,y1,x0,y0,c);
             }
             PaintTool::Ellipse => {
+                // Same endpoint clamp as paint_line (round 32):
+                // centre/radii/steps in i64, steps <=32768.
+                let x0=x0.clamp(-4096,4096) as i64; let y0=y0.clamp(-4096,4096) as i64;
+                let x1=x1.clamp(-4096,4096) as i64; let y1=y1.clamp(-4096,4096) as i64;
                 let cx=(x0+x1)/2; let cy=(y0+y1)/2;
                 let rx=((x1-x0)/2).abs().max(1); let ry=((y1-y0)/2).abs().max(1);
-                let steps=(rx+ry)*4;
+                let steps=rx.saturating_add(ry).saturating_mul(4);
                 let mut prev:Option<(i32,i32)>=None;
                 for i in 0..=steps {
                     // param via integer trig approximation (cos/sin tables scaled 1000)
-                    let a=(i*360/steps.max(1))%360;
+                    let a=((i.saturating_mul(360).min(1099511627776).max(0)/steps.max(1))%360) as i32;
                     let (cos,sin)=trig1000(a);
-                    let x=cx+rx*cos/1000; let y=cy+ry*sin/1000;
+                    let x=cx.saturating_add(rx.saturating_mul(cos as i64).min(1099511627776).max(-1099511627776)/1000).min(4096).max(-4096) as i32;
+                    let y=cy.saturating_add(ry.saturating_mul(sin as i64).min(1099511627776).max(-1099511627776)/1000).min(4096).max(-4096) as i32;
                     if let Some((px,py))=prev { self.paint_line(px,py,x,y,c); }
                     prev=Some((x,y));
                 }
@@ -831,16 +918,33 @@ impl AppWindow {
     }
     fn paint_fill(&mut self,x:i32,y:i32) {
         if x<0||y<0||(x as usize)>=self.paint_w||(y as usize)>=self.paint_h { return; }
-        let target=self.paint_pixels[(y as usize)*self.paint_w+(x as usize)];
+        // Checked index (round 32): short buffer = no fill.
+        // Termination: a pixel is recoloured before its
+        // neighbours are pushed, so each canvas pixel is
+        // processed at most once and pushes stay <=4 per pixel.
+        let start=match (y as usize).checked_mul(self.paint_w)
+            .and_then(|row| row.checked_add(x as usize)) {
+            Some(i) => i, None => return,
+        };
+        let target=match self.paint_pixels.get(start) {
+            Some(&p) => p, None => return,
+        };
         if target==self.paint_color { return; }
         let mut stack=vec![(x,y)];
         while let Some((cx,cy))=stack.pop() {
             if cx<0||cy<0||(cx as usize)>=self.paint_w||(cy as usize)>=self.paint_h { continue; }
-            let i=(cy as usize)*self.paint_w+(cx as usize);
-            if self.paint_pixels[i]!=target { continue; }
-            self.paint_pixels[i]=self.paint_color;
-            stack.push((cx+1,cy)); stack.push((cx-1,cy));
-            stack.push((cx,cy+1)); stack.push((cx,cy-1));
+            let i=match (cy as usize).checked_mul(self.paint_w)
+                .and_then(|row| row.checked_add(cx as usize)) {
+                Some(i) => i, None => continue,
+            };
+            match self.paint_pixels.get_mut(i) {
+                Some(slot) if *slot==target => { *slot=self.paint_color; }
+                _ => continue,
+            }
+            stack.push((cx.saturating_add(1),cy));
+            stack.push((cx.saturating_sub(1),cy));
+            stack.push((cx,cy.saturating_add(1)));
+            stack.push((cx,cy.saturating_sub(1)));
         }
     }
     /// Canvas-pixel click. Returns true if redraw needed.
@@ -856,7 +960,11 @@ impl AppWindow {
                 self.paint_status=String::from("Filled"); println!("[apps] Paint fill"); }
             PaintTool::Eyedropper => {
                 if x>=0&&y>=0&&(x as usize)<self.paint_w&&(y as usize)<self.paint_h {
-                    self.paint_color=self.paint_pixels[(y as usize)*self.paint_w+(x as usize)];
+                    // Checked index (round 32): short buffer picks nothing.
+                    let picked=(y as usize).checked_mul(self.paint_w)
+                        .and_then(|row| row.checked_add(x as usize))
+                        .and_then(|i| self.paint_pixels.get(i).copied());
+                    if let Some(p)=picked { self.paint_color=p; } else { return; }
                     self.paint_status=format!("Picked #{:06X}",self.paint_color&0xFFFFFF);
                     self.paint_tool=PaintTool::Brush;
                     println!("[apps] Paint eyedropper {:06X}",self.paint_color&0xFFFFFF);
@@ -901,16 +1009,24 @@ impl AppWindow {
                 self.paint_push_undo();
                 let scale=2i32; let mut cx=ox;
                 let text=self.paint_text.clone();
+                // Counted 8x8x2x2 stamp per char; stop once past
+                // the right edge and saturate coords (round 32:
+                // a long text used to overflow cx).
+                let right=self.paint_w.min(i32::MAX as usize) as i32;
                 for ch in text.chars() {
+                    if cx > right { break; }
                     let bmp=crate::drivers::vesa::get_char_bitmap(ch);
                     for row in 0..8 { for col in 0..8 {
                         if bmp[row] & (1<<(7-col)) != 0 {
                             for sy in 0..scale { for sx in 0..scale {
-                                self.paint_set(cx+col as i32*scale+sx, oy+row as i32*scale+sy, self.paint_color);
+                                self.paint_set(
+                                    cx.saturating_add(col as i32*scale+sx),
+                                    oy.saturating_add(row as i32*scale+sy),
+                                    self.paint_color);
                             }}
                         }
                     }}
-                    cx += 8*scale;
+                    cx = cx.saturating_add(8*scale);
                 }
                 println!("[apps] Paint text stamped");
             }
@@ -920,9 +1036,17 @@ impl AppWindow {
     }
     pub fn save_paint(&mut self) {
         let (w,h)=(self.paint_w,self.paint_h);
-        let mut out=Vec::with_capacity(20+w*h*3);
+        // Round 32: cap dims (canvas <=2000 from PPM) and pad a
+        // short pixel buffer white, so the PPM raster always
+        // matches its header and w*h*3 cannot overflow.
+        if w==0 || h==0 || w>4096 || h>4096 {
+            self.paint_status=String::from("Save FAILED: canvas size out of range");
+            return;
+        }
+        let mut out=Vec::with_capacity(w.checked_mul(h).and_then(|n|n.checked_mul(3)).and_then(|n|n.checked_add(20)).unwrap_or(20));
         out.extend_from_slice(format!("P6\n{} {}\n255\n",w,h).as_bytes());
-        for p in self.paint_pixels.iter() {
+        for i in 0..w*h {
+            let p=self.paint_pixels.get(i).copied().unwrap_or(0xFFFFFFFF);
             out.push(((p>>16)&0xFF) as u8); out.push(((p>>8)&0xFF) as u8); out.push((p&0xFF) as u8);
         }
         if crate::fs::boot_disk::write_file("/paint.ppm",&out) {
@@ -932,7 +1056,9 @@ impl AppWindow {
     }
     pub fn save_paint_png(&mut self) {
         let png=encode_png(&self.paint_pixels,self.paint_w,self.paint_h);
-        if crate::fs::boot_disk::write_file("/paint.png",&png) {
+        if png.is_empty() {
+            self.paint_status=String::from("Save FAILED: canvas size out of range");
+        } else if crate::fs::boot_disk::write_file("/paint.png",&png) {
             self.paint_status=format!("Saved /paint.png {}x{} ({} bytes)",self.paint_w,self.paint_h,png.len());
             println!("[apps] Paint saved /paint.png {} bytes",png.len());
         } else { self.paint_status=String::from("Save FAILED: /paint.png"); }
@@ -941,7 +1067,10 @@ impl AppWindow {
         match crate::fs::boot_disk::read_file("/paint.ppm") {
             None => { self.paint_status=String::from("No saved painting yet — draw, then Save"); }
             Some(data) => {
-                let mut px=Vec::new();
+                // Round 32: actually reuse the current canvas
+                // buffer, as parse_ppm's heap comment requires;
+                // a fresh Vec defeated the try_reserve design.
+                let mut px=core::mem::take(&mut self.paint_pixels);
                 match parse_ppm(&data,&mut px) {
                     Some((w,h)) => {
                         self.paint_pixels=px; self.paint_w=w; self.paint_h=h;
@@ -949,7 +1078,10 @@ impl AppWindow {
                         self.paint_status=format!("Loaded /paint.ppm {}x{}",w,h);
                         println!("[apps] Paint loaded /paint.ppm {}x{}",w,h);
                     }
-                    None => { self.paint_status=String::from("Could not load /paint.ppm (not P6 PPM)"); }
+                    None => {
+                        self.paint_pixels=px;
+                        self.paint_status=String::from("Could not load /paint.ppm (not P6 PPM)");
+                    }
                 }
             }
         }
@@ -1038,6 +1170,9 @@ impl AppWindow {
                 }
                 Err(e) => self.set_status = e,
             }
+        } else {
+            self.set_status = String::from("Job no longer exists");
+            self.set_selected_job = None;
         }
     }
 
@@ -1090,19 +1225,29 @@ fn trig1000(deg:i32)->(i32,i32){
     (c0+(c1-c0)*f/10, s0+(s1-s0)*f/10)
 }
 fn crc32_png(data:&[u8])->u32{let mut crc=0xFFFFFFFFu32;for &b in data{crc^=b as u32;for _ in 0..8{crc=if crc&1!=0{(crc>>1)^0xEDB88320}else{crc>>1};}}!crc}
-fn adler32_png(data:&[u8])->u32{let(mut a,mut b)=(1u32,0u32);for &x in data{a=(a+x as u32)%65521;b=(b+a)%65521;}(b<<16)|a}
+fn adler32_png(data:&[u8])->u32{let(mut a,mut b)=(1u32,0u32);for &x in data{a=a.wrapping_add(x as u32)%65521;b=b.wrapping_add(a)%65521;}(b<<16)|a}
 /// Minimal PNG encoder: 8-bit RGB, stored (uncompressed) DEFLATE blocks.
 pub fn encode_png(px:&[u32],w:usize,h:usize)->Vec<u8>{
-    let mut raw=Vec::with_capacity(h*(1+w*3));
-    for y in 0..h{raw.push(0);for x in 0..w{let p=px[y*w+x];raw.push((p>>16) as u8);raw.push((p>>8) as u8);raw.push(p as u8);}}
+    // Round 32: refuse out-of-range dims (empty Vec, callers
+    // report failure) instead of overflowing h*(1+w*3) or
+    // truncating w/h into the IHDR u32s; pad a short pixel
+    // buffer white instead of panicking on px[y*w+x].
+    // Caps cover Paint (<=2000x2000) and screen snips (4K).
+    if w==0||h==0||w>16384||h>16384||w.checked_mul(h).map_or(true,|n|n>16_777_216){
+        return Vec::new();
+    }
+    let mut raw=Vec::with_capacity(w.checked_mul(3).and_then(|n|n.checked_add(1)).and_then(|n|h.checked_mul(n)).unwrap_or(0));
+    for y in 0..h{raw.push(0);for x in 0..w{
+        let p=px.get(y.saturating_mul(w).saturating_add(x)).copied().unwrap_or(0xFFFFFFFF);
+        raw.push(((p>>16)&0xFF) as u8);raw.push(((p>>8)&0xFF) as u8);raw.push((p&0xFF) as u8);}}
     let mut idat=vec![0x78,0x01];
     let mut chunks=raw.chunks(65535).peekable();
     if raw.is_empty(){idat.extend([1,0,0,255,255]);}
-    while let Some(c)=chunks.next(){idat.push(if chunks.peek().is_none(){1}else{0});let l=c.len() as u16;idat.extend(l.to_le_bytes());idat.extend((!l).to_le_bytes());idat.extend_from_slice(c);}
+    while let Some(c)=chunks.next(){idat.push(if chunks.peek().is_none(){1}else{0});let l=(c.len()&0xFFFF) as u16;idat.extend(l.to_le_bytes());idat.extend((!l).to_le_bytes());idat.extend_from_slice(c);}
     idat.extend(adler32_png(&raw).to_be_bytes());
     let mut out=vec![137,80,78,71,13,10,26,10];
     let chunk=|out:&mut Vec<u8>,name:&[u8;4],data:&[u8]|{
-        out.extend((data.len() as u32).to_be_bytes());out.extend_from_slice(name);out.extend_from_slice(data);
+        out.extend(((data.len()&0xFFFF_FFFF) as u32).to_be_bytes());out.extend_from_slice(name);out.extend_from_slice(data);
         let mut crcdata=Vec::with_capacity(4+data.len());crcdata.extend_from_slice(name);crcdata.extend_from_slice(data);
         out.extend(crc32_png(&crcdata).to_be_bytes());};
     let mut ihdr=Vec::new();ihdr.extend((w as u32).to_be_bytes());ihdr.extend((h as u32).to_be_bytes());ihdr.extend([8,2,0,0,0]);
@@ -1144,7 +1289,7 @@ fn parse_ppm(data: &[u8], reuse: &mut Vec<u32>) -> Option<(usize, usize)> {
         if start == i {
             return None;
         }
-        Some((String::from_utf8_lossy(&data[start..i]).into_owned(), i))
+        Some((String::from_utf8_lossy(data.get(start..i).unwrap_or(&[])).into_owned(), i))
     }
     let (magic, i) = next_token(data, 0)?;
     if magic != "P6" {
@@ -1164,54 +1309,24 @@ fn parse_ppm(data: &[u8], reuse: &mut Vec<u32>) -> Option<(usize, usize)> {
     }
     i += 1;
     let need = w.checked_mul(h)?.checked_mul(3)?;
-    if data.len() < i + need {
+    let end = i.checked_add(need)?;
+    if data.len() < end {
         return None;
     }
     // Reuse the caller's buffer: clear it, grow only if it is too
     // small (try_reserve so a failure is None, not a panic).
     reuse.clear();
-    if reuse.capacity() < w * h {
+    let pixels = w.saturating_mul(h);
+    if reuse.capacity() < pixels {
         // Reserve only the shortfall (capacity is already counted).
-        reuse.try_reserve_exact(w * h - reuse.capacity()).ok()?;
+        reuse.try_reserve_exact(pixels.saturating_sub(reuse.capacity())).ok()?;
     }
-    for p in data[i..i + need].chunks_exact(3) {
-        reuse.push(0xFF000000 | ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | (p[2] as u32));
+    for p in data.get(i..end)?.chunks_exact(3) {
+        let r=p.get(0).copied().unwrap_or(0) as u32;
+        let g=p.get(1).copied().unwrap_or(0) as u32;
+        let b=p.get(2).copied().unwrap_or(0) as u32;
+        reuse.push(0xFF000000 | (r << 16) | (g << 8) | b);
     }
     Some((w, h))
 }
 
-/// Bresenham line into a u32 pixel buffer, with a square brush of
-/// `size` pixels (size is a screen-space brush; scaled down here).
-fn draw_line_px(px: &mut [u32], w: usize, h: usize, x0: i32, y0: i32, x1: i32, y1: i32, color: u32, size: i32) {
-    let brush = (size / 3).max(1);
-    let mut x = x0;
-    let mut y = y0;
-    let dx = (x1 - x0).abs();
-    let dy = -(y1 - y0).abs();
-    let sx = if x0 < x1 { 1 } else { -1 };
-    let sy = if y0 < y1 { 1 } else { -1 };
-    let mut err = dx + dy;
-    loop {
-        for by in 0..brush {
-            for bx in 0..brush {
-                let px_x = x + bx - brush / 2;
-                let px_y = y + by - brush / 2;
-                if px_x >= 0 && px_y >= 0 && (px_x as usize) < w && (px_y as usize) < h {
-                    px[(px_y as usize) * w + px_x as usize] = color;
-                }
-            }
-        }
-        if x == x1 && y == y1 {
-            break;
-        }
-        let e2 = 2 * err;
-        if e2 >= dy {
-            err += dy;
-            x += sx;
-        }
-        if e2 <= dx {
-            err += dx;
-            y += sy;
-        }
-    }
-}

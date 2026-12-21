@@ -7,7 +7,6 @@
 //! format is what a phone/Windows/WireGuard client expects.
 //! This test does not rewrite user configuration.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -22,10 +21,10 @@ struct Tally {
 impl Tally {
     fn check(&mut self, name: &str, ok: bool) {
         if ok {
-            self.pass += 1;
+            self.pass = self.pass.saturating_add(1);
             println!("[bundle2test] PASS {}", name);
         } else {
-            self.fail += 1;
+            self.fail = self.fail.saturating_add(1);
             println!("[bundle2test] FAIL {}", name);
         }
     }
@@ -118,16 +117,28 @@ pub fn run() {
                     && !write_allowed_for(WriteCaller::App, "/system/apps/x.htm"));
         t.check("policy system service allowed",
                 sys.iter().all(|p| write_allowed_for(WriteCaller::System, p)));
-        // Live enforcement at the choke point (no file is created
-        // for the blocked writes; the user write is cleaned up).
+        // Live enforcement at the choke point. Probe writes to
+        // sacrificial paths only: the old leg attempted a real
+        // delete of /users.txt, so a broken policy would have
+        // destroyed the user config it was testing. If a probe
+        // write unexpectedly succeeds (policy broken), clean it
+        // up as System so the test leaves nothing behind.
         let blocked_sys = {
             let _u = crate::fs::boot_disk::as_caller(WriteCaller::User);
-            !crate::fs::boot_disk::delete_file("/users.txt")
+            !crate::fs::boot_disk::write_file("/system/selftest-probe.txt", b"x")
         };
+        if !blocked_sys {
+            let _s = crate::fs::boot_disk::as_caller(WriteCaller::System);
+            crate::fs::boot_disk::delete_file("/system/selftest-probe.txt");
+        }
         let blocked_app = {
             let _a = crate::fs::boot_disk::as_caller(WriteCaller::App);
             !crate::fs::boot_disk::write_file("/home/user/app.txt", b"x")
         };
+        if !blocked_app {
+            let _s = crate::fs::boot_disk::as_caller(WriteCaller::System);
+            crate::fs::boot_disk::delete_file("/home/user/app.txt");
+        }
         t.check("policy live block user+app", blocked_sys && blocked_app);
     }
 
@@ -317,7 +328,7 @@ pub fn run() {
         let resp = smb::process_message(&mut conn, &msg);
         t.check(
             "smb negotiate picks 3.0.2",
-            resp.len() > 68
+            resp.len() >= 70
                 && &resp[0..4] == b"\xFESMB"
                 && u32::from_le_bytes(resp[8..12].try_into().unwrap()) == 0
                 && u16::from_le_bytes(resp[68..70].try_into().unwrap()) == 0x0302,
@@ -469,11 +480,11 @@ pub fn run() {
             hash = blake2s::hash_parts(&[&hash, &server_pub]);
             chaining = wg_kdf(&chaining, &eph_pub, 1)[0];
             hash = blake2s::hash_parts(&[&hash, &eph_pub]);
-            let keys = wg_kdf(&chaining, &x25519::shared_secret_checked(&eph_priv, &server_pub).expect("wg es"), 2);
+            let keys = wg_kdf(&chaining, &x25519::shared_secret_checked(&eph_priv, &server_pub).unwrap_or([0u8; 32]), 2);
             chaining = keys[0];
             let enc_static = wg_aead_enc(&keys[1], &client_pub, &hash);
             hash = blake2s::hash_parts(&[&hash, &enc_static]);
-            let keys = wg_kdf(&chaining, &x25519::shared_secret_checked(&client_priv, &server_pub).expect("wg ss"), 2);
+            let keys = wg_kdf(&chaining, &x25519::shared_secret_checked(&client_priv, &server_pub).unwrap_or([0u8; 32]), 2);
             chaining = keys[0];
             let enc_ts = wg_aead_enc(&keys[1], &timestamp, &hash);
             hash = blake2s::hash_parts(&[&hash, &enc_ts]);
@@ -498,6 +509,9 @@ pub fn run() {
         let mut handshake_ok = false;
         let mut transport_ok = false;
         if let Some((resp, session)) = responded {
+          // A short/malformed response is a FAIL, not a panic:
+          // only slice it once its length is the full 92 bytes.
+          if resp.len() == 92 {
             // Initiator side: verify mac1 + encrypted empty, derive keys.
             let mac_key = blake2s::hash_parts(&[b"mac1----", &client_pub]);
             let mac_ok = resp.len() == 92
@@ -505,8 +519,8 @@ pub fn run() {
             let peer_eph: [u8; 32] = resp[12..44].try_into().unwrap();
             let mut chaining = wg_kdf(&chaining, &peer_eph, 1)[0];
             let mut hash = blake2s::hash_parts(&[&hash, &peer_eph]);
-            chaining = wg_kdf(&chaining, &x25519::shared_secret_checked(&eph_priv, &peer_eph).expect("wg ee"), 1)[0];
-            chaining = wg_kdf(&chaining, &x25519::shared_secret_checked(&client_priv, &peer_eph).expect("wg se"), 1)[0];
+            chaining = wg_kdf(&chaining, &x25519::shared_secret_checked(&eph_priv, &peer_eph).unwrap_or([0u8; 32]), 1)[0];
+            chaining = wg_kdf(&chaining, &x25519::shared_secret_checked(&client_priv, &peer_eph).unwrap_or([0u8; 32]), 1)[0];
             let keys = wg_kdf(&chaining, &[0u8; 32], 3);
             chaining = keys[0];
             hash = blake2s::hash_parts(&[&hash, &keys[1]]);
@@ -525,6 +539,7 @@ pub fn run() {
                     Some((_, 0, ref p)) if p.starts_with(b"ping-inner"))
                 && matches!(wireguard::transport_decrypt(&transport[1], &s2c),
                     Some((_, 0, ref p)) if p.starts_with(b"pong-inner"));
+          }
         }
         t.check("wireguard handshake initiator/responder", handshake_ok);
         t.check("wireguard transport keys both directions", transport_ok);
@@ -614,17 +629,24 @@ pub fn run() {
             "vnc password key derivation",
             key[0] == 0x70u8.reverse_bits() && key[1] == 0x77u8.reverse_bits() && key[2] == 0,
         );
-        let a = vnc::keysym_to_event(b'a' as u32, true, 0).unwrap();
-        let ctrl_c = vnc::keysym_to_event(b'c' as u32, true, crate::drivers::input::MOD_CTRL)
-            .unwrap();
-        let up = vnc::keysym_to_event(0xFF52, true, 0).unwrap();
-        let pound = vnc::keysym_to_event(0xA3, true, 0).unwrap();
+        // None from any of these is a FAIL leg, not a panic.
+        let keysym_ok = match (
+            vnc::keysym_to_event(b'a' as u32, true, 0),
+            vnc::keysym_to_event(b'c' as u32, true, crate::drivers::input::MOD_CTRL),
+            vnc::keysym_to_event(0xFF52, true, 0),
+            vnc::keysym_to_event(0xA3, true, 0),
+        ) {
+            (Some(a), Some(ctrl_c), Some(up), Some(pound)) => {
+                a.ascii == b'a'
+                    && ctrl_c.ascii == 3
+                    && up.ascii == crate::drivers::input::KEY_UP
+                    && pound.unicode == 0xA3
+            }
+            _ => false,
+        };
         t.check(
             "vnc keysym mapping",
-            a.ascii == b'a'
-                && ctrl_c.ascii == 3
-                && up.ascii == crate::drivers::input::KEY_UP
-                && pound.unicode == 0xA3
+            keysym_ok
                 && vnc::keysym_to_event(0xFE50, true, 0).is_none(), // dead grave dropped
         );
         // 0xAARRGGBB red -> server format bytes B,G,R,X and
@@ -655,15 +677,16 @@ pub fn run() {
         {
             let (priv_key, qx, qy) = crate::crypto::ecdsa::generate_keypair_p256();
             let digest = crate::crypto::sha256::hash(b"lenaos vnc selftest");
-            let (r, s_) = crate::crypto::ecdsa::sign_p256(&priv_key, &digest).unwrap();
-            t.check(
-                "ecdsa p256 sign/verify",
-                crate::crypto::ecdsa::verify(
+            // None here is a FAIL leg, not a panic.
+            let sign_ok = match crate::crypto::ecdsa::sign_p256(&priv_key, &digest) {
+                Some((r, s_)) => crate::crypto::ecdsa::verify(
                     crate::crypto::ecdsa::Curve::P256, &qx, &qy, &digest, &r, &s_,
                 ),
-            );
-            let id1 = crate::tls::server::identity_from_private_key(&priv_key).unwrap();
-            let id2 = crate::tls::server::identity_from_private_key(&priv_key).unwrap();
+                None => false,
+            };
+            t.check("ecdsa p256 sign/verify", sign_ok);
+            let id1 = crate::tls::server::identity_from_private_key(&priv_key);
+            let id2 = crate::tls::server::identity_from_private_key(&priv_key);
             // TLS server phase/record guards (crypto batch 2):
             // encrypt_app before Established emits nothing, a
             // permissive ClientHello (legacy_version 0x0301) and
@@ -700,14 +723,14 @@ pub fn run() {
                     body.extend_from_slice(&exts);
                     let mut msg = alloc::vec![
                         1u8,
-                        (body.len() >> 16) as u8,
-                        (body.len() >> 8) as u8,
-                        body.len() as u8,
+                        ((body.len() >> 16) & 0xff) as u8,
+                        ((body.len() >> 8) & 0xff) as u8,
+                        (body.len() & 0xff) as u8,
                     ];
                     msg.extend_from_slice(&body);
                     let mut rec = alloc::vec![
                         22u8, 0x03, 0x03,
-                        (msg.len() >> 8) as u8, msg.len() as u8,
+                        ((msg.len() >> 8) & 0xff) as u8, (msg.len() & 0xff) as u8,
                     ];
                     rec.extend_from_slice(&msg);
                     rec
@@ -737,8 +760,13 @@ pub fn run() {
             }
             t.check(
                 "vnc tls cert deterministic",
-                id1.cert_der == id2.cert_der
-                    && crate::tls::server::fingerprint(&id1.cert_der).len() == 95,
+                match (&id1, &id2) {
+                    (Some(id1), Some(id2)) => {
+                        id1.cert_der == id2.cert_der
+                            && crate::tls::server::fingerprint(&id1.cert_der).len() == 95
+                    }
+                    _ => false,
+                },
             );
         }
         let prev = alloc::vec![0u32; 128 * 64];
@@ -757,5 +785,4 @@ pub fn run() {
         t.fail,
         if t.fail == 0 { "" } else { " — see FAIL lines above" }
     );
-    let _ = format!("");
 }
