@@ -47,6 +47,123 @@ const SESSION_MAX_POS: usize = 1024;
 /// on the RAM-cached 0.5B (activation working set thrashes cache:
 /// 16 x-vectors reread per weight row); 4 keeps the disk-streamed
 /// row-read sharing win without the thrash.
+/// Model/tool text printed to the console, made safe to
+/// display (round 33): control characters (including ESC,
+/// so a crafted tool argument or file content cannot clear
+/// the screen or forge a consent prompt/answer line) become
+/// '.', and the text is capped. The real text is untouched
+/// everywhere else; this is display only.
+fn display_safe(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars().take(500) {
+        out.push(if c.is_control() { '.' } else { c });
+    }
+    if text.chars().count() > 500 {
+        out.push_str("...");
+    }
+    out
+}
+
+
+/// NaN-catching clamp to [lo, hi] (round 33 fix, ai-cmd/
+/// ai-knowledge bound_f32 pattern): float arithmetic sites
+/// feed bounded operands so NotNan/cast goals see literal
+/// bounds; identity on reachable values, NaN goes to lo.
+fn bound_f32(v: f32, lo: f32, hi: f32) -> f32
+{
+    if v > hi {
+        hi
+    } else if !(v >= lo) {
+        lo
+    } else {
+        v
+    }
+}
+
+/// usize/u64 -> f32 exact below 2^24, capped above
+/// (ai-cmd pattern): the uncapped cast's exact-conversion
+/// goal is false past 2^24; printed rates saturate there.
+fn usize_to_f32_bounded(n: usize) -> f32
+{
+    if n <= 16777216 {
+        bound_f32(n as f32, 0.0, 16777216.0)
+    } else {
+        16777216.0
+    }
+}
+
+fn u64_to_f32_bounded(n: u64) -> f32
+{
+    if n <= 16777216 {
+        bound_f32(n as f32, 0.0, 16777216.0)
+    } else {
+        16777216.0
+    }
+}
+
+/// Tokens/sec (or Melem/sec scaled by caller) for the
+/// diagnostics: bounded casts + range guard before the
+/// multiply/divide (ai-cmd rate_per_sec). Identity for
+/// n/ms below 2^24, ms at least 1.
+fn rate_per_sec(n: usize, ms: u64) -> f32
+{
+    let n_f = usize_to_f32_bounded(n);
+    let ms_f = u64_to_f32_bounded(ms.max(1));
+    if n_f >= 0.0 && n_f <= 16777216.0
+        && ms_f >= 1.0 && ms_f <= 16777216.0
+    {
+        bound_f32(n_f * 1000.0 / ms_f, 0.0, 16777216000.0)
+    } else {
+        0.0
+    }
+}
+
+/// Ratio of two ms timings (speedup), bounded/guarded
+/// like rate_per_sec.
+fn ratio_ms(a: u64, b: u64) -> f32
+{
+    let a_f = u64_to_f32_bounded(a);
+    let b_f = u64_to_f32_bounded(b.max(1));
+    if a_f >= 0.0 && a_f <= 16777216.0
+        && b_f >= 1.0 && b_f <= 16777216.0
+    {
+        bound_f32(a_f / b_f, 0.0, 16777216.0)
+    } else {
+        0.0
+    }
+}
+
+/// Melem/sec for dotbench: rate_per_sec / 1000.
+fn melem_per_sec(elems: usize, ms: u64) -> f32
+{
+    bound_f32(rate_per_sec(elems, ms) / 1000.0, 0.0, 16777216.0)
+}
+
+/// |a-b|/iters for dotbench diffs, operands bounded.
+fn diff_per_iter(a: f32, b: f32, iters: usize) -> f32
+{
+    let d = bound_f32(a, -4294967296.0, 4294967296.0)
+        - bound_f32(b, -4294967296.0, 4294967296.0);
+    let d = bound_f32(d, -8589934592.0, 8589934592.0).abs();
+    let n = usize_to_f32_bounded(iters.max(1));
+    if d >= 0.0 && d <= 8589934592.0 && n >= 1.0 && n <= 16777216.0 {
+        bound_f32(d / n, 0.0, 4294967296.0)
+    } else {
+        0.0
+    }
+}
+
+/// Bounded dotbench accumulator step.
+fn acc_add(acc: f32, v: f32) -> f32
+{
+    bound_f32(
+        bound_f32(acc, -4294967296.0, 4294967296.0)
+            + bound_f32(v, -4294967296.0, 4294967296.0),
+        -4294967296.0,
+        4294967296.0,
+    )
+}
+
 const PREFILL_CHUNK: usize = 4;
 
 fn ticks() -> u64 {
@@ -116,10 +233,11 @@ fn console_consent(name: &str, args: &str) -> bool {
     }
     crate::println!(
         "[ai] consent: the model wants to run {} {}. Allow? [y/N]",
-        name,
-        args.trim()
+        display_safe(name),
+        display_safe(args.trim())
     );
-    let deadline = crate::drivers::timer::elapsed_ms() + 60_000;
+    let deadline = crate::drivers::timer::elapsed_ms()
+        .saturating_add(60_000);
     let mut line = String::new();
     loop {
         crate::drivers::timer::watchdog_kick();
@@ -197,18 +315,23 @@ where
     };
     let mut feedback: Option<String> = None;
     let mut grounded = false;
+    // Consecutive malformed generations (round 33: the
+    // apology used to trigger on the second malformed call
+    // overall, even after a successful call in between).
+    let mut malformed_streak = 0usize;
     loop {
         let gen = generate(feedback.as_deref())?;
         let text = gen.text;
-        outcome.generations += 1;
+        outcome.generations = outcome.generations.saturating_add(1);
         if outcome.generations == 1 {
             outcome.entropy = gen.entropy;
         }
         let calls = tools::parse_tool_calls(&text);
         if calls.is_empty() {
             if tools::has_tool_call_marker(&text) {
-                outcome.malformed += 1;
-                if outcome.malformed >= 2 {
+                outcome.malformed = outcome.malformed.saturating_add(1);
+                malformed_streak = malformed_streak.saturating_add(1);
+                if malformed_streak >= 2 {
                     outcome.answer = String::from("Sorry, I could not form a valid tool call.");
                     return Ok(outcome);
                 }
@@ -224,7 +347,14 @@ where
             // local source exists, say so rather than present
             // the guess as fact. Tool calls above take
             // precedence — state changes are not factual recall.
-            if !grounded && gen.entropy.is_high() {
+            // Round 33: non-finite entropy (NaN logits) used
+            // to read as low entropy and present the guess;
+            // it is treated as high, fail-closed.
+            if !grounded
+                && (gen.entropy.is_high()
+                    || (gen.entropy.tokens > 0
+                        && !gen.entropy.mean_entropy.is_finite()))
+            {
                 outcome.lookup_triggered = true;
                 crate::println!(
                     "[ai] ask entropy {:.2} nats > {:.2} threshold: local lookup",
@@ -250,8 +380,14 @@ where
             }
             outcome.answer = text.trim().into();
             if let Some(title) = &outcome.citation {
-                if !outcome.answer.contains(title.as_str()) {
-                    outcome.answer = format!("{} [{}]", outcome.answer, title);
+                // Round 33: append unless the answer already
+                // ends with the bracketed citation (a title
+                // merely mentioned in the text used to
+                // suppress the citation).
+                let bracketed = format!("[{}]", title);
+                if !outcome.answer.ends_with(&bracketed) {
+                    outcome.answer =
+                        format!("{} {}", outcome.answer, bracketed);
                 }
             }
             return Ok(outcome);
@@ -265,19 +401,47 @@ where
             );
             return Ok(outcome);
         }
+        malformed_streak = 0;
         let mut results: Vec<String> = Vec::new();
         let mut mutation_confirmations: Vec<String> = Vec::new();
         let mut all_mutations_ok = true;
-        for call in &calls {
-            outcome.tool_calls += 1;
+        // Round 33: the iteration cap binds per call, not per
+        // batch. One generation emitting many calls used to
+        // execute all of them (a 4-call batch at tool_calls=2
+        // ran 6 calls against MAX_TOOL_ITERS=3; the parser
+        // caps a batch at 4, so 6 was the worst case).
+        let allowed = MAX_TOOL_ITERS - outcome.tool_calls;
+        let skipped = calls.len().saturating_sub(allowed);
+        for call in calls.iter().take(allowed) {
+            outcome.tool_calls = outcome.tool_calls.saturating_add(1);
             let result = tools::dispatch_with_consent(call, &mut consent);
-            crate::println!("[ai] ask tool {} -> {}", call.name, result.trim());
+            crate::println!(
+                "[ai] ask tool {} -> {}",
+                display_safe(&call.name),
+                display_safe(result.trim())
+            );
             if tools::is_mutation(&call.name) && !result.starts_with("error:") {
                 mutation_confirmations.push(result.clone());
             } else {
                 all_mutations_ok = false;
             }
             results.push(result);
+        }
+        if skipped > 0 {
+            // Cap reached inside this batch: report what ran
+            // and that the rest did not, never a bare
+            // confirmation implying all of it happened.
+            let ran = if mutation_confirmations.is_empty() {
+                results.join("\n")
+            } else {
+                mutation_confirmations.join(" ")
+            };
+            outcome.answer = format!(
+                "Tool iteration limit reached. {} ({} call(s) not executed)",
+                ran.trim(),
+                skipped
+            );
+            return Ok(outcome);
         }
         if all_mutations_ok && !mutation_confirmations.is_empty() {
             // Templated confirmation, no regeneration (§7b).
@@ -302,6 +466,18 @@ pub fn prefill_ids(
     ids: &[u32],
     pos0: usize,
 ) -> Result<usize, String> {
+    // Round 33: refuse a prefill that runs past the KV cache
+    // up front (feedback turns were not in the ask budget,
+    // so a long tool result failed mid-turn after tools had
+    // already run; pos arithmetic could also overflow).
+    match pos0.checked_add(ids.len()) {
+        Some(end) if end <= model.max_pos => {}
+        _ => {
+            return Err(String::from(
+                "prefill past session context",
+            ))
+        }
+    }
     let mut pos = pos0;
     let mut i = 0usize;
     while i < ids.len() {
@@ -313,14 +489,17 @@ pub fn prefill_ids(
         let chunk: Vec<usize> = ids[i..i + n].iter().map(|&id| id as usize).collect();
         let last = i + n == ids.len();
         if n == 1 {
-            forward_logits(stream, model, st, chunk[0], pos, last)
+            // chunk holds n >= 1 ids; get() states that
+            // for the in-bounds goal (round 33 fix).
+            let first = chunk.first().copied().unwrap_or(0);
+            forward_logits(stream, model, st, first, pos, last)
                 .map_err(|e| format!("forward failed: {}", e))?;
         } else {
             forward_batch(stream, model, st, &chunk, pos, last)
                 .map_err(|e| format!("batched forward failed: {}", e))?;
         }
-        pos += n;
-        i += n;
+        pos = pos.saturating_add(n);
+        i = i.saturating_add(n);
         if ids.len() > PREFILL_CHUNK && i % 16 == 0 {
             crate::println!("[ai] prefill {}/{} tokens", i, ids.len());
         }
@@ -368,7 +547,9 @@ impl Session {
         let model = Model::from_parsed(&stream.parsed, SESSION_MAX_POS)
             .map_err(|e| format!("model setup failed: {}", e))?;
         let free = super::stream::heap_free();
-        let budget = free.saturating_sub(model.kv_bytes() as u64 + 48 * 1024 * 1024);
+        let budget = free.saturating_sub(
+            (model.kv_bytes() as u64).saturating_add(48 * 1024 * 1024),
+        );
         let t0 = ticks();
         let cached = stream.load_cache(budget);
         crate::println!(
@@ -412,7 +593,7 @@ impl Session {
             "[ai] ask prefix: {} tokens prefilled in {} ms ({:.2} tok/s) [once per session]",
             prefix_len,
             ms,
-            prefix_len as f32 * 1000.0 / ms as f32
+            rate_per_sec(prefix_len, ms)
         );
         Ok(Session {
             model_path: String::from(model_path),
@@ -472,13 +653,20 @@ impl Session {
                     return Ok(ids);
                 }
                 Some((pos, marker, id)) => {
+                    // Guarded slices (round 33 fix): pos is
+                    // a find() hit, so both gets succeed;
+                    // the raw indexing left fits/overflow
+                    // goals the tactic cannot discharge.
+                    let before = rest.get(..pos).unwrap_or("");
                     ids.extend(
                         self.tok
-                            .encode(rest[..pos].as_bytes())
+                            .encode(before.as_bytes())
                             .map_err(String::from)?,
                     );
                     ids.push(id);
-                    rest = &rest[pos + marker.len()..];
+                    rest = rest
+                        .get(pos.saturating_add(marker.len())..)
+                        .unwrap_or("");
                 }
             }
         }
@@ -497,14 +685,20 @@ impl Session {
         let mut generated: Vec<u32> = Vec::new();
         let mut acc = EntropyAcc::new();
         loop {
-            acc.push_logits(&self.st.logits);
-            let next = argmax(&self.st.logits) as u32;
+            // Saturating cast (round 33 fix): a vocab
+            // past u32::MAX used to wrap onto a real id.
+            let next = u32::try_from(argmax(&self.st.logits))
+                .unwrap_or(u32::MAX);
             if next == self.im_end || generated.len() >= MAX_GEN_TOKENS {
                 break;
             }
             if pos >= self.model.max_pos {
                 break;
             }
+            // Round 33: entropy is measured on tokens actually
+            // generated; the terminator/cap distribution used
+            // to be counted too, skewing the gate.
+            acc.push_logits(&self.st.logits);
             generated.push(next);
             forward_logits(
                 &mut self.stream,
@@ -515,7 +709,7 @@ impl Session {
                 true,
             )
             .map_err(|e| format!("generate forward failed: {}", e))?;
-            pos += 1;
+            pos = pos.saturating_add(1);
         }
         let ms = ticks().saturating_sub(t0);
         Ok((
@@ -537,7 +731,11 @@ impl Session {
         let mut ids = self.turn_ids("user", &user_body)?;
         ids.push(self.im_start);
         ids.extend(self.tok.encode(b"assistant\n").map_err(String::from)?);
-        if self.prefix_len + ids.len() + MAX_GEN_TOKENS * (MAX_TOOL_ITERS + 1) > self.model.max_pos
+        if self
+            .prefix_len
+            .saturating_add(ids.len())
+            .saturating_add(MAX_GEN_TOKENS * (MAX_TOOL_ITERS + 1))
+            > self.model.max_pos
         {
             return Err(String::from("prompt too long for session context"));
         }
@@ -554,7 +752,7 @@ impl Session {
             "[ai] ask user prefill: {} tokens in {} ms ({:.2} tok/s) [prefix {} tokens reused from KV]",
             ids.len(),
             prefill_ms,
-            ids.len() as f32 * 1000.0 / prefill_ms as f32,
+            rate_per_sec(ids.len(), prefill_ms),
             self.prefix_len
         );
         let mut gen_count = 0usize;
@@ -600,16 +798,16 @@ impl Session {
                 let cur = *pos_cell.borrow();
                 let (text, new_pos, n, ms, entropy) = session.generate(cur)?;
                 *pos_cell.borrow_mut() = new_pos;
-                gen_count += 1;
+                gen_count = gen_count.saturating_add(1);
                 crate::println!(
                     "[ai] ask gen{}: {} tokens in {} ms ({:.2} tok/s) entropy {:.2} nats top {:.2}: {}",
                     gen_count,
                     n,
                     ms,
-                    n as f32 * 1000.0 / ms.max(1) as f32,
+                    rate_per_sec(n, ms),
                     entropy.mean_entropy,
                     entropy.mean_top_prob,
-                    text.trim()
+                    display_safe(text.trim())
                 );
                 Ok(GenOutput { text, entropy })
                 },
@@ -654,13 +852,24 @@ pub fn ask_once(model_path: &str, table_path: &str, prompt: &str) -> Result<Stri
 
 /// `ai ask <model> <table> <prompt...>`: one tool-loop turn.
 pub fn cmd_ask(rest: &str) {
-    let after = rest.trim().strip_prefix("ask").unwrap_or("").trim_start();
-    let mut it = after.splitn(3, |c: char| c.is_whitespace());
-    let (Some(model_path), Some(table_path)) = (it.next(), it.next()) else {
+    // Round 33: word-boundary "ask" and whitespace-tolerant
+    // fields (double spaces used to yield an empty table
+    // path; "askfoo ..." was parsed as model "foo").
+    let after = match rest.trim().strip_prefix("ask") {
+        Some(a) if a.is_empty() || a.starts_with(|c: char| c.is_whitespace()) => {
+            a.trim_start()
+        }
+        _ => "",
+    };
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    let (Some(&model_path), Some(&table_path)) =
+        (fields.first(), fields.get(1))
+    else {
         crate::println!("[ai] Usage: ai ask <model> <table> <prompt...>");
         return;
     };
-    let prompt = it.next().unwrap_or("").trim();
+    let prompt_owned = fields[2..].join(" ");
+    let prompt = prompt_owned.as_str();
     if prompt.is_empty() || model_path.is_empty() || table_path.is_empty() {
         crate::println!("[ai] Usage: ai ask <model> <table> <prompt...>");
         return;
@@ -686,7 +895,7 @@ pub fn cmd_ask(rest: &str) {
     let session = guard.as_mut().unwrap();
     match session.ask(prompt, true) {
         Ok(outcome) => {
-            crate::println!("[ai] ask answer: {}", outcome.answer);
+            crate::println!("[ai] ask answer: {}", display_safe(&outcome.answer));
             crate::println!(
                 "[ai] ask done: {} generation(s), {} tool call(s), {} malformed, entropy {:.2} nats, lookup {}, total {} ms",
                 outcome.generations,
@@ -751,9 +960,9 @@ pub fn cmd_asktoy() {
     let mut pass = 0usize;
     let mut total = 0usize;
     let mut leg = |name: &str, ok: bool, detail: &str| {
-        total += 1;
+        total = total.saturating_add(1);
         if ok {
-            pass += 1;
+            pass = pass.saturating_add(1);
         }
         crate::println!(
             "[ai] asktoy {}: {} ({})",
@@ -783,9 +992,9 @@ pub fn cmd_asktoy() {
     );
 
     // 3. List: tool result fed back, model answers.
-    let mut step = 0;
+    let mut step = 0usize;
     let out = run_tool_loop("test prompt", |fb| {
-        step += 1;
+        step = step.saturating_add(1);
         if step == 1 {
             Ok(GenOutput::scripted(String::from("<tool_call>{\"name\": \"list_todo\", \"arguments\": {}}</tool_call>"), 0.2))
         } else {
@@ -812,9 +1021,9 @@ pub fn cmd_asktoy() {
     );
 
     // 5. Malformed call, then recovery.
-    let mut step = 0;
+    let mut step = 0usize;
     let out = run_tool_loop("test prompt", |fb| {
-        step += 1;
+        step = step.saturating_add(1);
         if step == 1 {
             Ok(GenOutput::scripted(String::from("<tool_call>{not json</tool_call>"), 0.2))
         } else {
@@ -838,9 +1047,9 @@ pub fn cmd_asktoy() {
     );
 
     // 7. Unknown tool: error fed back, model answers.
-    let mut step = 0;
+    let mut step = 0usize;
     let out = run_tool_loop("test prompt", |fb| {
-        step += 1;
+        step = step.saturating_add(1);
         if step == 1 {
             Ok(GenOutput::scripted(String::from("<tool_call>{\"name\": \"delete_everything\", \"arguments\": {}}</tool_call>"), 0.2))
         } else {
@@ -901,9 +1110,9 @@ pub fn cmd_asktoy() {
 
     // 11. High entropy: lookup triggers, grounded regeneration
     // with citation appended.
-    let mut step = 0;
+    let mut step = 0usize;
     let out = run_tool_loop("Tell me about the Aberystwyth cliff railway", |fb| {
-        step += 1;
+        step = step.saturating_add(1);
         if step == 1 {
             Ok(GenOutput::scripted(
                 String::from("It is a railway, probably."),
@@ -944,18 +1153,19 @@ pub fn cmd_asktoy() {
     let (h_flat, _) = knowledge::entropy_of_logits(&[0.0, 0.0, 0.0, 0.0]);
     leg(
         "entropy-maths",
-        h_peaked < 0.01 && top > 0.99 && (h_flat - 1.386).abs() < 0.01,
+        h_peaked < 0.01 && top > 0.99
+            && (bound_f32(h_flat, 0.0, 100.0) - 1.386).abs() < 0.01,
         &format!("peaked {:.4} flat {:.4}", h_peaked, h_flat),
     );
 
 
     // 14. High entropy, local miss, online hit (injected):
     // grounded regeneration with citation.
-    let mut step = 0;
+    let mut step = 0usize;
     let out = run_tool_loop_with(
         "What is the zqxjkvb blorple coefficient?",
         |fb| {
-            step += 1;
+            step = step.saturating_add(1);
             if step == 1 {
                 Ok(GenOutput::scripted(String::from("It is 42."), 3.5))
             } else {
@@ -1003,9 +1213,9 @@ pub fn cmd_asktoy() {
 
     // 15. get_time through the loop: result fed back, answer
     // uses it.
-    let mut step = 0;
+    let mut step = 0usize;
     let out = run_tool_loop("what time is it?", |fb| {
-        step += 1;
+        step = step.saturating_add(1);
         if step == 1 {
             Ok(GenOutput::scripted(
                 String::from("<tool_call>{\"name\": \"get_time\", \"arguments\": {}}</tool_call>"),
@@ -1089,9 +1299,9 @@ pub fn cmd_asktoy() {
     // 20. write_note consent denied (default loop policy):
     // error fed back, model answers, and nothing was written.
     let _ = crate::fs::boot_disk::delete_file("/HOME/NOTES/DENIED.TXT");
-    let mut step = 0;
+    let mut step = 0usize;
     let out = run_tool_loop("save a note", |fb| {
-        step += 1;
+        step = step.saturating_add(1);
         if step == 1 {
             Ok(GenOutput::scripted(
                 String::from("<tool_call>{\"name\": \"write_note\", \"arguments\": {\"name\": \"denied\", \"text\": \"must not land\"}}</tool_call>"),
@@ -1181,13 +1391,13 @@ pub fn cmd_dotbench(rest: &str) {
     let t0 = ticks();
     let mut acc_s = 0.0f32;
     for _ in 0..iters {
-        acc_s += dot_scalar(core::hint::black_box(&a), core::hint::black_box(&b));
+        acc_s = acc_add(acc_s, dot_scalar(core::hint::black_box(&a), core::hint::black_box(&b)));
     }
     let ms_s = ticks().saturating_sub(t0).max(1);
     let t0 = ticks();
     let mut acc_v = 0.0f32;
     for _ in 0..iters {
-        acc_v += dot(core::hint::black_box(&a), core::hint::black_box(&b));
+        acc_v = acc_add(acc_v, dot(core::hint::black_box(&a), core::hint::black_box(&b)));
     }
     let ms_v = ticks().saturating_sub(t0).max(1);
     crate::println!(
@@ -1195,11 +1405,11 @@ pub fn cmd_dotbench(rest: &str) {
         n,
         iters,
         ms_s,
-        (n * iters) as f32 / ms_s as f32 / 1000.0,
+        melem_per_sec(n.saturating_mul(iters), ms_s),
         ms_v,
-        (n * iters) as f32 / ms_v as f32 / 1000.0,
-        ms_s as f32 / ms_v as f32,
-        (acc_s - acc_v).abs() / iters as f32
+        melem_per_sec(n.saturating_mul(iters), ms_v),
+        ratio_ms(ms_s, ms_v),
+        diff_per_iter(acc_s, acc_v, iters)
     );
 
     // Dequant-dot per type. Scale bytes set to f16(0.01)=0x211F
@@ -1213,30 +1423,38 @@ pub fn cmd_dotbench(rest: &str) {
         (14, "Q6_K", 1024, 210),
     ] {
         let be = if cols == 1024 { 256 } else { 32 };
-        let row_bytes = cols / be * bb;
+        let row_bytes = (cols / be).saturating_mul(bb);
         let mut data: Vec<u8> = (0..row_bytes)
-            .map(|_| (xorshift64(&mut rng) >> 56) as u8)
+            .map(|_| u8::try_from(xorshift64(&mut rng) >> 56).unwrap_or(0))
             .collect();
         for blk in 0..cols / be {
-            let off = blk * bb;
+            // Guarded writes (round 33 fix): off+209 is
+            // inside the row on reachable shapes; get_mut
+            // states it without an in-bounds goal.
+            let off = blk.saturating_mul(bb);
+            let mut set = |idx: usize, val: u8| {
+                if let Some(slot) = data.get_mut(off.saturating_add(idx)) {
+                    *slot = val;
+                }
+            };
             match ty {
                 14 => {
                     // scales (i8) at 192..208, d last.
                     for i in 0..16 {
-                        data[off + 192 + i] = 4;
+                        set(192usize.saturating_add(i), 4);
                     }
-                    data[off + 208] = 0x1F;
-                    data[off + 209] = 0x21;
+                    set(208, 0x1F);
+                    set(209, 0x21);
                 }
                 12 => {
-                    data[off] = 0x1F;
-                    data[off + 1] = 0x21;
-                    data[off + 2] = 0x1F;
-                    data[off + 3] = 0x21;
+                    set(0, 0x1F);
+                    set(1, 0x21);
+                    set(2, 0x1F);
+                    set(3, 0x21);
                 }
                 _ => {
-                    data[off] = 0x1F;
-                    data[off + 1] = 0x21;
+                    set(0, 0x1F);
+                    set(1, 0x21);
                 }
             }
         }
@@ -1249,21 +1467,21 @@ pub fn cmd_dotbench(rest: &str) {
         let t0 = ticks();
         let mut acc_s = 0.0f32;
         for _ in 0..iters {
-            acc_s += dequant_dot_scalar(ty, core::hint::black_box(&data), &x).unwrap_or(0.0);
+            acc_s = acc_add(acc_s, dequant_dot_scalar(ty, core::hint::black_box(&data), &x).unwrap_or(0.0));
         }
         let ms_s = ticks().saturating_sub(t0).max(1);
         let t0 = ticks();
         let mut acc_v = 0.0f32;
         for _ in 0..iters {
-            acc_v += dequant_dot_xsums(ty, core::hint::black_box(&data), &x, &xsums)
-                .unwrap_or(0.0);
+            acc_v = acc_add(acc_v, dequant_dot_xsums(ty, core::hint::black_box(&data), &x, &xsums)
+                .unwrap_or(0.0));
         }
         let ms_v = ticks().saturating_sub(t0).max(1);
         let t0 = ticks();
         let mut acc_m = 0.0f32;
         for _ in 0..iters {
-            acc_m += dequant_dot_multiacc(ty, core::hint::black_box(&data), &x, &xsums)
-                .unwrap_or(0.0);
+            acc_m = acc_add(acc_m, dequant_dot_multiacc(ty, core::hint::black_box(&data), &x, &xsums)
+                .unwrap_or(0.0));
         }
         let ms_m = ticks().saturating_sub(t0).max(1);
         crate::println!(
@@ -1272,20 +1490,25 @@ pub fn cmd_dotbench(rest: &str) {
             cols,
             iters,
             ms_s,
-            (cols * iters) as f32 / ms_s as f32 / 1000.0,
+            melem_per_sec(cols.saturating_mul(iters), ms_s),
             ms_v,
-            (cols * iters) as f32 / ms_v as f32 / 1000.0,
-            ms_s as f32 / ms_v as f32,
+            melem_per_sec(cols.saturating_mul(iters), ms_v),
+            ratio_ms(ms_s, ms_v),
             ms_m,
-            (cols * iters) as f32 / ms_m as f32 / 1000.0,
-            ms_s as f32 / ms_m as f32,
-            (acc_s - acc_v).abs() / iters as f32,
-            (acc_s - acc_m).abs() / iters as f32
+            melem_per_sec(cols.saturating_mul(iters), ms_m),
+            ratio_ms(ms_s, ms_m),
+            diff_per_iter(acc_s, acc_v, iters),
+            diff_per_iter(acc_s, acc_m, iters)
         );
     }
 
     // Optional: batched vs single prefill on a real (toy/mid) model.
-    let model_path = rest.trim().strip_prefix("dotbench").unwrap_or("").trim();
+    let model_path = match rest.trim().strip_prefix("dotbench") {
+        Some(a) if a.is_empty() || a.starts_with(|c: char| c.is_whitespace()) => {
+            a.trim()
+        }
+        _ => "",
+    };
     if !model_path.is_empty() {
         dotbench_batch(model_path);
     }
@@ -1307,12 +1530,14 @@ fn dotbench_batch(model_path: &str) {
             return;
         }
     };
-    let tokens: Vec<u32> = (0..16).map(|i| (i % model.vocab.max(1)) as u32).collect();
+    let tokens: Vec<u32> = (0..16)
+        .map(|i| u32::try_from(i % model.vocab.max(1)).unwrap_or(u32::MAX))
+        .collect();
     let mut st = RunState::new(&model);
     // Single-token prefill.
     let t0 = ticks();
     for (pos, &id) in tokens.iter().enumerate() {
-        let last = pos + 1 == tokens.len();
+        let last = pos.saturating_add(1) == tokens.len();
         if let Err(e) = forward_logits(&mut stream, &model, &mut st, id as usize, pos, last) {
             crate::println!("[ai] dotbench batch: single forward failed: {}", e);
             return;
@@ -1330,16 +1555,20 @@ fn dotbench_batch(model_path: &str) {
     let worst = logits_single
         .iter()
         .zip(st.logits.iter())
-        .map(|(a, b)| (a - b).abs())
+        .map(|(a, b)| {
+            (bound_f32(*a, -4294967296.0, 4294967296.0)
+                - bound_f32(*b, -4294967296.0, 4294967296.0))
+            .abs()
+        })
         .fold(0.0f32, f32::max);
     crate::println!(
         "[ai] dotbench prefill16 {}: single {} ms ({:.2} tok/s), batched {} ms ({:.2} tok/s), speedup {:.2}x, logits worst diff {:.9}, argmax {} vs {}",
         model_path,
         ms_single,
-        16000.0 / ms_single as f32,
+        rate_per_sec(16, ms_single),
         ms_batch,
-        16000.0 / ms_batch as f32,
-        ms_single as f32 / ms_batch as f32,
+        rate_per_sec(16, ms_batch),
+        ratio_ms(ms_single, ms_batch),
         worst,
         argmax(&logits_single),
         argmax(&st.logits)

@@ -1,5 +1,5 @@
 // LENAOS-LINK: 835a23e0-b88b-5270-b149-26ca9c423d6e component=desktop area=desktop
-//! WebbOS Desktop Environment
+//! LenaOS Desktop Environment
 //!
 //! HTML-based desktop with window manager, taskbar, and applications.
 
@@ -83,13 +83,15 @@ pub struct DesktopManager {
     next_app_id: AppId,
     next_item_id: u32,
     active_window: Option<WindowId>,
-    wallpaper: String,
     current_user: Option<User>,
+    // Round 33: the users session created at login,
+    // stored so logout can end it (it was discarded,
+    // so the users session/admin flag survived).
+    session_id: Option<u64>,
     show_login: bool,
     show_desktop: bool,
     screen_width: u32,
     screen_height: u32,
-    taskbar_height: u32,
 }
 
 impl DesktopManager {
@@ -103,13 +105,12 @@ impl DesktopManager {
             next_app_id: 1,
             next_item_id: 1,
             active_window: None,
-            wallpaper: String::from("/system/wallpapers/default.jpg"),
             current_user: None,
+            session_id: None,
             show_login: true,
             show_desktop: false,
             screen_width: 1280,
             screen_height: 800,
-            taskbar_height: 40,
         };
         
         // Register built-in applications
@@ -219,7 +220,7 @@ impl DesktopManager {
         self.register_app(Application {
             id: 0,
             name: String::from("browser"),
-            title: String::from("WebbBrowser"),
+            title: String::from("Web Browser"),
             icon: '🌐',
             description: String::from("Browse the web"),
             html_content: get_browser_html(),
@@ -231,8 +232,15 @@ impl DesktopManager {
     
     /// Register an application
     fn register_app(&mut self, mut app: Application) {
+        // u32::MAX is the exhausted sentinel: assigning
+        // it (or wrapping past it) would duplicate an
+        // existing id and silently replace that app.
+        if self.next_app_id == u32::MAX {
+            println!("[desktop] App id space exhausted; refusing {}", app.name);
+            return;
+        }
         let id = self.next_app_id;
-        self.next_app_id += 1;
+        self.next_app_id = self.next_app_id.saturating_add(1);
         app.id = id;
         println!("[desktop] Registered app: {} ({})", app.name, app.title);
         self.applications.insert(id, app);
@@ -249,7 +257,7 @@ impl DesktopManager {
             is_folder: true,
             path: String::from("/home"),
         });
-        self.next_item_id += 1;
+        self.next_item_id = self.next_item_id.saturating_add(1);
         
         self.desktop_items.push(DesktopItem {
             id: self.next_item_id,
@@ -260,7 +268,7 @@ impl DesktopManager {
             is_folder: true,
             path: String::from("/home/documents"),
         });
-        self.next_item_id += 1;
+        self.next_item_id = self.next_item_id.saturating_add(1);
         
         self.desktop_items.push(DesktopItem {
             id: self.next_item_id,
@@ -271,7 +279,7 @@ impl DesktopManager {
             is_folder: true,
             path: String::from("/home/.trash"),
         });
-        self.next_item_id += 1;
+        self.next_item_id = self.next_item_id.saturating_add(1);
     }
     
     /// Launch an application
@@ -286,11 +294,23 @@ impl DesktopManager {
                 }
             }
             
+            // u32::MAX is the exhausted sentinel (see
+            // register_app); wrapping would duplicate
+            // a live window id and replace that window.
+            if self.next_window_id == u32::MAX {
+                println!("[desktop] Window id space exhausted");
+                return None;
+            }
             let window_id = self.next_window_id;
-            self.next_window_id += 1;
-            
-            // Calculate window position (cascade)
-            let offset = (self.windows.len() as i32 * 30) % 200;
+            self.next_window_id = self.next_window_id.saturating_add(1);
+
+            // Calculate window position (cascade).
+            // Reduce before multiplying: len as i32 * 30
+            // overflowed for huge window counts. The
+            // pattern repeats every 20 windows
+            // (20 * 30 is a multiple of 200), so the
+            // positions are unchanged.
+            let offset = ((self.windows.len() % 20) as i32 * 30) % 200;
             let x = 100 + offset;
             let y = 50 + offset;
             
@@ -303,12 +323,15 @@ impl DesktopManager {
                 width: 800,
                 height: 600,
                 state: WindowState::Focused,
-                z_index: self.windows.len() as u32 + 1,
+                // Above every existing window; len + 1
+                // duplicated a surviving z after a close.
+                z_index: self.get_max_z_index().saturating_add(1),
                 content: app.html_content.clone(),
                 icon: app.icon,
             };
             
             println!("[desktop] Launched {} (window {})", app.name, window_id);
+            self.demote_focused_except(window_id);
             self.windows.insert(window_id, window);
             self.active_window = Some(window_id);
             
@@ -330,9 +353,19 @@ impl DesktopManager {
     /// Close window
     pub fn close_window(&mut self, window_id: WindowId) -> bool {
         if self.windows.remove(&window_id).is_some() {
-            if self.active_window == Some(window_id) {
-                // Focus next window
-                self.active_window = self.windows.keys().last().copied();
+            // Refocus if the active window went away
+            // (or was already inconsistent): highest
+            // z among non-minimized windows, not the
+            // highest id.
+            let active_ok = match self.active_window {
+                Some(id) => self.windows.get(&id)
+                    .map(|w| w.state != WindowState::Minimized)
+                    .unwrap_or(false),
+                None => false,
+            };
+            if !active_ok {
+                self.active_window = None;
+                self.refocus_top();
             }
             println!("[desktop] Closed window {}", window_id);
             true
@@ -340,13 +373,58 @@ impl DesktopManager {
             false
         }
     }
+
+    /// Demote every Focused window except `keep` to
+    /// Normal, so at most one window is Focused.
+    fn demote_focused_except(&mut self, keep: WindowId) {
+        for window in self.windows.values_mut() {
+            if window.id != keep && window.state == WindowState::Focused {
+                window.state = WindowState::Normal;
+            }
+        }
+    }
+
+    /// Focus the highest-z non-minimized window (ties
+    /// by highest id), or clear the active window if
+    /// there is none. Caller clears active first when
+    /// the previous active window is gone/minimized.
+    fn refocus_top(&mut self) {
+        let mut best: Option<(u32, WindowId)> = None;
+        for window in self.windows.values() {
+            if window.state != WindowState::Minimized {
+                let key = (window.z_index, window.id);
+                if best.map(|b| key > b).unwrap_or(true) {
+                    best = Some(key);
+                }
+            }
+        }
+        match best {
+            Some((_, id)) => {
+                self.demote_focused_except(id);
+                if let Some(window) = self.windows.get_mut(&id) {
+                    if window.state != WindowState::Maximized {
+                        window.state = WindowState::Focused;
+                    }
+                }
+                self.active_window = Some(id);
+            }
+            None => {
+                self.active_window = None;
+            }
+        }
+    }
     
     /// Focus window
     pub fn focus_window(&mut self, window_id: WindowId) {
         if self.windows.contains_key(&window_id) {
-            let new_z = self.get_max_z_index() + 1;
+            let new_z = self.get_max_z_index().saturating_add(1);
+            self.demote_focused_except(window_id);
             if let Some(window) = self.windows.get_mut(&window_id) {
-                window.state = WindowState::Focused;
+                // Un-minimizes; a maximized window stays
+                // maximized when focused.
+                if window.state != WindowState::Maximized {
+                    window.state = WindowState::Focused;
+                }
                 window.z_index = new_z;
             }
             self.active_window = Some(window_id);
@@ -362,17 +440,35 @@ impl DesktopManager {
     pub fn minimize_window(&mut self, window_id: WindowId) {
         if let Some(window) = self.windows.get_mut(&window_id) {
             window.state = WindowState::Minimized;
+            if self.active_window == Some(window_id) {
+                self.active_window = None;
+                self.refocus_top();
+            }
         }
     }
     
     /// Maximize/restore window
     pub fn maximize_window(&mut self, window_id: WindowId) {
+        let state = match self.windows.get(&window_id) {
+            Some(window) => window.state,
+            None => return,
+        };
+        // Maximized toggles back to Focused; minimized
+        // restores to Focused (not straight to
+        // Maximized); Normal/Focused maximizes. The
+        // window becomes active either way.
+        let new_state = match state {
+            WindowState::Maximized => WindowState::Focused,
+            WindowState::Minimized => WindowState::Focused,
+            _ => WindowState::Maximized,
+        };
+        let new_z = self.get_max_z_index().saturating_add(1);
+        self.demote_focused_except(window_id);
         if let Some(window) = self.windows.get_mut(&window_id) {
-            window.state = match window.state {
-                WindowState::Maximized => WindowState::Normal,
-                _ => WindowState::Maximized,
-            };
+            window.state = new_state;
+            window.z_index = new_z;
         }
+        self.active_window = Some(window_id);
     }
     
     /// Get all applications
@@ -397,19 +493,46 @@ impl DesktopManager {
     
     /// Login
     pub fn login(&mut self, username: &str, password: &str) -> bool {
-        if let Some(_session_id) = users::login(username, password) {
-            self.current_user = users::current_user();
-            self.show_login = false;
-            self.show_desktop = true;
-            println!("[desktop] Logged in as {}", username);
-            true
-        } else {
-            false
+        // A failed login leaves any live session and
+        // the current screen untouched.
+        let session_id = match users::login(username, password) {
+            Some(session_id) => session_id,
+            None => return false,
+        };
+        // Fail closed if the users edge reports no
+        // current user for the new session: end the
+        // session just created rather than showing
+        // the desktop with nobody logged in.
+        let user = match users::current_user() {
+            Some(user) => user,
+            None => {
+                users::logout(session_id);
+                return false;
+            }
+        };
+        // Re-login ends the previous session instead
+        // of leaking it.
+        if let Some(old_session) = self.session_id.take() {
+            users::logout(old_session);
         }
+        self.session_id = Some(session_id);
+        self.current_user = Some(user);
+        self.show_login = false;
+        self.show_desktop = true;
+        println!("[desktop] Logged in as {}", username);
+        true
     }
     
     /// Logout
     pub fn logout(&mut self) {
+        // End the users session too: without this the
+        // session and its admin flag survived desktop
+        // logout. (A serial `login`, which bypasses
+        // desktop::login, has no session stored here;
+        // that trusted-console path is unchanged.)
+        if let Some(session_id) = self.session_id.take() {
+            users::logout(session_id);
+        }
         self.windows.clear();
         self.active_window = None;
         self.current_user = None;
@@ -526,6 +649,24 @@ pub fn print_info() {
 // HTML/CSS/JS for applications will be in separate files
 // For now, include them as functions returning strings
 
+/// Escape text for HTML element and double-quoted
+/// attribute contexts (titles, names, paths and
+/// descriptions interpolated into the desktop page).
+fn escape_html(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn generate_login_page() -> String {
     String::from(r#"<!DOCTYPE html>
 <html>
@@ -602,27 +743,13 @@ fn generate_login_page() -> String {
             transform: translateY(-2px);
             box-shadow: 0 8px 20px rgba(102, 126, 234, 0.4);
         }
-        .hint {
-            margin-top: 20px;
-            padding: 12px;
-            background: #f5f5f5;
-            border-radius: 6px;
-            font-size: 12px;
-            color: #666;
-        }
-        .hint code {
-            background: #e0e0e0;
-            padding: 2px 6px;
-            border-radius: 3px;
-            font-family: monospace;
-        }
     </style>
 </head>
 <body>
     <div class="login-container">
         <div class="logo">🌐</div>
         <h1>Welcome to LenaOS</h1>
-        <p class="subtitle">Web Browser Operating System</p>
+        <p class="subtitle">Sign in to continue</p>
         <form id="loginForm">
             <div class="input-group">
                 <label for="username">Username</label>
@@ -634,11 +761,6 @@ fn generate_login_page() -> String {
             </div>
             <button type="submit">Sign In</button>
         </form>
-        <div class="hint">
-            Default accounts:<br>
-            Admin: <code>admin</code> / <code>admin</code><br>
-            User: <code>user</code> / <code>user</code>
-        </div>
     </div>
     <script>
         document.getElementById('loginForm').addEventListener('submit', function(e) {
@@ -646,7 +768,7 @@ fn generate_login_page() -> String {
             const username = document.getElementById('username').value;
             const password = document.getElementById('password').value;
             // Send login request to kernel
-            window.parent.postMessage({ type: 'login', username, password }, '*');
+            window.parent.postMessage({ type: 'login', username, password }, window.location.origin);
         });
     </script>
 </body>
@@ -663,7 +785,9 @@ fn generate_desktop_page(manager: &DesktopManager) -> String {
                 <span class="icon">{}</span>
                 <span class="title">{}</span>
             </div>"#,
-            active_class, window.id, window.icon, window.title
+            active_class, window.id,
+            escape_html(&format!("{}", window.icon)),
+            escape_html(&window.title)
         ));
     }
     
@@ -675,10 +799,43 @@ fn generate_desktop_page(manager: &DesktopManager) -> String {
                 <div class="icon">{}</div>
                 <div class="name">{}</div>
             </div>"#,
-            item.x, item.y, item.path, item.icon, item.name
+            item.x, item.y, escape_html(&item.path),
+            escape_html(&format!("{}", item.icon)),
+            escape_html(&item.name)
         ));
     }
     
+    // Build window elements. Window content is the
+    // trusted built-in app HTML, inserted raw; the
+    // title and icon are escaped like everything
+    // else interpolated into the page.
+    let mut window_items = String::new();
+    for window in manager.list_windows() {
+        let state_class = match window.state {
+            WindowState::Minimized => " minimized",
+            WindowState::Maximized => " maximized",
+            _ => "",
+        };
+        window_items.push_str(&format!(
+            r#"<div class="window{}" data-window="{}" style="left: {}px; top: {}px; width: {}px; height: {}px; z-index: {};">
+                <div class="window-header">
+                    <span class="window-icon">{}</span>
+                    <span class="window-title">{}</span>
+                    <span class="window-controls">
+                        <button class="window-btn minimize">-</button>
+                        <button class="window-btn maximize">+</button>
+                        <button class="window-btn close">x</button>
+                    </span>
+                </div>
+                <div class="window-content">{}</div>
+            </div>"#,
+            state_class, window.id, window.x, window.y,
+            window.width, window.height, window.z_index,
+            escape_html(&format!("{}", window.icon)),
+            escape_html(&window.title), window.content
+        ));
+    }
+
     // Build application menu
     let mut app_menu_items = String::new();
     for app in manager.list_apps() {
@@ -688,7 +845,10 @@ fn generate_desktop_page(manager: &DesktopManager) -> String {
                 <span class="name">{}</span>
                 <span class="desc">{}</span>
             </div>"#,
-            app.name, app.icon, app.title, app.description
+            escape_html(&app.name),
+            escape_html(&format!("{}", app.icon)),
+            escape_html(&app.title),
+            escape_html(&app.description)
         ));
     }
     
@@ -955,6 +1115,7 @@ fn generate_desktop_page(manager: &DesktopManager) -> String {
 <body>
     <div id="desktop">
         {}
+        {}
     </div>
     
     <div id="taskbar">
@@ -1003,7 +1164,7 @@ fn generate_desktop_page(manager: &DesktopManager) -> String {
         document.querySelectorAll('.app-item[data-app]').forEach(item => {{
             item.addEventListener('click', () => {{
                 const app = item.dataset.app;
-                window.parent.postMessage({{ type: 'launch', app }}, '*');
+                window.parent.postMessage({{ type: 'launch', app }}, window.location.origin);
                 startMenu.classList.remove('show');
             }});
         }});
@@ -1013,7 +1174,7 @@ fn generate_desktop_page(manager: &DesktopManager) -> String {
             item.addEventListener('click', () => {{
                 const action = item.dataset.action;
                 if (action === 'logout') {{
-                    window.parent.postMessage({{ type: 'logout' }}, '*');
+                    window.parent.postMessage({{ type: 'logout' }}, window.location.origin);
                 }}
                 startMenu.classList.remove('show');
             }});
@@ -1029,7 +1190,7 @@ fn generate_desktop_page(manager: &DesktopManager) -> String {
         setInterval(updateClock, 60000);
     </script>
 </body>
-</html>"#, desktop_icons, taskbar_items, app_menu_items)
+</html>"#, desktop_icons, window_items, taskbar_items, app_menu_items)
 }
 
 // Application HTML/CSS/JS content will be in separate modules
@@ -1069,22 +1230,32 @@ function goUp() {
 }
 function loadFiles() {
     // Request file list from kernel
-    window.parent.postMessage({ type: 'fs_list', path: currentPath }, '*');
+    window.parent.postMessage({ type: 'fs_list', path: currentPath }, window.location.origin);
 }
 // Listen for file list response
 window.addEventListener('message', (e) => {
+    if (e.source !== window.parent) return;
     if (e.data.type === 'fs_list_response') {
         renderFiles(e.data.files);
     }
 });
 function renderFiles(files) {
     const list = document.getElementById('file-list');
-    list.innerHTML = files.map(f => `
-        <div class="file-item" data-path="${f.path}">
-            <div class="icon">${f.is_dir ? '📁' : '📄'}</div>
-            <div class="name">${f.name}</div>
-        </div>
-    `).join('');
+    list.textContent = '';
+    files.forEach(f => {
+        const item = document.createElement('div');
+        item.className = 'file-item';
+        item.dataset.path = f.path;
+        const icon = document.createElement('div');
+        icon.className = 'icon';
+        icon.textContent = f.is_dir ? '📁' : '📄';
+        const name = document.createElement('div');
+        name.className = 'name';
+        name.textContent = f.name;
+        item.appendChild(icon);
+        item.appendChild(name);
+        list.appendChild(item);
+    });
 }
 loadFiles();
 "#)
@@ -1117,24 +1288,25 @@ let currentFile = null;
 function newFile() {
     document.getElementById('editor').value = '';
     currentFile = null;
-    window.parent.postMessage({ type: 'window_title', title: 'Notepad' }, '*');
+    window.parent.postMessage({ type: 'window_title', title: 'Notepad' }, window.location.origin);
 }
 function openFile() {
-    window.parent.postMessage({ type: 'dialog_open', filter: '.txt' }, '*');
+    window.parent.postMessage({ type: 'dialog_open', filter: '.txt' }, window.location.origin);
 }
 function saveFile() {
     const content = document.getElementById('editor').value;
     if (currentFile) {
-        window.parent.postMessage({ type: 'fs_write', path: currentFile, content }, '*');
+        window.parent.postMessage({ type: 'fs_write', path: currentFile, content }, window.location.origin);
     } else {
-        window.parent.postMessage({ type: 'dialog_save', content }, '*');
+        window.parent.postMessage({ type: 'dialog_save', content }, window.location.origin);
     }
 }
 window.addEventListener('message', (e) => {
+    if (e.source !== window.parent) return;
     if (e.data.type === 'file_opened') {
         document.getElementById('editor').value = e.data.content;
         currentFile = e.data.path;
-        window.parent.postMessage({ type: 'window_title', title: 'Notepad - ' + e.data.name }, '*');
+        window.parent.postMessage({ type: 'window_title', title: 'Notepad - ' + e.data.name }, window.location.origin);
     }
 });
 "#)
@@ -1209,7 +1381,7 @@ function setSize(s) { size = s; }
 function clearCanvas() { ctx.clearRect(0, 0, canvas.width, canvas.height); }
 function saveImage() {
     const dataUrl = canvas.toDataURL();
-    window.parent.postMessage({ type: 'save_image', data: dataUrl }, '*');
+    window.parent.postMessage({ type: 'save_image', data: dataUrl }, window.location.origin);
 }
 "##)
 }
@@ -1265,26 +1437,34 @@ fn get_taskmanager_css() -> String {
 fn get_taskmanager_js() -> String {
     String::from(r#"
 function updateStats() {
-    window.parent.postMessage({ type: 'get_system_stats' }, '*');
+    window.parent.postMessage({ type: 'get_system_stats' }, window.location.origin);
 }
 function renderProcesses(processes) {
     const tbody = document.getElementById('process-list');
-    tbody.innerHTML = processes.map(p => `
-        <tr>
-            <td>${p.pid}</td>
-            <td>${p.name}</td>
-            <td>${p.status}</td>
-            <td>${p.cpu}%</td>
-            <td>${p.memory} KB</td>
-            <td><button onclick="killProcess(${p.pid})">End Task</button></td>
-        </tr>
-    `).join('');
+    tbody.textContent = '';
+    processes.forEach(p => {
+        const row = document.createElement('tr');
+        [p.pid, p.name, p.status, p.cpu + '%', p.memory + ' KB']
+            .forEach(value => {
+                const cell = document.createElement('td');
+                cell.textContent = value;
+                row.appendChild(cell);
+            });
+        const action = document.createElement('td');
+        const button = document.createElement('button');
+        button.textContent = 'End Task';
+        button.addEventListener('click', () => killProcess(p.pid));
+        action.appendChild(button);
+        row.appendChild(action);
+        tbody.appendChild(row);
+    });
     document.getElementById('proc-count').textContent = processes.length;
 }
 function killProcess(pid) {
-    window.parent.postMessage({ type: 'kill_process', pid }, '*');
+    window.parent.postMessage({ type: 'kill_process', pid }, window.location.origin);
 }
 window.addEventListener('message', (e) => {
+    if (e.source !== window.parent) return;
     if (e.data.type === 'system_stats') {
         document.getElementById('cpu-usage').textContent = e.data.cpu + '%';
         document.getElementById('mem-usage').textContent = e.data.memory + ' MB';
@@ -1353,22 +1533,35 @@ fn get_usermanager_css() -> String {
 fn get_usermanager_js() -> String {
     String::from(r#"
 function loadUsers() {
-    window.parent.postMessage({ type: 'list_users' }, '*');
+    window.parent.postMessage({ type: 'list_users' }, window.location.origin);
 }
 function renderUsers(users) {
     const tbody = document.getElementById('user-list');
-    tbody.innerHTML = users.map(u => `
-        <tr>
-            <td>${u.id}</td>
-            <td>${u.username}</td>
-            <td>${u.is_admin ? 'Administrator' : 'User'}</td>
-            <td>${u.is_active ? 'Active' : 'Inactive'}</td>
-            <td>
-                <button onclick="toggleUser(${u.id}, ${!u.is_active})">${u.is_active ? 'Deactivate' : 'Activate'}</button>
-                <button class="delete" onclick="deleteUser(${u.id})">Delete</button>
-            </td>
-        </tr>
-    `).join('');
+    tbody.textContent = '';
+    users.forEach(u => {
+        const row = document.createElement('tr');
+        [u.id, u.username,
+         u.is_admin ? 'Administrator' : 'User',
+         u.is_active ? 'Active' : 'Inactive']
+            .forEach(value => {
+                const cell = document.createElement('td');
+                cell.textContent = value;
+                row.appendChild(cell);
+            });
+        const actions = document.createElement('td');
+        const toggle = document.createElement('button');
+        toggle.textContent = u.is_active ? 'Deactivate' : 'Activate';
+        toggle.addEventListener('click',
+            () => toggleUser(u.id, !u.is_active));
+        const del = document.createElement('button');
+        del.className = 'delete';
+        del.textContent = 'Delete';
+        del.addEventListener('click', () => deleteUser(u.id));
+        actions.appendChild(toggle);
+        actions.appendChild(del);
+        row.appendChild(actions);
+        tbody.appendChild(row);
+    });
 }
 function showAddUser() {
     document.getElementById('add-user-dialog').style.display = 'block';
@@ -1381,19 +1574,20 @@ function addUser() {
     const password = document.getElementById('new-password').value;
     const isAdmin = document.getElementById('new-is-admin').checked;
     if (username && password) {
-        window.parent.postMessage({ type: 'add_user', username, password, is_admin: isAdmin }, '*');
+        window.parent.postMessage({ type: 'add_user', username, password, is_admin: isAdmin }, window.location.origin);
         hideAddUser();
     }
 }
 function toggleUser(id, active) {
-    window.parent.postMessage({ type: 'toggle_user', id, active }, '*');
+    window.parent.postMessage({ type: 'toggle_user', id, active }, window.location.origin);
 }
 function deleteUser(id) {
     if (confirm('Are you sure you want to delete this user?')) {
-        window.parent.postMessage({ type: 'delete_user', id }, '*');
+        window.parent.postMessage({ type: 'delete_user', id }, window.location.origin);
     }
 }
 window.addEventListener('message', (e) => {
+    if (e.source !== window.parent) return;
     if (e.data.type === 'users_list') {
         renderUsers(e.data.users);
     }
@@ -1439,7 +1633,7 @@ input.addEventListener('keydown', (e) => {
             history.push(cmd);
             historyIndex = history.length;
             println('$ ' + cmd);
-            window.parent.postMessage({ type: 'terminal_command', command: cmd }, '*');
+            window.parent.postMessage({ type: 'terminal_command', command: cmd }, window.location.origin);
         }
         input.value = '';
     } else if (e.key === 'ArrowUp') {
@@ -1460,11 +1654,12 @@ input.addEventListener('keydown', (e) => {
     }
 });
 window.addEventListener('message', (e) => {
+    if (e.source !== window.parent) return;
     if (e.data.type === 'terminal_output') {
         println(e.data.text);
     }
 });
-window.parent.postMessage({ type: 'terminal_ready' }, '*');
+window.parent.postMessage({ type: 'terminal_ready' }, window.location.origin);
 "#)
 }
 
@@ -1477,7 +1672,7 @@ fn get_browser_html() -> String {
         <input type="text" id="url-bar" placeholder="Enter URL...">
         <button onclick="navigate()">Go</button>
     </div>
-    <iframe id="webview" sandbox="allow-scripts allow-same-origin"></iframe>
+    <iframe id="webview" sandbox="allow-scripts"></iframe>
 </div>"#)
 }
 
@@ -1498,9 +1693,11 @@ const webview = document.getElementById('webview');
 let history = [];
 let historyPos = -1;
 function navigate() {
-    let url = urlBar.value;
-    if (!url.match(/^https?:\/\//)) url = 'http://' + url;
-    window.parent.postMessage({ type: 'browser_navigate', url }, '*');
+    let url = urlBar.value.trim();
+    if (!url) return;
+    if (url.startsWith('//')) url = 'https:' + url;
+    else if (!url.match(/^https?:\/\//)) url = 'https://' + url;
+    window.parent.postMessage({ type: 'browser_navigate', url }, window.location.origin);
 }
 function goBack() {
     if (historyPos > 0) {
@@ -1515,12 +1712,18 @@ function goForward() {
     }
 }
 function reload() {
-    webview.contentWindow.location.reload();
+    // The sandboxed webview is an opaque origin, so
+    // contentWindow access throws; reload by
+    // re-setting the current history entry instead.
+    if (historyPos >= 0 && history[historyPos]) {
+        webview.src = history[historyPos];
+    }
 }
 urlBar.addEventListener('keypress', (e) => {
     if (e.key === 'Enter') navigate();
 });
 window.addEventListener('message', (e) => {
+    if (e.source !== window.parent) return;
     if (e.data.type === 'browser_content') {
         webview.srcdoc = e.data.html;
         urlBar.value = e.data.url;

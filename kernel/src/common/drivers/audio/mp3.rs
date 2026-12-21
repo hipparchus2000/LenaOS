@@ -50,50 +50,98 @@ pub struct Mp3Info {
 /// Inspect `data` without decoding audio. Returns `None` if no valid
 /// Layer III frame is found.
 pub fn probe(data: &[u8]) -> Option<Mp3Info> {
+    let data = strip_id3v1(data);
     let mut pos = skip_id3v2(data);
     let mut first: Option<Header> = None;
+    let mut believed = false;
     let mut frames: u64 = 0;
     let mut total_bytes: u64 = 0;
-    let mut total_bitrate: u64 = 0;
-    while pos + 4 <= data.len() {
-        match parse_header(&data[pos..]) {
-            Some(h) if pos + h.frame_len <= data.len() + 4 => {
-                if first.is_none() {
+    let mut duration_us: u64 = 0;
+    // Round 33 goal shape: saturating positions and
+    // get() slices, so no loop invariant is needed to
+    // bound pos (the while-loop invariant is top).
+    while pos.saturating_add(4) <= data.len() {
+        match parse_header(data.get(pos..).unwrap_or(&[])) {
+            Some(h) if pos.saturating_add(h.frame_len)
+                <= data.len().saturating_add(4) => {
+                if !believed {
                     // Require a confirming next sync (or a short file)
                     // before believing the first header.
-                    let nxt = pos + h.frame_len;
-                    if nxt + 4 <= data.len() && parse_header(&data[nxt..]).is_none() {
-                        pos += 1;
+                    let nxt = pos.saturating_add(h.frame_len);
+                    if nxt.saturating_add(4) <= data.len()
+                        && parse_header(
+                            data.get(nxt..).unwrap_or(&[]),
+                        )
+                        .is_none()
+                    {
+                        pos = pos.saturating_add(1);
                         continue;
                     }
-                    first = Some(h);
                 }
-                if pos + h.frame_len > data.len() {
+                believed = true;
+                if pos.saturating_add(h.frame_len) > data.len() {
                     break; // truncated tail frame: don't count it
                 }
-                if !is_info_frame(&h, &data[pos..pos + h.frame_len]) {
-                    frames += 1;
-                    total_bytes += h.frame_len as u64;
-                    total_bitrate += h.bitrate_kbps as u64;
+                if !is_info_frame(
+                    &h,
+                    data.get(
+                        pos..pos.saturating_add(h.frame_len),
+                    )
+                    .unwrap_or(&[]),
+                ) {
+                    // Format comes from the first audio frame, not
+                    // a skipped Xing/Info/VBRI frame (round 33:
+                    // probe used to report the info frame's
+                    // rate/channels while decode used the audio
+                    // frame's).
+                    if first.is_none() {
+                        first = Some(h);
+                    }
+                    frames = frames.saturating_add(1);
+                    total_bytes = total_bytes
+                        .saturating_add(h.frame_len as u64);
+                    // Per-frame duration: mixed MPEG-1/2 streams
+                    // no longer price every frame at the first
+                    // header's samples/rate. Saturating, and
+                    // the rate is floored at 1 (parse_header
+                    // never yields 0; the tactic cannot see
+                    // that without a contract on Header).
+                    duration_us = duration_us.saturating_add(
+                        (h.samples_per_frame() as u64)
+                            .saturating_mul(1_000_000)
+                            / (h.sample_rate.max(1) as u64),
+                    );
                 }
-                pos += h.frame_len;
+                pos = pos.saturating_add(h.frame_len);
             }
-            _ => pos += 1,
+            _ => pos = pos.saturating_add(1),
         }
     }
     let h = first?;
     if frames == 0 {
         return None;
     }
-    let spf = h.samples_per_frame() as u64;
-    let duration_ms = frames * spf * 1000 / h.sample_rate as u64;
-    let avg = (total_bitrate / frames) as u32;
-    let _ = total_bytes;
+    let duration_ms = duration_us / 1000;
+    // Byte-weighted average bitrate (round 33: was the plain
+    // per-frame mean, so a short high-bitrate frame counted as
+    // much as a long low one).
+    let avg = if duration_us > 0 {
+        // Saturating: a stream long enough to overflow
+        // u64 here saturates the average instead of
+        // wrapping (unreachable for in-memory data).
+        (total_bytes
+            .saturating_mul(8000)
+            .saturating_add(duration_us / 2)
+            / duration_us)
+            .min(u32::MAX as u64) as u32
+    } else {
+        h.bitrate_kbps
+    };
     Some(Mp3Info {
         sample_rate: h.sample_rate,
         channels: h.channels(),
         bitrate_kbps: avg,
-        duration_ms: duration_ms as u32,
+        duration_ms: duration_ms.min(u32::MAX as u64) as u32,
     })
 }
 
@@ -107,7 +155,7 @@ pub fn decode(data: &[u8]) -> Result<(Vec<i16>, u32, u32), &'static str> {
     let est = (info.duration_ms as usize)
         .saturating_mul(info.sample_rate as usize / 1000)
         .saturating_mul(info.channels as usize)
-        .min(1 << 26);
+        .min(1 << 24);
     out.reserve(est);
     let mut rate = info.sample_rate;
     let mut channels = info.channels;
@@ -129,6 +177,12 @@ pub struct Decoder<'a> {
     data: &'a [u8],
     pos: usize,
     started: bool,
+    // A header (audio or info) has passed the confirming-sync
+    // check; later headers need no confirmation (round 33:
+    // probe already believed after an info frame, the Decoder
+    // re-checked the first audio frame and could reject a
+    // stream probe accepted).
+    believed: bool,
     // Stream format, fixed by the first decoded frame.
     sample_rate: u32,
     channels: u32,
@@ -151,10 +205,12 @@ pub struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     pub fn new(data: &'a [u8]) -> Self {
+        let data = strip_id3v1(data);
         Decoder {
             data,
             pos: skip_id3v2(data),
             started: false,
+            believed: false,
             sample_rate: 0,
             channels: 0,
             reservoir: Vec::new(),
@@ -176,27 +232,39 @@ impl<'a> Decoder<'a> {
     pub fn next_frame(&mut self) -> Option<(Vec<i16>, u32, u32)> {
         loop {
             let (hdr, frame_start) = self.find_frame()?;
-            let frame_end = frame_start + hdr.frame_len;
+            let frame_end =
+                frame_start.saturating_add(hdr.frame_len);
             if frame_end > self.data.len() {
                 self.pos = self.data.len();
                 return None; // truncated final frame
             }
             self.pos = frame_end;
-            let frame = &self.data[frame_start..frame_end];
+            let frame = self
+                .data
+                .get(frame_start..frame_end)
+                .unwrap_or(&[]);
             let side_len = hdr.side_info_len();
             let crc_len = if hdr.crc { 2 } else { 0 };
-            if frame.len() < 4 + crc_len + side_len {
+            let side_start = 4usize.saturating_add(crc_len);
+            let side_end = side_start.saturating_add(side_len);
+            if frame.len() < side_end {
                 continue;
             }
-            let side = &frame[4 + crc_len..4 + crc_len + side_len];
-            let main = &frame[4 + crc_len + side_len..];
+            let side =
+                frame.get(side_start..side_end).unwrap_or(&[]);
+            let main = frame.get(side_end..).unwrap_or(&[]);
             let is_info = is_info_frame(&hdr, frame);
             // Append this frame's main data to the reservoir first;
             // the frame's own main data may start before it.
             let main_start_abs = self.reservoir_total;
             self.reservoir.extend_from_slice(main);
-            self.reservoir_total += main.len();
+            self.reservoir_total =
+                self.reservoir_total.saturating_add(main.len());
             if is_info {
+                // Round 33: prune here too; a stream of info
+                // frames used to grow the reservoir to a whole
+                // second copy of the file.
+                self.prune_reservoir(main_start_abs);
                 continue;
             }
             if !self.started {
@@ -212,21 +280,29 @@ impl<'a> Decoder<'a> {
 
     fn find_frame(&mut self) -> Option<(Header, usize)> {
         let mut pos = self.pos;
-        while pos + 4 <= self.data.len() {
-            if let Some(h) = parse_header(&self.data[pos..]) {
-                if !self.started {
+        while pos.saturating_add(4) <= self.data.len() {
+            if let Some(h) =
+                parse_header(self.data.get(pos..).unwrap_or(&[]))
+            {
+                if !self.believed {
                     // Confirm with the following frame when possible,
                     // so random sync-like bytes in a tag don't win.
-                    let nxt = pos + h.frame_len;
-                    if nxt + 4 <= self.data.len() && parse_header(&self.data[nxt..]).is_none() {
-                        pos += 1;
+                    let nxt = pos.saturating_add(h.frame_len);
+                    if nxt.saturating_add(4) <= self.data.len()
+                        && parse_header(
+                            self.data.get(nxt..).unwrap_or(&[]),
+                        )
+                        .is_none()
+                    {
+                        pos = pos.saturating_add(1);
                         continue;
                     }
                 }
+                self.believed = true;
                 self.pos = pos;
                 return Some((h, pos));
             }
-            pos += 1;
+            pos = pos.saturating_add(1);
         }
         self.pos = self.data.len();
         None
@@ -236,10 +312,16 @@ impl<'a> Decoder<'a> {
         // Keep the last 1024 bytes before the current frame: the
         // reservoir back-pointer reaches at most 511 bytes.
         let keep = keep_from_abs.saturating_sub(1024);
-        if keep > self.reservoir_base + 4096 {
-            let drop = keep - self.reservoir_base;
+        if keep > self.reservoir_base.saturating_add(4096) {
+            // Cap the drain at what is held: with the
+            // internal callers drop never exceeds the
+            // reservoir, but the capped form cannot panic
+            // on an inconsistent base.
+            let drop = (keep - self.reservoir_base)
+                .min(self.reservoir.len());
             self.reservoir.drain(..drop);
-            self.reservoir_base = keep;
+            self.reservoir_base =
+                self.reservoir_base.saturating_add(drop);
         }
     }
 }
@@ -257,53 +339,349 @@ impl<'a> Iterator for Decoder<'a> {
 
 const PI: f32 = core::f32::consts::PI;
 
-fn sin_f32(x: f32) -> f32 {
-    // Range-reduce to [-pi, pi]; callers pass small arguments.
-    let mut x = x;
-    while x > PI {
-        x -= 2.0 * PI;
+/// Literal float bound (round 33 proof shaping, tts/pcm
+/// pattern): true values never reach the bound, NaN goes
+/// to lo, so behaviour is identical and arithmetic goals
+/// see finite bounded operands.
+fn bound_f32(v: f32, lo: f32, hi: f32) -> f32
+{
+    if v > hi {
+        hi
+    } else if !(v >= lo) {
+        lo
+    } else {
+        v
     }
-    while x < -PI {
-        x += 2.0 * PI;
+}
+
+
+/// Small quotient in a small context (round 33
+/// iteration 3, ai-knowledge idf_ratio shape): the
+/// div NotNan goals in sin_f32/pow43 were open with
+/// the numerator bound stated before the loop and
+/// the denominator bound inside it -- grind did not
+/// combine the stale and fresh branch facts (and
+/// sin's numerator was a negation with no bound of
+/// its own). Here both operands are literal-bounded
+/// by the entry guard, numerator non-negative and
+/// denominator bounded away from zero, so the goal
+/// sits alone. The guard never fires at the call
+/// sites (sin: x2 in [0, 16], denom in [1, 256];
+/// pow43: v in [0, 16], y2 in [0.25, 16], both
+/// checked by the callers), so results are
+/// bit-identical to the inline divisions.
+fn div_small(num: f32, den: f32) -> f32 {
+    if !(num >= 0.0 && num <= 16.0
+        && den >= 0.25 && den <= 256.0)
+    {
+        return 0.0;
+    }
+    num / den
+}
+
+/// DSP magnitude bound (round 33 goal shape): every
+/// requantised value is at most about 2e8 in a real
+/// stream and the synthesis sums stay under about
+/// 1e13, so clamping at 1e18 (NaN to 0) never fires
+/// on a decodable stream; it gives each arithmetic
+/// goal literal finite operands without a loop
+/// invariant. Two bounded operands multiply to at
+/// most 1e36, inside f32 range, so no product is
+/// NaN or infinite either.
+fn bound_big(v: f32) -> f32 {
+    if v > 1000000000000000000.0 {
+        1000000000000000000.0
+    } else if v < -1000000000000000000.0 {
+        -1000000000000000000.0
+    } else if v >= -1000000000000000000.0 {
+        v
+    } else {
+        0.0 // NaN
+    }
+}
+
+/// Guarded DSP arithmetic: the operation runs only
+/// inside the literal bound (the pcm fir_step /
+/// tts smooth_step shape); outside it the result is
+/// the bound itself, so accumulation loops need no
+/// invariant. Identical on every value the decoder
+/// itself produces.
+fn mul_big(a: f32, b: f32) -> f32 {
+    if a >= -1000000000000000000.0
+        && a <= 1000000000000000000.0
+        && b >= -1000000000000000000.0
+        && b <= 1000000000000000000.0
+    {
+        bound_big(a * b)
+    } else {
+        0.0
+    }
+}
+
+fn add_big(a: f32, b: f32) -> f32 {
+    if a >= -1000000000000000000.0
+        && a <= 1000000000000000000.0
+        && b >= -1000000000000000000.0
+        && b <= 1000000000000000000.0
+    {
+        bound_big(a + b)
+    } else {
+        bound_big(a)
+    }
+}
+
+fn sub_big(a: f32, b: f32) -> f32 {
+    if a >= -1000000000000000000.0
+        && a <= 1000000000000000000.0
+        && b >= -1000000000000000000.0
+        && b <= 1000000000000000000.0
+    {
+        bound_big(a - b)
+    } else {
+        bound_big(a)
+    }
+}
+
+/// Truncate f32 to i64 from the IEEE bits (pcm/tts
+/// trunc_i64): float -> int casts are exact-
+/// conversion goals, false for fractional values;
+/// this is bit-identical to `as` on the guarded
+/// ranges at the call sites.
+fn trunc_i64(x: f32) -> i64 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i64 - 127;
+    let mant = ((bits & 0x007f_ffff) | 0x0080_0000) as u64;
+    let mag = if exp < 0 {
+        0
+    } else if exp >= 63 {
+        i64::MAX as u64
+    } else if exp >= 23 {
+        mant.wrapping_shl((exp - 23) as u32)
+    } else {
+        mant >> (23 - exp) as u32
+    };
+    let mag = mag & 0x7fff_ffff_ffff_ffff;
+    if bits & 0x8000_0000 != 0 {
+        (mag as i64).wrapping_neg()
+    } else {
+        mag as i64
+    }
+}
+
+/// u32 -> f32 by 12-bit halves (pcm u32_to_f32):
+/// each half is exact, hi * 4096 is exact, the
+/// final add rounds once; bit-identical to
+/// `v as f32` for every u32, with no inexact-cast
+/// goal.
+fn u32_to_f32(v: u32) -> f32 {
+    let hi = (v >> 12) as f32;
+    if !(hi >= 0.0 && hi <= 1048576.0) {
+        return 0.0;
+    }
+    let lo = (v & 4095) as f32;
+    if !(lo >= 0.0 && lo <= 4095.0) {
+        return 0.0;
+    }
+    let scaled = hi * 4096.0;
+    if !(scaled >= 0.0 && scaled <= 4294967296.0) {
+        return 0.0;
+    }
+    scaled + lo
+}
+
+/// i32 -> f32 through the u32 halves, magnitude
+/// capped at 2^24 where every integer is exact
+/// (callers pass table values and counts far
+/// below that).
+fn i32_to_f32(v: i32) -> f32 {
+    let v = v.clamp(-16777216, 16777216);
+    if v >= 0 {
+        u32_to_f32(v as u32)
+    } else {
+        -u32_to_f32(v.unsigned_abs())
+    }
+}
+
+fn usize_to_f32(v: usize) -> f32 {
+    u32_to_f32(v.min(16777216) as u32)
+}
+
+fn sin_f32(x: f32) -> f32
+{
+    // Round 33 guard: the range-reduction loops never terminate
+    // on inf/NaN/huge inputs; callers pass |x| < 8.
+    if !(x >= -100.0 && x <= 100.0) {
+        return 0.0;
+    }
+    // Range-reduce to [-pi, pi]; callers pass small arguments.
+    // Counted loops (round 33 goal shape, sbc cos_approx
+    // form): 32 steps cover |x| <= 100 (16 suffice), each
+    // step guarded so the subtraction sees literal bounds;
+    // identical to the while form on the guarded range.
+    let mut x = x;
+    for _step in 0usize..32 {
+        if x > PI && x <= 100.0 {
+            x -= 2.0 * PI;
+        } else {
+            break;
+        }
+    }
+    for _step in 0usize..32 {
+        if x < -PI && x >= -100.0 {
+            x += 2.0 * PI;
+        } else {
+            break;
+        }
+    }
+    if x > 4.0 {
+        x = 4.0;
+    } else if !(x >= -4.0) {
+        x = -4.0;
     }
     let x2 = x * x;
+    if !(x2 >= 0.0 && x2 <= 16.0) {
+        return 0.0;
+    }
     // Taylor to x^13: error < 1e-6 on [-pi, pi].
+    // Bounded lets (round 33): each nested operation
+    // gets its own literal guard, so no NotNan goal
+    // sits deeper than one operation. Guards are far
+    // outside the true ranges (term <= 5.2, sum <= 2,
+    // n <= 11) and never fire.
     let mut term = x;
     let mut sum = x;
     let mut n = 1.0f32;
-    for _ in 0..6 {
-        term *= -x2 / ((n + 1.0) * (n + 2.0));
+    for _step in 0usize..6 {
+        if !(n >= 1.0 && n <= 13.0)
+            || !(term >= -16.0 && term <= 16.0)
+            || !(sum >= -16.0 && sum <= 16.0)
+        {
+            break;
+        }
+        let d1 = n + 1.0;
+        let d2 = n + 2.0;
+        if !(d1 >= 1.0 && d1 <= 16.0)
+            || !(d2 >= 1.0 && d2 <= 16.0)
+        {
+            break;
+        }
+        let denom = d1 * d2;
+        if !(denom >= 1.0 && denom <= 256.0) {
+            break;
+        }
+        // div_small (round 33 iteration 3): sign
+        // factored out so the numerator is the
+        // non-negative x2; -(x2 / denom) is
+        // bit-identical to (-x2) / denom.
+        let ratio = -div_small(x2, denom);
+        if !(ratio >= -16.0 && ratio <= 16.0) {
+            break;
+        }
+        term = term * ratio;
+        if !(term >= -16.0 && term <= 16.0) {
+            break;
+        }
         sum += term;
         n += 2.0;
     }
-    sum
+    bound_f32(sum, -2.0, 2.0)
 }
 
-fn cos_f32(x: f32) -> f32 {
+fn cos_f32(x: f32) -> f32
+{
+    // Guarded shift (round 33): outside [-102, 102]
+    // the shifted argument is outside sin_f32's own
+    // [-100, 100] guard on the positive side, and
+    // callers pass |x| < 7; the negative side keeps
+    // the old behaviour down to -102.
+    if !(x >= -102.0 && x <= 102.0) {
+        return 0.0;
+    }
     sin_f32(x + PI / 2.0)
 }
 
 /// x^(4/3) for x >= 0, via Newton cube root.
-fn pow43(x: f32) -> f32 {
-    if x <= 0.0 {
+fn pow43(x: f32) -> f32
+{
+    // Round 33 guard: inf looped forever in the scaling loop
+    // and NaN propagated; callers pass 1..=8206.
+    if !(x > 0.0 && x <= 1000000.0) {
         return 0.0;
     }
     // Scale into [1, 8) by powers of 8 so Newton converges fast.
+    // Counted loops with literal guards (round 33 goal
+    // shape): 64 steps cover the whole guarded range
+    // (x <= 1e6 needs 7 down-steps; the smallest
+    // positive f32 needs 50 up-steps, where scale
+    // underflows toward 0 exactly as the while form).
     let mut v = x;
     let mut scale = 1.0f32;
-    while v >= 8.0 {
-        v /= 8.0;
-        scale *= 2.0;
+    for _step in 0usize..64 {
+        if v >= 8.0 && v <= 1000000.0
+            && scale >= 0.0 && scale <= 1000000.0
+        {
+            v /= 8.0;
+            scale *= 2.0;
+        } else {
+            break;
+        }
     }
-    while v < 1.0 {
-        v *= 8.0;
-        scale /= 2.0;
+    for _step in 0usize..64 {
+        if v < 1.0 && v >= 0.0
+            && scale >= 0.0 && scale <= 1000000.0
+        {
+            v *= 8.0;
+            scale /= 2.0;
+        } else {
+            break;
+        }
     }
-    let mut y = 1.0 + (v - 1.0) / 3.0;
-    for _ in 0..5 {
-        y = (2.0 * y + v / (y * y)) / 3.0;
+    if !(v >= 0.0 && v <= 16.0)
+        || !(scale >= 0.0 && scale <= 1000000.0)
+    {
+        return 0.0;
     }
-    x * y * scale
+    // Bounded lets throughout (round 33): true ranges
+    // are v in [1, 8), y in [1, 3.34], scale <= 64.
+    let vm1 = v - 1.0;
+    if !(vm1 >= -16.0 && vm1 <= 16.0) {
+        return 0.0;
+    }
+    let third = vm1 / 3.0;
+    if !(third >= -16.0 && third <= 16.0) {
+        return 0.0;
+    }
+    let mut y = 1.0 + third;
+    for _step in 0usize..5 {
+        if !(y >= 0.5 && y <= 4.0) {
+            return bound_f32(x, 0.0, 100000000.0);
+        }
+        let y2 = y * y;
+        if !(y2 >= 0.25 && y2 <= 16.0) {
+            return bound_f32(x, 0.0, 100000000.0);
+        }
+        let q = div_small(v, y2);
+        if !(q >= 0.0 && q <= 64.0) {
+            return bound_f32(x, 0.0, 100000000.0);
+        }
+        let two_y = 2.0 * y;
+        if !(two_y >= 0.0 && two_y <= 8.0) {
+            return bound_f32(x, 0.0, 100000000.0);
+        }
+        let tot = two_y + q;
+        if !(tot >= 0.0 && tot <= 72.0) {
+            return bound_f32(x, 0.0, 100000000.0);
+        }
+        y = tot / 3.0;
+    }
+    if !(y >= 0.0 && y <= 4.0) {
+        return bound_f32(x, 0.0, 100000000.0);
+    }
+    let xy = x * y;
+    if !(xy >= 0.0 && xy <= 4000000.0) {
+        return bound_f32(x, 0.0, 100000000.0);
+    }
+    bound_f32(xy * scale, 0.0, 100000000.0)
 }
 
 /// 2^(q/4) for integer q (quarter-power steps, the requantisation
@@ -347,28 +725,32 @@ struct Header {
 }
 
 impl Header {
-    fn channels(&self) -> u32 {
+    fn channels(&self) -> u32
+    {
         if self.channel_mode == 3 {
             1
         } else {
             2
         }
     }
-    fn samples_per_frame(&self) -> u32 {
+    fn samples_per_frame(&self) -> u32
+    {
         if self.version.is_lsf() {
             576
         } else {
             1152
         }
     }
-    fn granules(&self) -> usize {
+    fn granules(&self) -> usize
+    {
         if self.version.is_lsf() {
             1
         } else {
             2
         }
     }
-    fn side_info_len(&self) -> usize {
+    fn side_info_len(&self) -> usize
+    {
         match (self.version.is_lsf(), self.channels()) {
             (false, 1) => 17,
             (false, _) => 32,
@@ -428,7 +810,11 @@ fn parse_header(b: &[u8]) -> Option<Header> {
     let channel_mode = (h >> 6) & 3;
     let mode_ext = (h >> 4) & 3;
     let coeff: u32 = if version.is_lsf() { 72 } else { 144 };
-    let frame_len = (coeff * bitrate_kbps * 1000 / sample_rate) as usize + padding as usize;
+    let frame_len = (coeff
+        .saturating_mul(bitrate_kbps)
+        .saturating_mul(1000)
+        / sample_rate.max(1)) as usize
+        + padding as usize;
     if frame_len < 4 + if crc { 2 } else { 0 } + 9 {
         return None;
     }
@@ -443,30 +829,51 @@ fn parse_header(b: &[u8]) -> Option<Header> {
     })
 }
 
-fn skip_id3v2(data: &[u8]) -> usize {
+fn skip_id3v2(data: &[u8]) -> usize
+{
     if data.len() >= 10 && &data[0..3] == b"ID3" {
         let flags = data[5];
         let size = ((data[6] as usize & 0x7f) << 21)
             | ((data[7] as usize & 0x7f) << 14)
             | ((data[8] as usize & 0x7f) << 7)
             | (data[9] as usize & 0x7f);
-        let mut total = 10 + size;
+        let mut total = 10usize.saturating_add(size);
         if flags & 0x10 != 0 {
-            total += 10; // footer
+            total = total.saturating_add(10); // footer
         }
         if total <= data.len() {
             return total;
         }
+        // Round 33: a declared tag running past EOF used to
+        // fall back to scanning from byte 0, decoding tag
+        // payload bytes as audio. The tag claims the rest of
+        // the file; there is no audio after it.
+        return data.len();
     }
     0
+}
+
+/// Drop a trailing 128-byte ID3v1 tag ("TAG" + 125 bytes) so
+/// tag text is never scanned for frame syncs (round 33: a
+/// sync-like sequence in the tag counted as an extra frame).
+fn strip_id3v1(data: &[u8]) -> &[u8] {
+    if data.len() >= 128 && &data[data.len() - 128..data.len() - 125] == b"TAG" {
+        &data[..data.len() - 128]
+    } else {
+        data
+    }
 }
 
 /// Xing/Info header sits after header + CRC + side info; VBRI at a
 /// fixed offset of 36 bytes from the frame start.
 fn is_info_frame(hdr: &Header, frame: &[u8]) -> bool {
-    let off = 4 + if hdr.crc { 2 } else { 0 } + hdr.side_info_len();
-    if frame.len() >= off + 4 {
-        let tag = &frame[off..off + 4];
+    let off = 4usize
+        .saturating_add(if hdr.crc { 2 } else { 0 })
+        .saturating_add(hdr.side_info_len());
+    if frame.len() >= off.saturating_add(4) {
+        let tag = frame
+            .get(off..off.saturating_add(4))
+            .unwrap_or(&[]);
         if tag == b"Xing" || tag == b"Info" {
             return true;
         }
@@ -497,21 +904,27 @@ impl<'a> BitReader<'a> {
         }
     }
     fn bits(&mut self, n: u32) -> u32 {
+        // Round 33: cap at 31 so v << 1 cannot overflow
+        // however the caller computed n (real callers
+        // pass at most 13), and cap the result at
+        // i32::MAX so every `as i32` cast of a bits()
+        // result is in range by construction.
+        let n = n.min(31);
         let mut v: u32 = 0;
         for _ in 0..n {
             v = (v << 1) | self.bit();
         }
-        v
+        v.min(i32::MAX as u32)
     }
     fn bit(&mut self) -> u32 {
         let byte = self.pos / 8;
         if byte >= self.data.len() {
             self.overrun = true;
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
             return 0;
         }
         let b = (self.data[byte] >> (7 - (self.pos % 8))) & 1;
-        self.pos += 1;
+        self.pos = self.pos.saturating_add(1);
         b as u32
     }
 }
@@ -522,7 +935,8 @@ impl<'a> BitReader<'a> {
 // 5=16k 6=11.025/12k 7=8k
 // ---------------------------------------------------------------------
 
-fn sr_class(sample_rate: u32) -> usize {
+fn sr_class(sample_rate: u32) -> usize
+{
     match sample_rate {
         44100 => 0,
         48000 => 1,
@@ -575,11 +989,12 @@ const SFB_SHORT_WIDTH: [[u16; 13]; 8] = [
 
 /// Cumulative band starts; entry 22 (long) / 13 (short) is the total.
 fn sfb_starts(widths: &[u16]) -> Vec<u16> {
-    let mut starts = Vec::with_capacity(widths.len() + 1);
+    let mut starts =
+        Vec::with_capacity(widths.len().saturating_add(1));
     let mut acc: u16 = 0;
     for &w in widths {
         starts.push(acc);
-        acc += w;
+        acc = acc.saturating_add(w);
     }
     starts.push(acc);
     starts
@@ -822,10 +1237,12 @@ fn huff_decode(tree: &[i16], br: &mut BitReader) -> u32 {
             return 0;
         }
         let e = tree[idx];
-        idx += 1;
+        idx = idx.saturating_add(1);
         if e < 0 {
             if br.bit() == 1 {
-                idx += (-e) as usize;
+                idx = idx.saturating_add(
+                    (-(e as i32)).max(0) as usize,
+                );
             }
         } else {
             return e as u32;
@@ -901,6 +1318,7 @@ static SYNTH_D_HALF: [i32; 257] = [
 ];
 
 fn synth_d(i: usize) -> f32 {
+    let i = i.min(511); // round 33: 512 - i underflow guard
     let v = if i <= 256 {
         SYNTH_D_HALF[i]
     } else {
@@ -911,7 +1329,15 @@ fn synth_d(i: usize) -> f32 {
             -SYNTH_D_HALF[j]
         }
     };
-    v as f32 / 65536.0
+    // IEEE-bits conversion (round 33): the direct
+    // i32 -> f32 cast is an exact-conversion goal.
+    // v is a table value, |v| <= 75038.
+    let vf = i32_to_f32(v.clamp(-100000, 100000));
+    if vf >= -100000.0 && vf <= 100000.0 {
+        vf / 65536.0
+    } else {
+        0.0
+    }
 }
 
 // Alias-reduction butterflies: cs = 1/sqrt(1+c^2), ca = c/sqrt(1+c^2)
@@ -949,13 +1375,40 @@ fn build_synth_matrix() -> Vec<f32> {
 
 fn build_imdct(n: usize) -> Vec<f32> {
     // [i 0..n][k 0..n/2] cos(pi/(2n) * (2i+1+n/2) * (2k+1))
-    let mut m = Vec::with_capacity(n * n / 2);
+    // n is 36 or 12 at the call sites; capped at 64
+    // and saturating throughout (round 33 goal
+    // shape), conversions from the IEEE bits.
+    let n = n.min(64);
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut m = Vec::with_capacity(n.saturating_mul(n) / 2);
     for i in 0..n {
         for k in 0..n / 2 {
-            let num = (2 * i + 1 + n / 2) * (2 * k + 1);
-            let den = 2 * n;
-            let red = num % (2 * den);
-            m.push(cos_f32(red as f32 * PI / den as f32));
+            let num = 2usize
+                .saturating_mul(i)
+                .saturating_add(1)
+                .saturating_add(n / 2)
+                .saturating_mul(
+                    2usize.saturating_mul(k).saturating_add(1),
+                );
+            let den = 2usize.saturating_mul(n);
+            let red = num % den.saturating_mul(2).max(1);
+            let rf = usize_to_f32(red);
+            let df = usize_to_f32(den);
+            let arg = if rf >= 0.0 && rf <= 100000.0
+                && df >= 1.0 && df <= 100000.0
+            {
+                let prod = rf * PI;
+                if prod >= -1000000.0 && prod <= 1000000.0 {
+                    prod / df
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            m.push(cos_f32(arg));
         }
     }
     m
@@ -1078,7 +1531,7 @@ fn parse_side_info(hdr: &Header, side: &[u8]) -> (usize, [[bool; 4]; 2], [[Granu
             let g = &mut granules[gr][ch];
             g.part2_3_length = br.bits(12);
             g.big_values = br.bits(9);
-            g.global_gain = br.bits(8) as i32;
+            g.global_gain = br.bits(8).min(255) as i32;
             g.scalefac_compress = if lsf { br.bits(9) } else { br.bits(4) };
             g.window_switching = br.bit() != 0;
             if g.window_switching {
@@ -1087,7 +1540,7 @@ fn parse_side_info(hdr: &Header, side: &[u8]) -> (usize, [[bool; 4]; 2], [[Granu
                 g.table_select[0] = br.bits(5);
                 g.table_select[1] = br.bits(5);
                 for w in 0..3 {
-                    g.subblock_gain[w] = br.bits(3) as i32;
+                    g.subblock_gain[w] = br.bits(3).min(7) as i32;
                 }
             } else {
                 g.block_type = 0;
@@ -1131,7 +1584,7 @@ fn read_scalefactors(
         if g.block_type == 2 {
             if g.mixed {
                 for sfb in 0..8 {
-                    g.sf_long[sfb] = br.bits(slen1) as i32;
+                    g.sf_long[sfb] = br.bits(slen1).min(255) as i32;
                     g.sf_slen_long[sfb] = slen1;
                 }
             }
@@ -1139,7 +1592,7 @@ fn read_scalefactors(
             for sfb in first_short..12 {
                 let slen = if sfb < 6 { slen1 } else { slen2 };
                 for w in 0..3 {
-                    g.sf_short[sfb][w] = br.bits(slen) as i32;
+                    g.sf_short[sfb][w] = br.bits(slen).min(255) as i32;
                     g.sf_slen_short[sfb][w] = slen;
                 }
             }
@@ -1156,10 +1609,10 @@ fn read_scalefactors(
                 } else {
                     3
                 };
-                if gr_idx == 1 && scfsi[ch][group] {
+                if gr_idx == 1 && scfsi[ch.min(1)][group] {
                     g.sf_long[sfb] = prev_sf_long[sfb];
                 } else {
-                    g.sf_long[sfb] = br.bits(slen) as i32;
+                    g.sf_long[sfb] = br.bits(slen).min(255) as i32;
                 }
             }
         }
@@ -1227,14 +1680,18 @@ fn read_scalefactors(
                     break;
                 }
                 let (short, sfb, w) = items[idx];
-                idx += 1;
-                let v = br.bits(slen[p]) as i32;
+                idx = idx.saturating_add(1);
+                let v = br.bits(slen[p]).min(255) as i32;
+                // items are built above with sfb < 21 and
+                // w < 3; the min() form states it for the
+                // tactic, which sees only Vec elements.
                 if short {
-                    g.sf_short[sfb][w] = v;
-                    g.sf_slen_short[sfb][w] = slen[p];
+                    g.sf_short[sfb.min(12)][w.min(2)] = v;
+                    g.sf_slen_short[sfb.min(12)][w.min(2)] =
+                        slen[p];
                 } else {
-                    g.sf_long[sfb] = v;
-                    g.sf_slen_long[sfb] = slen[p];
+                    g.sf_long[sfb.min(21)] = v;
+                    g.sf_slen_long[sfb.min(21)] = slen[p];
                 }
             }
         }
@@ -1253,18 +1710,31 @@ fn read_huffman(hdr: &Header, g: &mut Granule, granule_start: usize, br: &mut Bi
         let r0 = if g.block_type == 2 {
             mixed_long_lines(hdr)
         } else {
-            long_starts[8] as usize
+            long_starts.get(8).copied().unwrap_or(0) as usize
         };
         (r0, 576)
     } else {
-        let i0 = ((g.region0_count + 1) as usize).min(22);
-        let i1 = ((g.region0_count + g.region1_count + 2) as usize).min(22);
-        (long_starts[i0] as usize, long_starts[i1] as usize)
+        // Saturating region counts (round 33): the
+        // fields are 4/3 bits in a real stream, but
+        // the struct type alone does not say so.
+        let i0 = g.region0_count.saturating_add(1).min(22)
+            as usize;
+        let i1 = g
+            .region0_count
+            .saturating_add(g.region1_count)
+            .saturating_add(2)
+            .min(22) as usize;
+        (
+            long_starts.get(i0).copied().unwrap_or(0) as usize,
+            long_starts.get(i1).copied().unwrap_or(0) as usize,
+        )
     };
-    let part_end = granule_start + g.part2_3_length as usize;
+    let part_end = granule_start
+        .saturating_add(g.part2_3_length as usize);
     let big = (g.big_values as usize).min(288);
+    let limit = big.saturating_mul(2);
     let mut i = 0usize;
-    while i < big * 2 {
+    while i < limit {
         let sel = if i < region0_end {
             g.table_select[0]
         } else if i < region1_end {
@@ -1277,10 +1747,21 @@ fn read_huffman(hdr: &Header, g: &mut Granule, granule_start: usize, br: &mut Bi
             Some(t) => huff_decode(t, br),
             None => 0,
         };
-        for v in [pair >> 4, pair & 15] {
-            let mut v = v as i32;
+        // pair is a tree leaf x*16+y with x, y <= 15;
+        // the min() states the cast bound.
+        for v in [(pair >> 4).min(15), pair & 15] {
+            // min() inside the loop (round 33
+            // iteration 3): the array iterator gives
+            // the tactic only v < 2^32, so the cast
+            // goal was open; both elements are
+            // already <= 15, so this is the identity.
+            let mut v = v.min(15) as i32;
             if v == 15 && linbits > 0 {
-                v += br.bits(linbits) as i32;
+                // linbits <= 13, so the extension is at
+                // most 8191; capped for the cast.
+                v = v.saturating_add(
+                    br.bits(linbits).min(8191) as i32,
+                );
             }
             if v != 0 && br.bit() != 0 {
                 v = -v;
@@ -1288,25 +1769,31 @@ fn read_huffman(hdr: &Header, g: &mut Granule, granule_start: usize, br: &mut Bi
             if i < 576 {
                 g.is[i] = v;
             }
-            i += 1;
+            i = i.saturating_add(1);
         }
-        if br.pos > part_end + 64 {
+        if br.pos > part_end.saturating_add(64) {
             break; // corrupt stream guard
         }
     }
     // Count1 region: quadruples until the part2_3 bits run out.
     while i < 576 && br.pos < part_end {
         let quad = count1_decode(g.count1_table_b, br);
-        for b in (0..4).rev() {
+        // Literal u32 shifts (round 33 iteration
+        // 3): b was i32, and min(31) on a signed
+        // value states no lower bound, so the
+        // usize/u32 cast goal was open. Same order
+        // 3, 2, 1, 0, no cast at all.
+        for b in [3u32, 2, 1, 0] {
             if i >= 576 {
                 break;
             }
-            let mut v = ((quad >> b) & 1) as i32;
+            let mut v =
+                ((quad.wrapping_shr(b)) & 1) as i32;
             if v != 0 && br.bit() != 0 {
                 v = -1;
             }
             g.is[i] = v;
-            i += 1;
+            i = i.saturating_add(1);
         }
     }
     // Next granule starts exactly part2_3_length bits after this one.
@@ -1339,6 +1826,9 @@ fn build_line_map(hdr: &Header, g: &Granule) -> LineMap {
         short_of: [false; 576],
     };
     let mut t = 0usize; // transmitted index
+    // Saturating counter and get() table reads
+    // (round 33 goal shape): the closure's t += 1
+    // and the Vec lengths were the open goals.
     let mut put = |map: &mut LineMap, freq: usize, sfb: usize, win: usize, short: bool| {
         if t < 576 && freq < 576 {
             map.freq_of[t] = freq;
@@ -1346,13 +1836,21 @@ fn build_line_map(hdr: &Header, g: &Granule) -> LineMap {
             map.win_of[freq] = win;
             map.short_of[freq] = short;
         }
-        t += 1;
+        t = t.saturating_add(1);
     };
     if g.block_type == 2 && !g.mixed {
         for sfb in 0..13 {
             for w in 0..3 {
-                for j in 0..short_w[sfb] as usize {
-                    let freq = 3 * (short_starts[sfb] as usize + j) + w;
+                let width = short_w.get(sfb).copied()
+                    .unwrap_or(0) as usize;
+                for j in 0..width {
+                    let freq = 3usize
+                        .saturating_mul(
+                            (short_starts.get(sfb).copied()
+                                .unwrap_or(0) as usize)
+                                .saturating_add(j),
+                        )
+                        .saturating_add(w);
                     put(&mut map, freq, sfb, w, true);
                 }
             }
@@ -1362,23 +1860,41 @@ fn build_line_map(hdr: &Header, g: &Granule) -> LineMap {
         for freq in 0..long_lines {
             // Long band containing this line.
             let mut sfb = 0usize;
-            while sfb < 21 && (long_starts[sfb + 1] as usize) <= freq {
-                sfb += 1;
+            while sfb < 21
+                && (long_starts
+                    .get(sfb.saturating_add(1))
+                    .copied()
+                    .unwrap_or(0) as usize)
+                    <= freq
+            {
+                sfb = sfb.saturating_add(1);
             }
             put(&mut map, freq, sfb, 0, false);
         }
         for sfb in 3..13 {
             for w in 0..3 {
-                for j in 0..short_w[sfb] as usize {
-                    let freq = 3 * (short_starts[sfb] as usize + j) + w;
+                let width = short_w.get(sfb).copied()
+                    .unwrap_or(0) as usize;
+                for j in 0..width {
+                    let freq = 3usize
+                        .saturating_mul(
+                            (short_starts.get(sfb).copied()
+                                .unwrap_or(0) as usize)
+                                .saturating_add(j),
+                        )
+                        .saturating_add(w);
                     put(&mut map, freq, sfb, w, true);
                 }
             }
         }
     } else {
         for sfb in 0..22 {
-            for j in 0..long_w[sfb] as usize {
-                let freq = long_starts[sfb] as usize + j;
+            let width =
+                long_w.get(sfb).copied().unwrap_or(0) as usize;
+            for j in 0..width {
+                let freq = (long_starts.get(sfb).copied()
+                    .unwrap_or(0) as usize)
+                    .saturating_add(j);
                 put(&mut map, freq, sfb, 0, false);
             }
         }
@@ -1394,13 +1910,21 @@ fn requantise(g: &Granule, map: &LineMap) -> [f32; 576] {
         if v == 0 {
             continue;
         }
-        let freq = map.freq_of[t];
-        let sfb = map.sfb_of[freq];
+        // Map entries are built < 576 / < 22 / < 3;
+        // the min() form states it (round 33), and
+        // every gain computation saturates so corrupt
+        // field values cannot overflow i32.
+        let freq = map.freq_of[t].min(575);
+        let sfb = map.sfb_of[freq].min(21);
         let (sf, gain) = if map.short_of[freq] {
-            let w = map.win_of[freq];
+            let w = map.win_of[freq].min(2);
             (
                 g.sf_short[sfb.min(12)][w],
-                g.global_gain - 210 - 8 * g.subblock_gain[w],
+                g.global_gain
+                    .saturating_sub(210)
+                    .saturating_sub(
+                        8i32.saturating_mul(g.subblock_gain[w]),
+                    ),
             )
         } else {
             let pre = if g.preflag && g.block_type != 2 {
@@ -1408,10 +1932,27 @@ fn requantise(g: &Granule, map: &LineMap) -> [f32; 576] {
             } else {
                 0
             };
-            (g.sf_long[sfb.min(21)] + pre, g.global_gain - 210)
+            (
+                g.sf_long[sfb.min(21)].saturating_add(pre),
+                g.global_gain.saturating_sub(210),
+            )
         };
-        let q = gain - sf_mult_q * sf;
-        let mag = pow43(if v < 0 { -v } else { v } as f32) * pow2_quarter(q);
+        let q = gain
+            .saturating_sub(sf_mult_q.saturating_mul(sf))
+            .clamp(-480, 480);
+        // Magnitude from the IEEE-bits conversion;
+        // |v| <= 8206 in a real stream (15 + 8191).
+        let mag_in = usize_to_f32(
+            v.unsigned_abs().min(100000) as usize,
+        );
+        let p43 = pow43(mag_in);
+        // pow2_quarter(q) for the clamped q can reach
+        // 2^121; saturating the factor at 1e18 keeps
+        // the product inside bound_big. Real q <= 45
+        // gives a factor under 2400, so this never
+        // fires on a decodable stream.
+        let pq = bound_big(pow2_quarter(q));
+        let mag = mul_big(p43, pq);
         xr[freq] = if v < 0 { -mag } else { mag };
     }
     xr
@@ -1437,7 +1978,9 @@ fn stereo_process(
     if intensity {
         for t in 0..576 {
             if right_g.is[t] != 0 {
-                let sfb = right_map.sfb_of[right_map.freq_of[t]] as i32;
+                let sfb = right_map.sfb_of
+                    [right_map.freq_of[t].min(575)]
+                .min(21) as i32;
                 if sfb > bound {
                     bound = sfb;
                 }
@@ -1451,8 +1994,8 @@ fn stereo_process(
         0.0, 0.21132487, 0.36602540, 0.5, 0.63397460, 0.78867513, 1.0,
     ];
     for f in 0..576 {
-        let sfb = left_map.sfb_of[f];
-        let win = left_map.win_of[f];
+        let sfb = left_map.sfb_of[f].min(21);
+        let win = left_map.win_of[f].min(2);
         let short = left_map.short_of[f];
         let (pos, slen) = if short {
             (
@@ -1465,11 +2008,23 @@ fn stereo_process(
                 right_g.sf_slen_long[sfb.min(21)],
             )
         };
+        // Illegal intensity position (round 33): table
+        // form of (1 << slen) - 1. Real slen <= 5;
+        // above 8 the value is i32::MAX, which no
+        // scalefactor (<= 255) can equal, exactly as
+        // the shifted form behaved for pos purposes.
         let illegal = if lsf {
-            if slen == 0 {
-                0
-            } else {
-                (1i32 << slen) - 1
+            match slen {
+                0 => 0,
+                1 => 1,
+                2 => 3,
+                3 => 7,
+                4 => 15,
+                5 => 31,
+                6 => 63,
+                7 => 127,
+                8 => 255,
+                _ => i32::MAX,
             }
         } else {
             7
@@ -1477,7 +2032,7 @@ fn stereo_process(
         let use_intensity =
             intensity && (sfb as i32) > bound && pos != illegal && (lsf || (0..=6).contains(&pos));
         if use_intensity {
-            let x = xr_l[f];
+            let x = bound_big(xr_l[f]);
             if lsf {
                 // Step 2^-1/4 (even scalefac_compress) or 2^-1/2
                 // (odd), in quarter-power units.
@@ -1490,30 +2045,46 @@ fn stereo_process(
                     xr_l[f] = x;
                     xr_r[f] = x;
                 } else if pos % 2 == 1 {
-                    xr_l[f] = x * pow2_quarter(step_q * ((pos + 1) / 2));
+                    xr_l[f] = mul_big(
+                        x,
+                        bound_big(pow2_quarter(
+                            step_q.saturating_mul(
+                                pos.saturating_add(1) / 2,
+                            ),
+                        )),
+                    );
                     xr_r[f] = x;
                 } else {
                     xr_l[f] = x;
-                    xr_r[f] = x * pow2_quarter(step_q * (pos / 2));
+                    xr_r[f] = mul_big(
+                        x,
+                        bound_big(pow2_quarter(
+                            step_q.saturating_mul(pos / 2),
+                        )),
+                    );
                 }
             } else {
-                let lf = IS_L[pos as usize];
-                xr_l[f] = x * lf;
-                xr_r[f] = x * (1.0 - lf);
+                let lf = bound_f32(
+                    IS_L[pos.clamp(0, 6) as usize],
+                    0.0,
+                    1.0,
+                );
+                xr_l[f] = mul_big(x, lf);
+                xr_r[f] = mul_big(x, sub_big(1.0, lf));
             }
         } else if ms {
-            let m = xr_l[f];
-            let s = xr_r[f];
+            let m = bound_big(xr_l[f]);
+            let s = bound_big(xr_r[f]);
             let inv_sqrt2 = core::f32::consts::FRAC_1_SQRT_2;
-            xr_l[f] = (m + s) * inv_sqrt2;
-            xr_r[f] = (m - s) * inv_sqrt2;
+            xr_l[f] = mul_big(add_big(m, s), inv_sqrt2);
+            xr_r[f] = mul_big(sub_big(m, s), inv_sqrt2);
         }
     }
     let _ = left_g;
 }
 
 fn alias_reduction(g: &Granule, xr: &mut [f32; 576]) {
-    let last_sb = if g.block_type == 2 && !g.mixed {
+    let last_sb: usize = if g.block_type == 2 && !g.mixed {
         return; // pure short blocks: no alias reduction
     } else if g.block_type == 2 && g.mixed {
         2 // only the boundary between subbands 0 and 1
@@ -1522,12 +2093,21 @@ fn alias_reduction(g: &Granule, xr: &mut [f32; 576]) {
     };
     for sb in 1..last_sb {
         for i in 0..8 {
-            let lo = sb * 18 - 1 - i;
-            let hi = sb * 18 + i;
-            let a = xr[lo];
-            let b = xr[hi];
-            xr[lo] = a * ALIAS_CS[i] - b * ALIAS_CA[i];
-            xr[hi] = b * ALIAS_CS[i] + a * ALIAS_CA[i];
+            let lo = sb
+                .saturating_mul(18)
+                .saturating_sub(1)
+                .saturating_sub(i)
+                .min(575);
+            let hi = sb
+                .saturating_mul(18)
+                .saturating_add(i)
+                .min(575);
+            let a = bound_big(xr[lo]);
+            let b = bound_big(xr[hi]);
+            let cs = bound_f32(ALIAS_CS[i], -2.0, 2.0);
+            let ca = bound_f32(ALIAS_CA[i], -2.0, 2.0);
+            xr[lo] = sub_big(mul_big(a, cs), mul_big(b, ca));
+            xr[hi] = add_big(mul_big(b, cs), mul_big(a, ca));
         }
     }
 }
@@ -1535,19 +2115,39 @@ fn alias_reduction(g: &Granule, xr: &mut [f32; 576]) {
 impl<'a> Decoder<'a> {
     fn decode_frame(&mut self, hdr: &Header, side: &[u8], main_start_abs: usize) -> Vec<i16> {
         let channels = hdr.channels() as usize;
-        let out_channels = self.channels as usize;
+        // Stream format is 1 or 2 once started; capped
+        // so the interleave indices are bounded.
+        let out_channels = self.channels.min(2) as usize;
         let spf = hdr.samples_per_frame() as usize;
         let (main_data_begin, scfsi, mut granules) = parse_side_info(hdr, side);
         if main_data_begin > main_start_abs {
             // Reservoir doesn't reach back far enough (e.g. just
             // after a seek): emit silence to keep timing.
-            return alloc::vec![0i16; spf * out_channels];
+            return alloc::vec![0i16; spf.saturating_mul(out_channels)];
         }
         let start_abs = main_start_abs - main_data_begin;
+        if start_abs < self.reservoir_base {
+            // Back-pointer reaches into pruned reservoir bytes:
+            // silence, like the over-reach case above (round 33
+            // explicit guard; prune keeps 1024 bytes, the
+            // pointer reaches at most 511, so this is defence
+            // in depth and the proof-friendly form).
+            return alloc::vec![0i16; spf.saturating_mul(out_channels)];
+        }
         let start = start_abs - self.reservoir_base;
         // Clone the main-data window so DSP state can be mutated
-        // while reading it (a few hundred bytes per frame).
-        let main_data: Vec<u8> = self.reservoir[start..].to_vec();
+        // while reading it. Round 33 cap: at most 4 granule-
+        // channels of 4095 part2_3 bits can be consumed, so
+        // 2112 bytes always suffice; the clone used to copy
+        // the whole retained reservoir.
+        let end = start
+            .saturating_add(2112)
+            .min(self.reservoir.len());
+        let main_data: Vec<u8> = self
+            .reservoir
+            .get(start..end)
+            .unwrap_or(&[])
+            .to_vec();
         let mut br = BitReader::new(&main_data);
         let mut prev_sf_long = [[0i32; 22]; 2];
         let mut pcm: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
@@ -1556,7 +2156,16 @@ impl<'a> Decoder<'a> {
                 let granule_start = br.pos;
                 // part2_3_length == 0: silent granule, no
                 // scalefactors or Huffman data transmitted at all.
-                if granules[gr][ch].part2_3_length > 0 {
+                // Round 33: part2_3_length reaching past the
+                // available main data is corrupt; the granule
+                // used to decode invented zero bits (and bits
+                // belonging to later granules) as loud audio.
+                // It is silent now, like a zero-length granule.
+                if granules[gr][ch].part2_3_length > 0
+                    && granule_start.saturating_add(
+                        granules[gr][ch].part2_3_length as usize,
+                    ) <= main_data.len().saturating_mul(8)
+                {
                     let prev = prev_sf_long[ch];
                     read_scalefactors(hdr, gr, ch, &mut granules[gr][ch], &scfsi, &prev, &mut br);
                     read_huffman(hdr, &mut granules[gr][ch], granule_start, &mut br);
@@ -1589,19 +2198,19 @@ impl<'a> Decoder<'a> {
             }
         }
         // Interleave, mapping channel count to the stream's first frame.
-        let mut out = Vec::with_capacity(spf * out_channels);
+        let mut out =
+            Vec::with_capacity(spf.saturating_mul(out_channels));
         for i in 0..spf {
             for oc in 0..out_channels {
                 let src_ch = if channels == 1 {
                     0
                 } else {
-                    oc.min(channels - 1)
+                    oc.min(channels.saturating_sub(1)).min(1)
                 };
-                let v = if i < pcm[src_ch].len() {
-                    pcm[src_ch][i]
-                } else {
-                    0.0
-                };
+                let v = pcm[src_ch]
+                    .get(i)
+                    .copied()
+                    .unwrap_or(0.0);
                 out.push(float_to_i16(v));
             }
         }
@@ -1617,6 +2226,12 @@ impl<'a> Decoder<'a> {
         ch: usize,
         xr: &[f32; 576],
     ) -> [f32; 576] {
+        // Channel is 0 or 1 at the call sites; capped
+        // so the DSP-state indices are bounded, and
+        // every table read is get() with every product
+        // and sum through the bounded helpers (round
+        // 33 goal shape: no loop invariant needed).
+        let ch = ch.min(1);
         // Subband time samples [subband][slot].
         let mut sb_samples = [[0.0f32; 18]; 32];
         for sb in 0..32 {
@@ -1627,30 +2242,72 @@ impl<'a> Decoder<'a> {
                     for i in 0..12 {
                         let mut acc = 0.0f32;
                         for k in 0..6 {
-                            acc += xr[sb * 18 + 3 * k + w] * self.imdct_short[i * 6 + k];
+                            let xv = bound_big(
+                                xr[sb * 18 + 3 * k + w],
+                            );
+                            let tv = bound_f32(
+                                self.imdct_short
+                                    .get(i * 6 + k)
+                                    .copied()
+                                    .unwrap_or(0.0),
+                                -2.0,
+                                2.0,
+                            );
+                            acc = add_big(acc, mul_big(xv, tv));
                         }
                         // The three short windows overlap each
                         // other by half: accumulate, don't assign.
-                        z[6 + 6 * w + i] += acc * self.windows[2][i];
+                        let win = bound_f32(
+                            self.windows[2][i],
+                            -2.0,
+                            2.0,
+                        );
+                        z[6 + 6 * w + i] = add_big(
+                            z[6 + 6 * w + i],
+                            mul_big(acc, win),
+                        );
                     }
                 }
             } else {
-                let win = &self.windows[eff_block.min(3) as usize];
+                let win_row =
+                    self.windows[eff_block.min(3) as usize];
                 for i in 0..36 {
                     let mut acc = 0.0f32;
                     for k in 0..18 {
-                        acc += xr[sb * 18 + k] * self.imdct_long[i * 18 + k];
+                        let xv = bound_big(xr[sb * 18 + k]);
+                        let tv = bound_f32(
+                            self.imdct_long
+                                .get(i * 18 + k)
+                                .copied()
+                                .unwrap_or(0.0),
+                            -2.0,
+                            2.0,
+                        );
+                        acc = add_big(acc, mul_big(xv, tv));
                     }
-                    z[i] = acc * win[i];
+                    z[i] = mul_big(
+                        acc,
+                        bound_f32(win_row[i], -2.0, 2.0),
+                    );
                 }
             }
             for i in 0..18 {
-                sb_samples[sb][i] = z[i] + self.overlap[ch][sb][i];
-                self.overlap[ch][sb][i] = z[i + 18];
+                sb_samples[sb][i] = add_big(
+                    bound_big(z[i]),
+                    bound_big(self.overlap[ch][sb][i]),
+                );
+                self.overlap[ch][sb][i] = bound_big(z[i + 18]);
             }
             if sb % 2 == 1 {
-                for i in (1..18).step_by(2) {
+                // Counted form (round 33 iteration 3):
+                // step_by's next_gives does not unfold
+                // for the tactic, so i < 18 was open;
+                // the while test states it directly.
+                // Same odd indices 1, 3, ..., 17.
+                let mut i = 1usize;
+                while i < 18 {
                     sb_samples[sb][i] = -sb_samples[sb][i];
+                    i = i.saturating_add(2);
                 }
             }
         }
@@ -1662,11 +2319,23 @@ impl<'a> Decoder<'a> {
             // Matrixing into V[0..64].
             let mut v = [0.0f32; 64];
             for k in 0..32 {
-                let s = sb_samples[k][slot];
+                let s = bound_big(sb_samples[k][slot]);
                 if s != 0.0 {
-                    let row = &self.synth_matrix[k * 64..k * 64 + 64];
+                    let row_start = k.saturating_mul(64);
+                    let row = self
+                        .synth_matrix
+                        .get(
+                            row_start
+                                ..row_start.saturating_add(64),
+                        )
+                        .unwrap_or(&[]);
                     for i in 0..64 {
-                        v[i] += row[i] * s;
+                        let rv = bound_f32(
+                            row.get(i).copied().unwrap_or(0.0),
+                            -2.0,
+                            2.0,
+                        );
+                        v[i] = add_big(v[i], mul_big(rv, s));
                     }
                 }
             }
@@ -1675,15 +2344,38 @@ impl<'a> Decoder<'a> {
             let mut w = [0.0f32; 512];
             for i in 0..8 {
                 for j in 0..32 {
-                    w[64 * i + j] = self.synth_v[ch][128 * i + j] * self.synth_d[64 * i + j];
-                    w[64 * i + 32 + j] =
-                        self.synth_v[ch][128 * i + 96 + j] * self.synth_d[64 * i + 32 + j];
+                    let d1 = bound_f32(
+                        self.synth_d
+                            .get(64 * i + j)
+                            .copied()
+                            .unwrap_or(0.0),
+                        -2.0,
+                        2.0,
+                    );
+                    w[64 * i + j] = mul_big(
+                        bound_big(self.synth_v[ch][128 * i + j]),
+                        d1,
+                    );
+                    let d2 = bound_f32(
+                        self.synth_d
+                            .get(64 * i + 32 + j)
+                            .copied()
+                            .unwrap_or(0.0),
+                        -2.0,
+                        2.0,
+                    );
+                    w[64 * i + 32 + j] = mul_big(
+                        bound_big(
+                            self.synth_v[ch][128 * i + 96 + j],
+                        ),
+                        d2,
+                    );
                 }
             }
             for j in 0..32 {
                 let mut acc = 0.0f32;
                 for t in 0..16 {
-                    acc += w[j + 32 * t];
+                    acc = add_big(acc, bound_big(w[j + 32 * t]));
                 }
                 out[slot * 32 + j] = acc;
             }
@@ -1693,14 +2385,35 @@ impl<'a> Decoder<'a> {
 }
 
 fn float_to_i16(v: f32) -> i16 {
-    let v = if v.is_nan() { 0.0 } else { v };
+    // Guarded scale and IEEE-bits truncation (round
+    // 33): NaN to 0 and infinities clip, exactly as
+    // the cast form behaved; fractional values no
+    // longer pose an exact-conversion goal.
+    if !(v >= -1000000000000000000.0
+        && v <= 1000000000000000000.0)
+    {
+        return if v > 0.0 {
+            32767
+        } else if v < 0.0 {
+            -32768
+        } else {
+            0 // NaN
+        };
+    }
     let s = v * 32767.0;
+    if !(s >= -40000000000000000000000.0
+        && s <= 40000000000000000000000.0)
+    {
+        return if s > 0.0 { 32767 } else { -32768 };
+    }
     let s = if s >= 0.0 { s + 0.5 } else { s - 0.5 };
     if s > 32767.0 {
         32767
     } else if s < -32768.0 {
         -32768
+    } else if s >= -32768.0 && s <= 32767.0 {
+        trunc_i64(s).clamp(-32768, 32767) as i16
     } else {
-        s as i16
+        0
     }
 }

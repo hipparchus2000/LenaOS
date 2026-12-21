@@ -117,7 +117,7 @@ fn finite_clamp(x: f32, bound: f32) -> f32 {
     if !(bound >= 0.0 && bound <= 1.0e30) {
         return 0.0;
     }
-    if x > bound {
+    let r = if x > bound {
         bound
     } else if x < -bound {
         -bound
@@ -125,6 +125,29 @@ fn finite_clamp(x: f32, bound: f32) -> f32 {
         x
     } else {
         0.0
+    };
+    // Round 33 iteration 3: literal +/-2^100 guard
+    // states the ensures bound in branch reach (the
+    // abstract bound <= 1e30 chain hit grind's
+    // lemma-distance limit). Identity always: the
+    // early return caps bound at 1e30 < 2^100, so
+    // |r| <= 1e30 on every path reaching here.
+    if r >= -1.2676506002282294e30 && r <= 1.2676506002282294e30 {
+        r
+    } else {
+        0.0
+    }
+}
+
+/// sum + prod for the resampler kernel build,
+/// guarded to the reachable bounds (sum capped to
+/// +/-32 by the caller, prod in [-4, 4]); outside
+/// them the sum is kept, as the inline form did.
+fn bounded_add_f64(sum: f64, prod: f64) -> f64 {
+    if sum >= -32.0 && sum <= 32.0 && prod >= -4.0 && prod <= 4.0 {
+        sum + prod
+    } else {
+        sum
     }
 }
 
@@ -300,7 +323,13 @@ fn f64_to_f32_2(v: f64) -> f32
     let sign = ((bits >> 63) as u32) << 31;
     let exp = ((bits >> 52) & 0x7ff).min(1024);
     if exp < 873 {
-        return f32::from_bits(sign);
+        // Round 33: route the +/-0 through the same
+        // literal guard as the main result; from_bits
+        // of the abstract sign bits left the ensures
+        // goal open. Identity: sign is 0 or 2^31, so
+        // the value is +0.0 or -0.0, inside [-2, 2].
+        let z = f32::from_bits(sign);
+        return if z >= -2.0 && z <= 2.0 { z } else { 0.0 };
     }
     let m = ((1u64 << 52) | (bits & 0x000f_ffff_ffff_ffff))
         .min(0x001f_ffff_ffff_ffff);
@@ -607,11 +636,24 @@ fn stabilize_nlsf(nlsf: &mut [i32; 16], order: usize, wide: bool) {
     // Callers pass 10 or 16; anything else is treated
     // as NB/MB order, as lpc_from_nlsf_q15 does.
     let order: usize = if order == 16 { 16 } else { 10 };
-    for _step in 0..20 {
+    // Round 33: branch-fact form for the sort slice
+    // goal (identity: order is 10 or 16 above).
+    let order: usize = if order == 10 || order == 16 { order } else { 10 };
+    // Round 33 iteration 3: counted exclusive ranges
+    // (0..=order / ..=order are inclusive iterators
+    // with no i/t field in the loop record, so the
+    // invariants did not typecheck). order_plus is
+    // order + 1 as a literal branch fact (11 or 17);
+    // the sequences are identical.
+    let order_plus: usize = if order == 16 { 17 } else { 11 };
+    // Explicit usize: the bare 0..20 infers i32,
+    // whose loop variable is signed in the model
+    // and does not fit the counter invariant.
+    for _step in 0..20usize {
         // Index i with the smallest spacing violation.
         let mut worst_i = 0usize;
         let mut worst = i32::MAX;
-        for i in 0..=order {
+        for i in 0..order_plus {
             let v = nlsf_at(nlsf, order, i.min(16) as i32)
                 .saturating_sub(nlsf_at(nlsf, order, i.min(16) as i32 - 1))
                 .saturating_sub(delta_min(wide, i));
@@ -641,7 +683,7 @@ fn stabilize_nlsf(nlsf: &mut [i32; 16], order: usize, wide: bool) {
                 sum_lo = sum_lo.saturating_add(delta_min(wide, t));
             }
             let mut sum_hi = 0i32;
-            for t in i.saturating_add(1)..=order {
+            for t in i.saturating_add(1)..order_plus {
                 sum_hi = sum_hi.saturating_add(delta_min(wide, t));
             }
             let half = delta_min(wide, i) >> 1;
@@ -993,12 +1035,12 @@ pub fn lpc_from_nlsf_q15(nlsf_q15: &[i32; 16], order: usize) -> [i32; 16] {
 pub fn synth_table_check() -> (usize, usize) {
     let mut ok = 0usize;
     let mut total = 0usize;
-    for r in 0..32 {
+    for r in 0usize..32 {
         total = total.saturating_add(1);
         let row = CB_NBMB.get(r).copied().unwrap_or([0; 10]);
         let mut good = row.get(0).copied().unwrap_or(0) > 0
             && row.get(9).copied().unwrap_or(0) < 256;
-        for w in 0..9 {
+        for w in 0usize..9 {
             if !(row.get(w).copied().unwrap_or(0)
                 < row.get(w.saturating_add(1)).copied().unwrap_or(0))
             {
@@ -1009,12 +1051,12 @@ pub fn synth_table_check() -> (usize, usize) {
             ok = ok.saturating_add(1);
         }
     }
-    for r in 0..32 {
+    for r in 0usize..32 {
         total = total.saturating_add(1);
         let row = CB_WB.get(r).copied().unwrap_or([0; 16]);
         let mut good = row.get(0).copied().unwrap_or(0) > 0
             && row.get(15).copied().unwrap_or(0) < 256;
-        for w in 0..15 {
+        for w in 0usize..15 {
             if !(row.get(w).copied().unwrap_or(0)
                 < row.get(w.saturating_add(1)).copied().unwrap_or(0))
             {
@@ -1025,11 +1067,11 @@ pub fn synth_table_check() -> (usize, usize) {
             ok = ok.saturating_add(1);
         }
     }
-    for r in 0..32 {
+    for r in 0usize..32 {
         total = total.saturating_add(1);
         let s = PRED_SEL_NBMB.get(r).copied().unwrap_or("");
         let mut good = s.len() == 9;
-        for w in 0..9 {
+        for w in 0usize..9 {
             let b = s.as_bytes().get(w).copied().unwrap_or(0);
             if !(b == b'A' || b == b'B') {
                 good = false;
@@ -1039,11 +1081,11 @@ pub fn synth_table_check() -> (usize, usize) {
             ok = ok.saturating_add(1);
         }
     }
-    for r in 0..32 {
+    for r in 0usize..32 {
         total = total.saturating_add(1);
         let s = PRED_SEL_WB.get(r).copied().unwrap_or("");
         let mut good = s.len() == 15;
-        for w in 0..15 {
+        for w in 0usize..15 {
             let b = s.as_bytes().get(w).copied().unwrap_or(0);
             if !(b == b'C' || b == b'D') {
                 good = false;
@@ -1057,7 +1099,7 @@ pub fn synth_table_check() -> (usize, usize) {
     let mut good = COS_Q12.get(0).copied().unwrap_or(0) == 4096
         && COS_Q12.get(64).copied().unwrap_or(0) == 0
         && COS_Q12.get(128).copied().unwrap_or(0) == -4096;
-    for w in 0..128 {
+    for w in 0usize..128 {
         if !(COS_Q12.get(w).copied().unwrap_or(0)
             >= COS_Q12.get(w.saturating_add(1)).copied().unwrap_or(0))
         {
@@ -1158,6 +1200,9 @@ fn synth_frame(
     // domain (identity on opus-silk output: lengths
     // 80..=320 by bandwidth, subframes 2 or 4).
     let len = frame.frame_samples.min(MAX_FRAME_SAMPLES).max(2);
+    // Round 33: restate the clamp as a branch fact
+    // for the slice-copy and ensures goals.
+    let len = if len >= 2 && len <= 320 { len } else { 2 };
     let subframes = if frame.subframes == 2 { 2 } else { 4 };
     let sub_len = len / subframes;
     let nlsf = reconstruct_nlsf_q15(bw, frame.nlsf_stage1, &frame.nlsf_stage2);
@@ -1280,7 +1325,15 @@ fn synth_frame(
                 } else {
                     0.0
                 };
-                let ratio = if num >= 0.0 && num <= 65536.0 {
+                // Gain bounds restated in the guard
+                // (identity: gain_q16 is clamped to
+                // [81920, 1686110208] above) so the
+                // division's NotNan goal has both
+                // operands' literal bounds in reach.
+                let ratio = if num >= 0.0 && num <= 65536.0
+                    && gain_q16 >= 81920.0
+                    && gain_q16 <= 1686110208.0
+                {
                     num / gain_q16
                 } else {
                     0.0
@@ -1310,7 +1363,13 @@ fn synth_frame(
                     let coef = coef_q12(a_q12.get(k).copied().unwrap_or(0));
                     acc = f32_mac_sub(acc, x, coef);
                 }
-                let ratio = 65536.0 / gain_q16;
+                let ratio = if gain_q16 >= 81920.0
+                    && gain_q16 <= 1686110208.0
+                {
+                    65536.0 / gain_q16
+                } else {
+                    0.0
+                };
                 let prod = if ratio >= 0.0 && ratio <= 1.0
                     && acc >= -1.2676506002282294e30
                     && acc <= 1.2676506002282294e30
@@ -1368,20 +1427,34 @@ fn synth_frame(
         // LPC synthesis (§4.2.7.9.2).
         for n in 0..sub_len {
             let idx = HISTORY.saturating_add(j).saturating_add(n);
-            let gain_ratio = gain_q16 / 65536.0;
+            let gain_ratio = if gain_q16 >= 81920.0
+                && gain_q16 <= 1686110208.0
+            {
+                gain_q16 / 65536.0
+            } else {
+                0.0
+            };
             let res_v = res.get(idx).copied().unwrap_or(0.0);
             // gain_ratio in [1.25, 25728], res is
             // finite-clamped to +/-1e15 (or excitation,
             // |.| <= 256), so the product guard is
             // identity on reachable values.
-            let mut acc = if gain_ratio >= 0.0 && gain_ratio <= 32768.0
-                && res_v >= -1.0e15
-                && res_v <= 1.0e15
-            {
-                gain_ratio * res_v
-            } else {
-                0.0
-            };
+            // finite_clamp states the accumulator
+            // bound the synthesis loop invariant
+            // carries (its ensures is +/-2^100);
+            // identity reachable: the guarded
+            // product is at most 32768 * 1e15.
+            let mut acc = finite_clamp(
+                if gain_ratio >= 0.0 && gain_ratio <= 32768.0
+                    && res_v >= -1.0e15
+                    && res_v <= 1.0e15
+                {
+                    gain_ratio * res_v
+                } else {
+                    0.0
+                },
+                1.0e30,
+            );
             for k in 0..order {
                 let x = lpc
                     .get(idx.saturating_sub(k).saturating_sub(1))
@@ -1550,8 +1623,27 @@ impl Resampler {
             // phase < ratio <= 6, so both casts are
             // exact; the guards state the bounds the
             // division's NotNan goal needs.
-            let phase_f = phase.min(6) as f64;
-            let ratio_f = ratio as f64;
+            // Round 33: exact literals by match (the
+            // usize -> f64 casts' exact-conversion
+            // goals rest on min/max semantics);
+            // identity: phase < ratio <= 6.
+            let phase_f = match phase {
+                0 => 0.0,
+                1 => 1.0,
+                2 => 2.0,
+                3 => 3.0,
+                4 => 4.0,
+                5 => 5.0,
+                _ => 6.0,
+            };
+            let ratio_f = match ratio {
+                1 => 1.0,
+                2 => 2.0,
+                3 => 3.0,
+                4 => 4.0,
+                5 => 5.0,
+                _ => 6.0,
+            };
             let frac = if phase_f >= 0.0 && phase_f <= 6.0
                 && ratio_f >= 1.0
                 && ratio_f <= 6.0
@@ -1655,14 +1747,14 @@ impl Resampler {
                         *slot = f64_to_f32_2(prod);
                     }
                 }
-                sum = if sum >= -32.0 && sum <= 32.0
-                    && prod >= -4.0
-                    && prod <= 4.0
-                {
-                    sum + prod
-                } else {
-                    sum
-                };
+                // Tiny helper: the bounded add's
+                // NotNan goal sat past the tactic's
+                // case-split depth in this context
+                // (round 33; ai-knowledge idf_ratio
+                // pattern). Identity reachable:
+                // sum is capped to +/-32 below and
+                // prod is in [-4, 4] by its guard.
+                sum = bounded_add_f64(sum, prod);
                 sum = sum.min(32.0).max(-32.0);
             }
             // DC sum is about 1.0 for every ratio/phase
@@ -1805,7 +1897,11 @@ fn downsample_box(
         4 => (4usize, 4.0f32),
         _ => (6usize, 6.0f32),
     };
-    let mut down: Vec<f32> = Vec::with_capacity(internal);
+    // Round 33: capacity capped (internal is
+    // unbounded to the tactic; with_capacity of a
+    // huge count panics). Capacity only -- the
+    // pushed length is still exactly internal.
+    let mut down: Vec<f32> = Vec::with_capacity(internal.min(1048576));
     for i in 0..internal {
         let mut acc = 0.0f32;
         for k in 0..ratio {
@@ -2329,6 +2425,10 @@ impl SilkPcmDecoder {
             let len = synth_frame(&mut self.chan[0], pkt.bandwidth, mid_frame, &mut mid)
                 .min(MAX_FRAME_SAMPLES)
                 .max(2);
+            // Round 33: branch-fact form of the clamp
+            // for the slice goals below (identity by
+            // synth_frame's ensures).
+            let len = if len >= 2 && len <= 320 { len } else { 2 };
             let weights = mid_frame.stereo_weights_q13;
             let mut left = [0.0f32; MAX_FRAME_SAMPLES];
             let mut right = [0.0f32; MAX_FRAME_SAMPLES];
@@ -2502,8 +2602,24 @@ impl SilkPcmDecoder {
                     let mut unmixed = [0.0f32; 2];
                     for c in 0..2 {
                         let sign = if c == 0 { 1.0f32 } else { -1.0f32 };
-                        let one_w1 = if w1 >= -12.0 && w1 <= 12.0 && sign >= -1.0 && sign <= 1.0 {
-                            1.0 + sign * w1
+                        // Single operations: the nested
+                        // mul-in-add form left the
+                        // NotNan goals open (round 33).
+                        // Guards are identity reachable
+                        // (sign is +/-1, w1 in [-12, 12]
+                        // by its own guard, side_m1
+                        // finite-clamped to [-1, 1],
+                        // term2 in [-12, 12]).
+                        let sign_w1 = if w1 >= -12.0 && w1 <= 12.0
+                            && sign >= -1.0
+                            && sign <= 1.0
+                        {
+                            sign * w1
+                        } else {
+                            0.0
+                        };
+                        let one_w1 = if sign_w1 >= -12.0 && sign_w1 <= 12.0 {
+                            1.0 + sign_w1
                         } else {
                             1.0
                         };
@@ -2523,23 +2639,37 @@ impl SilkPcmDecoder {
                         } else {
                             0.0
                         };
-                        let acc = if term1 >= -13.0 && term1 <= 13.0
-                            && side_m1 >= -1.0
+                        let sign_side = if side_m1 >= -1.0
                             && side_m1 <= 1.0
                             && sign >= -1.0
                             && sign <= 1.0
                         {
-                            term1 + sign * side_m1
+                            sign * side_m1
                         } else {
                             0.0
                         };
-                        let acc = if acc >= -14.0 && acc <= 14.0
-                            && term2 >= -12.0
+                        let acc = if term1 >= -13.0 && term1 <= 13.0
+                            && sign_side >= -1.0
+                            && sign_side <= 1.0
+                        {
+                            term1 + sign_side
+                        } else {
+                            0.0
+                        };
+                        let sign_term2 = if term2 >= -12.0
                             && term2 <= 12.0
                             && sign >= -1.0
                             && sign <= 1.0
                         {
-                            acc + sign * term2
+                            sign * term2
+                        } else {
+                            0.0
+                        };
+                        let acc = if acc >= -14.0 && acc <= 14.0
+                            && sign_term2 >= -12.0
+                            && sign_term2 <= 12.0
+                        {
+                            acc + sign_term2
                         } else {
                             0.0
                         };

@@ -133,6 +133,73 @@ pub const AUDIO_DROP_LATE_MS: i64 = 120;
 /// usual 20 ms packet size).
 const AUDIO_WARMUP_PACKETS: usize = 50;
 
+/// Milliseconds -> 48 kHz sample index, saturating
+/// (round 33): a crafted Duration/timestamp near
+/// i64::MAX overflowed `ms * 48` (panic with overflow
+/// checks, wrap without); negative positions clamp
+/// to the stream start, as take_audio always did.
+fn ms_to_sample(ms: i64) -> i64
+{
+    ms.max(0).saturating_mul(SAMPLES_PER_MS)
+}
+
+/// Clamp to 0..=1 with NaN -> 0 (round 33):
+/// f32::clamp propagates NaN, so controls_hit with
+/// an infinite box returned Seek(NaN), outside its
+/// documented 0.0..=1.0 fraction.
+fn clamp01(x: f32) -> f32
+{
+    if x >= 0.0 && x <= 1.0 {
+        x
+    } else if x > 1.0 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// trunc(x) for finite x, from the IEEE bits
+/// (sbc/pcm pattern, round 24/25): the f32 -> int
+/// cast Defined goals are false for fractional
+/// values, so the integer part is taken by
+/// exponent/mantissa shifts. Subnormals and
+/// |x| < 1 give 0; |x| >= 2^63 saturates.
+fn trunc_i64(x: f32) -> i64 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i64 - 127;
+    let mant = ((bits & 0x007f_ffff) | 0x0080_0000) as u64;
+    let mag = if exp < 0 {
+        0
+    } else if exp >= 63 {
+        i64::MAX as u64
+    } else if exp >= 23 {
+        mant.wrapping_shl((exp - 23) as u32)
+    } else {
+        mant >> (23 - exp) as u32
+    };
+    let mag = mag & 0x7fff_ffff_ffff_ffff;
+    if bits & 0x8000_0000 != 0 {
+        (mag as i64).wrapping_neg()
+    } else {
+        mag as i64
+    }
+}
+
+/// One output sample: clamp to -1..=1, scale, and
+/// truncate via trunc_i64 (NaN -> 0, as the old
+/// `as i16` cast did for muted/NaN volume).
+fn sample_to_i16(s: f32) -> i16 {
+    if s >= -1.0 && s <= 1.0 {
+        trunc_i64(s * 32767.0).clamp(-32768, 32767) as i16
+    } else if s > 1.0 {
+        32767
+    } else if s < -1.0 {
+        -32767
+    } else {
+        0
+    }
+}
+
 /// Honest counters for the A/V-sync path, reported
 /// in the status line / serial log. Silence frames
 /// are timeline slots padded with zeros (seek
@@ -326,7 +393,20 @@ impl VideoPlayer {
         self.webm.frames.len()
     }
     pub fn keyframe_count(&self) -> usize {
-        self.webm.frames.iter().filter(|f| f.keyframe).count()
+        let mut n = 0usize;
+        for i in 0..self.webm.frames.len() {
+            if self.webm.frames[i].keyframe {
+                n = n.saturating_add(1);
+            }
+        }
+        n
+    }
+    /// Duration as i64, clamped (round 33): the demuxer
+    /// saturates a crafted Duration to u64::MAX, whose
+    /// `as i64` cast is -1 -- seek clamped to 0 and
+    /// playback never ended. Clamp to i64::MAX instead.
+    fn duration_i64(&self) -> i64 {
+        self.webm.duration_ms.min(i64::MAX as u64) as i64
     }
     pub fn audio_codec(&self) -> Option<&str> {
         self.webm.audio_codec.as_deref()
@@ -356,8 +436,9 @@ impl VideoPlayer {
             return None;
         }
         let mut inv = opus::OpusInventory::new();
-        for f in &self.webm.audio_frame_refs {
-            if let Err(e) = inv.feed(self.webm.frame_bytes(&self.data, f)) {
+        for i in 0..self.webm.audio_frame_refs.len() {
+            let f = self.webm.audio_frame_refs[i];
+            if let Err(e) = inv.feed(self.webm.frame_bytes(&self.data, &f)) {
                 return Some(Err(e));
             }
         }
@@ -395,20 +476,21 @@ impl VideoPlayer {
             redundancy_crossfaded: 0,
             dtx_frames: 0,
         };
-        for f in &self.webm.audio_frame_refs {
-            let packet = self.webm.frame_bytes(&self.data, f);
+        for i in 0..self.webm.audio_frame_refs.len() {
+            let f = self.webm.audio_frame_refs[i];
+            let packet = self.webm.frame_bytes(&self.data, &f);
             let info = match opus::parse_packet(packet) {
                 Ok(i) => i,
                 Err(e) => return Some(Err(e)),
             };
             match info.mode {
-                opus::Mode::CeltOnly => out.celt_packets += 1,
-                opus::Mode::SilkOnly => out.silk_packets += 1,
-                opus::Mode::Hybrid => out.hybrid_packets += 1,
+                opus::Mode::CeltOnly => out.celt_packets = out.celt_packets.saturating_add(1),
+                opus::Mode::SilkOnly => out.silk_packets = out.silk_packets.saturating_add(1),
+                opus::Mode::Hybrid => out.hybrid_packets = out.hybrid_packets.saturating_add(1),
             }
             out.channels = if info.stereo { 2 } else { 1 };
             match dec.decode_packet(packet, &mut out.pcm) {
-                Ok(n) => out.samples_per_channel += n,
+                Ok(n) => out.samples_per_channel = out.samples_per_channel.saturating_add(n),
                 Err(e) => return Some(Err(e)),
             }
         }
@@ -458,14 +540,15 @@ impl VideoPlayer {
         };
         let mut pcm: Vec<f32> = Vec::new();
         let mut samples = 0usize;
-        for f in &self.webm.audio_frame_refs {
-            let packet = self.webm.frame_bytes(&self.data, f);
+        for i in 0..self.webm.audio_frame_refs.len() {
+            let f = self.webm.audio_frame_refs[i];
+            let packet = self.webm.frame_bytes(&self.data, &f);
             match dec.decode_packet(packet, &mut pcm) {
-                Ok(n) => samples += n,
+                Ok(n) => samples = samples.saturating_add(n),
                 Err(e) => return Some(Err(e)),
             }
         }
-        samples += dec.flush(&mut pcm);
+        samples = samples.saturating_add(dec.flush(&mut pcm));
         Some(Ok(VorbisPcm {
             pcm,
             channels: dec.info().channels,
@@ -483,12 +566,14 @@ impl VideoPlayer {
     pub fn audio_flush(&mut self) {
         self.audio_started = false;
         self.audio_generation = self.audio_generation.wrapping_add(1);
-        self.audio_stats.flushes += 1;
+        self.audio_stats.flushes = self.audio_stats.flushes.saturating_add(1);
     }
 
     fn audio_queue_end(&self) -> i64 {
-        self.audio_queue_start
-            + (self.audio_queue.len() / 2 - self.audio_queue_head) as i64
+        self.audio_queue_start.saturating_add(
+            (self.audio_queue.len() / 2)
+                .saturating_sub(self.audio_queue_head) as i64,
+        )
     }
 
     /// Align cursor/queue/decoder to `position_ms`.
@@ -504,7 +589,7 @@ impl VideoPlayer {
         self.audio_queue.clear();
         self.audio_queue_head = 0;
         self.audio_decoded_any = false;
-        self.audio_cursor = position_ms.max(0) * SAMPLES_PER_MS;
+        self.audio_cursor = ms_to_sample(position_ms);
         self.audio_queue_start = self.audio_cursor;
         self.audio_eof = false;
         self.audio_error = None;
@@ -522,9 +607,29 @@ impl VideoPlayer {
             let track = self.webm.audio_track.clone().unwrap();
             match vorbis::VorbisDecoder::from_codec_private(&track.codec_private) {
                 Ok(mut dec) => {
+                    // Round 33: a crafted CodecPrivate
+                    // rate of 1 Hz made the resampler
+                    // emit 48000 frames per input frame
+                    // (unbounded allocation); rates
+                    // outside 4 kHz..=384 kHz are named
+                    // and the track stays silent. The
+                    // one-shot native-rate decode is
+                    // unaffected.
+                    let rate = dec.info().sample_rate;
+                    if !(4000..=384_000).contains(&rate) {
+                        self.audio_error =
+                            Some("vorbis: sample rate out of range");
+                        self.audio_eof = true;
+                        self.audio_next_packet =
+                            self.webm.audio_frame_refs.len();
+                        self.audio_started = true;
+                        return;
+                    }
                     let mut idx = self.webm.audio_frame_refs.len();
-                    for (i, f) in self.webm.audio_frame_refs.iter().enumerate() {
-                        if f.timestamp_ms > position_ms {
+                    for i in 0..self.webm.audio_frame_refs.len() {
+                        if self.webm.audio_frame_refs[i].timestamp_ms
+                            > position_ms
+                        {
                             idx = i;
                             break;
                         }
@@ -539,8 +644,9 @@ impl VideoPlayer {
                         let _ = dec.decode_packet(&packet, &mut scratch);
                     }
                     self.vorbis_next_sample = if idx > 0 {
-                        self.webm.audio_frame_refs[idx - 1].timestamp_ms
-                            * SAMPLES_PER_MS
+                        self.webm.audio_frame_refs[idx - 1]
+                            .timestamp_ms
+                            .saturating_mul(SAMPLES_PER_MS)
                     } else {
                         0
                     };
@@ -569,11 +675,16 @@ impl VideoPlayer {
         }
         // First packet whose end is after the cursor.
         let mut idx = self.webm.audio_frame_refs.len();
-        for (i, f) in self.webm.audio_frame_refs.iter().enumerate() {
-            let dur = opus::parse_packet(self.webm.frame_bytes(&self.data, f))
+        for i in 0..self.webm.audio_frame_refs.len() {
+            let f = self.webm.audio_frame_refs[i];
+            let dur = opus::parse_packet(self.webm.frame_bytes(&self.data, &f))
                 .map(|info| info.total_samples() as i64)
                 .unwrap_or(0);
-            if f.timestamp_ms * SAMPLES_PER_MS + dur > self.audio_cursor {
+            if f.timestamp_ms
+                .saturating_mul(SAMPLES_PER_MS)
+                .saturating_add(dur)
+                > self.audio_cursor
+            {
                 idx = i;
                 break;
             }
@@ -608,7 +719,7 @@ impl VideoPlayer {
         rate: u32,
         last: bool,
     ) -> Vec<f32> {
-        if channels == 0 || rate == 0 {
+        if channels == 0 || !(4000..=384_000).contains(&rate) {
             return Vec::new();
         }
         let frames = raw.len() / channels;
@@ -646,7 +757,13 @@ impl VideoPlayer {
         } else {
             frames as f64 - 1.0 - 1e-9
         };
-        while pos <= limit {
+        // Counted loop (round 33): rate >= 4000 bounds
+        // the output to 12 frames per input frame.
+        let max_out = frames.saturating_mul(12).saturating_add(4);
+        for _ in 0..max_out {
+            if !(pos <= limit) {
+                break;
+            }
             let i = pos as i64 - if pos < 0.0 && pos != pos as i64 as f64 {
                 1
             } else {
@@ -678,12 +795,43 @@ impl VideoPlayer {
     /// decode error (e.g. floor 0) is named in
     /// `audio_error` and ends the track honestly.
     fn vorbis_ensure_until(&mut self, end_sample: i64) {
-        while self.audio_queue_end() < end_sample
-            && self.audio_next_packet < self.webm.audio_frame_refs.len()
-        {
+        // Counted loop: at most one iteration per
+        // retained packet (round 33).
+        let remaining = self
+            .webm
+            .audio_frame_refs
+            .len()
+            .saturating_sub(self.audio_next_packet);
+        for _ in 0..remaining {
+            if self.audio_queue_end() >= end_sample
+                || self.audio_next_packet
+                    >= self.webm.audio_frame_refs.len()
+            {
+                break;
+            }
+            // Round 33: a segment starting past the
+            // target pads silence only up to the
+            // target and is not decoded yet, instead
+            // of allocating the whole crafted gap.
+            if self.vorbis_next_sample > end_sample {
+                let gap = end_sample - self.audio_queue_end();
+                if gap > 0 {
+                    self.audio_queue.resize(
+                        self.audio_queue
+                            .len()
+                            .saturating_add((gap as usize).saturating_mul(2)),
+                        0.0,
+                    );
+                    self.audio_stats.silence_frames = self
+                        .audio_stats
+                        .silence_frames
+                        .saturating_add(gap as u64);
+                }
+                break;
+            }
             let f = self.webm.audio_frame_refs[self.audio_next_packet];
             let packet: Vec<u8> = self.webm.frame_bytes(&self.data, &f).to_vec();
-            self.audio_next_packet += 1;
+            self.audio_next_packet = self.audio_next_packet.saturating_add(1);
             let last = self.audio_next_packet >= self.webm.audio_frame_refs.len();
             let mut raw: Vec<f32> = Vec::new();
             let (channels, rate) = {
@@ -701,7 +849,7 @@ impl VideoPlayer {
                     }
                 }
             };
-            self.audio_stats.vorbis_packets += 1;
+            self.audio_stats.vorbis_packets = self.audio_stats.vorbis_packets.saturating_add(1);
             self.audio_decoded_any = true;
             if produced == 0 {
                 continue;
@@ -709,19 +857,25 @@ impl VideoPlayer {
             let pcm = self.vorbis_to_stereo48(&raw, channels, rate, last);
             let seg_start = self.vorbis_next_sample;
             let seg_frames = (pcm.len() / 2) as i64;
-            self.vorbis_next_sample += seg_frames;
+            self.vorbis_next_sample = self.vorbis_next_sample.saturating_add(seg_frames);
             let queue_end = self.audio_queue_end();
-            if seg_start + seg_frames <= queue_end {
+            if seg_start.saturating_add(seg_frames) <= queue_end {
                 continue;
             }
             if seg_start > queue_end {
                 let gap = seg_start - queue_end;
-                self.audio_queue
-                    .resize(self.audio_queue.len() + (gap as usize) * 2, 0.0);
-                self.audio_stats.silence_frames += gap as u64;
+                self.audio_queue.resize(
+                    self.audio_queue
+                        .len()
+                        .saturating_add((gap as usize).saturating_mul(2)),
+                    0.0,
+                );
+                self.audio_stats.silence_frames = self.audio_stats.silence_frames.saturating_add(gap as u64);
             }
             let trim = (self.audio_queue_end() - seg_start).max(0) as usize;
-            self.audio_queue.extend_from_slice(&pcm[trim * 2..]);
+            self.audio_queue.extend_from_slice(
+                pcm.get(trim.saturating_mul(2)..).unwrap_or(&[]),
+            );
         }
         if self.audio_next_packet >= self.webm.audio_frame_refs.len() {
             self.audio_eof = true;
@@ -733,6 +887,11 @@ impl VideoPlayer {
     /// the PLC counters. `dtx` selects comfort
     /// noise at the measured tail level.
     fn audio_plc_stereo(&mut self, samples: usize, ch: usize, dtx: bool) -> Vec<f32> {
+        // Round 33: cap concealment at 10 s; callers
+        // need at most a packet duration or the
+        // 240 ms target gap, never a crafted
+        // timestamp-sized allocation.
+        let samples = samples.min(480_000);
         let (s0, c0, z0) = (
             self.audio_dec.plc_samples,
             self.audio_dec.plc_comfort_samples,
@@ -744,14 +903,15 @@ impl VideoPlayer {
         } else {
             self.audio_dec.decode_plc(samples, ch, &mut raw);
         }
-        self.audio_stats.plc_calls += 1;
-        self.audio_stats.plc_frames += self.audio_dec.plc_samples - s0;
-        self.audio_stats.plc_comfort_frames +=
-            self.audio_dec.plc_comfort_samples - c0;
-        self.audio_stats.plc_silence_frames +=
-            self.audio_dec.plc_silence_samples - z0;
-        self.audio_stats.silence_frames += self.audio_dec.plc_silence_samples - z0;
-        let mut pcm: Vec<f32> = Vec::with_capacity(samples * 2);
+        self.audio_stats.plc_calls = self.audio_stats.plc_calls.saturating_add(1);
+        self.audio_stats.plc_frames = self.audio_stats.plc_frames.saturating_add(self.audio_dec.plc_samples.saturating_sub(s0));
+        self.audio_stats.plc_comfort_frames =
+            self.audio_stats.plc_comfort_frames.saturating_add(self.audio_dec.plc_comfort_samples.saturating_sub(c0));
+        self.audio_stats.plc_silence_frames =
+            self.audio_stats.plc_silence_frames.saturating_add(self.audio_dec.plc_silence_samples.saturating_sub(z0));
+        self.audio_stats.silence_frames = self.audio_stats.silence_frames.saturating_add(self.audio_dec.plc_silence_samples.saturating_sub(z0));
+        let mut pcm: Vec<f32> =
+            Vec::with_capacity(samples.saturating_mul(2));
         for sidx in 0..samples {
             let l = raw.get(sidx * ch).copied().unwrap_or(0.0);
             let r = if ch == 2 {
@@ -779,29 +939,77 @@ impl VideoPlayer {
         // Compact submitted frames occasionally.
         if self.audio_queue_head > 48_000 {
             let head = self.audio_queue_head;
-            self.audio_queue.drain(..head * 2);
+            self.audio_queue.drain(..head.saturating_mul(2));
             self.audio_queue_head = 0;
         }
         if self.vorbis_dec.is_some() {
             self.vorbis_ensure_until(end_sample);
             return;
         }
-        while self.audio_queue_end() < end_sample
-            && self.audio_next_packet < self.webm.audio_frame_refs.len()
-        {
+        // Counted loop: at most one iteration per
+        // retained packet (round 33).
+        let remaining = self
+            .webm
+            .audio_frame_refs
+            .len()
+            .saturating_sub(self.audio_next_packet);
+        for _ in 0..remaining {
+            if self.audio_queue_end() >= end_sample
+                || self.audio_next_packet
+                    >= self.webm.audio_frame_refs.len()
+            {
+                break;
+            }
             let f = self.webm.audio_frame_refs[self.audio_next_packet];
             let packet: Vec<u8> = self.webm.frame_bytes(&self.data, &f).to_vec();
-            self.audio_next_packet += 1;
             let info = match opus::parse_packet(&packet) {
                 Ok(i) => i,
                 Err(e) => {
+                    self.audio_next_packet =
+                        self.audio_next_packet.saturating_add(1);
                     self.audio_error = Some(e);
                     self.audio_eof = true;
                     break;
                 }
             };
             let dur = info.total_samples() as i64;
-            let mut seg_start = f.timestamp_ms * SAMPLES_PER_MS;
+            let mut seg_start =
+                f.timestamp_ms.saturating_mul(SAMPLES_PER_MS);
+            // Round 33: a packet starting past the
+            // target is not consumed (or allocated
+            // for) yet -- pad/conceal only up to the
+            // target. Before, one packet at 10 s
+            // made the first 240 ms take allocate
+            // and count 476,160 silence frames, and
+            // a crafted timestamp could demand an
+            // unbounded allocation / PLC run.
+            let effective0 =
+                seg_start.saturating_add(self.audio_skip.min(dur));
+            if effective0 > end_sample {
+                let gap = end_sample - self.audio_queue_end();
+                if gap > 0 {
+                    if self.audio_decoded_any {
+                        let ch0 = if info.stereo { 2 } else { 1 };
+                        let concealed =
+                            self.audio_plc_stereo(gap as usize, ch0, false);
+                        self.audio_queue.extend_from_slice(&concealed);
+                    } else {
+                        self.audio_queue.resize(
+                            self.audio_queue.len().saturating_add(
+                                (gap as usize).saturating_mul(2),
+                            ),
+                            0.0,
+                        );
+                        self.audio_stats.silence_frames = self
+                            .audio_stats
+                            .silence_frames
+                            .saturating_add(gap as u64);
+                    }
+                }
+                break;
+            }
+            self.audio_next_packet =
+                self.audio_next_packet.saturating_add(1);
             let ch = if info.stereo { 2 } else { 1 };
             // Timeline gap after streaming has
             // started means packet(s) missing from
@@ -819,7 +1027,8 @@ impl VideoPlayer {
             // state advances chronologically; if FEC
             // then fails, the reserved tail is
             // concealed as the continuation.
-            let effective_start = seg_start + self.audio_skip.min(dur);
+            let effective_start =
+                seg_start.saturating_add(self.audio_skip.min(dur));
             let gap_before = effective_start - self.audio_queue_end();
             let mut fec_pcm: Vec<f32> = Vec::new();
             if self.audio_decoded_any && gap_before > 0 {
@@ -830,7 +1039,7 @@ impl VideoPlayer {
                 } else {
                     0
                 };
-                let head = gap_before - reserve;
+                let head = gap_before.saturating_sub(reserve);
                 if head > 0 {
                     fec_pcm = self.audio_plc_stereo(head as usize, ch, false);
                 }
@@ -852,8 +1061,8 @@ impl VideoPlayer {
                                 fec_pcm.push(l);
                                 fec_pcm.push(r);
                             }
-                            self.audio_stats.fec_packets += 1;
-                            self.audio_stats.fec_recovered_frames += n as u64;
+                            self.audio_stats.fec_packets = self.audio_stats.fec_packets.saturating_add(1);
+                            self.audio_stats.fec_recovered_frames = self.audio_stats.fec_recovered_frames.saturating_add(n as u64);
                             fec_done = true;
                         }
                     }
@@ -876,9 +1085,9 @@ impl VideoPlayer {
             // tail level. Playback continues and the
             // timeline never slips.
             match info.mode {
-                opus::Mode::CeltOnly => self.audio_stats.celt_packets += 1,
-                opus::Mode::SilkOnly => self.audio_stats.silk_packets += 1,
-                opus::Mode::Hybrid => self.audio_stats.hybrid_packets += 1,
+                opus::Mode::CeltOnly => self.audio_stats.celt_packets = self.audio_stats.celt_packets.saturating_add(1),
+                opus::Mode::SilkOnly => self.audio_stats.silk_packets = self.audio_stats.silk_packets.saturating_add(1),
+                opus::Mode::Hybrid => self.audio_stats.hybrid_packets = self.audio_stats.hybrid_packets.saturating_add(1),
             }
             let cross_before = self.audio_dec.redundancy_crossfaded;
             let plc_before = (
@@ -895,15 +1104,15 @@ impl VideoPlayer {
                     // decoder (slice 16); count it in
                     // the same PLC counters the
                     // concealment path uses.
-                    self.audio_stats.plc_calls +=
-                        self.audio_dec.plc_calls - plc_before.0;
-                    self.audio_stats.plc_comfort_frames +=
-                        self.audio_dec.plc_comfort_samples - plc_before.1;
+                    self.audio_stats.plc_calls =
+                        self.audio_stats.plc_calls.saturating_add(self.audio_dec.plc_calls.saturating_sub(plc_before.0));
+                    self.audio_stats.plc_comfort_frames =
+                        self.audio_stats.plc_comfort_frames.saturating_add(self.audio_dec.plc_comfort_samples.saturating_sub(plc_before.1));
                     let dtx_silence =
-                        self.audio_dec.plc_silence_samples - plc_before.2;
-                    self.audio_stats.plc_silence_frames += dtx_silence;
-                    self.audio_stats.silence_frames += dtx_silence;
-                    pcm.reserve(n * 2);
+                        self.audio_dec.plc_silence_samples.saturating_sub(plc_before.2);
+                    self.audio_stats.plc_silence_frames = self.audio_stats.plc_silence_frames.saturating_add(dtx_silence);
+                    self.audio_stats.silence_frames = self.audio_stats.silence_frames.saturating_add(dtx_silence);
+                    pcm.reserve(n.saturating_mul(2));
                     for sidx in 0..n {
                         let l = raw.get(sidx * ch).copied().unwrap_or(0.0);
                         let r = if ch == 2 {
@@ -914,10 +1123,14 @@ impl VideoPlayer {
                         pcm.push(l);
                         pcm.push(r);
                     }
-                    while (pcm.len() / 2) < dur as usize {
+                    // Counted pad to the packet
+                    // duration (round 33).
+                    let pad_to = (dur.max(0) as usize)
+                        .saturating_sub(pcm.len() / 2);
+                    for _ in 0..pad_to {
                         pcm.push(0.0);
                         pcm.push(0.0);
-                        self.audio_stats.silence_frames += 1;
+                        self.audio_stats.silence_frames = self.audio_stats.silence_frames.saturating_add(1);
                     }
                 }
                 Err(e) => {
@@ -955,9 +1168,9 @@ impl VideoPlayer {
                                             pcm.push(l);
                                             pcm.push(r);
                                         }
-                                        self.audio_stats.fec_packets += 1;
-                                        self.audio_stats.fec_recovered_frames +=
-                                            n as u64;
+                                        self.audio_stats.fec_packets = self.audio_stats.fec_packets.saturating_add(1);
+                                        self.audio_stats.fec_recovered_frames =
+                                            self.audio_stats.fec_recovered_frames.saturating_add(n as u64);
                                         recovered = true;
                                     }
                                 }
@@ -974,20 +1187,20 @@ impl VideoPlayer {
                     }
                 }
             }
-            self.audio_stats.redundancy_crossfaded +=
-                self.audio_dec.redundancy_crossfaded - cross_before;
+            self.audio_stats.redundancy_crossfaded =
+                self.audio_stats.redundancy_crossfaded.saturating_add(self.audio_dec.redundancy_crossfaded.saturating_sub(cross_before));
             self.audio_decoded_any = true;
             // OpusHead pre-skip: encoder delay at the
             // stream start is not part of the timeline.
             if self.audio_skip > 0 {
                 let skip = self.audio_skip.min(dur);
-                seg_start += skip;
-                pcm.drain(..(skip as usize) * 2);
+                seg_start = seg_start.saturating_add(skip);
+                pcm.drain(..(skip as usize).saturating_mul(2));
                 self.audio_skip -= skip;
             }
             let seg_frames = (pcm.len() / 2) as i64;
             let queue_end = self.audio_queue_end();
-            if seg_start + seg_frames <= queue_end {
+            if seg_start.saturating_add(seg_frames) <= queue_end {
                 continue; // entirely already covered
             }
             if seg_start > queue_end {
@@ -1001,20 +1214,28 @@ impl VideoPlayer {
                     let silence = gap - fec_frames;
                     if silence > 0 {
                         self.audio_queue.resize(
-                            self.audio_queue.len() + (silence as usize) * 2,
+                            self.audio_queue.len().saturating_add(
+                                (silence as usize).saturating_mul(2),
+                            ),
                             0.0,
                         );
-                        self.audio_stats.silence_frames += silence as u64;
+                        self.audio_stats.silence_frames = self.audio_stats.silence_frames.saturating_add(silence as u64);
                     }
                     self.audio_queue.extend_from_slice(&fec_pcm);
                 } else {
-                    self.audio_queue
-                        .resize(self.audio_queue.len() + (gap as usize) * 2, 0.0);
-                    self.audio_stats.silence_frames += gap as u64;
+                    self.audio_queue.resize(
+                        self.audio_queue
+                            .len()
+                            .saturating_add((gap as usize).saturating_mul(2)),
+                        0.0,
+                    );
+                    self.audio_stats.silence_frames = self.audio_stats.silence_frames.saturating_add(gap as u64);
                 }
             }
             let trim = (self.audio_queue_end() - seg_start).max(0) as usize;
-            self.audio_queue.extend_from_slice(&pcm[trim * 2..]);
+            self.audio_queue.extend_from_slice(
+                pcm.get(trim.saturating_mul(2)..).unwrap_or(&[]),
+            );
         }
         if self.audio_next_packet >= self.webm.audio_frame_refs.len() {
             self.audio_eof = true;
@@ -1046,11 +1267,13 @@ impl VideoPlayer {
             let pos = self.position_ms;
             self.audio_reset(pos);
         }
-        let pos_sample = self.position_ms.max(0) * SAMPLES_PER_MS;
+        let pos_sample = ms_to_sample(self.position_ms);
         // Drop stale audio after a stall.
-        if self.audio_cursor < pos_sample - AUDIO_DROP_LATE_MS * SAMPLES_PER_MS {
-            self.audio_stats.dropped_frames +=
-                (pos_sample - self.audio_cursor) as u64;
+        if self.audio_cursor
+            < pos_sample.saturating_sub(AUDIO_DROP_LATE_MS * SAMPLES_PER_MS)
+        {
+            self.audio_stats.dropped_frames =
+                self.audio_stats.dropped_frames.saturating_add((pos_sample - self.audio_cursor) as u64);
             self.audio_cursor = pos_sample;
             if self.audio_queue_end() <= self.audio_cursor {
                 self.audio_queue.clear();
@@ -1061,9 +1284,10 @@ impl VideoPlayer {
         // Advance the queue head to the cursor.
         if self.audio_queue_start < self.audio_cursor {
             let adv = ((self.audio_cursor - self.audio_queue_start) as usize)
-                .min(self.audio_queue.len() / 2 - self.audio_queue_head);
-            self.audio_queue_head += adv;
-            self.audio_queue_start += adv as i64;
+                .min((self.audio_queue.len() / 2)
+                    .saturating_sub(self.audio_queue_head));
+            self.audio_queue_head = self.audio_queue_head.saturating_add(adv);
+            self.audio_queue_start = self.audio_queue_start.saturating_add(adv as i64);
             if self.audio_queue_start < self.audio_cursor {
                 // Queue exhausted before the cursor:
                 // re-base (ensure pads from here).
@@ -1072,54 +1296,68 @@ impl VideoPlayer {
                 self.audio_queue_start = self.audio_cursor;
             }
         }
-        if sink_buffered_frames as i64 > AUDIO_MAX_BUFFER_MS * SAMPLES_PER_MS {
-            self.audio_stats.holds += 1;
+        // Compare in usize (round 33): `as i64` wrapped
+        // a huge sink count negative and submitted
+        // instead of holding.
+        if sink_buffered_frames
+            > (AUDIO_MAX_BUFFER_MS * SAMPLES_PER_MS) as usize
+        {
+            self.audio_stats.holds = self.audio_stats.holds.saturating_add(1);
             return Vec::new();
         }
-        let mut want = AUDIO_TARGET_BUFFER_MS * SAMPLES_PER_MS
-            - sink_buffered_frames as i64;
+        let mut want = (AUDIO_TARGET_BUFFER_MS * SAMPLES_PER_MS)
+            .saturating_sub(sink_buffered_frames.min(i64::MAX as usize) as i64);
         // Never submit past target ahead of the picture,
         // however empty the sink claims to be.
         want = want.min(
-            pos_sample + AUDIO_TARGET_BUFFER_MS * SAMPLES_PER_MS
-                - self.audio_cursor,
+            pos_sample
+                .saturating_add(AUDIO_TARGET_BUFFER_MS * SAMPLES_PER_MS)
+                .saturating_sub(self.audio_cursor),
         );
         if want <= 0 {
             return Vec::new();
         }
-        self.audio_ensure_until(self.audio_cursor + want);
+        self.audio_ensure_until(self.audio_cursor.saturating_add(want));
         let avail = (self.audio_queue_end() - self.audio_cursor).max(0);
         let take = want.min(avail);
         let gain = if self.muted {
             0.0
         } else {
-            self.volume.clamp(0.0, 1.0) * self.audio_gain
+            clamp01(self.volume) * self.audio_gain
         };
-        let mut out: Vec<i16> = Vec::with_capacity((want * 2) as usize);
+        let mut out: Vec<i16> =
+            Vec::with_capacity((want.saturating_mul(2)) as usize);
         for i in 0..take as usize {
-            let base = (self.audio_queue_head + i) * 2;
+            let base = self
+                .audio_queue_head
+                .saturating_add(i)
+                .saturating_mul(2);
             for c in 0..2 {
                 let s = self.audio_queue.get(base + c).copied().unwrap_or(0.0)
                     * gain;
-                out.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
+                out.push(sample_to_i16(s));
             }
         }
-        self.audio_queue_head += take as usize;
-        self.audio_queue_start += take;
-        self.audio_cursor += take;
+        self.audio_queue_head = self.audio_queue_head.saturating_add(take as usize);
+        self.audio_queue_start = self.audio_queue_start.saturating_add(take);
+        self.audio_cursor = self.audio_cursor.saturating_add(take);
         let mut submitted = take;
         if take < want && !self.audio_eof {
             // Underrun (decode error / missing data):
             // pad silence so A/V sync survives; counted.
             let pad = want - take;
-            out.resize(out.len() + (pad as usize) * 2, 0);
-            self.audio_stats.silence_frames += pad as u64;
-            self.audio_stats.underruns += 1;
-            self.audio_cursor += pad;
+            out.resize(
+                out.len()
+                    .saturating_add((pad as usize).saturating_mul(2)),
+                0,
+            );
+            self.audio_stats.silence_frames = self.audio_stats.silence_frames.saturating_add(pad as u64);
+            self.audio_stats.underruns = self.audio_stats.underruns.saturating_add(1);
+            self.audio_cursor = self.audio_cursor.saturating_add(pad);
             self.audio_queue_start = self.audio_cursor;
-            submitted += pad;
+            submitted = submitted.saturating_add(pad);
         }
-        self.audio_stats.submitted_frames += submitted as u64;
+        self.audio_stats.submitted_frames = self.audio_stats.submitted_frames.saturating_add(submitted as u64);
         out
     }
 
@@ -1160,7 +1398,8 @@ impl VideoPlayer {
     /// still decoded, in file order, on the way).
     fn frame_at_or_before(&self, ms: i64) -> usize {
         let mut best = 0usize;
-        for (i, f) in self.webm.frames.iter().enumerate() {
+        for i in 0..self.webm.frames.len() {
+            let f = self.webm.frames[i];
             if !f.invisible && f.timestamp_ms <= ms {
                 best = i;
             }
@@ -1171,16 +1410,14 @@ impl VideoPlayer {
     /// Index of the last key frame at or before frame
     /// `target` in decode (file) order.
     fn keyframe_at_or_before_index(&self, target: usize) -> usize {
-        let mut i = target;
-        loop {
-            if self.webm.frames[i].keyframe {
+        // Counted reverse scan (round 33).
+        for k in 0..=target {
+            let i = target - k;
+            if self.webm.frames[i].keyframe || i == 0 {
                 return i;
             }
-            if i == 0 {
-                return 0;
-            }
-            i -= 1;
         }
+        0
     }
 
     /// Decode frame `idx` through the stream decoder and,
@@ -1195,9 +1432,9 @@ impl VideoPlayer {
             Ok(decoded) => {
                 self.decoded_upto = idx;
                 if decoded.keyframe {
-                    self.keyframes_decoded += 1;
+                    self.keyframes_decoded = self.keyframes_decoded.saturating_add(1);
                 } else {
-                    self.inter_decoded += 1;
+                    self.inter_decoded = self.inter_decoded.saturating_add(1);
                 }
                 self.error = None;
                 if decoded.show_frame {
@@ -1205,7 +1442,7 @@ impl VideoPlayer {
                     self.displayed = idx;
                     true
                 } else {
-                    self.invisible_decoded += 1;
+                    self.invisible_decoded = self.invisible_decoded.saturating_add(1);
                     false
                 }
             }
@@ -1307,7 +1544,7 @@ impl VideoPlayer {
     /// exact; position reports the requested time, as
     /// HTMLMediaElement does.
     pub fn seek_ms(&mut self, ms: i64, now_tick: u64) -> bool {
-        let dur = self.duration_ms() as i64;
+        let dur = self.duration_i64();
         self.position_ms = ms.clamp(0, dur.max(0));
         self.last_tick = now_tick;
         if self.state == PlayState::Ended && self.position_ms < dur {
@@ -1333,8 +1570,8 @@ impl VideoPlayer {
         if elapsed <= 0 {
             return false;
         }
-        self.position_ms += elapsed;
-        let dur = self.duration_ms() as i64;
+        self.position_ms = self.position_ms.saturating_add(elapsed);
+        let dur = self.duration_i64();
         if dur > 0 && self.position_ms >= dur {
             if self.loop_playback {
                 self.position_ms %= dur.max(1);
@@ -1404,15 +1641,18 @@ pub fn controls_hit(box_w: f32, box_h: f32, x: f32, y: f32) -> ControlHit {
     let track_x1 = (box_w - 8.0).max(track_x0 + 1.0);
     if x >= track_x0 && x <= track_x1 {
         let frac = (x - track_x0) / (track_x1 - track_x0);
-        return ControlHit::Seek(frac.clamp(0.0, 1.0));
+        return ControlHit::Seek(clamp01(frac));
     }
     ControlHit::None
 }
 
 /// Seek-track fill fraction for painting.
 pub fn seek_fraction(position_ms: i64, duration_ms: u64) -> f32 {
-    if duration_ms == 0 {
+    if duration_ms == 0 || position_ms <= 0 {
         return 0.0;
     }
-    (position_ms as f32 / duration_ms as f32).clamp(0.0, 1.0)
+    if position_ms as u64 >= duration_ms {
+        return 1.0;
+    }
+    clamp01(position_ms as f32 / duration_ms as f32)
 }

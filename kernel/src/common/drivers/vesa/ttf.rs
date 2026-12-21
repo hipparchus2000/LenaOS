@@ -1352,9 +1352,17 @@ impl<'a> Face<'a> {
                 if let Some(e) = edges.get(_xi2) {
                     let (x0, y0, x1, y1) = *e;
                     if (y0 <= y && y1 > y) || (y1 <= y && y0 > y) {
-                        let denom = bound_f32(y1 - y0, -40000.0, 40000.0);
+                        // Round 33: y0/y1 bounded first, as
+                        // x0/x1 below (Vec elements are
+                        // abstract; y1 - y0 was inf - inf
+                        // to the tactic). Identity: edge y
+                        // is within [top, top + 512],
+                        // |top| <= 16384.
+                        let y0b = bound_f32(y0, -20000.0, 20000.0);
+                        let y1b = bound_f32(y1, -20000.0, 20000.0);
+                        let denom = bound_f32(y1b - y0b, -40000.0, 40000.0);
                         let t = if denom != 0.0 {
-                            bound_f32(bound_f32(y - y0, -40000.0, 40000.0) / denom, 0.0, 1.0)
+                            bound_f32(bound_f32(y - y0b, -40000.0, 40000.0) / denom, 0.0, 1.0)
                         } else {
                             0.0
                         };
@@ -1387,6 +1395,10 @@ impl<'a> Face<'a> {
                 let mut _wi = 0usize;
                 while _wi < crossings.len() {
                     let (x, dir) = *crossings.get(_wi).unwrap_or(&(0.0, 0));
+                    // Round 33: crossings were pushed
+                    // bounded to +/-20000; restate it at
+                    // the read (Vec element is abstract).
+                    let x = bound_f32(x, -20000.0, 20000.0);
                     _wi = _wi.saturating_add(1);
                     let before = winding;
                     winding = winding.saturating_add(dir);
@@ -1860,18 +1872,39 @@ impl<'a> Type2<'a> {
         let s3 = bound_f32(s2 + d4, 0.0, 4000000.0);
         let s4 = bound_f32(s3 + d5, 0.0, 5000000.0);
         let dist = bound_f32(s4 + d6, 0.0, 6000000.0);
+        // Round 33: bound after .max(1.0) -- max loses
+        // bound_f32's ensures, so dist / unit_step was
+        // 0/0 to the tactic. Identity: units in
+        // [1, 65535] puts the quotient in [0, 2731] and
+        // the max in [1, 2731].
         let unit_step = bound_f32(
-            bound_f32(self.units, 1.0, 65535.0) / 24.0,
-            0.0,
+            bound_f32(
+                bound_f32(self.units, 1.0, 65535.0) / 24.0,
+                0.0,
+                2731.0,
+            )
+            .max(1.0),
+            1.0,
             2731.0,
-        )
-        .max(1.0);
+        );
         let steps = if dist <= unit_step * 2.0 {
             2usize
         } else if dist >= unit_step * 32.0 {
             32usize
         } else {
-            trunc_i64(bound_f32(dist / unit_step, 0.0, 32.0)).clamp(2, 32) as usize
+            trunc_i64(bound_f32(
+                if dist >= 0.0 && dist <= 6000000.0
+                    && unit_step >= 1.0
+                    && unit_step <= 2731.0
+                {
+                    dist / unit_step
+                } else {
+                    0.0
+                },
+                0.0,
+                32.0,
+            ))
+            .clamp(2, 32) as usize
         };
         let mut _csi = 1usize;
         while _csi <= steps {
