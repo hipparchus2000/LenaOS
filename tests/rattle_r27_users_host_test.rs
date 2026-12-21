@@ -10,12 +10,13 @@
 //! Both panics were reproduced pre-fix in stripped
 //! Rust with overflow-checks on before fixing.
 //!
-//! NOT fixed here (security policy, Jeff's call,
-//! pinned in the Rattle component README/tests):
-//! replace_all_with_admin has no session check,
-//! default admin/admin + user/user, fast fixed-salt
-//! hashing, hashes exposed by list_users, stale
-//! session mirrors, no login lockout.
+//! The security findings pinned at round 27
+//! (replace_all_with_admin session check, defaults,
+//! fast fixed-salt hashing, exposed hashes, no
+//! lockout) were fixed in round 29; see
+//! tests/rattle_round29_users_host_test.rs. This
+//! test now creates its starting accounts through
+//! the armed setup gate instead of defaults.
 //!
 //! The real kernel module is included with host
 //! stubs for spin/lazy_static/boot_disk; sha256 is
@@ -80,6 +81,26 @@ mod spin_stub {
 pub mod sha256_impl;
 pub mod crypto {
     pub use crate::sha256_impl as sha256;
+    pub mod rng {
+        use std::sync::Mutex;
+        static STATE: Mutex<u64> = Mutex::new(0x27_2026_1221);
+        pub fn fill_bytes(buf: &mut [u8]) {
+            let mut st = STATE.lock().unwrap();
+            for b in buf.iter_mut() {
+                *st ^= *st << 13;
+                *st ^= *st >> 7;
+                *st ^= *st << 17;
+                *b = (*st >> 32) as u8;
+            }
+        }
+    }
+}
+
+pub mod drivers {
+    pub mod timer {
+        pub fn wall_clock_unix() -> Option<u64> { Some(1_767_000_000) }
+        pub fn elapsed_ms() -> u64 { 0 }
+    }
 }
 
 pub mod fs {
@@ -151,6 +172,12 @@ fn names() -> Vec<String> {
 fn main() {
     fs::boot_disk::reset();
     init();
+    check!("no-defaults-round29", names().is_empty());
+    check!("begin-setup", begin_setup());
+    check!("setup-admin",
+        replace_all_with_admin("admin", "admin").is_ok());
+    check!("create-user",
+        create_user("user", "user", false).is_ok());
     check!("defaults", names() == vec!["admin", "user"]);
     check!("login-logout",
         login("admin", "admin").map(|s| logout(s)) == Some(true));

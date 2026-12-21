@@ -3334,7 +3334,7 @@ fn process_command(cmd: &[u8]) {
             }
             _ => {
                 println!("Usage: login <username> <password>");
-                println!("Example: login admin admin");
+                println!("Example: login <your-username> <your-password>");
             }
         }
         return;
@@ -3613,7 +3613,7 @@ fn process_command(cmd: &[u8]) {
         }
         "login" => {
             println!("Usage: login <username> <password>");
-            println!("Example: login admin admin");
+            println!("Example: login <your-username> <your-password>");
         }
         "desktop" => {
             desktop::print_info();
