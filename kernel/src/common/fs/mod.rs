@@ -135,7 +135,7 @@ impl Metadata {
             gid: 0,
             nlink: 1,
             block_size: 4096,
-            blocks: (size + 4095) / 4096,
+            blocks: size.saturating_add(4095) / 4096,
         }
     }
 }
@@ -357,15 +357,14 @@ pub fn open(path: &str, _flags: OpenFlags) -> FsResult<FileHandle> {
     
     // Find the filesystem that owns this path
     for mount in mounts.iter() {
-        if path.starts_with(&mount.path) {
-            let rel_path = &path[mount.path.len()..];
+        if let Some(rel_path) = path.strip_prefix(&mount.path) {
             // TODO: Resolve path and open file
             println!("[vfs] Opening {} on {}", rel_path, mount.fs.name());
             
             // Allocate file descriptor
             let mut next_fd = NEXT_FD.lock();
             let fd = *next_fd;
-            *next_fd += 1;
+            *next_fd = next_fd.wrapping_add(1);
             
             return Ok(FileHandle { fd });
         }

@@ -144,11 +144,11 @@ impl PacketInfo {
     /// Frame `i`'s bytes out of the packet it was parsed
     /// from (empty slice when out of range).
     pub fn frame_bytes<'a>(&self, packet: &'a [u8], i: usize) -> &'a [u8] {
-        if i >= self.frame_count {
+        if i >= self.frame_count || i >= MAX_FRAMES_PER_PACKET {
             return &[];
         }
         let (start, len) = self.frames[i];
-        packet.get(start..start + len).unwrap_or(&[])
+        packet.get(start..start.saturating_add(len)).unwrap_or(&[])
     }
 }
 
@@ -197,11 +197,15 @@ fn config_info(config: u8) -> (Mode, Bandwidth, u32) {
             Bandwidth::SuperWide,
             CELT_MS[(config - 24) as usize],
         ),
-        _ => (
+        28..=31 => (
             Mode::CeltOnly,
             Bandwidth::Full,
             CELT_MS[(config - 28) as usize],
         ),
+        // Out of TOC range (unreachable via parse_packet, where
+        // config is toc >> 3): clamp to the last table entry
+        // instead of panicking on the CELT_MS index.
+        _ => (Mode::CeltOnly, Bandwidth::Full, CELT_MS[3]),
     }
 }
 
@@ -288,6 +292,12 @@ pub fn parse_packet(packet: &[u8]) -> Result<PacketInfo, &'static str> {
             let count = (count_byte & 0x3F) as usize;
             if count == 0 {
                 return Err("opus: code 3 frame count is zero");
+            }
+            // The 6-bit count runs to 63 but the frame arrays
+            // hold 48 (120 ms max); 49..=63 must error, not
+            // panic indexing them (CBR and VBR alike).
+            if count > MAX_FRAMES_PER_PACKET {
+                return Err("opus: code 3 frame count over 48");
             }
             let mut pos = 2usize;
             let mut padding = 0usize;
