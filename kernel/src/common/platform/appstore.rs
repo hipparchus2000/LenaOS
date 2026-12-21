@@ -265,7 +265,7 @@ pub fn install_approved(id: &str, approve_new_permissions: bool) -> Result<Strin
             "hash mismatch for {} - not installed (catalog {}, file {})",
             id,
             &e.sha256[..12.min(e.sha256.len())],
-            &digest[..12]
+            &digest[..12.min(digest.len())]
         ));
     }
     // Updates cannot silently add dangerous permissions.

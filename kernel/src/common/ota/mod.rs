@@ -176,7 +176,7 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
 
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &b in bytes {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
@@ -263,7 +263,7 @@ impl HashingReader {
             .read_exact(buf)
             .map_err(|_| String::from("package truncated (short read)"))?;
         self.digest.update(buf);
-        self.pos += buf.len() as u64;
+        self.pos = self.pos.saturating_add(buf.len() as u64);
         Ok(())
     }
 }
@@ -319,14 +319,14 @@ pub fn verify_package_streaming(pkg_path: &str) -> Result<PackageMeta, String> {
                 path, size, MAX_FILE_BYTES
             ));
         }
-        total += size;
+        total = total.saturating_add(size);
         if total > MAX_TOTAL_BYTES {
             return Err(format!("package payload over the {}-byte total cap", MAX_TOTAL_BYTES));
         }
         if !valid_update_path(&path) {
             return Err(format!("refusing update path {} (not 8.3, or protected)", path));
         }
-        if hr.pos + size > signed_len {
+        if hr.pos.checked_add(size).map_or(true, |end| end > signed_len) {
             return Err(format!("truncated data for {}", path));
         }
         let offset = hr.pos;
@@ -336,7 +336,7 @@ pub fn verify_package_streaming(pkg_path: &str) -> Result<PackageMeta, String> {
         let mut first4 = [0u8; 4];
         let mut first4_len = 0usize;
         while remaining > 0 {
-            let want = (remaining as usize).min(CHUNK);
+            let want = remaining.min(CHUNK as u64) as usize;
             hr.read_exact_hashed(&mut buf[..want])?;
             file_digest.update(&buf[..want]);
             if first4_len < 4 {
@@ -357,7 +357,7 @@ pub fn verify_package_streaming(pkg_path: &str) -> Result<PackageMeta, String> {
     if hr.pos != signed_len {
         return Err(format!(
             "{} trailing bytes after last entry",
-            signed_len - hr.pos
+            signed_len.saturating_sub(hr.pos)
         ));
     }
     // Signature: the trailing 64 bytes, read unhashed.
@@ -397,7 +397,7 @@ fn apply_entry(pkg_path: &str, e: &EntryMeta) -> Result<(), String> {
     let mut remaining = e.size;
     let mut next_log: u64 = 16 * 1024 * 1024;
     while remaining > 0 {
-        let want = (remaining as usize).min(CHUNK);
+        let want = remaining.min(CHUNK as u64) as usize;
         if reader.read_exact(&mut buf[..want]).is_err() {
             writer.abort();
             return Err(format!("short read from package at {}", e.path));
@@ -410,7 +410,7 @@ fn apply_entry(pkg_path: &str, e: &EntryMeta) -> Result<(), String> {
         let done = e.size - remaining;
         if done >= next_log && remaining > 0 {
             println!("[ota]   {}: {} / {} bytes streamed", e.path, done, e.size);
-            next_log += 16 * 1024 * 1024;
+            next_log = next_log.saturating_add(16 * 1024 * 1024);
         }
     }
     writer
@@ -430,7 +430,7 @@ fn apply_entry(pkg_path: &str, e: &EntryMeta) -> Result<(), String> {
     let mut digest = sha256::Sha256::new();
     let mut remaining = e.size;
     while remaining > 0 {
-        let want = (remaining as usize).min(CHUNK);
+        let want = remaining.min(CHUNK as u64) as usize;
         back.read_exact(&mut buf[..want])
             .map_err(|_| format!("read-back short read for {}", e.path))?;
         digest.update(&buf[..want]);

@@ -544,12 +544,12 @@ pub fn parse_from_opts<S: ByteSource>(
             MetaValue::StrArray(v) => {
                 for s in v {
                     stored_bytes = stored_bytes
-                        .saturating_add(s.len() as u64 + 24);
+                        .saturating_add((s.len() as u64).saturating_add(24));
                 }
             }
             MetaValue::IntArray(v) => {
                 stored_bytes =
-                    stored_bytes.saturating_add(v.len() as u64 * 8);
+                    stored_bytes.saturating_add((v.len() as u64).saturating_mul(8));
             }
             _ => {}
         }
