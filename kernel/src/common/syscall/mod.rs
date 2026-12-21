@@ -296,10 +296,14 @@ extern "C" fn syscall_handler(
 ) -> i64 {
     let syscall = Syscall::from_number(num);
 
+    // Round 9 (Rattle merge): clamp before narrowing casts —
+    // arg1 is a full u64 from the caller, `as i32` truncated it
+    // (a real fd/exit-code bug: 2^32+1 wrapped to fd 1).
+    let arg1_i32 = if arg1 > 2147483647 { 2147483647i32 } else { arg1 as i32 };
     match syscall {
-        Syscall::Exit => sys_exit(arg1 as i32),
-        Syscall::Write => sys_write(arg1 as i32, arg2 as *const u8, arg3 as usize),
-        Syscall::Read => sys_read(arg1 as i32, arg2 as *mut u8, arg3 as usize),
+        Syscall::Exit => sys_exit(arg1_i32),
+        Syscall::Write => sys_write(arg1_i32, arg2 as *const u8, arg3 as usize),
+        Syscall::Read => sys_read(arg1_i32, arg2 as *mut u8, arg3 as usize),
         Syscall::GetPid => sys_getpid(),
         Syscall::GetTid => sys_gettid(),
         Syscall::Yield => sys_yield(),
@@ -352,6 +356,12 @@ fn sys_read(_fd: i32, _buf: *mut u8, _count: usize) -> i64 {
     -1
 }
 
+/// Round 9 (Rattle merge): pid/tid are u64; clamp instead of
+/// truncating into a negative i64.
+fn clamp_i64(v: u64) -> i64 {
+    if v > 9223372036854775807 { 9223372036854775807i64 } else { v as i64 }
+}
+
 /// Get process ID
 fn sys_getpid() -> i64 {
     use crate::process::scheduler;
@@ -359,7 +369,7 @@ fn sys_getpid() -> i64 {
     scheduler::current_thread()
         .map(|tid| {
             let threads = crate::process::THREADS.lock();
-            threads.get(&tid.as_u64()).map(|t| t.pid.as_u64() as i64)
+            threads.get(&tid.as_u64()).map(|t| clamp_i64(t.pid.as_u64()))
                 .unwrap_or(-1)
         })
         .unwrap_or(-1)
@@ -370,7 +380,7 @@ fn sys_gettid() -> i64 {
     use crate::process::scheduler;
     
     scheduler::current_thread()
-        .map(|tid| tid.as_u64() as i64)
+        .map(|tid| clamp_i64(tid.as_u64()))
         .unwrap_or(-1)
 }
 
@@ -397,4 +407,19 @@ pub fn print_stats() {
     println!("  - exit, write, read");
     println!("  - getpid, gettid");
     println!("  - yield, sleep");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_i64;
+
+    #[test]
+    fn clamp_i64_bounds() {
+        assert_eq!(clamp_i64(0), 0);
+        assert_eq!(clamp_i64(42), 42);
+        assert_eq!(clamp_i64(i64::MAX as u64), i64::MAX);
+        // Round 9: above i64::MAX clamps, never wraps negative.
+        assert_eq!(clamp_i64(i64::MAX as u64 + 1), i64::MAX);
+        assert_eq!(clamp_i64(u64::MAX), i64::MAX);
+    }
 }

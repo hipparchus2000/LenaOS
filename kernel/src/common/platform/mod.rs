@@ -62,7 +62,9 @@ pub fn clipboard_get() -> String {
 }
 
 pub fn clipboard_len() -> usize {
-    CLIPBOARD.lock().len()
+    // Round 9 (Rattle merge): report at most the cap, even if
+    // the slot somehow holds more.
+    CLIPBOARD.lock().len().min(CLIPBOARD_MAX)
 }
 
 pub fn clipboard_clear() {
@@ -91,7 +93,7 @@ impl Locale {
         Locale::ALL.get(i as usize).copied().unwrap_or(Locale::EnGb)
     }
     pub fn next(self) -> Locale {
-        Locale::from_index((self.index() + 1) % 14)
+        Locale::from_index((self.index() % 14 + 1) % 14)
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -191,7 +193,7 @@ impl KeyboardLayout {
         KeyboardLayout::ALL.get(i as usize).copied().unwrap_or(KeyboardLayout::Uk)
     }
     pub fn next(self) -> KeyboardLayout {
-        KeyboardLayout::from_index((self.index() + 1) % 5)
+        KeyboardLayout::from_index((self.index() % 5 + 1) % 5)
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -500,7 +502,7 @@ pub fn format_int(n: i64) -> String {
         out.push('-');
     }
     for (i, ch) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && i % 3 == digits.len() % 3 {
             out.push(sep);
         }
         out.push(ch);
@@ -685,14 +687,16 @@ unsafe fn phys_read(addr: u64, len: usize) -> Option<Vec<u8>> {
 }
 
 fn u32_at(b: &[u8], off: usize) -> u32 {
-    if off + 4 <= b.len() {
+    // Round 9 (Rattle merge): checked offset — `off + 4` could
+    // overflow/wrap for a hostile offset near usize::MAX.
+    if b.len() >= 4 && off <= b.len() - 4 {
         u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
     } else {
         0
     }
 }
 fn u64_at(b: &[u8], off: usize) -> u64 {
-    if off + 8 <= b.len() {
+    if b.len() >= 8 && off <= b.len() - 8 {
         u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
     } else {
         0
@@ -704,7 +708,7 @@ fn u64_at(b: &[u8], off: usize) -> u64 {
 /// then the first element (SLP_TYP): ZeroOp/OneOp/BytePrefix.
 fn scan_sleep_package(aml: &[u8], name: &[u8; 4]) -> Option<u8> {
     let mut i = 0usize;
-    while i + 8 < aml.len() {
+    while aml.len() > 8 && i < aml.len() - 8 {
         if aml[i] == 0x08 && &aml[i + 1..i + 5] == name && aml[i + 5] == 0x12 {
             // PkgLength: top 2 bits = extra bytes following.
             let lead = aml[i + 6];
@@ -1037,9 +1041,13 @@ pub fn spool_jobs() -> Vec<PrintJob> {
 }
 
 fn ipp_attr(out: &mut Vec<u8>, value_tag: u8, name: &str, value: &[u8]) {
+    // Round 9 (Rattle merge): IPP lengths are u16; truncate the
+    // payload to fit instead of wrapping the length field.
+    let name = &name.as_bytes()[..name.len().min(65535)];
+    let value = &value[..value.len().min(65535)];
     out.push(value_tag);
     out.extend_from_slice(&(name.len() as u16).to_be_bytes());
-    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(name);
     out.extend_from_slice(&(value.len() as u16).to_be_bytes());
     out.extend_from_slice(value);
 }
@@ -1280,6 +1288,9 @@ pub fn hci_parse_event(packet: &[u8]) -> Result<HciEvent, &'static str> {
 
 /// Frame an L2CAP payload on an ACL connection (H4 type 0x02).
 pub fn l2cap_frame(handle: u16, cid: u16, payload: &[u8]) -> Vec<u8> {
+    // Round 9 (Rattle merge): ACL length is u16 including the
+    // 4-byte L2CAP header; truncate instead of wrapping it.
+    let payload = &payload[..payload.len().min(65531)];
     let mut out = alloc::vec![0x02];
     // PB=0b10 (first, non-automatically-flushable), BC=0.
     out.extend_from_slice(&(handle | (0b10 << 12)).to_le_bytes());
@@ -1337,6 +1348,7 @@ pub fn selftest() {
     check("clipboard round-trip", clipboard_get() == "hello clipboard");
     let big = alloc::string::String::from_utf8(alloc::vec![b'x'; CLIPBOARD_MAX + 10]).unwrap();
     check("clipboard cap", clipboard_set(&big) == CLIPBOARD_MAX);
+    check("clipboard len capped", clipboard_len() == CLIPBOARD_MAX);
     clipboard_clear();
     check("clipboard clear", clipboard_len() == 0);
 
@@ -1344,6 +1356,28 @@ pub fn selftest() {
     set_locale(Locale::EnGb);
     check("locale GB date", format_date(2026, 12, 3) == "03/12/2026");
     check("locale GB int", format_int(1234567) == "1,234,567");
+    // Round 9 truncation/bounds merge (Rattle): separator
+    // placement, next() wrap, checked ACPI offsets, u16
+    // length truncation for IPP/L2CAP.
+    check("format_int edges", format_int(999) == "999"
+        && format_int(1000) == "1,000"
+        && format_int(1000000) == "1,000,000"
+        && format_int(-1234567) == "-1,234,567");
+    check("locale next wrap", Locale::HeIl.next() == Locale::EnGb
+        && Locale::EnGb.next() == Locale::EnUs);
+    check("layout next wrap", KeyboardLayout::Fr.next() == KeyboardLayout::Uk
+        && KeyboardLayout::Uk.next() == KeyboardLayout::Us);
+    check("acpi offsets checked",
+        u32_at(&[1, 2, 3, 4], 0) == 0x04030201
+        && u32_at(&[1, 2, 3, 4], usize::MAX) == 0
+        && u32_at(&[1, 2, 3], 0) == 0
+        && u64_at(&[1, 2, 3, 4, 5, 6, 7, 8], 0) == 0x0807060504030201
+        && u64_at(&[1, 2, 3, 4, 5, 6, 7, 8], usize::MAX - 3) == 0);
+    check("scan sleep package",
+        scan_sleep_package(
+            &[0x08, b'_', b'S', b'5', b'_', 0x12, 0x04, 0x02, 0x0A, 0x05],
+            b"_S5_") == Some(5)
+        && scan_sleep_package(&[0x08, b'_'], b"_S5_").is_none());
     check("locale GB money", format_money(123456) == "\u{a3}1,234.56");
     set_locale(Locale::EnUs);
     check("locale US date", format_date(2026, 12, 3) == "12/03/2026");
@@ -1518,6 +1552,20 @@ pub fn selftest() {
         "l2cap round-trip",
         l2cap_parse(&frame) == Ok((0x0040, L2CAP_CID_ATT, alloc::vec![2, 3, 0])),
     );
+    // Round 9: oversized payloads truncate to the u16 length
+    // fields instead of wrapping them.
+    let big_frame = l2cap_frame(0x0040, L2CAP_CID_ATT, &alloc::vec![7u8; 70000]);
+    check("l2cap oversized truncates",
+        big_frame.len() == 9 + 65531
+        && u16::from_le_bytes([big_frame[3], big_frame[4]]) == 65535
+        && u16::from_le_bytes([big_frame[5], big_frame[6]]) == 65531
+        && matches!(l2cap_parse(&big_frame),
+            Ok((0x0040, L2CAP_CID_ATT, p)) if p.len() == 65531));
+    let mut attr = Vec::new();
+    ipp_attr(&mut attr, 0x42, "x", &alloc::vec![b'v'; 70000]);
+    check("ipp attr oversized truncates",
+        attr.len() == 1 + 2 + 1 + 2 + 65535
+        && u16::from_be_bytes([attr[4], attr[5]]) == 65535);
 
     // Submodule self-tests report their own lines.
     let (p, f) = pdf::selftest();
