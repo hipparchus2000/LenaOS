@@ -89,13 +89,22 @@ fn parse_duration(s: &str) -> Option<u64> {
 
 /// Days since 1970-01-01 for a civil date (Hinnant's algorithm).
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
+    // Round 30: saturating throughout -- a crafted
+    // year/month must not overflow-panic (reachable
+    // values are unchanged; parse bounds y/m/d).
+    let y = if m <= 2 { y.saturating_sub(1) } else { y };
+    let era = if y >= 0 { y } else { y.saturating_sub(399) } / 400;
+    let yoe = y.saturating_sub(era.saturating_mul(400));
+    let mp = (m % 12 + 9) % 12;
     let doy = (153 * mp as i64 + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
+    let doe = yoe
+        .saturating_mul(365)
+        .saturating_add(yoe / 4)
+        .saturating_sub(yoe / 100)
+        .saturating_add(doy);
+    era.saturating_mul(146097)
+        .saturating_add(doe)
+        .saturating_sub(719468)
 }
 
 /// Weekday of a unix timestamp, 0 = Monday .. 6 = Sunday.
@@ -139,9 +148,9 @@ impl Schedule {
                 Ok(Schedule::AtTime { days: 1 << idx, hour, minute })
             }
             ["once", rel] if rel.starts_with('+') => {
-                let secs = parse_duration(&rel[1..])
+                let secs = parse_duration(rel.strip_prefix('+').unwrap_or(rel))
                     .ok_or("bad relative time (want +30m, +2h, +1d)")?;
-                Ok(Schedule::Once(now + secs))
+                Ok(Schedule::Once(now.saturating_add(secs)))
             }
             ["once", date, t] => {
                 let mut it = date.split('-');
@@ -156,9 +165,11 @@ impl Schedule {
                 }
                 let (hour, minute) = parse_hhmm(t).ok_or("bad time (want HH:MM)")?;
                 let days = days_from_civil(y, m, d);
-                Ok(Schedule::Once(
-                    (days * 86400 + hour as i64 * 3600 + minute as i64 * 60) as u64,
-                ))
+                let unix = days
+                    .saturating_mul(86400)
+                    .saturating_add(hour as i64 * 3600)
+                    .saturating_add(minute as i64 * 60);
+                Ok(Schedule::Once(if unix < 0 { 0 } else { unix as u64 }))
             }
             [days, t] => {
                 let mut mask: u8 = 0;
@@ -195,18 +206,30 @@ impl Schedule {
                 }
             }
             Schedule::AtTime { days, hour, minute } => {
+                // Round 30: mask bit 7 -- a crafted mask
+                // panicked indexing DAY_NAMES[7].
+                let days = days & 0x7F;
                 if days == 0x7F {
                     format!("daily {:02}:{:02}", hour, minute)
                 } else if days == 0x1F {
                     format!("weekdays {:02}:{:02}", hour, minute)
                 } else if days.count_ones() == 1 {
                     let idx = days.trailing_zeros() as usize;
-                    format!("weekly {} {:02}:{:02}", DAY_NAMES[idx], hour, minute)
+                    format!(
+                        "weekly {} {:02}:{:02}",
+                        DAY_NAMES.get(idx).copied().unwrap_or("mon"),
+                        hour,
+                        minute
+                    )
                 } else {
-                    let names: Vec<&str> = (0..7)
-                        .filter(|i| days & (1 << i) != 0)
-                        .map(|i| DAY_NAMES[i])
-                        .collect();
+                    let mut names: Vec<&str> = Vec::new();
+                    for i in 0..7usize {
+                        if days & (1u8 << (i as u8)) != 0 {
+                            if let Some(name) = DAY_NAMES.get(i) {
+                                names.push(name);
+                            }
+                        }
+                    }
                     format!("{} {:02}:{:02}", names.join(","), hour, minute)
                 }
             }
@@ -237,7 +260,7 @@ impl Schedule {
     /// Next fire time strictly after `now`; None for a past one-off.
     pub fn next_after(&self, now: u64) -> Option<u64> {
         match *self {
-            Schedule::Every(secs) => Some(now + secs),
+            Schedule::Every(secs) => Some(now.saturating_add(secs)),
             Schedule::Once(unix) => {
                 if unix > now {
                     Some(unix)
@@ -248,7 +271,10 @@ impl Schedule {
             Schedule::AtTime { days, hour, minute } => {
                 let midnight = now - (now % 86400);
                 for offset in 0..8u64 {
-                    let cand = midnight + offset * 86400 + hour as u64 * 3600 + minute as u64 * 60;
+                    let cand = midnight
+                        .saturating_add(offset * 86400)
+                        .saturating_add(hour as u64 * 3600)
+                        .saturating_add(minute as u64 * 60);
                     if cand > now && days & (1 << weekday(cand)) != 0 {
                         return Some(cand);
                     }
@@ -264,7 +290,10 @@ impl Schedule {
 /// timezone is recorded but not yet applied to the clock), so job
 /// times are in that same clock — stated in the UI.
 pub fn civil(unix: u64) -> (i64, u32, u32, u32, u32) {
-    let days = (unix / 86400) as i64;
+    // Round 30: cap the day count so the i64 cast and
+    // the era arithmetic cannot wrap on a crafted
+    // u64::MAX timestamp (year ~10184 ceiling).
+    let days = (unix / 86400).min(3_000_000) as i64;
     let secs = unix % 86400;
     // Hinnant civil_from_days.
     let z = days + 719468;
@@ -327,15 +356,15 @@ fn unesc(s: &str) -> String {
     let mut out = String::new();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+        if bytes.get(i) == Some(&b'%') && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(s.get(i + 1..i + 3).unwrap_or(""), 16) {
                 out.push(v as char);
                 i += 3;
                 continue;
             }
         }
         // Copy one UTF-8 char.
-        let rest = &s[i..];
+        let rest = s.get(i..).unwrap_or("");
         let ch = rest.chars().next().unwrap_or('?');
         out.push(ch);
         i += ch.len_utf8();
@@ -469,6 +498,19 @@ fn clean(s: &str, max: usize) -> String {
         .to_string()
 }
 
+// Round 30: mutate a clone, save it, and only then
+// commit -- a failed write used to return Err yet
+// leave the change live in memory (and persisted by
+// the next successful save).
+fn commit(jobs: &mut Vec<Job>, next: Vec<Job>) -> bool {
+    if save(&next) {
+        *jobs = next;
+        true
+    } else {
+        false
+    }
+}
+
 pub fn add_job(name: &str, spec: &str, prompt: &str) -> Result<Job, String> {
     let now = crate::drivers::timer::wall_clock_unix()
         .ok_or("clock not set (no RTC/NTP); cannot schedule")?;
@@ -482,7 +524,15 @@ pub fn add_job(name: &str, spec: &str, prompt: &str) -> Result<Job, String> {
     if jobs.len() >= MAX_JOBS {
         return Err(format!("job list is full ({} max)", MAX_JOBS));
     }
-    let id = jobs.iter().map(|j| j.id).max().unwrap_or(0) + 1;
+    let Some(id) = jobs
+        .iter()
+        .map(|j| j.id)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+    else {
+        return Err(String::from("job id space exhausted"));
+    };
     let name = {
         let n = clean(name, MAX_NAME_CHARS);
         if n.is_empty() {
@@ -506,8 +556,9 @@ pub fn add_job(name: &str, spec: &str, prompt: &str) -> Result<Job, String> {
         last_status: String::from("never run"),
         last_result: String::new(),
     };
-    jobs.push(job.clone());
-    if !save(jobs) {
+    let mut next = jobs.clone();
+    next.push(job.clone());
+    if !commit(jobs, next) {
         return Err(format!("could not write {}", JOBS_PATH));
     }
     println!(
@@ -530,7 +581,8 @@ pub fn update_job(id: u32, name: &str, spec: &str, prompt: &str) -> Result<Job, 
     }
     let mut guard = JOBS.lock();
     let jobs = ensure_loaded(&mut guard);
-    let job = jobs
+    let mut next = jobs.clone();
+    let job = next
         .iter_mut()
         .find(|j| j.id == id)
         .ok_or_else(|| format!("no job #{}", id))?;
@@ -542,7 +594,7 @@ pub fn update_job(id: u32, name: &str, spec: &str, prompt: &str) -> Result<Job, 
     job.prompt = prompt;
     job.next_run = schedule.next_after(now).unwrap_or(0);
     let out = job.clone();
-    if !save(jobs) {
+    if !commit(jobs, next) {
         return Err(format!("could not write {}", JOBS_PATH));
     }
     println!("[jobs] updated #{} '{}' {}", out.id, out.name, out.schedule.describe());
@@ -553,11 +605,12 @@ pub fn delete_job(id: u32) -> Result<(), String> {
     let mut guard = JOBS.lock();
     let jobs = ensure_loaded(&mut guard);
     let before = jobs.len();
-    jobs.retain(|j| j.id != id);
-    if jobs.len() == before {
+    let mut next = jobs.clone();
+    next.retain(|j| j.id != id);
+    if next.len() == before {
         return Err(format!("no job #{}", id));
     }
-    if !save(jobs) {
+    if !commit(jobs, next) {
         return Err(format!("could not write {}", JOBS_PATH));
     }
     println!("[jobs] deleted #{}", id);
@@ -568,7 +621,8 @@ pub fn set_enabled(id: u32, enabled: bool) -> Result<(), String> {
     let now = crate::drivers::timer::wall_clock_unix().unwrap_or(0);
     let mut guard = JOBS.lock();
     let jobs = ensure_loaded(&mut guard);
-    let job = jobs
+    let mut next = jobs.clone();
+    let job = next
         .iter_mut()
         .find(|j| j.id == id)
         .ok_or_else(|| format!("no job #{}", id))?;
@@ -576,7 +630,7 @@ pub fn set_enabled(id: u32, enabled: bool) -> Result<(), String> {
     if enabled && job.next_run == 0 {
         job.next_run = job.schedule.next_after(now).unwrap_or(0);
     }
-    if !save(jobs) {
+    if !commit(jobs, next) {
         return Err(format!("could not write {}", JOBS_PATH));
     }
     println!("[jobs] #{} {}", id, if enabled { "enabled" } else { "disabled" });
@@ -586,13 +640,14 @@ pub fn set_enabled(id: u32, enabled: bool) -> Result<(), String> {
 pub fn set_model(id: u32, model: &str, table: &str) -> Result<(), String> {
     let mut guard = JOBS.lock();
     let jobs = ensure_loaded(&mut guard);
-    let job = jobs
+    let mut next = jobs.clone();
+    let job = next
         .iter_mut()
         .find(|j| j.id == id)
         .ok_or_else(|| format!("no job #{}", id))?;
     job.model = clean(model, 120);
     job.table = clean(table, 120);
-    if !save(jobs) {
+    if !commit(jobs, next) {
         return Err(format!("could not write {}", JOBS_PATH));
     }
     Ok(())
@@ -607,10 +662,20 @@ fn append_log(line: &str) {
     // Cap the log at ~64 KiB, dropping oldest lines.
     while text.len() > 65536 {
         match text.find('\n') {
-            Some(i) => {
+            Some(i) if i + 1 < text.len() => {
                 text.drain(..=i);
             }
-            None => break,
+            _ => {
+                // Round 30: one huge newline-free log
+                // used to drain to its only newline and
+                // wipe everything, new entry included.
+                // Keep the tail instead.
+                let mut cut = text.len() - 65536;
+                while cut < text.len() && !text.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                text.drain(..cut);
+            }
         }
     }
     let _sys = crate::fs::boot_disk::as_caller(
@@ -684,7 +749,7 @@ fn run_and_record(id: u32, why: &str) -> Result<String, String> {
         let jobs = ensure_loaded(&mut guard);
         if let Some(j) = jobs.iter_mut().find(|j| j.id == id) {
             j.last_run = now;
-            j.runs += 1;
+            j.runs = j.runs.saturating_add(1);
             j.last_status = status.clone();
             j.last_result = result.clone();
             // Re-anchor from now: missed runs coalesce, one-offs end.
@@ -715,7 +780,7 @@ pub fn run_now(id: u32) -> Result<String, String> {
 pub fn tick() {
     let ms = crate::drivers::timer::elapsed_ms();
     let last = LAST_TICK_MS.load(Ordering::Relaxed);
-    if ms < last + 1000 {
+    if ms < last.saturating_add(1000) {
         return;
     }
     LAST_TICK_MS.store(ms, Ordering::Relaxed);
