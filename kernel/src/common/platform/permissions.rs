@@ -1,4 +1,3 @@
-// LENAOS-LINK: fc0e6a6e-924c-55b4-9bfb-91efa3cec7bf component=permissions area=permissions
 //! HTML app permissions and sandbox (Jeff, 16 Dec 2026).
 //!
 //! Android-like prompts over a capability broker. Every page gets an
@@ -78,11 +77,15 @@ impl Principal {
     pub fn storage_partition(&self) -> String {
         // Partition by user + app identity, never a shared file://
         // origin. Sideloaded documents also include the boot-session
-        // nonce: their storage is temporary by design.
+        // nonce: their storage is temporary by design. ':' and '%'
+        // are escaped so (user, app) pairs cannot collide across
+        // the separator (round 35).
+        let user = self.user.replace('%', "%25").replace(':', "%3a");
+        let app = self.app_id.replace('%', "%25").replace(':', "%3a");
         if self.tier == Tier::Sideloaded {
-            format!("app:{}:{}:session-{}", self.user, self.app_id, session_nonce())
+            format!("app:{}:{}:session-{}", user, app, session_nonce())
         } else {
-            format!("app:{}:{}", self.user, self.app_id)
+            format!("app:{}:{}", user, app)
         }
     }
 
@@ -111,7 +114,9 @@ impl Principal {
 
     pub fn declares(&self, cap: &str) -> bool {
         let cap = normalize_capability(cap);
-        self.declared.iter().any(|d| capability_matches(d, &cap))
+        self.declared
+            .iter()
+            .any(|d| capability_matches(&normalize_capability(d), &cap))
     }
 
     /// Effective grant without consuming an allow-once grant.
@@ -121,10 +126,7 @@ impl Principal {
             return true;
         }
         // Never grantable to HTML, whatever a manifest says.
-        if matches!(
-            cap.as_str(),
-            "system.write" | "credentials.raw" | "network.raw" | "shell" | "process.launch"
-        ) {
+        if never_grantable(&cap) {
             return false;
         }
         if cap == "mail.send" && self.tier != Tier::FirstParty {
@@ -144,6 +146,20 @@ impl Principal {
                 }
                 Tier::FirstParty => unreachable!(),
             };
+        }
+        // Picker file grants are not manifest declarations: a
+        // remembered grant for one non-protected path authorises
+        // that path (check_file_* still gate the actual path).
+        // Web pages never hold file grants (round 35).
+        if cap.starts_with("file.read:") || cap.starts_with("file.write:") {
+            if self.tier == Tier::Web {
+                return false;
+            }
+            let path = cap.split_once(':').map(|(_, p)| p).unwrap_or("");
+            if is_protected_path(path) {
+                return false;
+            }
+            return grant_mode(self, &cap).is_some_and(|m| m != GrantMode::Deny);
         }
         // Dangerous: store apps must declare it; web/sideloaded may
         // ask in context. Either way a user grant is required.
@@ -179,6 +195,20 @@ impl Principal {
         if self.tier == Tier::FirstParty {
             return false; // pre-granted or not offered; never prompt
         }
+        // Never queue a prompt the user could approve into a
+        // capability can() will always refuse, and never let the
+        // generic request path mint file grants: file access is
+        // prompted per-file by prompt_file_access, which refuses
+        // protected paths, other apps' data and web pages
+        // (round 35).
+        if !valid_capability(&cap)
+            || never_grantable(&cap)
+            || cap == "mail.send"
+            || cap.starts_with("file.read:")
+            || cap.starts_with("file.write:")
+        {
+            return false;
+        }
         if self.tier == Tier::Store && !self.declares(&cap) {
             println!(
                 "[permissions] {} requested undeclared {} — denied",
@@ -201,7 +231,13 @@ impl Principal {
             }
         }
         for g in grants_for(self) {
-            if g.mode != GrantMode::Deny && !out.contains(&g.capability) {
+            // Only list what can() would actually authorise: a
+            // stored shell/system.write/mail.send grant must not
+            // present as effective (round 35).
+            if g.mode != GrantMode::Deny
+                && self.can(&g.capability)
+                && !out.contains(&g.capability)
+            {
                 out.push(g.capability);
             }
         }
@@ -222,20 +258,38 @@ fn session_nonce() -> String {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    let mut s = String::new();
-    for b in bytes {
-        s.push_str(&format!("{:02x}", b));
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    // Counted loop (Rattle round 35 attempt 3 mirror);
+    // saturating capacity hint.
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
     }
-    s
+    out
+}
+
+/// sha256::hash requires its input below 2^61 bytes.
+/// No feasible string is that long; past it, hash the
+/// first 2^61 - 1 bytes rather than panic
+/// (Rattle round 35 attempt 3 mirror).
+fn hash_input(s: &str) -> &[u8] {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2305843009213693952 {
+        &bytes[..2305843009213693951]
+    } else {
+        bytes
+    }
 }
 
 pub fn short_hash(s: &str) -> String {
     // 8 chars: a FAT 8.3 directory component.
-    hex(&crate::crypto::sha256::hash(s.as_bytes())[..4])
+    hex(&crate::crypto::sha256::hash(hash_input(s))[..4])
 }
 
 fn hash12(s: &str) -> String {
-    hex(&crate::crypto::sha256::hash(s.as_bytes())[..6])
+    hex(&crate::crypto::sha256::hash(hash_input(s))[..6])
 }
 
 // ---------------- capability names ----------------
@@ -258,22 +312,71 @@ pub fn normalize_capability(cap: &str) -> String {
     }
 }
 
+/// Capabilities no HTML principal may ever hold.
+fn never_grantable(cap: &str) -> bool {
+    matches!(
+        cap,
+        "system.write" | "credentials.raw" | "network.raw" | "shell" | "process.launch"
+    )
+}
+
+/// A normalised capability safe to store in the pipe-delimited
+/// grant file and to print: bounded, no field/line separators,
+/// no controls. File paths may contain spaces (FAT names do);
+/// other capabilities may not (round 35: a capability carrying
+/// '|' or a newline forged extra HMAC-signed grant lines).
+fn valid_capability(cap: &str) -> bool {
+    if cap.is_empty() || cap.len() > 256 {
+        return false;
+    }
+    if cap.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'|') {
+        return false;
+    }
+    if let Some(path) = cap
+        .strip_prefix("file.read:")
+        .or_else(|| cap.strip_prefix("file.write:"))
+    {
+        return canonical_path(path).is_some();
+    }
+    cap.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+}
+
+/// A grant-file field (user/app/signer): bounded, no separators.
+fn valid_field(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'|')
+}
+
+/// Strip controls before a catalogue/principal string reaches
+/// the serial log or Settings (terminal-escape injection).
+fn sanitize_log(s: &str) -> String {
+    s.chars()
+        .map(|c| if (c as u32) < 0x20 || c as u32 == 0x7f { '?' } else { c })
+        .collect()
+}
+
 pub fn normalize_capabilities(raw: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for part in raw.split([',', ';']) {
+    // Bounded: a corrupt catalogue line must not mint an
+    // unbounded declared list (round 35).
+    for part in raw.split([',', ';']).take(128) {
         let p = part.trim();
         if p.is_empty() {
             continue;
         }
         let n = normalize_capability(p);
-        if !out.contains(&n) {
+        if valid_capability(&n) && !out.contains(&n) && out.len() < 64 {
             out.push(n);
         }
     }
+    // storage.private always present; empty split out
+    // first (Rattle round 35 attempt 4 mirror). Same
+    // result: an empty list does not contain it.
     if out.is_empty() {
         out.push("storage.private".to_string());
-    }
-    if !out.iter().any(|c| c == "storage.private") {
+    } else if !out.iter().any(|c| c == "storage.private") {
         out.push("storage.private".to_string());
     }
     out
@@ -290,7 +393,7 @@ fn capability_matches(granted: &str, wanted: &str) -> bool {
         let w = wanted.strip_prefix(&format!("{}.", coll));
         if let (Some(g), Some(w)) = (g, w) {
             return match (g, w) {
-                ("manage", _) => true,
+                ("manage", "manage" | "modify" | "delete" | "read_library" | "read_selected" | "add") => true,
                 ("modify", "read_library" | "read_selected" | "add") => true,
                 ("delete", "read_library" | "read_selected") => true,
                 ("read_library", "read_selected") => true,
@@ -555,11 +658,19 @@ pub struct UrlParts {
 }
 
 pub fn parse_url(url: &str) -> Option<UrlParts> {
-    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return None; // CRLF / control injection
+    if url.len() > 8192 || url.bytes().any(|b| b < 0x20 || b == 0x7f || b == b' ') {
+        return None; // CRLF / control / space injection (round 35)
     }
     let (scheme, rest) = url.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
+    if scheme.is_empty()
+        || !scheme.as_bytes()[0].is_ascii_alphabetic()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
     let (authority, path) = match rest.find(['/', '?', '#']) {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
@@ -567,26 +678,48 @@ pub fn parse_url(url: &str) -> Option<UrlParts> {
     if authority.contains('@') {
         return None; // userinfo: parser-differential risk, reject
     }
+    // Port: digits only, in range. An overflowing port used to
+    // become 0 and then the scheme default, so :99999 silently
+    // meant :443 to the declared-origin check (round 35).
+    let parse_port = |p: &str| -> Option<u16> {
+        if p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        p.parse::<u16>().ok()
+    };
     let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-        // IPv6 literal: host inside brackets, optional :port after.
+        // IPv6 literal: host inside brackets, optional :port after,
+        // nothing else.
         let (h, tail) = rest.split_once(']')?;
-        let p = tail
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(0);
+        let p = if tail.is_empty() {
+            0
+        } else {
+            parse_port(tail.strip_prefix(':')?)?
+        };
         (h.to_ascii_lowercase(), p)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
-        if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
-            (h.to_ascii_lowercase(), p.parse::<u16>().unwrap_or(0))
-        } else {
-            (authority.to_ascii_lowercase(), 0)
-        }
+        (h.to_ascii_lowercase(), parse_port(p)?)
     } else {
         (authority.to_ascii_lowercase(), 0)
     };
     let host = host.trim_end_matches('.').to_string();
-    if scheme != "file" && (host.is_empty() || host.contains('%') || host.contains('_')) {
-        return None;
+    if scheme != "file" {
+        // Hostname / IPv4 / IPv6-literal characters only, no empty
+        // labels: "exa mple.com", "a..b" and friends are not hosts
+        // any resolver here should be asked about (round 35).
+        let ipv6 = host.contains(':');
+        if host.is_empty()
+            || host.len() > 253
+            || host.starts_with('.')
+            || host.contains("..")
+            || !host.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'-' | b'.')
+                    || (ipv6 && b == b':')
+            })
+        {
+            return None;
+        }
     }
     let path = path.split(['?', '#']).next().unwrap_or("/").to_string();
     Some(UrlParts {
@@ -602,7 +735,13 @@ fn file_path_of(url: &str) -> Option<String> {
     if p.scheme != "file" {
         return None;
     }
-    if (p.path.is_empty() || p.path == "/") && !p.host.is_empty() {
+    // A file: authority other than empty/localhost is not a local
+    // path: file://evil.example/APPS/SHEET.HTML must not resolve
+    // as the system copy (round 35).
+    if !p.host.is_empty() && p.host != "localhost" && (p.path != "/" && !p.path.is_empty()) {
+        return None;
+    }
+    if (p.path.is_empty() || p.path == "/") && !p.host.is_empty() && p.host != "localhost" {
         Some(format!("/{}", p.host))
     } else {
         Some(percent_decode(&p.path))
@@ -637,6 +776,11 @@ pub fn canonical_path(path: &str) -> Option<String> {
         return None;
     }
     let decoded = percent_decode(path);
+    // Percent-decoding must not smuggle what the raw check
+    // refused: %00, %5c and other controls (round 35).
+    if decoded.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\') {
+        return None;
+    }
     if decoded.len() >= 2 && decoded.as_bytes()[1] == b':' {
         return None;
     }
@@ -648,7 +792,15 @@ pub fn canonical_path(path: &str) -> Option<String> {
                 parts.pop()?;
             }
             p => {
-                if p.contains('~') || p.contains(':') {
+                // Trailing dot/space and all-dot components are
+                // FAT/Windows aliases: APPKEY.TXT. must not slip
+                // past the protected-path list (round 35).
+                if p.contains('~')
+                    || p.contains(':')
+                    || p.ends_with('.')
+                    || p.ends_with(' ')
+                    || p.bytes().all(|b| b == b'.')
+                {
                     return None;
                 }
                 parts.push(p.to_string());
@@ -666,6 +818,36 @@ fn path_under(path: &str, root: &str) -> bool {
     let p = path.to_ascii_uppercase();
     let r = root.trim_end_matches('/').to_ascii_uppercase();
     p == r || p.starts_with(&format!("{}/", r))
+}
+
+/// System files no app may read at all, picker grant or not:
+/// keys, credentials, grant/settings stores (round 35 split
+/// from is_protected_path so first-party code under /APPS etc.
+/// stays readable while these never are).
+fn is_secret_path(path: &str) -> bool {
+    let Some(p) = canonical_path(path) else {
+        return true;
+    };
+    matches!(
+        p.to_ascii_uppercase().as_str(),
+        "/KERNEL.ELF"
+            | "/SETTINGS.CFG"
+            | "/USERS.TXT"
+            | "/JOBS.TXT"
+            | "/JOBS.LOG"
+            | "/WEBSTOR.TXT"
+            | "/COOKIES.TXT"
+            | "/APPPERM.TXT"
+            | "/APPKEY.TXT"
+            | "/STOREKEY.TXT"
+            | "/STOREVER.TXT"
+            | "/OTAKEY.TXT"
+            | "/SETUP.TXT"
+            | "/VAULT.IMG"
+            | "/BACKUP.BIN"
+            | "/KNOWLEDG.LKB"
+            | "/KNOWLEDG.IDX"
+    )
 }
 
 pub fn is_protected_path(path: &str) -> bool {
@@ -722,16 +904,26 @@ fn installed_entries() -> Vec<InstalledEntry> {
         .map(|d| String::from_utf8_lossy(&d).into_owned())
         .unwrap_or_default();
     let mut cat: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for line in catalog.lines() {
+    for line in catalog.lines().take(512) {
         let p: Vec<&str> = line.trim().split('|').collect();
-        if p.len() >= 6 {
-            cat.insert(p[0].to_string(), (p[1].to_string(), p[5].to_string()));
+        // File must be a bare leaf name: a catalogue entry naming
+        // ../SHEET.HTML must not borrow another app's identity.
+        if p.len() >= 6
+            && valid_field(p[0])
+            && !p[1].contains('/')
+            && !p[1].contains('\\')
+            && valid_leaf(p[1])
+        {
+            cat.insert(
+                p[0].to_string(),
+                (p[1].to_string(), sanitize_log(p[5])),
+            );
         }
     }
     let mut out = Vec::new();
-    for line in reg.lines() {
+    for line in reg.lines().take(512) {
         let p: Vec<&str> = line.trim().split('|').collect();
-        if p.len() >= 4 {
+        if p.len() >= 4 && valid_field(p[0]) && out.len() < 256 {
             if let Some((file, name)) = cat.get(p[0]) {
                 out.push(InstalledEntry {
                     id: p[0].to_string(),
@@ -764,12 +956,30 @@ pub fn principal_for_url_with_hash(url: &str, code_hash: &str) -> Principal {
         if path_under(&upper, "/APPS/ADDED") {
             for e in installed_entries() {
                 if file.eq_ignore_ascii_case(&e.file) {
-                    if !code_hash.is_empty() && !code_hash.eq_ignore_ascii_case(&e.sha256) {
+                    // No hash presented = not verified = not store
+                    // tier; a mismatch quarantines outright and
+                    // must not fall through to first-party by
+                    // filename (a tampered SHEET.HTML in ADDED
+                    // used to elevate) (round 35).
+                    if code_hash.is_empty()
+                        || e.sha256.is_empty()
+                        || !code_hash.eq_ignore_ascii_case(&e.sha256)
+                    {
                         println!(
-                            "[permissions] {} hash mismatch — quarantined to sideloaded",
-                            e.id
+                            "[permissions] {} hash unverified/mismatch — quarantined to sideloaded",
+                            sanitize_log(&e.id)
                         );
-                        break;
+                        return Principal {
+                            user,
+                            app_id: format!("doc-{}", hash12(&upper)),
+                            name: file,
+                            tier: Tier::Sideloaded,
+                            signer: "unsigned".to_string(),
+                            code_hash: code_hash.to_string(),
+                            declared: alloc::vec!["storage.private".to_string()],
+                            source_url: url.to_string(),
+                            source_path: canon,
+                        };
                     }
                     return Principal {
                         user,
@@ -789,10 +999,18 @@ pub fn principal_for_url_with_hash(url: &str, code_hash: &str) -> Principal {
         // First-party: only from system locations (or the root 8.3
         // copies the test/gallery images use). A copy in Downloads
         // or private data is sideloaded, not first-party.
-        let system_location = path_under(&upper, "/APPS")
+        // /APPS/ADDED is the store/sideload area, never a
+        // first-party location: an unregistered SHEET.HTML there
+        // is sideloaded, not Writer (round 35).
+        // Root-level file (no '/' past the leading one).
+        // get(), not [1..]: an empty upper must fail
+        // closed here, not panic (attempt 3 mirror).
+        let root_level = upper.get(1..).is_some_and(|rest| !rest.contains('/'));
+        let system_location = (path_under(&upper, "/APPS")
+            && !path_under(&upper, "/APPS/ADDED"))
             || path_under(&upper, "/GAMES")
             || path_under(&upper, "/STORE")
-            || !upper[1..].contains('/');
+            || root_level;
         if system_location {
             if let Some(fp) = first_party_for_file(&file) {
                 return Principal {
@@ -807,7 +1025,7 @@ pub fn principal_for_url_with_hash(url: &str, code_hash: &str) -> Principal {
                     source_path: canon,
                 };
             }
-            if path_under(&upper, "/GAMES") || !upper[1..].contains('/') {
+            if path_under(&upper, "/GAMES") || root_level {
                 if let Some((id, name)) = game_id(&file) {
                     return Principal {
                         user,
@@ -839,7 +1057,20 @@ pub fn principal_for_url_with_hash(url: &str, code_hash: &str) -> Principal {
 
     if let Some(p) = parse_url(url) {
         if p.scheme == "http" || p.scheme == "https" {
-            let origin = format!("{}://{}", p.scheme, p.host);
+            // Origin identity includes a non-default port:
+            // https://example.com:8443 is a different principal
+            // (storage + grants) from :443 (round 35).
+            let default_port = if p.scheme == "https" { 443 } else { 80 };
+            let host_disp = if p.host.contains(':') {
+                format!("[{}]", p.host)
+            } else {
+                p.host.clone()
+            };
+            let origin = if p.port == 0 || p.port == default_port {
+                format!("{}://{}", p.scheme, host_disp)
+            } else {
+                format!("{}://{}:{}", p.scheme, host_disp, p.port)
+            };
             return Principal {
                 user,
                 app_id: format!("web-{}", hash12(&origin)),
@@ -912,12 +1143,19 @@ static PERSISTED: Mutex<Option<Vec<Grant>>> = Mutex::new(None);
 fn device_key(create: bool) -> Option<Vec<u8>> {
     if let Some(data) = crate::fs::boot_disk::read_file(KEY_FILE) {
         let text = String::from_utf8_lossy(&data);
-        let hexs: String = text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-        if hexs.len() == 64 {
+        // Exactly 64 hex digits and nothing else: filtering hex
+        // out of arbitrary junk accepted a corrupt key file that
+        // happened to embed 64 hex characters (round 35).
+        let hexs = text.trim();
+        if hexs.len() == 64 && hexs.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let hexs = hexs.to_string();
             let mut out = Vec::new();
             let b = hexs.as_bytes();
-            for i in (0..64).step_by(2) {
-                out.push(u8::from_str_radix(core::str::from_utf8(&b[i..i + 2]).ok()?, 16).ok()?);
+            // Counted loop + get() (attempt 3 mirror).
+            // Same pairs, same parse.
+            for i in 0..32 {
+                let pair = b.get(i * 2..i * 2 + 2)?;
+                out.push(u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok()?);
             }
             return Some(out);
         }
@@ -941,6 +1179,11 @@ fn device_key(create: bool) -> Option<Vec<u8>> {
 /// from the device key; the device key itself never leaves.
 pub fn backup_wrap_key() -> Option<Vec<u8>> {
     let key = device_key(true)?;
+    // hmac length bound (attempt 3 mirror): a device
+    // key is 32 bytes; anything near 2^61 fails closed.
+    if key.len() >= 2305843009213693952 {
+        return None;
+    }
     Some(crate::crypto::sha256::hmac(&key, b"lenaos-backup-schedule-v1").to_vec())
 }
 
@@ -962,6 +1205,28 @@ fn grants_body(grants: &[Grant]) -> String {
     body
 }
 
+/// HMAC comparison without early exit on the first differing
+/// byte (the grant file is attacker-modifiable offline).
+fn mac_matches(key: &[u8], body: &[u8], mac: &str) -> bool {
+    // hmac length bound (attempt 3 mirror): fail
+    // closed past 2^61 bytes.
+    if key.len() >= 2305843009213693952
+        || body.len() >= 2305843009213693952 - 64
+    {
+        return false;
+    }
+    let expect = hex(&crate::crypto::sha256::hmac(key, body));
+    let mac = mac.to_ascii_lowercase();
+    if mac.len() != expect.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in mac.bytes().zip(expect.bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 fn load_persisted() -> Vec<Grant> {
     let mut slot = PERSISTED.lock();
     if let Some(g) = slot.as_ref() {
@@ -975,16 +1240,16 @@ fn load_persisted() -> Vec<Grant> {
             None => (String::new(), String::new()),
         };
         match device_key(false) {
-            Some(key)
-                if !mac.is_empty()
-                    && mac.eq_ignore_ascii_case(&hex(&crate::crypto::sha256::hmac(
-                        &key,
-                        body.as_bytes(),
-                    ))) =>
-            {
-                for line in body.lines() {
+            Some(key) if mac_matches(&key, body.as_bytes(), &mac) => {
+                for line in body.lines().take(4096) {
                     let p: Vec<&str> = line.trim().split('|').collect();
-                    if p.len() == 5 {
+                    if p.len() == 5
+                        && valid_field(p[0])
+                        && valid_field(p[1])
+                        && valid_field(p[2])
+                        && valid_capability(&normalize_capability(p[3]))
+                        && out.len() < 2048
+                    {
                         if let Some(mode) = GrantMode::parse(p[4]) {
                             out.push(Grant {
                                 user: p[0].to_string(),
@@ -1008,20 +1273,36 @@ fn load_persisted() -> Vec<Grant> {
 
 fn save_persisted(grants: &[Grant]) {
     let body = grants_body(grants);
+    // The in-memory decision applies for this session even when
+    // persistence fails (corrupt key / write error): a Deny or a
+    // revoke that silently did not take effect until reboot is
+    // the dangerous direction (round 35). The old file, if any,
+    // still wins on next boot — logged, fail-visible.
+    *PERSISTED.lock() = Some(
+        grants
+            .iter()
+            .filter(|g| g.mode != GrantMode::WhileUsing)
+            .cloned()
+            .collect(),
+    );
     let Some(key) = device_key(true) else {
         println!("[permissions] no device key — grants not persisted");
         return;
     };
+    // hmac length bound (attempt 3 mirror): session
+    // cache above already holds the decision; past
+    // 2^61 bytes, log and skip persistence, as on
+    // no key.
+    if key.len() >= 2305843009213693952
+        || body.len() >= 2305843009213693952 - 64
+    {
+        println!("[permissions] grant body too large — grants not persisted");
+        return;
+    }
     let mac = hex(&crate::crypto::sha256::hmac(&key, body.as_bytes()));
     let text = format!("{}#hmac={}\n", body, mac);
-    if with_system_broker(|| crate::fs::boot_disk::write_file(GRANTS_FILE, text.as_bytes())) {
-        *PERSISTED.lock() = Some(
-            grants
-                .iter()
-                .filter(|g| g.mode != GrantMode::WhileUsing)
-                .cloned()
-                .collect(),
-        );
+    if !with_system_broker(|| crate::fs::boot_disk::write_file(GRANTS_FILE, text.as_bytes())) {
+        println!("[permissions] grant file write failed — session only");
     }
 }
 
@@ -1061,6 +1342,31 @@ fn grant_mode(p: &Principal, cap: &str) -> Option<GrantMode> {
 
 pub fn set_grant(p: &Principal, cap: &str, mode: GrantMode) {
     let cap = normalize_capability(cap);
+    // Refuse grants that can never authorise, that would forge
+    // grant-file lines, or that hand a web page / any app a
+    // protected path (round 35).
+    if !valid_capability(&cap)
+        || !valid_field(&p.user)
+        || !valid_field(&p.app_id)
+        || !valid_field(&p.signer)
+        || never_grantable(&cap)
+        || (cap == "mail.send" && p.tier != Tier::FirstParty)
+        || ((cap.starts_with("file.read:") || cap.starts_with("file.write:"))
+            && (p.tier == Tier::Web
+                || is_protected_path(cap.split_once(':').map(|(_, x)| x).unwrap_or(""))))
+    {
+        println!(
+            "[permissions] refused grant {} {} for {}",
+            sanitize_log(&p.app_id),
+            sanitize_log(&cap),
+            sanitize_log(&p.user)
+        );
+        return;
+    }
+    // A fresh decision supersedes a spent allow-once grace entry.
+    ONCE_SPENT
+        .lock()
+        .retain(|(u, a, c, _)| !(u == &p.user && a == &p.app_id && c == &cap));
     let grant = Grant {
         user: p.user.clone(),
         app_id: p.app_id.clone(),
@@ -1070,33 +1376,54 @@ pub fn set_grant(p: &Principal, cap: &str, mode: GrantMode) {
     };
     if mode == GrantMode::WhileUsing {
         let mut s = SESSION_GRANTS.lock();
-        s.retain(|g| !(g.user == p.user && g.app_id == p.app_id && g.capability == cap));
+        s.retain(|g| {
+            !(g.user == p.user && g.app_id == p.app_id && g.signer == p.signer && g.capability == cap)
+        });
         s.push(grant);
         return;
     }
+    // Latest decision wins across both lists: a persisted
+    // Deny/Always must not be shadowed by an earlier session
+    // while-using grant for the same capability (round 35).
+    SESSION_GRANTS.lock().retain(|g| {
+        !(g.user == p.user && g.app_id == p.app_id && g.signer == p.signer && g.capability == cap)
+    });
     let mut grants: Vec<Grant> = load_persisted()
         .into_iter()
-        .filter(|g| !(g.user == p.user && g.app_id == p.app_id && g.capability == cap))
+        .filter(|g| {
+            !(g.user == p.user && g.app_id == p.app_id && g.signer == p.signer && g.capability == cap)
+        })
         .collect();
     grants.push(grant);
     save_persisted(&grants);
     println!(
         "[permissions] {} {} {} for {}",
-        p.app_id,
+        sanitize_log(&p.app_id),
         mode.name(),
-        cap,
-        p.user
+        sanitize_log(&cap),
+        sanitize_log(&p.user)
     );
 }
 
 pub fn remove_grant(p: &Principal, cap: &str) {
+    remove_grant_inner(p, cap, true);
+}
+
+fn remove_grant_inner(p: &Principal, cap: &str, clear_spent: bool) {
     let cap = normalize_capability(cap);
-    SESSION_GRANTS
-        .lock()
-        .retain(|g| !(g.user == p.user && g.app_id == p.app_id && g.capability == cap));
+    SESSION_GRANTS.lock().retain(|g| {
+        !(g.user == p.user && g.app_id == p.app_id && g.signer == p.signer && g.capability == cap)
+    });
+    if clear_spent {
+        ONCE_SPENT
+            .lock()
+            .retain(|(u, a, c, _)| !(u == &p.user && a == &p.app_id && c == &cap));
+    }
     let grants: Vec<Grant> = load_persisted()
         .into_iter()
-        .filter(|g| !(g.user == p.user && g.app_id == p.app_id && g.capability == cap))
+        .filter(|g| {
+            !(g.user == p.user && g.app_id == p.app_id && g.signer == p.signer && g.capability == cap)
+        })
         .collect();
     save_persisted(&grants);
 }
@@ -1117,36 +1444,47 @@ pub fn export_grants() -> String {
 }
 
 pub fn import_grants(text: &str) -> (usize, usize) {
+    // Saturating counters (Rattle round 35 attempt 4
+    // mirror): at most 1024 lines are read, so
+    // saturation never bites.
     let mut imported = 0usize;
     let mut skipped = 0usize;
-    for line in text.lines() {
+    for line in text.lines().take(1024) {
         let p: Vec<&str> = line.trim().split('|').collect();
         if p.len() != 5 {
             continue;
         }
         let Some(mode) = GrantMode::parse(p[4]) else {
-            skipped += 1;
+            skipped = skipped.saturating_add(1);
             continue;
         };
         if mode == GrantMode::WhileUsing {
-            skipped += 1;
+            skipped = skipped.saturating_add(1);
             continue;
         }
         let Some(mut app) = find_app(p[1]) else {
-            skipped += 1;
+            skipped = skipped.saturating_add(1);
             continue;
         };
         let cap = normalize_capability(p[3]);
         if app.signer != p[2]
-            || (app.tier == Tier::Store && !app.declares(&cap))
-            || matches!(cap.as_str(), "system.write" | "credentials.raw" | "network.raw" | "mail.send")
+            || !valid_field(p[0])
+            || !valid_capability(&cap)
+            || never_grantable(&cap)
+            || cap == "mail.send"
+            || ((cap.starts_with("file.read:") || cap.starts_with("file.write:"))
+                && is_protected_path(cap.split_once(':').map(|(_, x)| x).unwrap_or("")))
+            || (app.tier == Tier::Store
+                && !app.declares(&cap)
+                && !cap.starts_with("file.read:")
+                && !cap.starts_with("file.write:"))
         {
-            skipped += 1;
+            skipped = skipped.saturating_add(1);
             continue;
         }
         app.user = p[0].to_string();
         set_grant(&app, &cap, mode);
-        imported += 1;
+        imported = imported.saturating_add(1);
     }
     (imported, skipped)
 }
@@ -1159,10 +1497,10 @@ pub fn invalidate_grant_cache() {
 pub fn revoke_all(p: &Principal) {
     SESSION_GRANTS
         .lock()
-        .retain(|g| !(g.user == p.user && g.app_id == p.app_id));
+        .retain(|g| !(g.user == p.user && g.app_id == p.app_id && g.signer == p.signer));
     let grants: Vec<Grant> = load_persisted()
         .into_iter()
-        .filter(|g| !(g.user == p.user && g.app_id == p.app_id))
+        .filter(|g| !(g.user == p.user && g.app_id == p.app_id && g.signer == p.signer))
         .collect();
     save_persisted(&grants);
 }
@@ -1181,24 +1519,40 @@ static NEXT_PROMPT: Mutex<u64> = Mutex::new(1);
 
 fn queue_prompt(p: &Principal, cap: &str) -> u64 {
     let mut prompts = PROMPTS.lock();
-    if let Some(q) = prompts
-        .iter()
-        .find(|q| q.principal.app_id == p.app_id && q.principal.user == p.user && q.capability == cap)
-    {
+    if let Some(q) = prompts.iter().find(|q| {
+        q.principal.app_id == p.app_id
+            && q.principal.user == p.user
+            && q.principal.signer == p.signer
+            && q.principal.tier == p.tier
+            && q.capability == cap
+    }) {
         return q.id;
     }
-    if prompts.len() >= 32 {
-        println!("[permissions] prompt queue full — dropping request from {}", p.app_id);
+    // Global cap plus a per-app cap: one page asking for many
+    // distinct capabilities must not fill the whole queue and
+    // starve every other app's prompts (round 35).
+    if prompts.len() >= 32
+        || prompts
+            .iter()
+            .filter(|q| q.principal.app_id == p.app_id && q.principal.user == p.user)
+            .count()
+            >= 4
+    {
+        println!(
+            "[permissions] prompt queue full — dropping request from {}",
+            sanitize_log(&p.app_id)
+        );
         return 0;
     }
     let mut next = NEXT_PROMPT.lock();
     let id = *next;
-    *next += 1;
+    // Never wrap onto 0, the "no prompt" sentinel.
+    *next = next.checked_add(1).unwrap_or(1);
     println!(
         "[permissions] PROMPT #{}: {} ({}) wants to {} — approve in Settings > Apps or serial: permissions approve {} once|while|always|deny",
         id,
-        p.name,
-        p.app_id,
+        sanitize_log(&p.name),
+        sanitize_log(&p.app_id),
         describe_capability(cap),
         id
     );
@@ -1232,38 +1586,37 @@ pub fn resolve_prompt(id: u64, mode: GrantMode) -> Option<String> {
 // ---------------- actor (boot_disk guard) ----------------
 
 static ACTOR: Mutex<Option<Principal>> = Mutex::new(None);
+static ACTOR_STACK: Mutex<Vec<Principal>> = Mutex::new(Vec::new());
 static SYSTEM_BROKER_DEPTH: Mutex<u32> = Mutex::new(0);
 
 pub fn set_actor(p: Option<Principal>) {
+    ACTOR_STACK.lock().clear();
     *ACTOR.lock() = p;
 }
 
-static ACTOR_DEPTH: Mutex<u32> = Mutex::new(0);
-
 pub fn enter_actor(p: &Principal) {
-    let mut depth = ACTOR_DEPTH.lock();
-    if *depth == 0 {
-        *ACTOR.lock() = Some(p.clone());
-    }
-    *depth += 1;
+    // A real stack: nested entry for a different principal (JS
+    // callback into another page) must guard as the inner
+    // principal, not silently keep the outer one's rights
+    // (round 35).
+    ACTOR_STACK.lock().push(p.clone());
 }
 
 pub fn exit_actor() {
-    let mut depth = ACTOR_DEPTH.lock();
-    *depth = depth.saturating_sub(1);
-    if *depth == 0 {
-        *ACTOR.lock() = None;
-    }
+    ACTOR_STACK.lock().pop();
 }
 
 pub fn actor() -> Option<Principal> {
+    if let Some(p) = ACTOR_STACK.lock().last() {
+        return Some(p.clone());
+    }
     ACTOR.lock().clone()
 }
 
 pub fn with_actor<R>(p: &Principal, f: impl FnOnce() -> R) -> R {
-    let prev = ACTOR.lock().replace(p.clone());
+    enter_actor(p);
     let r = f();
-    *ACTOR.lock() = prev;
+    exit_actor();
     r
 }
 
@@ -1273,7 +1626,7 @@ pub fn with_actor<R>(p: &Principal, f: impl FnOnce() -> R) -> R {
 pub fn with_system_broker<R>(f: impl FnOnce() -> R) -> R {
     {
         let mut d = SYSTEM_BROKER_DEPTH.lock();
-        *d += 1;
+        *d = d.saturating_add(1);
     }
     // Broker writes are system-service writes: elevate the
     // boot_disk write-caller too, or the dark-glass policy
@@ -1317,7 +1670,29 @@ pub fn guard_user_write(path: &str) -> bool {
         return true;
     }
     match crate::users::current_user() {
-        Some(u) if !u.is_admin => !is_protected_path(path),
+        Some(u) if !u.is_admin => {
+            if is_protected_path(path) {
+                return false;
+            }
+            // App-private/cache/trash trees are broker-only, and
+            // another user's home is not writable from the shell
+            // (round 35). Own home and ordinary paths stay open.
+            let Some(canon) = canonical_path(path) else {
+                return false;
+            };
+            let upper = canon.to_ascii_uppercase();
+            if path_under(&upper, "/APPDATA")
+                || path_under(&upper, "/APPCACHE")
+                || path_under(&upper, "/TRASH")
+            {
+                return false;
+            }
+            if path_under(&upper, "/HOME") {
+                let own = format!("/HOME/{}", short_hash(&u.username).to_ascii_uppercase());
+                return path_under(&upper, &own);
+            }
+            true
+        }
         _ => true,
     }
 }
@@ -1351,6 +1726,33 @@ fn picker_grant(p: &Principal, path: &str, write: bool) -> bool {
         Some(c) => c,
         None => return false,
     };
+    // Defence in depth, whatever grant rows exist: web pages
+    // hold no file grants and protected paths are never
+    // picker-reachable (round 35).
+    if p.tier == Tier::Web || is_protected_path(&canon) {
+        return false;
+    }
+    // An explicit Deny for this path (or a parent) wins over a
+    // broader allow, whatever order the rows are in.
+    for g in grants_for(p) {
+        if g.mode != GrantMode::Deny {
+            continue;
+        }
+        let prefixes: &[&str] = if write {
+            &["file.write:"]
+        } else {
+            &["file.read:", "file.write:"]
+        };
+        for prefix in prefixes {
+            if let Some(granted) = g.capability.strip_prefix(prefix) {
+                if let Some(gc) = canonical_path(granted) {
+                    if path_under(&canon, &gc) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
     for g in grants_for(p) {
         if g.mode == GrantMode::Deny {
             continue;
@@ -1385,7 +1787,7 @@ fn picker_grant(p: &Principal, path: &str, write: bool) -> bool {
                             // Spent: remove the persisted grant so a
                             // reboot cannot resurrect it. The grace
                             // entry above keeps this operation working.
-                            remove_grant(p, &g.capability);
+                            remove_grant_inner(p, &g.capability, false);
                         }
                         return true;
                     }
@@ -1459,17 +1861,29 @@ pub fn grant_file_access(p: &Principal, path: &str, write: bool, mode: GrantMode
     let Some(canon) = canonical_path(path) else {
         return;
     };
+    if p.tier == Tier::Web || is_protected_path(&canon) {
+        return;
+    }
+    let upper = canon.to_ascii_uppercase();
+    if path_under(&upper, "/APPDATA")
+        || path_under(&upper, "/APPCACHE")
+        || path_under(&upper, "/TRASH")
+    {
+        return;
+    }
     let cap = format!("file.{}:{}", if write { "write" } else { "read" }, canon);
     set_grant(p, &cap, mode);
 }
 
 pub fn check_file_read(p: &Principal, path: &str) -> Result<String, String> {
     let canon = canonical_path(path).ok_or_else(|| "invalid path".to_string())?;
-    if is_protected_path(&canon) {
+    // Secret system files are never app-readable, own-source
+    // claim or picker grant notwithstanding (round 35).
+    if is_secret_path(&canon) {
         return Err(format!("{} is a protected system path", canon));
     }
     // Own code and same-directory assets.
-    if !p.source_path.is_empty() && path_eq(&canon, &p.source_path) {
+    if p.tier != Tier::Web && !p.source_path.is_empty() && path_eq(&canon, &p.source_path) {
         return Ok(canon);
     }
     if p.tier == Tier::FirstParty
@@ -1486,6 +1900,9 @@ pub fn check_file_read(p: &Principal, path: &str) -> Result<String, String> {
         if path_eq(&canon, "/STORE/CATALOG.TXT") {
             return Ok(canon);
         }
+    }
+    if is_protected_path(&canon) {
+        return Err(format!("{} is a protected system path", canon));
     }
     if path_under(&canon, &p.private_root()) || path_under(&canon, &p.cache_root()) {
         return Ok(canon);
@@ -1524,7 +1941,10 @@ pub fn check_file_write(p: &Principal, path: &str, add_only: bool) -> Result<Str
                 if p.can(&collection_cap(coll, "modify")) || picker_grant(p, &canon, true) {
                     return Ok(canon);
                 }
-                if (add_only || !crate::fs::boot_disk::is_file(&canon))
+                // Add-only means the file must not exist yet,
+                // at check time as well as write time (round 35).
+                let _ = add_only;
+                if !crate::fs::boot_disk::is_file(&canon)
                     && p.can(&collection_cap(coll, "add"))
                 {
                     return Ok(canon);
@@ -1581,17 +2001,27 @@ fn ensure_dir(path: &str) {
 }
 
 fn dir_usage(root: &str, depth: u32) -> usize {
-    if depth > 4 {
-        return 0;
+    // Depth beyond any broker-created tree: count as over quota
+    // (fail closed) rather than undercounting to zero, which
+    // let deeply nested files bypass PRIVATE_QUOTA (round 35).
+    if depth > 16 {
+        return PRIVATE_QUOTA + 1;
     }
     let mut total = 0usize;
     if let Some(names) = crate::fs::boot_disk::list_dir(root) {
-        for name in names.iter().take(256) {
+        // No entry cap: 257 small files used to count as 256.
+        for name in names.iter() {
+            if name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+                continue;
+            }
             let child = format!("{}/{}", root.trim_end_matches('/'), name);
             if crate::fs::boot_disk::is_dir(&child) {
-                total += dir_usage(&child, depth + 1);
+                total = total.saturating_add(dir_usage(&child, depth + 1));
             } else if let Some(data) = crate::fs::boot_disk::read_file(&child) {
-                total += data.len();
+                total = total.saturating_add(data.len());
+            }
+            if total > PRIVATE_QUOTA {
+                return total;
             }
         }
     }
@@ -1606,6 +2036,12 @@ fn valid_leaf(name: &str) -> bool {
     };
     !stem.is_empty()
         && stem.len() <= 8
+        && !matches!(
+            stem.to_ascii_uppercase().as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5"
+                | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4"
+                | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+        )
         && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         && ext.map_or(true, |e| {
             !e.is_empty()
@@ -1632,7 +2068,11 @@ pub fn private_write(p: &Principal, leaf: &str, data: &[u8]) -> Result<(), Strin
     ensure_dir(&root);
     let existing = crate::fs::boot_disk::read_file(&path).map(|d| d.len()).unwrap_or(0);
     let usage = dir_usage(&root, 0);
-    if usage - existing.min(usage) + data.len() > PRIVATE_QUOTA {
+    if usage
+        .saturating_sub(existing.min(usage))
+        .saturating_add(data.len())
+        > PRIVATE_QUOTA
+    {
         return Err("private storage quota exceeded".into());
     }
     if with_system_broker(|| crate::fs::boot_disk::write_file(&path, data)) {
@@ -1680,7 +2120,9 @@ fn trash_previous(p: &Principal, path: &str) {
         ensure_dir(&root);
         let leaf = path.rsplit('/').next().unwrap_or("FILE");
         let stamp = crate::drivers::timer::ticks() % 100000;
-        let dest = format!("{}/{}.{}", root, &short_hash(&format!("{}{}", path, stamp))[..6], leaf.rsplit('.').next().unwrap_or("BAK"));
+        let hash = short_hash(&format!("{}{}", path, stamp));
+        let tag = hash.get(..6).unwrap_or(&hash);
+        let dest = format!("{}/{}.{}", root, tag, leaf.rsplit('.').next().unwrap_or("BAK"));
         let _ = with_system_broker(|| crate::fs::boot_disk::write_file(&dest, &data));
     }
 }
@@ -1747,20 +2189,37 @@ pub fn mail_drafts() -> Vec<(String, String, String, String)> {
     MAIL_DRAFTS.lock().clone()
 }
 
-pub fn clear_app_data(p: &Principal) -> String {
-    crate::browser::js::clear_storage_partition(&p.storage_partition());
+fn clear_tree(root: &str, depth: u32) -> usize {
+    if depth > 16 {
+        return 0;
+    }
     let mut removed = 0usize;
-    for root in [p.private_root(), p.cache_root()] {
-        if let Some(names) = crate::fs::boot_disk::list_dir(&root) {
-            for name in names {
-                let child = format!("{}/{}", root, name);
-                if with_system_broker(|| crate::fs::boot_disk::delete_file(&child)) {
-                    removed += 1;
-                }
+    if let Some(names) = crate::fs::boot_disk::list_dir(root) {
+        for name in names {
+            if name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+                continue;
+            }
+            let child = format!("{}/{}", root.trim_end_matches('/'), name);
+            if crate::fs::boot_disk::is_dir(&child) {
+                removed = removed.saturating_add(clear_tree(&child, depth + 1));
+            }
+            if with_system_broker(|| crate::fs::boot_disk::delete_file(&child)) {
+                removed = removed.saturating_add(1);
             }
         }
     }
-    format!("cleared {} file(s) for {}", removed, p.name)
+    removed
+}
+
+pub fn clear_app_data(p: &Principal) -> String {
+    crate::browser::js::clear_storage_partition(&p.storage_partition());
+    // Recursive: nested files are app data too and used to
+    // survive a clear/uninstall (round 35).
+    let mut removed = 0usize;
+    for root in [p.private_root(), p.cache_root()] {
+        removed = removed.saturating_add(clear_tree(&root, 0));
+    }
+    format!("cleared {} file(s) for {}", removed, sanitize_log(&p.name))
 }
 
 pub fn app_data_usage(p: &Principal) -> (usize, usize) {
@@ -1775,6 +2234,12 @@ fn is_private_ip(ip: [u8; 4]) -> bool {
         || (ip[0] == 192 && ip[1] == 168)
         || (ip[0] == 169 && ip[1] == 254)
         || (ip[0] == 100 && (64..=127).contains(&ip[1]))
+        // Special-purpose ranges that are never a public origin:
+        // 192.0.0/24, TEST-NET-1/2/3, benchmarking 198.18/15.
+        || (ip[0] == 192 && ip[1] == 0 && matches!(ip[2], 0 | 2))
+        || (ip[0] == 198 && (ip[1] == 18 || ip[1] == 19))
+        || (ip[0] == 198 && ip[1] == 51 && ip[2] == 100)
+        || (ip[0] == 203 && ip[1] == 0 && ip[2] == 113)
         || ip[0] >= 224
 }
 
@@ -1784,9 +2249,18 @@ fn parse_ipv4(host: &str) -> Option<[u8; 4]> {
         return None;
     }
     let mut out = [0u8; 4];
-    for (i, part) in parts.iter().enumerate() {
-        // Reject leading-zero / hex-ish forms some resolvers accept.
-        if part.len() > 1 && part.starts_with('0') {
+    // Counted loop + get() (attempt 3 mirror).
+    for i in 0..4 {
+        let Some(part) = parts.get(i) else {
+            return None;
+        };
+        // Digits only (parse() alone accepts a leading '+'), and
+        // reject leading-zero forms some resolvers read as octal.
+        if part.is_empty()
+            || part.len() > 3
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
             return None;
         }
         out[i] = part.parse().ok()?;
@@ -1794,16 +2268,95 @@ fn parse_ipv4(host: &str) -> Option<[u8; 4]> {
     Some(out)
 }
 
+/// Host forms some resolver stacks accept as a local address
+/// even though they are not dotted-quad IPv4: a single decimal
+/// or hex integer (2130706433, 0x7f000001), dotted parts with
+/// leading zeros / hex (0177.0.0.1), short forms (127.1), and
+/// IPv6 loopback/link-local/ULA/mapped-private (round 35).
+/// The resolved-IP check remains the second net; this stops
+/// the name itself being treated as a public origin.
+fn is_numeric_local_form(host: &str) -> bool {
+    let h = host.trim_end_matches('.');
+    if let Some(hex) = h.strip_prefix("0x") {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if !h.is_empty() && h.bytes().all(|b| b.is_ascii_digit()) {
+        // A bare integer host is an inet_aton address, never a
+        // public DNS name worth contacting from a page.
+        return true;
+    }
+    let parts: Vec<&str> = h.split('.').collect();
+    if (2..=4).contains(&parts.len())
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && (part.bytes().all(|b| b.is_ascii_digit())
+                    || part
+                        .strip_prefix("0x")
+                        .is_some_and(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_hexdigit())))
+        })
+    {
+        // Numeric dotted form that parse_ipv4 did not accept as
+        // a public address (leading zeros, hex, short form, or
+        // out-of-range parts): treat as local, fail closed.
+        return parse_ipv4(h).map_or(true, is_private_ip);
+    }
+    false
+}
+
 fn is_local_host(host: &str) -> bool {
-    host == "localhost"
+    let host = host.trim_end_matches('.');
+    if host == "localhost"
+        || host.ends_with(".localhost")
         || host.ends_with(".local")
         || host.ends_with(".lan")
         || host.ends_with(".home")
+        || host.ends_with(".internal")
         || parse_ipv4(host).is_some_and(is_private_ip)
-        || host == "::1"
+        || is_numeric_local_form(host)
+    {
+        return true;
+    }
+    if host.contains(':') {
+        // IPv6 literal: loopback, unspecified, link-local
+        // fe80::/10, unique-local fc00::/7, site-local fec0::/10,
+        // multicast ff00::/8, and IPv4-mapped/compatible forms
+        // whose tail is a private IPv4 address.
+        let h = host.to_ascii_lowercase();
+        if matches!(h.as_str(), "::1" | "::" | "0:0:0:0:0:0:0:1" | "0:0:0:0:0:0:0:0") {
+            return true;
+        }
+        let first = h.split(':').next().unwrap_or("");
+        if let Ok(v) = u16::from_str_radix(first, 16) {
+            if (0xfe80..=0xfebf).contains(&v)
+                || (0xfc00..=0xfdff).contains(&v)
+                || (0xfec0..=0xfeff).contains(&v)
+                || v >= 0xff00
+            {
+                return true;
+            }
+        }
+        if let Some(tail) = h.rsplit(':').next() {
+            if tail.contains('.') && parse_ipv4(tail).is_some_and(is_private_ip) {
+                return true;
+            }
+        }
+        // ::ffff:7f00:1 style mapped loopback/private.
+        if let Some(rest) = h.strip_prefix("::ffff:") {
+            let groups: Vec<&str> = rest.split(':').collect();
+            if groups.len() == 2 {
+                if let (Ok(a), Ok(b)) = (
+                    u16::from_str_radix(groups[0], 16),
+                    u16::from_str_radix(groups[1], 16),
+                ) {
+                    return is_private_ip([((a >> 8) & 0xff) as u8, (a & 0xff) as u8, ((b >> 8) & 0xff) as u8, (b & 0xff) as u8]);
+                }
+            }
+        }
+    }
+    false
 }
 
-const MAIL_PORTS: &[u16] = &[22, 23, 25, 53, 110, 111, 135, 136, 137, 138, 139, 143, 445, 465, 587, 631, 993, 995, 2525, 3306, 5432, 6379];
+const MAIL_PORTS: &[u16] = &[22, 23, 25, 53, 110, 111, 135, 136, 137, 138, 139, 143, 389, 445, 465, 587, 631, 993, 995, 1723, 2049, 2525, 3306, 3389, 5432, 5900, 6379, 11211, 27017];
 
 fn effective_port(scheme: &str, port: u16) -> u16 {
     if port != 0 {
@@ -1818,10 +2371,18 @@ fn effective_port(scheme: &str, port: u16) -> u16 {
 
 fn declared_origin(p: &Principal, host: &str, port: u16) -> bool {
     p.declared.iter().any(|cap| {
+        let cap = normalize_capability(cap);
         if let Some(origin) = cap.strip_prefix("network.https:") {
             let (h, po) = match origin.rsplit_once(':') {
-                Some((h, po)) if po.bytes().all(|b| b.is_ascii_digit()) => {
-                    (h, po.parse::<u16>().unwrap_or(443))
+                Some((h, po))
+                    if !po.is_empty() && po.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    // An out-of-range declared port matches
+                    // nothing, not the 443 default (round 35).
+                    match po.parse::<u16>() {
+                        Ok(v) => (h, v),
+                        Err(_) => return false,
+                    }
                 }
                 _ => (origin, 443),
             };
@@ -1849,15 +2410,17 @@ pub fn check_network(p: &Principal, url: &str, user_navigation: bool) -> Result<
         return Err(format!("scheme {} is not available to apps", u.scheme));
     }
     let port = effective_port(&u.scheme, u.port);
+    // A typed/history top-level navigation is the user asking
+    // for that address; the service-port block is for pages and
+    // apps, not for the user's own navigation (round 35).
+    if user_navigation && p.tier == Tier::Web {
+        return Ok(());
+    }
     if MAIL_PORTS.contains(&port) {
         return Err("mail/service ports are not available to HTML apps (no silent email)".into());
     }
     let secure = matches!(u.scheme.as_str(), "https" | "wss");
     let local = is_local_host(&u.host);
-
-    if user_navigation && p.tier == Tier::Web {
-        return Ok(());
-    }
 
     match p.tier {
         Tier::Web => {
@@ -1879,7 +2442,13 @@ pub fn check_network(p: &Principal, url: &str, user_navigation: bool) -> Result<
             if !secure {
                 return Err("installed apps must use HTTPS/WSS".into());
             }
-            if declared_origin(p, &u.host, port) && p.can(&format!("network.https:{}", u.host)) {
+            // Declared origin may carry its port
+            // (network.https:host:8443): can() must be asked in
+            // the declared form or it can never match (round 35).
+            if declared_origin(p, &u.host, port)
+                && (p.can(&format!("network.https:{}", u.host))
+                    || p.can(&format!("network.https:{}:{}", u.host, port)))
+            {
                 return Ok(());
             }
             if p.can("network.web") {
@@ -1925,19 +2494,26 @@ pub struct NetworkStats {
 static NETWORK_STATS: Mutex<BTreeMap<String, NetworkStats>> = Mutex::new(BTreeMap::new());
 static NOTIFY_STATS: Mutex<BTreeMap<String, (u64, u32)>> = Mutex::new(BTreeMap::new());
 
+/// Stats are per principal, not per app_id alone: two users (or
+/// two signers) of the same app must not share a rate/quota
+/// counter (round 35).
+fn stats_key(p: &Principal) -> String {
+    format!("{}\u{1}{}\u{1}{}", p.user, p.signer, p.app_id)
+}
+
 pub fn record_network(p: &Principal, host: &str, bytes: u64) -> Result<(), String> {
     let now = crate::drivers::timer::elapsed_ms();
     let mut stats = NETWORK_STATS.lock();
-    let s = stats.entry(p.app_id.clone()).or_default();
+    let s = stats.entry(stats_key(p)).or_default();
     if now.saturating_sub(s.window_start_ms) >= 60_000 {
         s.window_start_ms = now;
         s.window_requests = 0;
     }
-    s.window_requests += 1;
+    s.window_requests = s.window_requests.saturating_add(1);
     if s.window_requests > NETWORK_RATE_PER_MIN {
         return Err("network rate limit exceeded".into());
     }
-    s.requests += 1;
+    s.requests = s.requests.saturating_add(1);
     s.bytes = s.bytes.saturating_add(bytes);
     if s.bytes > NETWORK_SESSION_QUOTA {
         return Err("network byte quota exceeded".into());
@@ -1950,16 +2526,26 @@ pub fn record_network(p: &Principal, host: &str, bytes: u64) -> Result<(), Strin
 
 pub fn record_network_bytes(p: &Principal, bytes: u64) {
     let mut stats = NETWORK_STATS.lock();
-    let s = stats.entry(p.app_id.clone()).or_default();
+    let s = stats.entry(stats_key(p)).or_default();
     s.bytes = s.bytes.saturating_add(bytes);
 }
 
 pub fn network_stats(app_id: &str) -> NetworkStats {
-    NETWORK_STATS
-        .lock()
-        .get(app_id)
-        .cloned()
-        .unwrap_or_default()
+    // Aggregate across users/signers for the Settings display;
+    // enforcement counters are per principal (stats_key).
+    let mut out = NetworkStats::default();
+    for (k, v) in NETWORK_STATS.lock().iter() {
+        if k.rsplit('\u{1}').next() == Some(app_id) {
+            out.requests = out.requests.saturating_add(v.requests);
+            out.bytes = out.bytes.saturating_add(v.bytes);
+            for d in &v.destinations {
+                if !out.destinations.contains(d) && out.destinations.len() < 16 {
+                    out.destinations.push(d.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn record_notification(p: &Principal) -> bool {
@@ -1968,11 +2554,11 @@ pub fn record_notification(p: &Principal) -> bool {
     }
     let now = crate::drivers::timer::elapsed_ms();
     let mut stats = NOTIFY_STATS.lock();
-    let e = stats.entry(p.app_id.clone()).or_insert((now, 0));
+    let e = stats.entry(stats_key(p)).or_insert((now, 0));
     if now.saturating_sub(e.0) >= 60_000 {
         *e = (now, 0);
     }
-    e.1 += 1;
+    e.1 = e.1.saturating_add(1);
     e.1 <= MAX_NOTIFICATIONS_PER_MIN
 }
 
@@ -2029,7 +2615,7 @@ fn settings_lines_inner(with_usage: bool) -> Vec<String> {
         lines.push(format!(
             "PROMPT #{}: {} wants to {}",
             prompt.id,
-            prompt.principal.name,
+            sanitize_log(&prompt.principal.name),
             describe_capability(&prompt.capability)
         ));
     }
@@ -2038,7 +2624,7 @@ fn settings_lines_inner(with_usage: bool) -> Vec<String> {
         let net = network_stats(&p.app_id);
         lines.push(format!(
             "{} [{}] signer={} data={}KiB cache={}KiB net={}req/{}KiB",
-            p.name,
+            sanitize_log(&p.name),
             p.tier.name(),
             p.signer,
             data / 1024,
@@ -2104,19 +2690,34 @@ pub fn handle_command(rest: &str) {
                 return;
             };
             let Some(p) = find_app(app) else {
-                println!("[permissions] no such app '{}'", app);
+                println!("[permissions] no such app '{}'", sanitize_log(app));
                 return;
             };
             if parts[0] == "revoke" {
                 remove_grant(&p, cap);
                 println!("[permissions] revoked {} from {}", cap, p.name);
             } else {
-                let mode = parts
-                    .get(3)
-                    .and_then(|s| GrantMode::parse(s))
-                    .unwrap_or(GrantMode::Always);
+                // An unrecognised mode is an error, not a silent
+                // Always grant (round 35).
+                let mode = match parts.get(3) {
+                    None => GrantMode::Always,
+                    Some(m) => match GrantMode::parse(m) {
+                        Some(mode) => mode,
+                        None => {
+                            println!(
+                                "[permissions] usage: permissions grant <app> <capability> [once|while|always|deny]"
+                            );
+                            return;
+                        }
+                    },
+                };
                 set_grant(&p, cap, mode);
-                println!("[permissions] {} {} {}", p.name, mode.name(), cap);
+                println!(
+                    "[permissions] {} {} {}",
+                    sanitize_log(&p.name),
+                    mode.name(),
+                    sanitize_log(cap)
+                );
             }
         }
         "clear-data" => match parts.get(1).and_then(|a| find_app(a)) {
@@ -2156,10 +2757,10 @@ pub fn selftest() -> (u32, u32) {
     let mut fail = 0u32;
     let mut check = |name: &str, ok: bool| {
         if ok {
-            pass += 1;
+            pass = pass.saturating_add(1);
             println!("[permissiontest] PASS {}", name);
         } else {
-            fail += 1;
+            fail = fail.saturating_add(1);
             println!("[permissiontest] FAIL {}", name);
         }
     };
