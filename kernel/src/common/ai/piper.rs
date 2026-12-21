@@ -47,6 +47,18 @@
 //!   with Piper (formant fallback) until turned off.
 //! * `ai pipertest` — model-free golden legs (phoneme ids,
 //!   spline inverse, GELU/LayerNorm known values).
+//!
+//! Round 35 hardening (mirrored in LenaOS-Rattle
+//! components/piper): phoneme-map JSON properly parsed
+//! (no substring injection, no fallback ids mixed into a
+//! permuted map); metadata zero/huge/wrong-type/
+//! truncating values rejected with caps; tensor shapes
+//! validated (conv k=0/empty dims/surplus,
+//! conv_transpose stride>kernel, short/unreadable
+//! bias/norm/m, embedding OOV); sigmoid/tanh/gelu/
+//! spline/duration/gain NaN guards; cmd word-boundary;
+//! text/map size caps. Malformed models error (formant
+//! fallback) instead of panicking or emitting NaN PCM.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -66,6 +78,13 @@ pub const DEFAULT_MODEL: &str = "/PIPER.GGUF";
 /// command path falls back to the formant synth instead.
 const MAX_FRAMES: usize = 700;
 const MAX_IDS: usize = 220;
+
+/// Round 35: caps so a hostile model/text cannot force
+/// unbounded work before the id/frame caps bite.
+const MAX_TEXT_BYTES: usize = 4096;
+const MAX_MAP_BYTES: usize = 65536;
+const MAX_TENSOR_ELEMS: u64 = 16_777_216;
+const MAX_ACT_ELEMS: usize = 67_108_864;
 
 // ----------------------------------------------------------------
 // Phonemes: Stage 72 ARPAbet -> espeak IPA ids
@@ -90,26 +109,281 @@ fn fallback_id(ipa: &str) -> Option<u32> {
     })
 }
 
-/// Look one IPA symbol up in the file's `piper.phoneme_id_map`
-/// JSON string (`{"h": [20], ...}`), falling back to the
-/// standard table. The map is the voice's own contract; using
-/// it means a voice with a permuted map still gets right ids.
-fn map_id(map: Option<&str>, ipa: &str) -> Option<u32> {
-    if let Some(map) = map {
-        let needle = format!("\"{}\": [", ipa);
-        if let Some(pos) = map.find(&needle) {
-            let rest = &map[pos + needle.len()..];
-            let digits: String = rest
-                .chars()
-                .skip_while(|c| c.is_whitespace())
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(id) = digits.parse::<u32>() {
-                return Some(id);
+
+/// Round 35: a real (small) JSON-object parser for the
+/// phoneme_id_map, replacing substring search. The old
+/// `find("\"h\": [")` took the first textual occurrence
+/// anywhere -- a string value or nested object containing
+/// that text injected a bogus id -- required exact spacing,
+/// and silently mixed standard fallback ids into a permuted
+/// voice map for symbols the map lacked. Now: a well-formed
+/// JSON object is authoritative (missing/invalid symbol ->
+/// None, never a fallback id); only a map that does not
+/// parse as a JSON object at all falls back wholesale to
+/// the standard table. Duplicate keys: first wins.
+fn json_ws(s: &str, i: &mut usize) {
+    while *i < s.len() && matches!(s.as_bytes()[*i], b' ' | b'\t' | b'\n' | b'\r') {
+        *i += 1;
+    }
+}
+
+fn json_string(s: &str, i: &mut usize) -> Option<String> {
+    if s.as_bytes().get(*i) != Some(&b'"') {
+        return None;
+    }
+    *i += 1;
+    let mut out = String::new();
+    loop {
+        let ch = s[*i..].chars().next()?;
+        *i += ch.len_utf8();
+        match ch {
+            '"' => return Some(out),
+            '\\' => {
+                let e = s[*i..].chars().next()?;
+                *i += e.len_utf8();
+                match e {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{8}'),
+                    'f' => out.push('\u{c}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let hex = |s: &str, i: &mut usize| -> Option<u32> {
+                            let h = s.get(*i..*i + 4)?;
+                            *i += 4;
+                            u32::from_str_radix(h, 16).ok()
+                        };
+                        let mut cp = hex(s, i)?;
+                        if (0xD800..0xDC00).contains(&cp) {
+                            // High surrogate: need a low one.
+                            if s.get(*i..*i + 2) != Some("\\u") {
+                                return None;
+                            }
+                            *i += 2;
+                            let lo = hex(s, i)?;
+                            if !(0xDC00..0xE000).contains(&lo) {
+                                return None;
+                            }
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        } else if (0xDC00..0xE000).contains(&cp) {
+                            return None;
+                        }
+                        out.push(char::from_u32(cp)?);
+                    }
+                    _ => return None,
+                }
             }
+            c if (c as u32) < 0x20 => return None,
+            c => out.push(c),
         }
     }
-    fallback_id(ipa)
+}
+
+fn json_skip_value(s: &str, i: &mut usize, depth: usize) -> Option<()> {
+    if depth > 16 {
+        return None;
+    }
+    json_ws(s, i);
+    match s.as_bytes().get(*i)? {
+        b'"' => {
+            json_string(s, i)?;
+        }
+        b'{' => {
+            *i += 1;
+            json_ws(s, i);
+            if s.as_bytes().get(*i) == Some(&b'}') {
+                *i += 1;
+                return Some(());
+            }
+            loop {
+                json_ws(s, i);
+                json_string(s, i)?;
+                json_ws(s, i);
+                if s.as_bytes().get(*i) != Some(&b':') {
+                    return None;
+                }
+                *i += 1;
+                json_skip_value(s, i, depth + 1)?;
+                json_ws(s, i);
+                match s.as_bytes().get(*i)? {
+                    b',' => *i += 1,
+                    b'}' => {
+                        *i += 1;
+                        return Some(());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            *i += 1;
+            json_ws(s, i);
+            if s.as_bytes().get(*i) == Some(&b']') {
+                *i += 1;
+                return Some(());
+            }
+            loop {
+                json_skip_value(s, i, depth + 1)?;
+                json_ws(s, i);
+                match s.as_bytes().get(*i)? {
+                    b',' => *i += 1,
+                    b']' => {
+                        *i += 1;
+                        return Some(());
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b't' => {
+            if s.get(*i..*i + 4) != Some("true") {
+                return None;
+            }
+            *i += 4;
+        }
+        b'f' => {
+            if s.get(*i..*i + 5) != Some("false") {
+                return None;
+            }
+            *i += 5;
+        }
+        b'n' => {
+            if s.get(*i..*i + 4) != Some("null") {
+                return None;
+            }
+            *i += 4;
+        }
+        b'-' | b'0'..=b'9' => {
+            let start = *i;
+            while *i < s.len()
+                && matches!(s.as_bytes()[*i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+            {
+                *i += 1;
+            }
+            if !s[start..*i].bytes().any(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Parse the map into (symbol, id) entries; id is None for a
+/// present-but-invalid value (empty/non-array/negative/
+/// fractional/over-u32). None overall = not a JSON object.
+fn parse_phoneme_map(map: &str) -> Option<Vec<(String, Option<u32>)>> {
+    let mut i = 0usize;
+    let mut entries: Vec<(String, Option<u32>)> = Vec::new();
+    json_ws(map, &mut i);
+    if map.as_bytes().get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    json_ws(map, &mut i);
+    if map.as_bytes().get(i) == Some(&b'}') {
+        i += 1;
+        json_ws(map, &mut i);
+        return if i == map.len() { Some(entries) } else { None };
+    }
+    loop {
+        json_ws(map, &mut i);
+        let key = json_string(map, &mut i)?;
+        json_ws(map, &mut i);
+        if map.as_bytes().get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        json_ws(map, &mut i);
+        let id = if map.as_bytes().get(i) == Some(&b'[') {
+            i += 1;
+            json_ws(map, &mut i);
+            let mut id = None;
+            if map.as_bytes().get(i) != Some(&b']') {
+                // First element must be a plain non-negative
+                // integer to count as an id.
+                let start = i;
+                // Consume a whole number token so a float /
+                // exponent / signed value is an invalid entry
+                // in an authoritative map, not a parse failure
+                // that falls back to the standard table.
+                while map.as_bytes().get(i).map_or(false, |b| {
+                    matches!(b, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                }) {
+                    i += 1;
+                }
+                if i > start {
+                    let tok = &map[start..i];
+                    if let Ok(v) = tok.parse::<i64>() {
+                        if v >= 0 && v <= u32::MAX as i64 {
+                            id = Some(v as u32);
+                        }
+                    }
+                } else {
+                    json_skip_value(map, &mut i, 1)?;
+                }
+                // Skip any further elements.
+                loop {
+                    json_ws(map, &mut i);
+                    match map.as_bytes().get(i)? {
+                        b',' => {
+                            i += 1;
+                            json_skip_value(map, &mut i, 1)?;
+                        }
+                        b']' => break,
+                        _ => return None,
+                    }
+                }
+            }
+            i += 1; // consume ']'
+            id
+        } else {
+            json_skip_value(map, &mut i, 0)?;
+            None
+        };
+        if !entries.iter().any(|(k, _)| *k == key) {
+            entries.push((key, id));
+        }
+        json_ws(map, &mut i);
+        match map.as_bytes().get(i)? {
+            b',' => i += 1,
+            b'}' => {
+                i += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    json_ws(map, &mut i);
+    if i == map.len() {
+        Some(entries)
+    } else {
+        None
+    }
+}
+
+/// Look one IPA symbol up in the file's `piper.phoneme_id_map`
+/// JSON string (`{"h": [20], ...}`). A parseable map is
+/// authoritative: a symbol it lacks (or maps invalidly)
+/// yields None, never a standard-table id mixed into the
+/// voice's own numbering. Only an absent/unparseable map
+/// falls back to the standard table; an oversize map yields
+/// None rather than unbounded parse work per symbol.
+pub(crate) fn map_id(map: Option<&str>, ipa: &str) -> Option<u32> {
+    match map {
+        Some(m) if m.len() > MAX_MAP_BYTES => None,
+        Some(m) => match parse_phoneme_map(m) {
+            Some(entries) => entries
+                .iter()
+                .find(|(k, _)| k == ipa)
+                .and_then(|(_, v)| *v),
+            None => fallback_id(ipa),
+        },
+        None => fallback_id(ipa),
+    }
 }
 
 fn is_vowel(p: &str) -> bool {
@@ -195,6 +469,31 @@ pub fn text_to_ids(
     text: &str,
     phoneme_map: Option<&str>,
 ) -> Result<(Vec<u32>, Vec<tts::Phoneme>), String> {
+    // Round 35: bound the work before phonemising; the
+    // 220-id cap below only bites after unbounded token/
+    // phoneme allocation on a huge input.
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(format!(
+            "text too long for Piper ({} bytes > {}); split by sentence",
+            text.len(),
+            MAX_TEXT_BYTES
+        ));
+    }
+    if let Some(m) = phoneme_map {
+        if m.len() > MAX_MAP_BYTES {
+            return Err(String::from("piper phoneme_id_map too large"));
+        }
+    }
+    let parsed_map = phoneme_map.and_then(parse_phoneme_map);
+    let lookup = |s: &str| -> Option<u32> {
+        match &parsed_map {
+            Some(entries) => entries
+                .iter()
+                .find(|(k, _)| k == s)
+                .and_then(|(_, v)| *v),
+            None => fallback_id(s),
+        }
+    };
     let phonemes = tts::phonemise(text);
     if phonemes.is_empty() {
         return Err(String::from("no phonemes in text"));
@@ -236,6 +535,13 @@ pub fn text_to_ids(
         symbols.extend_from_slice(ipa_for(p, stressed, r_after));
         i += if r_after { 2 } else { 1 };
     }
+    if symbols.len() > MAX_IDS {
+        return Err(format!(
+            "text too long for Piper ({} symbols > {} ids); split by sentence",
+            symbols.len(),
+            MAX_IDS
+        ));
+    }
     // Sentence-final punctuation (trailing SIL was trimmed by
     // the phonemiser, so recover it from the text).
     match text.trim_end().chars().last() {
@@ -244,12 +550,14 @@ pub fn text_to_ids(
         Some('!') => symbols.push("!"),
         _ => {}
     }
-    let bos = map_id(phoneme_map, "^").unwrap_or(1);
-    let pad = map_id(phoneme_map, "_").unwrap_or(0);
-    let eos = map_id(phoneme_map, "$").unwrap_or(2);
+    // Framing defaults only if the map lacks ^/_/$; symbols
+    // themselves never fall back into a parseable map.
+    let bos = lookup("^").unwrap_or(1);
+    let pad = lookup("_").unwrap_or(0);
+    let eos = lookup("$").unwrap_or(2);
     let mut ids = alloc::vec![bos, pad];
     for s in &symbols {
-        if let Some(id) = map_id(phoneme_map, s) {
+        if let Some(id) = lookup(s) {
             ids.push(id);
             ids.push(pad);
         }
@@ -269,8 +577,13 @@ pub fn text_to_ids(
 // Small maths (no libm in kernel; see ai::math)
 // ----------------------------------------------------------------
 
-fn sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
+pub(crate) fn sigmoid(x: f32) -> f32
+{
+    // Round 35: NaN guard. The clause above was false for
+    // x = NaN (result NaN, both fin_le false); neutral 0.5.
+    if x != x {
+        0.5
+    } else if x >= 0.0 {
         1.0 / (1.0 + exp_f32(-x))
     } else {
         let e = exp_f32(x);
@@ -278,8 +591,12 @@ fn sigmoid(x: f32) -> f32 {
     }
 }
 
-fn tanh_f32(x: f32) -> f32 {
-    if x > 10.0 {
+pub(crate) fn tanh_f32(x: f32) -> f32
+{
+    // Round 35: NaN guard, as sigmoid (clause was false).
+    if x != x {
+        0.0
+    } else if x > 10.0 {
         1.0
     } else if x < -10.0 {
         -1.0
@@ -291,21 +608,65 @@ fn tanh_f32(x: f32) -> f32 {
 
 /// GELU, tanh approximation (matches the host reference; exact
 /// erf GELU differs by <1e-3, inaudible here).
-fn gelu(x: f32) -> f32 {
-    0.5 * x * (1.0 + tanh_f32(0.7978845608028654 * (x + 0.044715 * x * x * x)))
+pub(crate) fn gelu(x: f32) -> f32 {
+    // Round 35: gelu(-inf) was NaN (0.5 * -inf * 0) and
+    // gelu(NaN) NaN; the true values at |x| >= 10 are x
+    // (above) and ~0 (below, |gelu(-10)| < 1e-22).
+    if x >= 10.0 {
+        x
+    } else if !(x > -10.0) {
+        0.0
+    } else {
+        0.5 * x * (1.0 + tanh_f32(0.7978845608028654 * (x + 0.044715 * x * x * x)))
+    }
 }
 
-fn leaky(x: f32) -> f32 {
-    if x >= 0.0 { x } else { 0.1 * x }
+pub(crate) fn leaky(x: f32) -> f32
+{
+    if x >= 0.0 {
+        x
+    } else if x < 0.0 {
+        0.1 * x
+    } else {
+        0.0 // NaN (round 35)
+    }
 }
 
-fn softplus(x: f32) -> f32 {
-    if x > 20.0 {
+pub(crate) fn softplus(x: f32) -> f32 {
+    if x != x {
+        0.0 // NaN guard (round 35): spline derivatives
+    } else if x > 20.0 {
         x
     } else if x < -20.0 {
         exp_f32(x)
     } else {
         ln_f32(1.0 + exp_f32(x))
+    }
+}
+
+/// Round 35: duration for one log-duration. Non-finite
+/// logw (overflowed/NaN SDP output) is an error, not a
+/// silent 1-frame or huge duration via float->int casts.
+pub(crate) fn duration_for_logw(v: f32) -> Option<usize> {
+    if !v.is_finite() {
+        return None;
+    }
+    let w = exp_f32(v.clamp(-4.0, 4.0));
+    // ceil, at least 1 frame per id.
+    let d = w as usize;
+    Some(if (d as f32) < w { d + 1 } else { d.max(1) })
+}
+
+/// Round 35: peak-normalisation gain. A non-finite or
+/// negative peak is an error; silence (peak <= 1e-6) is
+/// gain 0, as before.
+pub(crate) fn gain_for_peak(raw_peak: f32) -> Option<f32> {
+    if !raw_peak.is_finite() || raw_peak < 0.0 {
+        None
+    } else if raw_peak > 1e-6 {
+        Some(0.89 / raw_peak)
+    } else {
+        Some(0.0)
     }
 }
 
@@ -344,32 +705,70 @@ impl Piper {
                 parsed.get_string("general.architecture")
             ));
         }
+        // Round 35: validate metadata instead of trusting
+        // it. get_u32 truncates u64 -> u32, so a huge value
+        // could wrap to a plausible small one; read the raw
+        // Uint here. A present-but-wrong-type or huge value
+        // becomes usize::MAX and fails the range checks
+        // below (absent keys keep their defaults). Zero
+        // layers/blocks/stages stay allowed (degenerate but
+        // panic-free); zero inter/sample_rate/upsample-rate
+        // divided by zero or produced empty audio.
         let get = |k: &str, d: usize| -> usize {
-            parsed
-                .get_u32(&format!("piper.{}", k))
-                .map(|v| v as usize)
-                .unwrap_or(d)
+            match parsed.get(&format!("piper.{}", k)) {
+                Some(super::gguf::MetaValue::Uint(v)) if *v <= 1_000_000 => *v as usize,
+                Some(_) => usize::MAX,
+                None => d,
+            }
         };
         let hidden = get("hidden_channels", 192);
         let inter = get("inter_channels", 192);
-        let _filter = get("filter_channels", 768);
+        let filter = get("filter_channels", 768);
         let heads = get("n_heads", 2);
         let enc_layers = get("n_layers_enc", 6);
         let flow_blocks = get("n_flow_blocks", 4);
         let wn_layers = get("n_wn_layers", 4);
         let n_ups = get("n_upsample_stages", 3);
+        if !(1..=2048).contains(&hidden)
+            || !(2..=2048).contains(&inter)
+            || inter % 2 != 0
+            || filter > 8192
+            || heads == 0
+            || heads > 64
+            || hidden % heads != 0
+            || enc_layers > 32
+            || flow_blocks > 32
+            || wn_layers > 32
+            || n_ups > 8
+        {
+            return Err(String::from("unsupported piper dims in metadata"));
+        }
         let mut ups_rates = Vec::new();
+        let mut ups_total = 1usize;
         for i in 0..n_ups {
-            ups_rates.push(get(&format!("upsample_rate.{}", i), [8, 8, 4][i.min(2)]));
+            let rate = get(&format!("upsample_rate.{}", i), [8, 8, 4][i.min(2)]);
+            if !(1..=64).contains(&rate) {
+                return Err(String::from("unsupported piper upsample rate in metadata"));
+            }
+            ups_total = ups_total.saturating_mul(rate);
+            ups_rates.push(rate);
+        }
+        if ups_total > 1024 {
+            return Err(String::from("unsupported piper upsample total in metadata"));
         }
         let mut res_kernels = Vec::new();
         for i in 0..3 {
-            res_kernels.push(get(&format!("resblock_kernel.{}", i), [3, 5, 7][i]));
+            let rk = get(&format!("resblock_kernel.{}", i), [3, 5, 7][i]);
+            if !(1..=31).contains(&rk) {
+                return Err(String::from("unsupported piper resblock kernel in metadata"));
+            }
+            res_kernels.push(rk);
         }
-        let sample_rate = get("sample_rate", SAMPLE_RATE as usize) as u32;
-        if hidden == 0 || heads == 0 || hidden % heads != 0 || inter % 2 != 0 {
-            return Err(String::from("unsupported piper dims in metadata"));
+        let sample_rate = get("sample_rate", SAMPLE_RATE as usize);
+        if !(4000..=192000).contains(&sample_rate) {
+            return Err(String::from("unsupported piper sample_rate in metadata"));
         }
+        let sample_rate = sample_rate as u32;
         // Which dp.flows.N ConvFlows are in the file?
         // ConvFlows are the dp.flows.N with a pre.weight;
         // dp.flows.0 is the ElementwiseAffine (only .m in file).
@@ -390,6 +789,11 @@ impl Piper {
         sdp_flows.sort_unstable();
         if sdp_flows.is_empty() {
             return Err(String::from("no dp.flows.* ConvFlow tensors"));
+        }
+        // Round 35: bound the flow count/index a crafted
+        // tensor table can make synthesis walk.
+        if sdp_flows.len() > 16 || sdp_flows.iter().any(|&n| n > 64) {
+            return Err(String::from("unsupported piper dp.flows in metadata"));
         }
         let free = super::stream::heap_free();
         let budget = free.saturating_sub(24 * 1024 * 1024);
@@ -424,23 +828,52 @@ impl Piper {
 
     /// Whole tensor as f32 (F16/F32 only — the piper file's
     /// types; read_f32_tensor rejects anything else).
+    /// Round 35: element-count cap checked here, before
+    /// read_f32_tensor multiplies n * elem_bytes and
+    /// reserves n (overflow / huge allocation on a crafted
+    /// dims product).
     fn weight(&mut self, name: &str) -> Result<Vec<f32>, String> {
         let idx = self.tensor_idx(name)?;
+        let n = self.stream.parsed.tensors[idx].n_elements();
+        if n > MAX_TENSOR_ELEMS {
+            return Err(format!("tensor {} too large ({} elements)", name, n));
+        }
         let mut out = Vec::new();
         read_f32_tensor(&mut self.stream, idx, &mut out)
             .map_err(|e| format!("read {} failed: {}", name, e))?;
         Ok(out)
     }
 
-    fn weight_opt(&mut self, name: &str) -> Option<Vec<f32>> {
-        let idx = self.tensor_idx(name).ok()?;
-        let mut out = Vec::new();
-        read_f32_tensor(&mut self.stream, idx, &mut out).ok()?;
-        Some(out)
+    /// Round 35: a bias that is present must be readable
+    /// and exactly cout long. Short biases were silently
+    /// zero-filled and unreadable ones silently dropped,
+    /// shifting every output channel after the gap.
+    fn bias_opt(
+        &mut self,
+        name: &str,
+        cout: usize,
+    ) -> Result<Option<Vec<f32>>, String> {
+        if self.tensor_idx(&format!("{}.bias", name)).is_err() {
+            return Ok(None);
+        }
+        let b = self.weight(&format!("{}.bias", name))?;
+        if b.len() != cout {
+            return Err(format!(
+                "{}.bias shape mismatch ({} vs cout {})",
+                name,
+                b.len(),
+                cout
+            ));
+        }
+        Ok(Some(b))
     }
 
     /// Conv1d, same padding, dilation, optional depthwise
     /// (groups == cin == cout). `x` is [cin][t].
+    /// Round 35: shape trust removed -- cin/t/dilation 0,
+    /// empty dims, k 0 (divided by zero), surplus weights
+    /// (silently truncated cout), short/unreadable bias and
+    /// oversize outputs are all errors now.
     fn conv(
         &mut self,
         x: &[f32],
@@ -450,29 +883,49 @@ impl Piper {
         dilation: usize,
         depthwise: bool,
     ) -> Result<(Vec<f32>, usize), String> {
+        if cin == 0 || t == 0 || dilation == 0 || dilation > 1024 {
+            return Err(format!("{} bad conv geometry", name));
+        }
+        match cin.checked_mul(t) {
+            Some(n) if x.len() >= n => {}
+            _ => return Err(format!("{} input shape mismatch", name)),
+        }
         let w = self.weight(&format!("{}.weight", name))?;
-        let bias = self.weight_opt(&format!("{}.bias", name));
         let (cout, k) = if depthwise {
-            if w.len() % cin != 0 {
+            if w.is_empty() || w.len() % cin != 0 {
                 return Err(format!("{} depthwise shape mismatch", name));
             }
             (cin, w.len() / cin)
         } else {
-            if w.len() % cin != 0 {
-                return Err(format!("{} shape mismatch vs cin {}", name, cin));
-            }
             // Kernel size from tensor dims[0] (innermost).
             let idx = self.tensor_idx(&format!("{}.weight", name))?;
-            let k = self.stream.parsed.tensors[idx].dims[0] as usize;
-            (w.len() / (cin * k), k)
+            let k = match self.stream.parsed.tensors[idx].dims.first() {
+                Some(&d) if d >= 1 && d <= 1024 => d as usize,
+                _ => return Err(format!("{} bad kernel dims", name)),
+            };
+            let per_out = match cin.checked_mul(k) {
+                Some(v) => v,
+                None => return Err(format!("{} shape mismatch vs cin {}", name, cin)),
+            };
+            if w.is_empty() || w.len() % per_out != 0 {
+                return Err(format!("{} shape mismatch vs cin {}", name, cin));
+            }
+            (w.len() / per_out, k)
         };
-        let pad = (k * dilation - dilation) / 2;
+        if k == 0 || k > 1024 || cout == 0 || cout > 8192 {
+            return Err(format!("{} bad conv shape", name));
+        }
+        match cout.checked_mul(t) {
+            Some(n) if n <= MAX_ACT_ELEMS => {}
+            _ => return Err(format!("{} output too large", name)),
+        }
+        let bias = self.bias_opt(name, cout)?;
+        let pad = (k - 1) * dilation / 2;
         let mut out = alloc::vec![0.0f32; cout * t];
         if let Some(b) = &bias {
             for o in 0..cout {
-                let bv = b.get(o).copied().unwrap_or(0.0);
                 for v in &mut out[o * t..(o + 1) * t] {
-                    *v = bv;
+                    *v = b[o];
                 }
             }
         }
@@ -514,6 +967,9 @@ impl Piper {
 
     /// ConvTranspose1d (HiFi-GAN ups): weight [cin][cout][k],
     /// stride s, padding (k-s)/2, output t*s.
+    /// Round 35: stride > k underflowed the pad (wrap in
+    /// release, panic overflow-checked); empty dims / k 0 /
+    /// stride 0 / surplus weights / short bias now error.
     fn conv_transpose(
         &mut self,
         x: &[f32],
@@ -522,22 +978,48 @@ impl Piper {
         name: &str,
         stride: usize,
     ) -> Result<(Vec<f32>, usize, usize), String> {
+        if cin == 0 || t == 0 || stride == 0 || stride > 1024 {
+            return Err(format!("{} bad transpose geometry", name));
+        }
+        match cin.checked_mul(t) {
+            Some(n) if x.len() >= n => {}
+            _ => return Err(format!("{} input shape mismatch", name)),
+        }
         let w = self.weight(&format!("{}.weight", name))?;
-        let bias = self.weight_opt(&format!("{}.bias", name));
         let idx = self.tensor_idx(&format!("{}.weight", name))?;
-        let k = self.stream.parsed.tensors[idx].dims[0] as usize;
-        if w.len() % (cin * k) != 0 {
+        let k = match self.stream.parsed.tensors[idx].dims.first() {
+            Some(&d) if d >= 1 && d <= 1024 => d as usize,
+            _ => return Err(format!("{} bad kernel dims", name)),
+        };
+        if stride > k {
+            return Err(format!("{} stride {} > kernel {}", name, stride, k));
+        }
+        let per_out = match cin.checked_mul(k) {
+            Some(v) => v,
+            None => return Err(format!("{} transpose shape mismatch", name)),
+        };
+        if w.is_empty() || w.len() % per_out != 0 {
             return Err(format!("{} transpose shape mismatch", name));
         }
-        let cout = w.len() / (cin * k);
+        let cout = w.len() / per_out;
+        if cout == 0 || cout > 8192 {
+            return Err(format!("{} bad transpose shape", name));
+        }
         let pad = (k - stride) / 2;
-        let t_out = t * stride;
+        let t_out = match t.checked_mul(stride) {
+            Some(v) => v,
+            None => return Err(format!("{} output too large", name)),
+        };
+        match cout.checked_mul(t_out) {
+            Some(n) if n <= MAX_ACT_ELEMS => {}
+            _ => return Err(format!("{} output too large", name)),
+        }
+        let bias = self.bias_opt(name, cout)?;
         let mut out = alloc::vec![0.0f32; cout * t_out];
         if let Some(b) = &bias {
             for o in 0..cout {
-                let bv = b.get(o).copied().unwrap_or(0.0);
                 for v in &mut out[o * t_out..(o + 1) * t_out] {
-                    *v = bv;
+                    *v = b[o];
                 }
             }
         }
@@ -566,6 +1048,9 @@ impl Piper {
     }
 
     /// LayerNorm over channels per timestep (eps 1e-5).
+    /// Round 35: c 0 divided by zero; short gamma/beta were
+    /// silently defaulted per-channel; non-finite
+    /// activations error instead of propagating NaN.
     fn layer_norm(
         &mut self,
         x: &mut [f32],
@@ -573,8 +1058,18 @@ impl Piper {
         t: usize,
         name: &str,
     ) -> Result<(), String> {
+        if c == 0 || t == 0 {
+            return Err(format!("{} bad norm geometry", name));
+        }
+        match c.checked_mul(t) {
+            Some(n) if x.len() >= n => {}
+            _ => return Err(format!("{} input shape mismatch", name)),
+        }
         let gamma = self.weight(&format!("{}.gamma", name))?;
         let beta = self.weight(&format!("{}.beta", name))?;
+        if gamma.len() != c || beta.len() != c {
+            return Err(format!("{} norm shape mismatch vs c {}", name, c));
+        }
         for tt in 0..t {
             let mut mean = 0.0f32;
             for ch in 0..c {
@@ -587,11 +1082,13 @@ impl Piper {
                 var += d * d;
             }
             var /= c as f32;
+            if !mean.is_finite() || !var.is_finite() {
+                return Err(String::from("non-finite activation in layer_norm"));
+            }
             let inv = 1.0 / sqrt_f32(var + 1e-5);
             for ch in 0..c {
                 let v = (x[ch * t + tt] - mean) * inv;
-                x[ch * t + tt] = v * gamma.get(ch).copied().unwrap_or(1.0)
-                    + beta.get(ch).copied().unwrap_or(0.0);
+                x[ch * t + tt] = v * gamma[ch] + beta[ch];
             }
         }
         Ok(())
@@ -608,6 +1105,14 @@ impl Piper {
         prefix: &str,
         cond: Option<&[f32]>,
     ) -> Result<Vec<f32>, String> {
+        if c == 0 || t == 0 || x_in.len() < c.saturating_mul(t) {
+            return Err(String::from("dds input shape mismatch"));
+        }
+        if let Some(g) = cond {
+            if g.len() != c * t {
+                return Err(String::from("dds conditioning shape mismatch"));
+            }
+        }
         let mut x = x_in.to_vec();
         if let Some(g) = cond {
             for (v, gv) in x.iter_mut().zip(g.iter()) {
@@ -627,8 +1132,11 @@ impl Piper {
             for v in y.iter_mut() {
                 *v = gelu(*v);
             }
-            let (mut y, _) =
+            let (mut y, yc) =
                 self.conv(&y, c, t, &format!("{}.convs_1x1.{}", prefix, layer), 1, false)?;
+            if yc != c {
+                return Err(String::from("dds 1x1 shape mismatch"));
+            }
             self.layer_norm(&mut y, c, t, &format!("{}.norms_2.{}", prefix, layer))?;
             for (xv, yv) in x.iter_mut().zip(y.iter()) {
                 *xv += gelu(*yv);
@@ -648,10 +1156,17 @@ impl Piper {
 /// widths[10] and heights[10] scaled by 1/sqrt(filter),
 /// derivatives[9] raw. This is the exact inverse of the VITS
 /// forward spline; the quadratic is solved directly.
-fn spline_inverse(u: f32, h: &[f32], filter: usize) -> f32 {
+pub(crate) fn spline_inverse(u: f32, h: &[f32], filter: usize) -> f32 {
     const BINS: usize = 10;
     const TB: f32 = 5.0;
-    if !(-TB..=TB).contains(&u) || h.len() < 29 {
+    // Round 35: filter 0 made scale = 1/sqrt(0) = inf and
+    // the result NaN; non-finite/huge conditioning likewise.
+    // Identity (the tail behaviour) instead.
+    if !(-TB..=TB).contains(&u)
+        || filter == 0
+        || h.len() < 29
+        || h[..29].iter().any(|v| !v.is_finite() || v.abs() > 1.0e6)
+    {
         return u;
     }
     let scale = 1.0 / sqrt_f32(filter as f32);
@@ -727,7 +1242,8 @@ fn spline_inverse(u: f32, h: &[f32], filter: usize) -> f32 {
             r2
         }
     };
-    cumw[bin] + xi.clamp(0.0, 1.0) * wk
+    let out = cumw[bin] + xi.clamp(0.0, 1.0) * wk;
+    if out.is_finite() { out } else { u }
 }
 
 // ----------------------------------------------------------------
@@ -739,15 +1255,31 @@ impl Piper {
     /// logs is computed by the proj but unused on the mean path.
     fn text_encoder(&mut self, ids: &[u32]) -> Result<(Vec<f32>, Vec<f32>), String> {
         let (h, t) = (self.hidden, ids.len());
+        if h == 0 || h > 2048 || self.heads == 0 || h % self.heads != 0 || t == 0 || t > 1024 {
+            return Err(String::from("text_encoder bad geometry"));
+        }
         let emb = self.weight("enc_p.emb.weight")?;
-        if emb.len() % h != 0 {
+        if emb.is_empty() || emb.len() % h != 0 {
             return Err(String::from("emb shape mismatch"));
         }
         let vocab = emb.len() / h;
         let scale = sqrt_f32(h as f32);
-        let mut x = alloc::vec![0.0f32; h * t];
+        let x_len = match h.checked_mul(t) {
+            Some(n) if n <= MAX_ACT_ELEMS => n,
+            _ => return Err(String::from("text_encoder output too large")),
+        };
+        let mut x = alloc::vec![0.0f32; x_len];
         for (tt, &id) in ids.iter().enumerate() {
-            let id = (id as usize).min(vocab - 1);
+            // Round 35: out-of-vocab ids error instead of
+            // silently clamping to the last embedding row
+            // (empty embedding panicked on vocab - 1).
+            if id as usize >= vocab {
+                return Err(format!(
+                    "phoneme id {} outside embedding vocab {}",
+                    id, vocab
+                ));
+            }
+            let id = id as usize;
             for ch in 0..h {
                 x[ch * t + tt] = emb[id * h + ch] * scale;
             }
@@ -757,14 +1289,25 @@ impl Piper {
         for layer in 0..self.enc_layers {
             crate::drivers::timer::watchdog_kick();
             let p = format!("enc_p.encoder.attn_layers.{}", layer);
-            let (q, _) = self.conv(&x, h, t, &format!("{}.conv_q", p), 1, false)?;
-            let (k, _) = self.conv(&x, h, t, &format!("{}.conv_k", p), 1, false)?;
-            let (v, _) = self.conv(&x, h, t, &format!("{}.conv_v", p), 1, false)?;
+            let (q, qc) = self.conv(&x, h, t, &format!("{}.conv_q", p), 1, false)?;
+            let (k, kc) = self.conv(&x, h, t, &format!("{}.conv_k", p), 1, false)?;
+            let (v, vc) = self.conv(&x, h, t, &format!("{}.conv_v", p), 1, false)?;
+            if qc != h || kc != h || vc != h {
+                return Err(String::from("attn q/k/v shape mismatch"));
+            }
             let rel_k = self.weight(&format!("{}.emb_rel_k", p))?;
             let rel_v = self.weight(&format!("{}.emb_rel_v", p))?;
+            // Round 35: a short rel_v panicked on indexing;
+            // both tables must hold whole head_dim rows.
+            if rel_k.is_empty()
+                || rel_k.len() % head_dim != 0
+                || rel_v.len() != rel_k.len()
+            {
+                return Err(String::from("emb_rel shape mismatch"));
+            }
             // Window 4 => 9 relative positions, shared across heads.
             let window = (rel_k.len() / head_dim).saturating_sub(1) / 2;
-            let mut y = alloc::vec![0.0f32; h * t];
+            let mut y = alloc::vec![0.0f32; x_len];
             for head in 0..self.heads {
                 let base = head * head_dim;
                 // scores[i][j], softmax over j, relative k/v with
@@ -822,7 +1365,10 @@ impl Piper {
                     }
                 }
             }
-            let (y, _) = self.conv(&y, h, t, &format!("{}.conv_o", p), 1, false)?;
+            let (y, yc) = self.conv(&y, h, t, &format!("{}.conv_o", p), 1, false)?;
+            if yc != h {
+                return Err(String::from("attn conv_o shape mismatch"));
+            }
             for (xv, yv) in x.iter_mut().zip(y.iter()) {
                 *xv += yv;
             }
@@ -843,7 +1389,7 @@ impl Piper {
             for v in f.iter_mut() {
                 *v = v.max(0.0);
             }
-            let (f, _) = self.conv(
+            let (f, fc2) = self.conv(
                 &f,
                 fc,
                 t,
@@ -851,6 +1397,9 @@ impl Piper {
                 1,
                 false,
             )?;
+            if fc2 != h {
+                return Err(String::from("ffn conv_2 shape mismatch"));
+            }
             for (xv, fv) in x.iter_mut().zip(f.iter()) {
                 *xv += fv;
             }
@@ -862,7 +1411,7 @@ impl Piper {
             )?;
         }
         let (stats, sc) = self.conv(&x, h, t, "enc_p.proj", 1, false)?;
-        if sc < 2 * self.inter {
+        if sc != 2 * self.inter {
             return Err(String::from("enc_p.proj shape mismatch"));
         }
         let m = stats[..self.inter * t].to_vec();
@@ -878,11 +1427,17 @@ impl Piper {
         prefix: &str,
         cond: &[f32],
     ) -> Result<(), String> {
+        if t == 0 || z.len() < 2 * t || cond.len() != self.hidden * t {
+            return Err(String::from("conv_flow input shape mismatch"));
+        }
         let x0: Vec<f32> = z[..t].to_vec();
         let (h, hc) = self.conv(&x0, 1, t, &format!("{}.pre", prefix), 1, false)?;
+        if hc != self.hidden {
+            return Err(String::from("dp flow pre shape mismatch"));
+        }
         let h = self.dds(&h, hc, t, &format!("{}.convs", prefix), Some(cond))?;
         let (h, hc) = self.conv(&h, hc, t, &format!("{}.proj", prefix), 1, false)?;
-        if hc < 29 {
+        if hc != 29 {
             return Err(String::from("dp proj shape mismatch"));
         }
         let mut col = [0.0f32; 29];
@@ -898,9 +1453,18 @@ impl Piper {
     /// Stochastic duration predictor, reverse, z=0 mean path.
     /// Returns log durations per input id.
     fn sdp(&mut self, x: &[f32], t: usize) -> Result<Vec<f32>, String> {
+        if t == 0 || x.len() < self.hidden * t {
+            return Err(String::from("sdp input shape mismatch"));
+        }
         let (h, hc) = self.conv(x, self.hidden, t, "dp.pre", 1, false)?;
+        if hc != self.hidden {
+            return Err(String::from("dp.pre shape mismatch"));
+        }
         let h = self.dds(&h, hc, t, "dp.convs", None)?;
-        let (cond, _) = self.conv(&h, hc, t, "dp.proj", 1, false)?;
+        let (cond, cond_c) = self.conv(&h, hc, t, "dp.proj", 1, false)?;
+        if cond_c != self.hidden {
+            return Err(String::from("dp.proj conditioning shape mismatch"));
+        }
         // Reverse flow sequence. Training list is
         // [Affine, CF, Flip, CF, Flip, ...]; reverse inference
         // drops the first CF (flows[:-2] + [affine] on the
@@ -922,9 +1486,15 @@ impl Piper {
         // ElementwiseAffine reverse: (z - m) * exp(-logs).
         // The GGUF carries only m; logs is absent (assumed 0,
         // its init — see module docs / slice report).
-        if let Some(m) = self.weight_opt("dp.flows.0.m") {
+        // Round 35: a present-but-unreadable/short affine m
+        // errors; only a genuinely absent m means logs/m = 0.
+        if self.tensor_idx("dp.flows.0.m").is_ok() {
+            let m = self.weight("dp.flows.0.m")?;
+            if m.len() != 2 {
+                return Err(String::from("dp.flows.0.m shape mismatch"));
+            }
             for ch in 0..2 {
-                let mv = m.get(ch).copied().unwrap_or(0.0);
+                let mv = m[ch];
                 for tt in 0..t {
                     z[ch * t + tt] -= mv;
                 }
@@ -942,6 +1512,9 @@ impl Piper {
         t: usize,
         prefix: &str,
     ) -> Result<Vec<f32>, String> {
+        if c == 0 || t == 0 || x_in.len() < c.saturating_mul(t) {
+            return Err(String::from("wavenet input shape mismatch"));
+        }
         let mut x = x_in.to_vec();
         let mut output = alloc::vec![0.0f32; c * t];
         for layer in 0..self.wn_layers {
@@ -953,7 +1526,7 @@ impl Piper {
                 1,
                 false,
             )?;
-            if xc < 2 * c {
+            if xc != 2 * c {
                 return Err(String::from("WN in_layer shape mismatch"));
             }
             let mut acts = alloc::vec![0.0f32; c * t];
@@ -972,7 +1545,7 @@ impl Piper {
                 false,
             )?;
             if layer + 1 < self.wn_layers {
-                if rc < 2 * c {
+                if rc != 2 * c {
                     return Err(String::from("WN res_skip shape mismatch"));
                 }
                 for i in 0..c * t {
@@ -980,6 +1553,11 @@ impl Piper {
                     output[i] += rs[c * t + i];
                 }
             } else {
+                // Round 35: last res_skip was unchecked; a
+                // short one panicked, a long one truncated.
+                if rc != c {
+                    return Err(String::from("WN res_skip shape mismatch"));
+                }
                 for i in 0..c * t {
                     output[i] += rs[i];
                 }
@@ -992,6 +1570,9 @@ impl Piper {
     /// (mean_only) per block, blocks descending.
     fn flow_reverse(&mut self, z: &mut Vec<f32>, t: usize) -> Result<(), String> {
         let c = self.inter;
+        if c < 2 || t == 0 || z.len() < c.saturating_mul(t) {
+            return Err(String::from("flow input shape mismatch"));
+        }
         let half = c / 2;
         for block in (0..self.flow_blocks).rev() {
             crate::drivers::timer::watchdog_kick();
@@ -1005,7 +1586,7 @@ impl Piper {
             let (h, hc) = self.conv(&x0, half, t, &format!("{}.pre", prefix), 1, false)?;
             let h = self.wavenet(&h, hc, t, &format!("{}.enc", prefix))?;
             let (m, mc) = self.conv(&h, hc, t, &format!("{}.post", prefix), 1, false)?;
-            if mc < half {
+            if mc != half {
                 return Err(String::from("coupling post shape mismatch"));
             }
             for i in 0..half * t {
@@ -1017,6 +1598,9 @@ impl Piper {
 
     /// HiFi-GAN decoder: latent [inter][frames] -> waveform.
     fn decoder(&mut self, z: &[f32], frames: usize) -> Result<Vec<f32>, String> {
+        if frames == 0 || self.inter == 0 || z.len() < self.inter.saturating_mul(frames) {
+            return Err(String::from("decoder input shape mismatch"));
+        }
         let (mut x, mut c) = self.conv(z, self.inter, frames, "dec.conv_pre", 1, false)?;
         let mut t = frames;
         for stage in 0..self.ups_rates.len() {
@@ -1046,7 +1630,7 @@ impl Piper {
                     for v in yt.iter_mut() {
                         *v = leaky(*v);
                     }
-                    let (yt, _) = self.conv(
+                    let (yt, ytc) = self.conv(
                         &yt,
                         c,
                         t,
@@ -1054,6 +1638,9 @@ impl Piper {
                         *dil,
                         false,
                     )?;
+                    if ytc != c {
+                        return Err(String::from("resblock shape mismatch"));
+                    }
                     for (yv, tv) in y.iter_mut().zip(yt.iter()) {
                         *yv += tv;
                     }
@@ -1078,7 +1665,7 @@ impl Piper {
             *v = leaky(*v);
         }
         let (out, oc) = self.conv(&x, c, t, "dec.conv_post", 1, false)?;
-        if oc < 1 {
+        if oc != 1 {
             return Err(String::from("conv_post shape mismatch"));
         }
         Ok(out[..t].iter().map(|v| tanh_f32(*v)).collect())
@@ -1192,16 +1779,26 @@ pub fn synthesise(model_path: &str, text: &str) -> Result<SynthOut, String> {
     let t1 = ticks();
     let logw = piper.sdp(&x, ids.len())?;
     let t2 = ticks();
-    let durations: Vec<usize> = logw
-        .iter()
-        .map(|v| {
-            let w = exp_f32(v.clamp(-4.0, 4.0));
-            // ceil, at least 1 frame per id.
-            let d = w as usize;
-            if (d as f32) < w { d + 1 } else { d.max(1) }
-        })
-        .collect();
+    // Round 35: non-finite logw is an error (formant
+    // fallback in speak), not a cast-derived duration.
+    let mut durations: Vec<usize> = Vec::new();
+    for v in &logw {
+        match duration_for_logw(*v) {
+            Some(d) => durations.push(d),
+            None => {
+                return Err(String::from(
+                    "non-finite duration predictor output",
+                ))
+            }
+        }
+    }
     let frames: usize = durations.iter().sum();
+    if frames == 0 || frames > MAX_FRAMES {
+        return Err(format!(
+            "latent frames {} outside 1..={} (text too long?)",
+            frames, MAX_FRAMES
+        ));
+    }
     crate::println!(
         "[piper] durations: {} ({} frames, {} ms of audio)",
         durations
@@ -1212,12 +1809,6 @@ pub fn synthesise(model_path: &str, text: &str) -> Result<SynthOut, String> {
         frames,
         frames * 1000 * 256 / piper.sample_rate as usize
     );
-    if frames == 0 || frames > MAX_FRAMES {
-        return Err(format!(
-            "latent frames {} outside 1..={} (text too long?)",
-            frames, MAX_FRAMES
-        ));
-    }
     // Expand prior mean by durations (z_p = m, mean path).
     let c = piper.inter;
     let mut z = alloc::vec![0.0f32; c * frames];
@@ -1240,7 +1831,15 @@ pub fn synthesise(model_path: &str, text: &str) -> Result<SynthOut, String> {
     );
     // Peak-normalise (see module docs): raw cori output is
     // quiet; gain is reported, never hidden.
-    let gain = if raw_peak > 1e-6 { 0.89 / raw_peak } else { 0.0 };
+    // Round 35: NaN/inf audio or peak errors instead of
+    // NaN gain / silent-zero PCM.
+    if audio.iter().any(|v| !v.is_finite()) || !raw_rms.is_finite() {
+        return Err(String::from("non-finite decoder output"));
+    }
+    let gain = match gain_for_peak(raw_peak) {
+        Some(g) => g,
+        None => return Err(String::from("non-finite decoder peak")),
+    };
     let pcm: Vec<i16> = audio
         .iter()
         .map(|v| (v * gain * 32767.0).clamp(-32768.0, 32767.0) as i16)
@@ -1340,9 +1939,29 @@ pub fn speak_reply_if_enabled(text: &str) {
     }
 }
 
+
+/// Round 35: command word must end at a whitespace
+/// boundary; "piperx m.gguf a" used to strip "piper" and
+/// load model "x". Returns the argument tail.
+fn cmd_rest<'a>(rest: &'a str, cmd: &str) -> Option<&'a str> {
+    let r = rest.trim();
+    if r == cmd {
+        return Some("");
+    }
+    let after = r.strip_prefix(cmd)?;
+    if after.starts_with(|c: char| c.is_whitespace()) {
+        Some(after.trim_start())
+    } else {
+        None
+    }
+}
+
 /// `ai piper <model.gguf> <text...>`
 pub fn cmd_piper(rest: &str) {
-    let after = rest.trim().strip_prefix("piper").unwrap_or("").trim_start();
+    let Some(after) = cmd_rest(rest, "piper") else {
+        crate::println!("[ai] Usage: ai piper <model.gguf> <text...>");
+        return;
+    };
     let mut it = after.splitn(2, |c: char| c.is_whitespace());
     let (Some(model), Some(text)) = (it.next(), it.next()) else {
         crate::println!("[ai] Usage: ai piper <model.gguf> <text...>");
@@ -1358,11 +1977,11 @@ pub fn cmd_piper(rest: &str) {
 
 /// `ai pipervoice <model.gguf|off>`
 pub fn cmd_pipervoice(rest: &str) {
-    let after = rest
-        .trim()
-        .strip_prefix("pipervoice")
-        .unwrap_or("")
-        .trim();
+    let Some(after) = cmd_rest(rest, "pipervoice") else {
+        crate::println!("[ai] Usage: ai pipervoice <model.gguf|off>");
+        return;
+    };
+    let after = after.trim();
     match after {
         "" => crate::println!(
             "[ai] pipervoice: {}",

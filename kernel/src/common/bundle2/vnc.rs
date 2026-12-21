@@ -85,6 +85,26 @@ const MIN_UPDATE_MS: u64 = 100;
 const AUTH_LOCKOUT_MS: u64 = 30_000;
 const AUTH_MAX_FAILS: u32 = 3;
 const HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
+/// Framebuffer caps (round 35): RFB coordinates/counts are
+/// u16 and snapshot/prev/msg/wire each hold a full frame, so
+/// a bogus or huge mode must not force a huge allocation or
+/// truncate ServerInit. 4096x4096 / 5120x2880 fit; 8K does
+/// not (no LenaOS mode is near this).
+const MAX_FB_DIM: u32 = 16_384;
+const MAX_FB_PIXELS: usize = 16_777_216;
+
+/// Pixel count for a framebuffer of w x h, or None if the
+/// mode is empty, over the dimension cap, or over the pixel
+/// cap (checked multiply, no overflow).
+pub(crate) fn framebuffer_pixels(w: u32, h: u32) -> Option<usize>
+{
+    if w == 0 || h == 0 || w > MAX_FB_DIM || h > MAX_FB_DIM {
+        return None;
+    }
+    (w as usize)
+        .checked_mul(h as usize)
+        .filter(|&n| n <= MAX_FB_PIXELS)
+}
 
 // ============================ pixel format ============================
 
@@ -135,7 +155,7 @@ impl PixelFormat {
         b
     }
 
-    fn from_bytes(b: &[u8]) -> Option<Self> {
+    pub(crate) fn from_bytes(b: &[u8]) -> Option<Self> {
         if b.len() < 16 {
             return None;
         }
@@ -152,6 +172,12 @@ impl PixelFormat {
             blue_shift: b[12],
         };
         if !matches!(fmt.bpp, 8 | 16 | 32) || !fmt.true_colour {
+            return None;
+        }
+        // Depth is the significant bits per pixel: 1..=bpp
+        // (24 for 32bpp, 15/16 for 16bpp, 8 for 8bpp).
+        // Round 35: depth 0 / depth > bpp was accepted.
+        if fmt.depth == 0 || fmt.depth > fmt.bpp {
             return None;
         }
         if fmt.red_max == 0 || fmt.green_max == 0 || fmt.blue_max == 0 {
@@ -176,6 +202,17 @@ impl PixelFormat {
     }
 }
 
+/// Scale an 8-bit channel to a channel maximum.
+/// Callers pass v <= 255; clamp+saturating so an out-of-range
+/// v cannot overflow the product (attempt-2 proof fix).
+fn scale_channel(v: u32, max: u16) -> u32 {
+    if max == 255 {
+        v
+    } else {
+        v.min(255).saturating_mul(max as u32) / 255
+    }
+}
+
 /// Append `pixels` (0xAARRGGBB) to `out` in the client's format.
 pub(crate) fn convert_pixels(pixels: &[u32], fmt: &PixelFormat, out: &mut Vec<u8>) {
     if *fmt == server_format() {
@@ -193,31 +230,31 @@ pub(crate) fn convert_pixels(pixels: &[u32], fmt: &PixelFormat, out: &mut Vec<u8
             return;
         }
         #[cfg(not(target_endian = "little"))]
-        for &p in pixels {
+        for fi in 0..pixels.len() {
+            let p = pixels.get(fi).copied().unwrap_or(0);
             out.extend_from_slice(&p.to_le_bytes());
         }
         #[cfg(not(target_endian = "little"))]
         return;
     }
-    let scale = |v: u32, max: u16| -> u32 {
-        if max == 255 {
-            v
-        } else {
-            v * max as u32 / 255
-        }
-    };
-    for &p in pixels {
-        let r = scale((p >> 16) & 0xFF, fmt.red_max);
-        let g = scale((p >> 8) & 0xFF, fmt.green_max);
-        let b = scale(p & 0xFF, fmt.blue_max);
-        let v = (r << fmt.red_shift) | (g << fmt.green_shift) | (b << fmt.blue_shift);
+    for pi in 0..pixels.len() {
+        let p = pixels.get(pi).copied().unwrap_or(0);
+        let r = scale_channel((p >> 16) & 0xFF, fmt.red_max);
+        let g = scale_channel((p >> 8) & 0xFF, fmt.green_max);
+        let b = scale_channel(p & 0xFF, fmt.blue_max);
+        // Checked shifts (round 35): from_bytes gates shifts
+        // to fit bpp, but a directly-constructed format with
+        // shift >= 32 must not panic; the channel is dropped.
+        let v = r.checked_shl(fmt.red_shift as u32).unwrap_or(0)
+            | g.checked_shl(fmt.green_shift as u32).unwrap_or(0)
+            | b.checked_shl(fmt.blue_shift as u32).unwrap_or(0);
         match fmt.bytes_per_pixel() {
-            1 => out.push(v as u8),
+            1 => out.push((v & 0xFF) as u8),
             2 => {
                 let bytes = if fmt.big_endian {
-                    (v as u16).to_be_bytes()
+                    ((v & 0xFFFF) as u16).to_be_bytes()
                 } else {
-                    (v as u16).to_le_bytes()
+                    ((v & 0xFFFF) as u16).to_le_bytes()
                 };
                 out.extend_from_slice(&bytes);
             }
@@ -323,8 +360,17 @@ const SBOX: [[[u8; 16]; 4]; 8] = [
 /// 1-based FIPS table.
 fn permute(input: u64, in_bits: u32, table: &[u8]) -> u64 {
     let mut out = 0u64;
-    for &pos in table {
-        out = (out << 1) | ((input >> (in_bits - pos as u32)) & 1);
+    for ti in 0..table.len() {
+        let pos = table.get(ti).copied().unwrap_or(0);
+        // Tables are 1-based and within in_bits; guard anyway
+        // so a bad table entry cannot underflow the shift, and
+        // in_bits > 64 cannot overflow the u64 shift.
+        let bit = if pos == 0 || pos as u32 > in_bits || in_bits > 64 {
+            0
+        } else {
+            (input >> (in_bits - pos as u32)) & 1
+        };
+        out = (out << 1) | bit;
     }
     out
 }
@@ -333,28 +379,38 @@ fn permute(input: u64, in_bits: u32, table: &[u8]) -> u64 {
 pub(crate) fn des_encrypt_block(key: &[u8; 8], block: &[u8; 8]) -> [u8; 8] {
     let key64 = u64::from_be_bytes(*key);
     let cd = permute(key64, 64, &PC1);
-    let mut c = (cd >> 28) as u32 & 0x0FFF_FFFF;
-    let mut d = cd as u32 & 0x0FFF_FFFF;
+    let mut c = ((cd >> 28) & 0x0FFF_FFFF) as u32;
+    let mut d = (cd & 0x0FFF_FFFF) as u32;
     let mut subkeys = [0u64; 16];
-    for (i, &shift) in SHIFTS.iter().enumerate() {
+    for si in 0..16 {
+        let shift = SHIFTS.get(si).copied().unwrap_or(1);
         c = ((c << shift) | (c >> (28 - shift))) & 0x0FFF_FFFF;
         d = ((d << shift) | (d >> (28 - shift))) & 0x0FFF_FFFF;
-        subkeys[i] = permute(((c as u64) << 28) | d as u64, 56, &PC2);
+        if let Some(slot) = subkeys.get_mut(si) {
+            *slot = permute(((c as u64) << 28) | d as u64, 56, &PC2);
+        }
     }
 
     let ip = permute(u64::from_be_bytes(*block), 64, &IP);
-    let mut l = (ip >> 32) as u32;
-    let mut r = ip as u32;
-    for &sub in &subkeys {
+    let mut l = ((ip >> 32) & 0xFFFF_FFFF) as u32;
+    let mut r = (ip & 0xFFFF_FFFF) as u32;
+    for ri in 0..16 {
+        let sub = subkeys.get(ri).copied().unwrap_or(0);
         let expanded = permute(r as u64, 32, &E) ^ sub;
         let mut s_out = 0u32;
-        for i in 0..8 {
-            let six = ((expanded >> (42 - 6 * i)) & 0x3F) as usize;
+        for bi in 0..8 {
+            let six = ((expanded >> (42 - 6 * bi)) & 0x3F) as usize;
             let row = ((six & 0x20) >> 4) | (six & 0x01);
             let col = (six >> 1) & 0x0F;
-            s_out = (s_out << 4) | SBOX[i][row][col] as u32;
+            let s_val = SBOX
+                .get(bi)
+                .and_then(|box_| box_.get(row))
+                .and_then(|r_| r_.get(col))
+                .copied()
+                .unwrap_or(0);
+            s_out = (s_out << 4) | s_val as u32;
         }
-        let f = permute(s_out as u64, 32, &P) as u32;
+        let f = (permute(s_out as u64, 32, &P) & 0xFFFF_FFFF) as u32;
         let next = l ^ f;
         l = r;
         r = next;
@@ -369,9 +425,11 @@ pub(crate) fn des_encrypt_block(key: &[u8; 8], block: &[u8; 8]) -> [u8; 8] {
 /// historical RFB quirk every viewer implements.
 pub(crate) fn vnc_key(password: &[u8]) -> [u8; 8] {
     let mut key = [0u8; 8];
-    for (i, slot) in key.iter_mut().enumerate() {
-        let byte = password.get(i).copied().unwrap_or(0);
-        *slot = byte.reverse_bits();
+    for ki in 0..8 {
+        let byte = password.get(ki).copied().unwrap_or(0);
+        if let Some(slot) = key.get_mut(ki) {
+            *slot = byte.reverse_bits();
+        }
     }
     key
 }
@@ -379,8 +437,10 @@ pub(crate) fn vnc_key(password: &[u8]) -> [u8; 8] {
 /// Expected 16-byte response to a 16-byte challenge under `key`.
 fn auth_response(key: &[u8; 8], challenge: &[u8; 16]) -> [u8; 16] {
     let mut out = [0u8; 16];
-    let first: [u8; 8] = challenge[0..8].try_into().unwrap();
-    let second: [u8; 8] = challenge[8..16].try_into().unwrap();
+    let mut first = [0u8; 8];
+    let mut second = [0u8; 8];
+    first.copy_from_slice(&challenge[0..8]);
+    second.copy_from_slice(&challenge[8..16]);
     out[0..8].copy_from_slice(&des_encrypt_block(key, &first));
     out[8..16].copy_from_slice(&des_encrypt_block(key, &second));
     out
@@ -391,7 +451,8 @@ fn auth_response(key: &[u8; 8], challenge: &[u8; 16]) -> [u8; 16] {
 /// PS/2 set-1 scancode for an ASCII character, so the desktop's
 /// keycode pairing (browser keydown/keyup, DOM `code`) sees the
 /// same keycodes a local keyboard would produce. 0 = unknown.
-fn scancode_for_ascii(ascii: u8) -> u16 {
+fn scancode_for_ascii(ascii: u8) -> u16
+{
     let lower = ascii.to_ascii_lowercase();
     match lower {
         b'1' | b'!' => 0x02,
@@ -460,14 +521,61 @@ fn modifier_keysym(keysym: u32) -> Option<(u8, u16)> {
     }
 }
 
+/// Distinct bit per physical modifier key (round 35):
+/// Shift_L/R, Ctrl_L/R, Alt_L/R and Super_L/R share one
+/// modifier bit each pair, so tracking only the shared bit
+/// cleared the modifier when one side was released while
+/// the other was still held. Conn tracks this mask and
+/// derives the shared bits from it.
+pub(crate) fn modifier_key_index(keysym: u32) -> u16
+{
+    match keysym {
+        0xFFE1 => 1 << 0, // Shift_L
+        0xFFE2 => 1 << 1, // Shift_R
+        0xFFE3 => 1 << 2, // Control_L
+        0xFFE4 => 1 << 3, // Control_R
+        0xFFE9 => 1 << 4, // Alt_L
+        0xFFEA => 1 << 5, // Alt_R
+        0xFFEB => 1 << 6, // Super_L
+        0xFFEC => 1 << 7, // Super_R
+        0xFE03 => 1 << 8, // ISO_Level3_Shift (AltGr)
+        _ => 0,
+    }
+}
+
+/// Shared modifier bits for a per-key mask (see above).
+pub(crate) fn modifiers_from_keys(keys: u16) -> u8
+{
+    let mut modifiers = 0u8;
+    if keys & 0b0_0000_0011 != 0 {
+        modifiers |= input::MOD_SHIFT;
+    }
+    if keys & 0b0_0000_1100 != 0 {
+        modifiers |= input::MOD_CTRL;
+    }
+    if keys & 0b0_1111_0000 != 0 {
+        modifiers |= input::MOD_ALT;
+    }
+    if keys & (1 << 8) != 0 {
+        modifiers |= input::MOD_ALTGR;
+    }
+    modifiers
+}
+
 /// Translate one RFB KeyEvent into the kernel's InputEvent, given
 /// the modifier state *after* applying this key (the caller tracks
 /// it). Releases carry ascii 0 like the PS/2 driver, except that
 /// the keycode still identifies the key for keyup pairing.
 /// Returns None for keysyms with no LenaOS equivalent (dead keys,
 /// compose, vendor keys) — they are dropped, not faked.
-pub(crate) fn keysym_to_event(keysym: u32, down: bool, modifiers: u8) -> Option<InputEvent> {
-    let event = |keycode: u16, ascii: u8, unicode: u32| InputEvent {
+fn make_event(
+    down: bool,
+    modifiers: u8,
+    keycode: u16,
+    ascii: u8,
+    unicode: u32,
+) -> InputEvent {
+    InputEvent {
         event_type: if down {
             EventType::KeyPress
         } else {
@@ -481,31 +589,34 @@ pub(crate) fn keysym_to_event(keysym: u32, down: bool, modifiers: u8) -> Option<
         button: 0,
         scroll: 0,
         modifiers,
-    };
+    }
+}
+
+pub(crate) fn keysym_to_event(keysym: u32, down: bool, modifiers: u8) -> Option<InputEvent> {
 
     if let Some((_, keycode)) = modifier_keysym(keysym) {
-        return Some(event(keycode, 0, 0));
+        return Some(make_event(down, modifiers, keycode, 0, 0));
     }
 
     match keysym {
-        0xFF08 => return Some(event(0x0E, 8, 0)),        // BackSpace
-        0xFF09 => return Some(event(0x0F, 9, 0)),        // Tab
-        0xFE20 => return Some(event(0x0F, 9, 0)),        // ISO_Left_Tab
-        0xFF0D | 0xFF8D => return Some(event(0x1C, 10, 0)), // Return / KP_Enter
-        0xFF1B => return Some(event(0x01, 27, 0)),       // Escape
-        0xFFFF => return Some(event(0x53, 0, 0)),        // Delete (as PS/2 E0)
-        0xFF63 => return Some(event(0x52, 0, 0)),        // Insert
-        0xFF50 => return Some(event(0x47, input::KEY_HOME, 0)),
-        0xFF57 => return Some(event(0x4F, input::KEY_END, 0)),
-        0xFF51 => return Some(event(0x4B, input::KEY_LEFT, 0)),
-        0xFF53 => return Some(event(0x4D, input::KEY_RIGHT, 0)),
-        0xFF52 => return Some(event(0x48, input::KEY_UP, 0)),
-        0xFF54 => return Some(event(0x50, input::KEY_DOWN, 0)),
-        0xFF55 => return Some(event(0x49, input::KEY_PGUP, 0)), // Prior
-        0xFF56 => return Some(event(0x51, input::KEY_PGDN, 0)), // Next
-        0xFFE5 => return Some(event(0x3A, 0, 0)),        // Caps_Lock
-        0xFF7F => return Some(event(0x45, 0, 0)),        // Num_Lock
-        0xFF14 => return Some(event(0x46, 0, 0)),        // Scroll_Lock
+        0xFF08 => return Some(make_event(down, modifiers, 0x0E, 8, 0)),        // BackSpace
+        0xFF09 => return Some(make_event(down, modifiers, 0x0F, 9, 0)),        // Tab
+        0xFE20 => return Some(make_event(down, modifiers, 0x0F, 9, 0)),        // ISO_Left_Tab
+        0xFF0D | 0xFF8D => return Some(make_event(down, modifiers, 0x1C, 10, 0)), // Return / KP_Enter
+        0xFF1B => return Some(make_event(down, modifiers, 0x01, 27, 0)),       // Escape
+        0xFFFF => return Some(make_event(down, modifiers, 0x53, 0, 0)),        // Delete (as PS/2 E0)
+        0xFF63 => return Some(make_event(down, modifiers, 0x52, 0, 0)),        // Insert
+        0xFF50 => return Some(make_event(down, modifiers, 0x47, input::KEY_HOME, 0)),
+        0xFF57 => return Some(make_event(down, modifiers, 0x4F, input::KEY_END, 0)),
+        0xFF51 => return Some(make_event(down, modifiers, 0x4B, input::KEY_LEFT, 0)),
+        0xFF53 => return Some(make_event(down, modifiers, 0x4D, input::KEY_RIGHT, 0)),
+        0xFF52 => return Some(make_event(down, modifiers, 0x48, input::KEY_UP, 0)),
+        0xFF54 => return Some(make_event(down, modifiers, 0x50, input::KEY_DOWN, 0)),
+        0xFF55 => return Some(make_event(down, modifiers, 0x49, input::KEY_PGUP, 0)), // Prior
+        0xFF56 => return Some(make_event(down, modifiers, 0x51, input::KEY_PGDN, 0)), // Next
+        0xFFE5 => return Some(make_event(down, modifiers, 0x3A, 0, 0)),        // Caps_Lock
+        0xFF7F => return Some(make_event(down, modifiers, 0x45, 0, 0)),        // Num_Lock
+        0xFF14 => return Some(make_event(down, modifiers, 0x46, 0, 0)),        // Scroll_Lock
         // F1..F12 (0xFFBE..0xFFC9)
         0xFFBE..=0xFFC9 => {
             let n = (keysym - 0xFFBE) as u16; // 0-based
@@ -514,18 +625,18 @@ pub(crate) fn keysym_to_event(keysym: u32, down: bool, modifiers: u8) -> Option<
                 10 => 0x57,
                 _ => 0x58,
             };
-            return Some(event(keycode, 0, 0));
+            return Some(make_event(down, modifiers, keycode, 0, 0));
         }
         // Keypad digits and operators.
         0xFFB0..=0xFFB9 => {
             let ascii = b'0' + (keysym - 0xFFB0) as u8;
-            return Some(event(scancode_for_ascii(ascii), ascii, ascii as u32));
+            return Some(make_event(down, modifiers, scancode_for_ascii(ascii), ascii, ascii as u32));
         }
-        0xFFAA => return Some(event(0x37, b'*', b'*' as u32)), // KP_Multiply
-        0xFFAB => return Some(event(0x4E, b'+', b'+' as u32)), // KP_Add
-        0xFFAD => return Some(event(0x4A, b'-', b'-' as u32)), // KP_Subtract
-        0xFFAE => return Some(event(0x53, b'.', b'.' as u32)), // KP_Decimal
-        0xFFAF => return Some(event(0x35, b'/', b'/' as u32)), // KP_Divide
+        0xFFAA => return Some(make_event(down, modifiers, 0x37, b'*', b'*' as u32)), // KP_Multiply
+        0xFFAB => return Some(make_event(down, modifiers, 0x4E, b'+', b'+' as u32)), // KP_Add
+        0xFFAD => return Some(make_event(down, modifiers, 0x4A, b'-', b'-' as u32)), // KP_Subtract
+        0xFFAE => return Some(make_event(down, modifiers, 0x53, b'.', b'.' as u32)), // KP_Decimal
+        0xFFAF => return Some(make_event(down, modifiers, 0x35, b'/', b'/' as u32)), // KP_Divide
         _ => {}
     }
 
@@ -536,17 +647,17 @@ pub(crate) fn keysym_to_event(keysym: u32, down: bool, modifiers: u8) -> Option<
         // Ctrl+letter arrives as a control code, mirroring the
         // PS/2 driver (Ctrl+C = 3, Ctrl+L = 12, ...).
         if modifiers & input::MOD_CTRL != 0 && ascii.is_ascii_alphabetic() {
-            return Some(event(
+            return Some(make_event(down, modifiers, 
                 scancode_for_ascii(ascii),
                 ascii.to_ascii_lowercase() - b'a' + 1,
                 0,
             ));
         }
-        return Some(event(scancode_for_ascii(ascii), ascii, ascii as u32));
+        return Some(make_event(down, modifiers, scancode_for_ascii(ascii), ascii, ascii as u32));
     }
     // Latin-1 supplement (£, é, ...): unicode carries the char.
     if (0xA0..=0xFF).contains(&keysym) {
-        return Some(event(0, 0, keysym));
+        return Some(make_event(down, modifiers, 0, 0, keysym));
     }
     // Unicode keysyms (0x01000000 + codepoint), sent by viewers
     // for characters outside Latin-1.
@@ -554,7 +665,7 @@ pub(crate) fn keysym_to_event(keysym: u32, down: bool, modifiers: u8) -> Option<
         let cp = keysym - 0x0100_0000;
         if char::from_u32(cp).is_some() && cp >= 0x20 {
             let ascii = if cp < 0x80 { cp as u8 } else { 0 };
-            return Some(event(scancode_for_ascii(ascii), ascii, cp));
+            return Some(make_event(down, modifiers, scancode_for_ascii(ascii), ascii, cp));
         }
     }
     None
@@ -604,6 +715,9 @@ struct Conn {
     // Active-session state:
     fmt: PixelFormat,
     modifiers: u8,
+    /// Per-physical-key modifier mask (modifier_key_index);
+    /// `modifiers` is derived from it (round 35).
+    modifier_keys: u16,
     caps_lock: bool,
     prev_pointer_mask: u8,
     /// (incremental, x, y, w, h) of the outstanding update request.
@@ -632,6 +746,7 @@ impl Conn {
             born_ms: now_ms,
             fmt: server_format(),
             modifiers: 0,
+            modifier_keys: 0,
             caps_lock: false,
             prev_pointer_mask: 0,
             pending_req: None,
@@ -728,7 +843,12 @@ fn offered_subtype(st: &State) -> Option<u32> {
 
 pub fn status_line() -> String {
     let st = STATE.lock();
-    let active = st.conns.iter().filter(|c| c.stage == Stage::Active).count();
+    let mut active = 0usize;
+    for ci in 0..st.conns.len() {
+        if st.conns.get(ci).map(|c| c.stage) == Some(Stage::Active) {
+            active = active.saturating_add(1);
+        }
+    }
     format!(
         "vnc {} port={} auth={} viewers={} clients_total={} updates_sent={}",
         if st.enabled { "on" } else { "off" },
@@ -741,9 +861,10 @@ pub fn status_line() -> String {
 }
 
 fn fingerprint_line(st: &State) -> Option<String> {
-    st.identity
-        .as_ref()
-        .map(|id| tls_server::fingerprint(&id.cert_der))
+    match st.identity.as_ref() {
+        Some(id) => Some(tls_server::fingerprint(&id.cert_der)),
+        None => None,
+    }
 }
 
 /// TigerVNC's certificate prompt shows pin-sha256 (base64 SPKI
@@ -890,10 +1011,34 @@ enum Action {
 }
 
 fn be16(b: &[u8], off: usize) -> u16 {
-    u16::from_be_bytes([b[off], b[off + 1]])
+    // Callers length-check first; guarded so a short buffer
+    // reads as zero rather than panicking.
+    let hi = b.get(off).copied().unwrap_or(0);
+    let lo = b.get(off.saturating_add(1)).copied().unwrap_or(0);
+    u16::from_be_bytes([hi, lo])
 }
 fn be32(b: &[u8], off: usize) -> u32 {
-    u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    let mut bytes = [0u8; 4];
+    for i in 0..4 {
+        bytes[i] = b.get(off.saturating_add(i)).copied().unwrap_or(0);
+    }
+    u32::from_be_bytes(bytes)
+}
+
+/// Parse a 3-digit RFB version field; None on non-digits.
+fn parse_version_digits(b: &[u8]) -> Option<u32> {
+    if b.len() != 3 {
+        return None;
+    }
+    let mut value = 0u32;
+    for i in 0..3 {
+        let c = b.get(i).copied().unwrap_or(0);
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        value = value.saturating_mul(10).saturating_add((c - b'0') as u32);
+    }
+    Some(value)
 }
 
 /// After the client version: offer VeNCrypt (19) and nothing
@@ -941,10 +1086,22 @@ fn start_vencrypt(conn: &mut Conn, actions: &mut Vec<Action>) {
     conn.stage = Stage::VencryptVersion;
 }
 
-fn auth_failed(st: &mut State, conn: &mut Conn, now_ms: u64, actions: &mut Vec<Action>) {
-    st.fails += 1;
-    if st.fails >= AUTH_MAX_FAILS {
-        st.lockout_until_ms = now_ms + AUTH_LOCKOUT_MS;
+/// Send SecurityResult-failed and drop the connection.
+/// `count` is false when rejecting because a lockout is
+/// already in force (round 35): held connections must not
+/// extend the lockout by trying during it.
+fn auth_failed(
+    st: &mut State,
+    conn: &mut Conn,
+    now_ms: u64,
+    actions: &mut Vec<Action>,
+    count: bool,
+) {
+    if count {
+        st.fails = st.fails.saturating_add(1);
+    }
+    if count && st.fails >= AUTH_MAX_FAILS {
+        st.lockout_until_ms = now_ms.saturating_add(AUTH_LOCKOUT_MS);
         st.fails = 0;
         println!(
             "[vnc] {} failed logins; locking out new attempts for {}s",
@@ -968,8 +1125,17 @@ fn auth_failed(st: &mut State, conn: &mut Conn, now_ms: u64, actions: &mut Vec<A
 }
 
 /// TLS just established: run the subtype's auth phase.
-fn tls_established(st: &mut State, conn: &mut Conn, actions: &mut Vec<Action>) {
-    let _ = st;
+/// Revalidate (round 35): the offered subtype and lockout
+/// are checked again here, not only when the client version
+/// arrived, so a handshake held across a password being set,
+/// none-auth being turned off, or a lockout starting cannot
+/// proceed on the old terms.
+fn tls_established(st: &mut State, conn: &mut Conn, now_ms: u64, actions: &mut Vec<Action>) {
+    if offered_subtype(st) != Some(conn.subtype) || now_ms < st.lockout_until_ms {
+        println!("[vnc] auth terms changed or lockout in force, dropping connection");
+        conn.dead = true;
+        return;
+    }
     if conn.subtype == SUBTYPE_X509_VNC {
         crate::crypto::rng::fill_bytes(&mut conn.challenge);
         let challenge = conn.challenge.to_vec();
@@ -1025,7 +1191,7 @@ fn process_conn(st: &mut State, conn: &mut Conn, now_ms: u64, actions: &mut Vec<
             if conn.stage == Stage::TlsHandshake
                 && conn.tls.as_ref().map(|s| s.is_established()) == Some(true)
             {
-                tls_established(st, conn, actions);
+                tls_established(st, conn, now_ms, actions);
                 // Fall through to process any pipelined plaintext.
             }
         } else if !conn.raw_buf.is_empty() {
@@ -1040,23 +1206,23 @@ fn process_conn(st: &mut State, conn: &mut Conn, now_ms: u64, actions: &mut Vec<
                 }
                 let version = conn.buf[..12].to_vec();
                 conn.buf.drain(..12);
-                let parse = |b: &[u8]| -> Option<u32> {
-                    if b.len() != 3 || !b.iter().all(|c| c.is_ascii_digit()) {
-                        return None;
-                    }
-                    Some(
-                        (b[0] - b'0') as u32 * 100
-                            + (b[1] - b'0') as u32 * 10
-                            + (b[2] - b'0') as u32,
-                    )
-                };
+                let parse = parse_version_digits;
                 if &version[0..4] != b"RFB " || version[7] != b'.' || version[11] != b'\n' {
                     println!("[vnc] bad protocol version, dropping connection");
                     conn.dead = true;
                     return;
                 }
-                let major = parse(&version[4..7]).unwrap_or(0);
-                conn.minor = parse(&version[8..11]).unwrap_or(0);
+                // Strict digits (round 35): non-digits used
+                // to default to 0, so "RFB 003.00x" was
+                // accepted as minor 0.
+                let (Some(major), Some(minor)) =
+                    (parse(&version[4..7]), parse(&version[8..11]))
+                else {
+                    println!("[vnc] bad protocol version digits, dropping connection");
+                    conn.dead = true;
+                    return;
+                };
+                conn.minor = minor;
                 if major != 3 {
                     println!("[vnc] unsupported RFB major version {}, dropping", major);
                     conn.dead = true;
@@ -1156,8 +1322,16 @@ fn process_conn(st: &mut State, conn: &mut Conn, now_ms: u64, actions: &mut Vec<
                 if conn.buf.len() < 16 {
                     return;
                 }
-                let response: [u8; 16] = conn.buf[..16].try_into().unwrap();
+                let mut response = [0u8; 16];
+                response.copy_from_slice(&conn.buf[..16]);
                 conn.buf.drain(..16);
+                if now_ms < st.lockout_until_ms {
+                    // Round 35: a connection held in Auth
+                    // across the lockout starting must not get
+                    // its attempt (correct password included).
+                    auth_failed(st, conn, now_ms, actions, false);
+                    return;
+                }
                 let ok = match st.key {
                     Some(key) => {
                         let expected = auth_response(&key, &conn.challenge);
@@ -1174,7 +1348,7 @@ fn process_conn(st: &mut State, conn: &mut Conn, now_ms: u64, actions: &mut Vec<
                         conn.id.remote_addr.as_bytes()
                     );
                 } else {
-                    auth_failed(st, conn, now_ms, actions);
+                    auth_failed(st, conn, now_ms, actions, true);
                     return;
                 }
             }
@@ -1183,6 +1357,16 @@ fn process_conn(st: &mut State, conn: &mut Conn, now_ms: u64, actions: &mut Vec<
                     return;
                 }
                 let shared = conn.buf.remove(0) != 0;
+                // Revalidate auth terms (round 35): a password
+                // set / cleared or none-auth toggled after this
+                // connection authenticated must not let it in
+                // on the old terms. (Config changes also kick
+                // existing connections; this is the backstop.)
+                if offered_subtype(st) != Some(conn.subtype) {
+                    println!("[vnc] auth terms changed before ClientInit, dropping viewer");
+                    conn.dead = true;
+                    return;
+                }
                 // One viewer at a time. A non-shared request (the
                 // usual viewer default) kicks the current viewer;
                 // a shared request while busy is refused. Kicking
@@ -1206,8 +1390,11 @@ fn process_conn(st: &mut State, conn: &mut Conn, now_ms: u64, actions: &mut Vec<
                     }
                 }
                 let (w, h) = framebuffer_size();
-                if w == 0 || h == 0 {
-                    println!("[vnc] no framebuffer available, dropping viewer");
+                if framebuffer_pixels(w, h).is_none() {
+                    println!(
+                        "[vnc] framebuffer {}x{} unavailable or over cap, dropping viewer",
+                        w, h
+                    );
                     conn.dead = true;
                     return;
                 }
@@ -1215,10 +1402,10 @@ fn process_conn(st: &mut State, conn: &mut Conn, now_ms: u64, actions: &mut Vec<
                 conn.init_h = h;
                 conn.stage = Stage::Active;
                 conn.last_clipboard = crate::platform::clipboard_get();
-                st.clients_total += 1;
+                st.clients_total = st.clients_total.saturating_add(1);
                 let mut msg = Vec::new();
-                msg.extend_from_slice(&(w as u16).to_be_bytes());
-                msg.extend_from_slice(&(h as u16).to_be_bytes());
+                msg.extend_from_slice(&((w & 0xFFFF) as u16).to_be_bytes());
+                msg.extend_from_slice(&((h & 0xFFFF) as u16).to_be_bytes());
                 msg.extend_from_slice(&server_format().to_bytes());
                 msg.extend_from_slice(&(DESKTOP_NAME.len() as u32).to_be_bytes());
                 msg.extend_from_slice(DESKTOP_NAME.as_bytes());
@@ -1227,6 +1414,13 @@ fn process_conn(st: &mut State, conn: &mut Conn, now_ms: u64, actions: &mut Vec<
             }
             Stage::Active => {
                 if !process_active_message(conn, actions) {
+                    // Peer sent close_notify with an incomplete
+                    // message buffered: no more bytes can come,
+                    // so do not sit as a zombie viewer (Active
+                    // has no handshake timeout).
+                    if conn.tls.as_ref().map(|s| s.is_closed()) == Some(true) {
+                        conn.dead = true;
+                    }
                     return;
                 }
             }
@@ -1303,12 +1497,17 @@ fn process_active_message(conn: &mut Conn, actions: &mut Vec<Action>) -> bool {
             let down = conn.buf[1] != 0;
             let keysym = be32(&conn.buf, 4);
             conn.buf.drain(..8);
-            if let Some((bit, _)) = modifier_keysym(keysym) {
+            // Per-physical-key tracking (round 35): releasing
+            // Shift_L must not clear Shift while Shift_R is
+            // still held (likewise Ctrl/Alt/Super sides).
+            let key_bit = modifier_key_index(keysym);
+            if key_bit != 0 {
                 if down {
-                    conn.modifiers |= bit;
+                    conn.modifier_keys |= key_bit;
                 } else {
-                    conn.modifiers &= !bit;
+                    conn.modifier_keys &= !key_bit;
                 }
+                conn.modifiers = modifiers_from_keys(conn.modifier_keys);
             }
             if keysym == 0xFFE5 && down {
                 conn.caps_lock = !conn.caps_lock;
@@ -1408,7 +1607,10 @@ fn snapshot() -> Option<(u32, u32, Vec<u32>)> {
         return None;
     }
     let info = *driver.info();
-    let mut pixels = alloc::vec![0u32; (info.width as usize) * (info.height as usize)];
+    // Checked, capped allocation (round 35, preflight
+    // alloc-mul): width*height was unchecked.
+    let count = framebuffer_pixels(info.width, info.height)?;
+    let mut pixels = alloc::vec![0u32; count];
     if driver.copy_pixels(0, 0, info.width, info.height, &mut pixels) {
         Some((info.width, info.height, pixels))
     } else {
@@ -1426,8 +1628,20 @@ pub(crate) fn changed_tiles(
     rect: (u32, u32, u32, u32),
 ) -> Vec<(u32, u32, u32, u32)> {
     let (rx, ry, rw, rh) = rect;
-    let x1 = (rx + rw).min(frame_w);
-    let y1 = (ry + rh).min(frame_h);
+    // Saturating clip + slice validation (round 35):
+    // rx+rw overflowed near u32::MAX, and prev/cur shorter
+    // than frame_w*frame_h panicked on indexing. A cur that
+    // cannot hold the frame yields no tiles (fail closed);
+    // a prev of a different length means every tile changed.
+    let frame_len = match (frame_w as usize).checked_mul(frame_h as usize) {
+        Some(n) => n,
+        None => return Vec::new(),
+    };
+    if cur.len() < frame_len {
+        return Vec::new();
+    }
+    let x1 = rx.saturating_add(rw).min(frame_w);
+    let y1 = ry.saturating_add(rh).min(frame_h);
     let mut tiles = Vec::new();
     let mut ty = ry;
     while ty < y1 {
@@ -1438,11 +1652,21 @@ pub(crate) fn changed_tiles(
             let changed = prev.len() != cur.len() || {
                 let mut diff = false;
                 for row in ty..ty + th {
-                    let start = (row * frame_w + tx) as usize;
-                    let end = start + tw as usize;
-                    if prev[start..end] != cur[start..end] {
-                        diff = true;
-                        break;
+                    let start = (row as usize)
+                        .saturating_mul(frame_w as usize)
+                        .saturating_add(tx as usize);
+                    let end = start.saturating_add(tw as usize);
+                    match (prev.get(start..end), cur.get(start..end)) {
+                        (Some(a), Some(b)) => {
+                            if a != b {
+                                diff = true;
+                                break;
+                            }
+                        }
+                        _ => {
+                            diff = true;
+                            break;
+                        }
                     }
                 }
                 diff
@@ -1450,37 +1674,78 @@ pub(crate) fn changed_tiles(
             if changed {
                 tiles.push((tx, ty, tw, th));
             }
-            tx += TILE;
+            tx = tx.saturating_add(TILE);
         }
-        ty += TILE;
+        ty = ty.saturating_add(TILE);
     }
     tiles
 }
 
 /// Build a FramebufferUpdate message: header + Raw rectangles.
-fn build_update(
+pub(crate) fn build_update(
     fmt: &PixelFormat,
     rects: &[(u32, u32, u32, u32)],
     cur: &[u32],
     frame_w: u32,
 ) -> Vec<u8> {
-    let pixel_bytes: usize = rects
-        .iter()
-        .map(|&(_, _, w, h)| (w * h) as usize * fmt.bytes_per_pixel())
-        .sum();
-    let mut msg = Vec::with_capacity(4 + rects.len() * 12 + pixel_bytes);
+    // Validate rects before writing the header (round 35):
+    // coordinates/sizes must fit the u16 wire fields, lie
+    // inside frame_w, and be backed by cur pixels, or the
+    // header would promise bytes the body cannot supply
+    // (and indexing panicked). The rect count is capped at
+    // the u16 wire limit instead of truncating.
+    let mut valid: Vec<(u32, u32, u32, u32)> = Vec::new();
+    for vi in 0..rects.len() {
+        let (x, y, w, h) = rects.get(vi).copied().unwrap_or((0, 0, 0, 0));
+        if valid.len() >= u16::MAX as usize {
+            break;
+        }
+        if x > u16::MAX as u32 || y > u16::MAX as u32 || w > u16::MAX as u32 || h > u16::MAX as u32 {
+            continue;
+        }
+        if x.saturating_add(w) > frame_w {
+            continue;
+        }
+        let last = (y.saturating_add(h).saturating_sub(1) as usize)
+            .saturating_mul(frame_w as usize)
+            .saturating_add(x.saturating_add(w) as usize);
+        if h > 0 && w > 0 && last > cur.len() {
+            continue;
+        }
+        valid.push((x, y, w, h));
+    }
+    let mut pixel_bytes: usize = 0;
+    for ci in 0..valid.len() {
+        let (_, _, w, h) = valid.get(ci).copied().unwrap_or((0, 0, 0, 0));
+        pixel_bytes = pixel_bytes.saturating_add(
+            (w as usize)
+                .saturating_mul(h as usize)
+                .saturating_mul(fmt.bytes_per_pixel()),
+        );
+    }
+    let mut msg = Vec::with_capacity(
+        4usize
+            .saturating_add(valid.len().saturating_mul(12))
+            .saturating_add(pixel_bytes),
+    );
     msg.push(0); // FramebufferUpdate
     msg.push(0); // padding
-    msg.extend_from_slice(&(rects.len() as u16).to_be_bytes());
-    for &(x, y, w, h) in rects {
-        msg.extend_from_slice(&(x as u16).to_be_bytes());
-        msg.extend_from_slice(&(y as u16).to_be_bytes());
-        msg.extend_from_slice(&(w as u16).to_be_bytes());
-        msg.extend_from_slice(&(h as u16).to_be_bytes());
+    msg.extend_from_slice(&((valid.len() & 0xFFFF) as u16).to_be_bytes());
+    for ei in 0..valid.len() {
+        let (x, y, w, h) = valid.get(ei).copied().unwrap_or((0, 0, 0, 0));
+        msg.extend_from_slice(&((x & 0xFFFF) as u16).to_be_bytes());
+        msg.extend_from_slice(&((y & 0xFFFF) as u16).to_be_bytes());
+        msg.extend_from_slice(&((w & 0xFFFF) as u16).to_be_bytes());
+        msg.extend_from_slice(&((h & 0xFFFF) as u16).to_be_bytes());
         msg.extend_from_slice(&0i32.to_be_bytes()); // Raw encoding
-        for row in y..y + h {
-            let start = (row * frame_w + x) as usize;
-            convert_pixels(&cur[start..start + w as usize], fmt, &mut msg);
+        for row in y..y.saturating_add(h) {
+            let start = (row as usize)
+                .saturating_mul(frame_w as usize)
+                .saturating_add(x as usize);
+            let end = start.saturating_add(w as usize);
+            if let Some(slice) = cur.get(start..end) {
+                convert_pixels(slice, fmt, &mut msg);
+            }
         }
     }
     msg
@@ -1488,15 +1753,28 @@ fn build_update(
 
 /// Copy the sent rectangles from cur into prev, so prev always
 /// matches what the viewer is actually showing.
-fn commit_prev(prev: &mut Vec<u32>, cur: &[u32], frame_w: u32, rects: &[(u32, u32, u32, u32)]) {
+pub(crate) fn commit_prev(
+    prev: &mut Vec<u32>,
+    cur: &[u32],
+    frame_w: u32,
+    rects: &[(u32, u32, u32, u32)],
+) {
     if prev.len() != cur.len() {
         prev.clear();
         prev.resize(cur.len(), 0);
     }
-    for &(x, y, w, h) in rects {
-        for row in y..y + h {
-            let start = (row * frame_w + x) as usize;
-            prev[start..start + w as usize].copy_from_slice(&cur[start..start + w as usize]);
+    for ri in 0..rects.len() {
+        let (x, y, w, h) = rects.get(ri).copied().unwrap_or((0, 0, 0, 0));
+        for row in y..y.saturating_add(h) {
+            // Guarded (round 35): an out-of-frame rect must
+            // not panic; build_update already filters them.
+            let start = (row as usize)
+                .saturating_mul(frame_w as usize)
+                .saturating_add(x as usize);
+            let end = start.saturating_add(w as usize);
+            if let (Some(dst), Some(src)) = (prev.get_mut(start..end), cur.get(start..end)) {
+                dst.copy_from_slice(src);
+            }
         }
     }
 }
@@ -1540,7 +1818,7 @@ pub fn poll() {
             tcp_recv_available(id, &mut chunk);
             let mut conn = st.conns.remove(i);
             conn.raw_buf.extend_from_slice(&chunk);
-            if conn.raw_buf.len() + conn.buf.len() > MAX_INBUF {
+            if conn.raw_buf.len().saturating_add(conn.buf.len()) > MAX_INBUF {
                 println!("[vnc] input buffer overflow, dropping viewer");
                 conn.dead = true;
             }
@@ -1600,9 +1878,10 @@ fn service_framebuffer(conn: &mut Conn, now_ms: u64) {
     if !due {
         return;
     }
-    let Some((w, h, cur)) = snapshot() else {
-        return;
-    };
+    // Size first (round 35): snapshot() returns None for an
+    // over-cap mode, which used to leave the request pending
+    // forever instead of dropping for reconnect.
+    let (w, h) = framebuffer_size();
     if w != conn.init_w || h != conn.init_h {
         // No DesktopSize support: drop so the viewer reconnects
         // at the new resolution.
@@ -1613,6 +1892,9 @@ fn service_framebuffer(conn: &mut Conn, now_ms: u64) {
         conn.dead = true;
         return;
     }
+    let Some((_, _, cur)) = snapshot() else {
+        return;
+    };
     let rect = (
         (rx as u32).min(w),
         (ry as u32).min(h),
@@ -1620,7 +1902,27 @@ fn service_framebuffer(conn: &mut Conn, now_ms: u64) {
         (rh as u32).min(h.saturating_sub(ry as u32)),
     );
     if rect.2 == 0 || rect.3 == 0 {
+        // Empty/off-screen request (round 35): answer with
+        // an empty FramebufferUpdate instead of silently
+        // dropping the request -- the viewer sends its next
+        // request only after an update arrives.
         conn.pending_req = None;
+        conn.last_update_ms = now_ms;
+        let msg = build_update(&conn.fmt, &[], &cur, w);
+        let Some(session) = conn.tls.as_mut() else {
+            conn.dead = true;
+            return;
+        };
+        if !session.is_established() {
+            conn.dead = true;
+            return;
+        }
+        let wire = session.encrypt_app(&msg);
+        if tcp::send(conn.id, &wire).is_ok() {
+            { let mut st = STATE.lock(); st.updates_sent = st.updates_sent.saturating_add(1); }
+        } else {
+            conn.dead = true;
+        }
         return;
     }
     let rects = if incremental && conn.have_prev {
@@ -1647,7 +1949,7 @@ fn service_framebuffer(conn: &mut Conn, now_ms: u64) {
     // One send call for the whole update: the TCP layer
     // segments it and paces itself.
     if tcp::send(conn.id, &wire).is_ok() {
-        STATE.lock().updates_sent += 1;
+        { let mut st = STATE.lock(); st.updates_sent = st.updates_sent.saturating_add(1); }
         commit_prev(&mut conn.prev_frame, &cur, w, &rects);
         conn.have_prev = true;
         conn.pending_req = None;
@@ -1669,12 +1971,14 @@ fn service_clipboard(conn: &mut Conn, now_ms: u64) {
     conn.last_clipboard = current.clone();
     // ServerCutText is Latin-1; characters outside it become
     // '?', stated rather than silently mangled into bad bytes.
-    let bytes: Vec<u8> = current
-        .chars()
-        .map(|c| if (c as u32) < 0x100 { c as u8 } else { b'?' })
-        .collect();
+    let chars: Vec<char> = current.chars().collect();
+    let mut bytes: Vec<u8> = Vec::new();
+    for ci in 0..chars.len() {
+        let c = chars.get(ci).copied().unwrap_or('?');
+        bytes.push(if (c as u32) < 0x100 { c as u8 } else { b'?' });
+    }
     let mut msg = alloc::vec![3u8, 0, 0, 0];
-    msg.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    msg.extend_from_slice(&((bytes.len() & 0xFFFF_FFFF) as u32).to_be_bytes());
     msg.extend_from_slice(&bytes);
     let mut actions = Vec::new();
     conn.queue_rfb(&mut actions, msg);
@@ -1713,6 +2017,20 @@ fn drop_conn(id: tcp::ConnectionId) {
     }
 }
 
+/// Disconnect every connection (round 35): changing the
+/// password (set/clear/rotate) or toggling none-auth when it
+/// changes the offered subtype revokes existing sessions --
+/// an Active viewer has no idle timeout, so without this a
+/// viewer admitted under the old terms stayed indefinitely.
+fn kick_all_conns() -> usize {
+    let conns: Vec<Conn> = STATE.lock().conns.drain(..).collect();
+    let n = conns.len();
+    for mut conn in conns {
+        close_conn(&mut conn);
+    }
+    n
+}
+
 // ============================ shell command ============================
 
 pub fn handle_command(rest: &str) {
@@ -1742,6 +2060,10 @@ pub fn handle_command(rest: &str) {
             if arg == "clear" {
                 STATE.lock().key = None;
                 persist();
+                let kicked = kick_all_conns();
+                if kicked > 0 {
+                    println!("[vnc] disconnected {} connection(s): password cleared", kicked);
+                }
                 println!("[vnc] password cleared");
                 if enabled() && !STATE.lock().allow_none {
                     STATE.lock().enabled = false;
@@ -1759,6 +2081,10 @@ pub fn handle_command(rest: &str) {
             }
             STATE.lock().key = Some(vnc_key(arg.as_bytes()));
             persist();
+            let kicked = kick_all_conns();
+            if kicked > 0 {
+                println!("[vnc] disconnected {} connection(s): password changed", kicked);
+            }
             println!("[vnc] password set (stored as derived key in {})", CONFIG);
         }
         "none" => {
@@ -1767,8 +2093,15 @@ pub fn handle_command(rest: &str) {
                 println!("Usage: vnc none on|off");
                 return;
             }
+            let offered_before = offered_subtype(&STATE.lock());
             STATE.lock().allow_none = on;
             persist();
+            if offered_subtype(&STATE.lock()) != offered_before {
+                let kicked = kick_all_conns();
+                if kicked > 0 {
+                    println!("[vnc] disconnected {} connection(s): auth terms changed", kicked);
+                }
+            }
             if on {
                 println!("[vnc] WARNING: no-password access allowed (still TLS-encrypted); anyone on the LAN who can reach port {} can view and control this desktop", PORT);
                 println!("[vnc] (a set password still takes precedence and disables none-auth)");
@@ -1828,11 +2161,7 @@ pub fn handle_command(rest: &str) {
             println!("[vnc] remote desktop off");
         }
         "kick" => {
-            let conns: Vec<Conn> = STATE.lock().conns.drain(..).collect();
-            let n = conns.len();
-            for mut conn in conns {
-                close_conn(&mut conn);
-            }
+            let n = kick_all_conns();
             println!("[vnc] disconnected {} connection(s)", n);
         }
         _ => println!("Usage: vnc [status|enable|disable|password <pw>|password clear|none on|off|gencert|fingerprint|kick]"),
