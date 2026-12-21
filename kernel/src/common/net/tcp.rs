@@ -80,37 +80,45 @@ impl TcpHeader {
     /// Calculate TCP checksum (pseudo-header + header + data)
     pub fn calculate_checksum(&self, src: Ipv4Address, dst: Ipv4Address, data: &[u8]) -> u16 {
         let header_bytes = self.to_bytes();
-        let mut sum: u32 = 0;
+        // Rattle round 25: u64 wrapping accumulator. The u32
+        // sum overflowed (panic with overflow checks, wrap
+        // without) past ~128 KiB of 0xFF data -- reproduced
+        // in the net-tcp differential before fixing.
+        // 2^64 == 1 (mod 65535), so a wrapped sum folds to
+        // the same checksum.
+        let mut sum: u64 = 0;
 
         // Pseudo-header
-        for chunk in src.as_bytes().chunks(2) {
-            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+        for i in 0..2 {
+            sum = sum.wrapping_add(u16::from_be_bytes([src.as_bytes()[i * 2], src.as_bytes()[i * 2 + 1]]) as u64);
         }
-        for chunk in dst.as_bytes().chunks(2) {
-            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+        for i in 0..2 {
+            sum = sum.wrapping_add(u16::from_be_bytes([dst.as_bytes()[i * 2], dst.as_bytes()[i * 2 + 1]]) as u64);
         }
-        sum += IpProtocol::Tcp as u32;
-        sum += (20 + data.len()) as u32;
+        sum = sum.wrapping_add(IpProtocol::Tcp as u64);
+        sum = sum.wrapping_add(20u64.wrapping_add(data.len() as u64));
 
         // TCP header
-        for i in (0..20).step_by(2) {
-            sum += u16::from_be_bytes([header_bytes[i], header_bytes[i + 1]]) as u32;
+        for i in 0..10 {
+            sum = sum.wrapping_add(u16::from_be_bytes([header_bytes[i * 2], header_bytes[i * 2 + 1]]) as u64);
         }
 
         // TCP data
-        for i in (0..data.len()).step_by(2) {
+        let mut i = 0;
+        while i < data.len() {
             if i + 1 < data.len() {
-                sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+                sum = sum.wrapping_add(u16::from_be_bytes([data[i], data[i + 1]]) as u64);
             } else {
-                sum += (data[i] as u32) << 8;
+                sum = sum.wrapping_add((data[i] as u64) << 8);
             }
+            i = i.saturating_add(2);
         }
 
         while (sum >> 16) != 0 {
-            sum = (sum & 0xFFFF) + (sum >> 16);
+            sum = (sum & 0xFFFF).wrapping_add(sum >> 16);
         }
 
-        !(sum as u16)
+        !((sum & 0xFFFF) as u16)
     }
 }
 
@@ -196,7 +204,11 @@ pub fn process_tcp_packet(src: Ipv4Address, dst: Ipv4Address, data: &[u8]) {
     };
 
     let header_len = header.header_len();
-    if header_len > data.len() {
+    // Rattle round 25: header_len < 20 was accepted, so the
+    // payload slice included header bytes (ack_num advanced
+    // over them and they landed in rx_buffer) on a remote
+    // segment -- reproduced before fixing.
+    if header_len < 20 || header_len > data.len() {
         return;
     }
 
@@ -270,7 +282,7 @@ fn handle_packet(conn: &mut TcpConnection, header: &TcpHeader, payload: &[u8]) {
         }
 
         // Copy payload to receive buffer
-        if !payload.is_empty() && conn.rx_buffer.len() + payload.len() <= conn.rx_buffer.capacity() {
+        if !payload.is_empty() && conn.rx_buffer.len().saturating_add(payload.len()) <= conn.rx_buffer.capacity() {
             conn.rx_buffer.extend_from_slice(payload);
         }
     }

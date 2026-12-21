@@ -291,7 +291,9 @@ fn libm_sin(x: f32) -> f32 {
 /// Cover-crop + bilinear scale `src` (0xAARRGGBB) to (dw,dh).
 /// Pure; selftest checks a known 2x2 -> 4x4 mapping.
 pub fn scale_cover(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> {
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < (sw * sh) as usize {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || sw > 16384 || sh > 16384 || dw > 16384 || dh > 16384
+        || (sw as u64) * (sh as u64) > 8192 * 8192 || (dw as u64) * (dh as u64) > 8192 * 8192
+        || (src.len() as u64) < (sw as u64) * (sh as u64) {
         return Vec::new();
     }
     // Cover: scale so both dims fill, crop the overflow centred.
@@ -300,7 +302,7 @@ pub fn scale_cover(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> 
     let crop_h = dh as f32 / scale;
     let ox = (sw as f32 - crop_w) / 2.0;
     let oy = (sh as f32 - crop_h) / 2.0;
-    let mut out = alloc::vec![0u32; (dw * dh) as usize];
+    let mut out = alloc::vec![0u32; ((dw as u64) * (dh as u64)) as usize];
     for y in 0..dh {
         let sy = oy + (y as f32 + 0.5) / scale - 0.5;
         let y0 = sy.max(0.0) as u32;
@@ -336,7 +338,7 @@ pub fn scale_cover(src: &[u32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u32> 
 pub fn draw(driver: &mut VesaDriver) -> bool {
     let info = driver.info();
     let (w, h) = (info.width, info.height);
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || (w as u64) * (h as u64) > 8192 * 8192 {
         return false;
     }
     let choice = {
@@ -359,7 +361,7 @@ pub fn draw(driver: &mut VesaDriver) -> bool {
             };
             if !ready {
                 let step = 8u32;
-                let mut pixels = alloc::vec![0u32; (w * h) as usize];
+                let mut pixels = alloc::vec![0u32; ((w as u64) * (h as u64)) as usize];
                 for y in 0..h {
                     let ny = y as f32 / h as f32;
                     let mut x = 0;
@@ -413,7 +415,7 @@ fn draw_preset_fallback(driver: &mut VesaDriver, w: u32, h: u32) -> bool {
         let mut x = 0;
         while x < w {
             driver.fill_rect(x as i32, y as i32, 8.min(w - x), 1, preset_pixel("coastal", x as f32 / w as f32, ny));
-            x += 8;
+            x = x.saturating_add(8);
         }
     }
     true
