@@ -18,6 +18,17 @@ use super::dequant::{dequant_dot_xsums, dequant_row, row_bytes};
 use super::math::f16_to_f32;
 use super::stream::{GgufStream, StreamError};
 
+/// Map a dequant error string to a StreamError, keeping
+/// the round-31 non-finite rejection distinct from a
+/// genuinely unknown tensor type.
+fn dequant_err(e: &'static str) -> StreamError {
+    if e == "non-finite weight" || e == "non-finite dot result" {
+        StreamError::NonFiniteWeight
+    } else {
+        StreamError::UnknownTensorType
+    }
+}
+
 /// Scalar reference dot product (single accumulator, in order).
 /// Kept as the correctness reference for `dot` (`ai dotbench`
 /// compares the two) and as the fallback on arches with no SIMD
@@ -327,7 +338,7 @@ pub fn read_dequant_row(
     }
     let rb = row_bytes(ty, cols).ok_or(StreamError::UnknownTensorType)?;
     if let Some(bytes) = stream.cached_range(idx, (row * rb) as u64, rb) {
-        return dequant_row(ty, bytes, out).map_err(|_| StreamError::UnknownTensorType);
+        return dequant_row(ty, bytes, out).map_err(dequant_err);
     }
     if row_buf.len() < rb {
         row_buf.resize(rb, 0);
@@ -336,7 +347,7 @@ pub fn read_dequant_row(
     if n != rb {
         return Err(StreamError::TensorTruncated);
     }
-    dequant_row(ty, &row_buf[..rb], out).map_err(|_| StreamError::UnknownTensorType)
+    dequant_row(ty, &row_buf[..rb], out).map_err(dequant_err)
 }
 
 /// Read a whole small tensor (norm weights, biases) as f32. Only F32
@@ -368,15 +379,20 @@ pub fn read_f32_tensor(
     out.clear();
     out.reserve(n);
     for i in 0..n {
-        if ty == 0 {
-            out.push(f32::from_le_bytes(
-                buf[i * 4..i * 4 + 4].try_into().unwrap(),
-            ));
+        let v = if ty == 0 {
+            f32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap())
         } else {
-            out.push(f16_to_f32(u16::from_le_bytes(
+            f16_to_f32(u16::from_le_bytes(
                 buf[i * 2..i * 2 + 2].try_into().unwrap(),
-            )));
+            ))
+        };
+        // Round 31: norm/bias weights are rejected at load
+        // if non-finite, never clamped to zero.
+        if !v.is_finite() {
+            out.clear();
+            return Err(StreamError::NonFiniteWeight);
         }
+        out.push(v);
     }
     Ok(())
 }
@@ -434,7 +450,7 @@ pub fn gemv(
         // per-row memcpy of the weights.
         if let Some(bytes) = stream.cached_range(idx, (r * rb) as u64, rb) {
             y[r] = dequant_dot_xsums(ty, bytes, x, &deq[..nblocks])
-                .map_err(|_| StreamError::UnknownTensorType)?;
+                .map_err(dequant_err)?;
             continue;
         }
         let n = stream.read_tensor(idx, (r * rb) as u64, &mut row_buf[..rb])?;
@@ -442,7 +458,7 @@ pub fn gemv(
             return Err(StreamError::TensorTruncated);
         }
         y[r] = dequant_dot_xsums(ty, &row_buf[..rb], x, &deq[..nblocks])
-            .map_err(|_| StreamError::UnknownTensorType)?;
+            .map_err(dequant_err)?;
     }
     Ok(())
 }
@@ -512,7 +528,7 @@ pub fn gemv_batch(
                     &xs[b * cols..(b + 1) * cols],
                     &deq[b * nblocks..(b + 1) * nblocks],
                 )
-                .map_err(|_| StreamError::UnknownTensorType)?;
+                .map_err(dequant_err)?;
             }
             continue;
         }
@@ -527,7 +543,7 @@ pub fn gemv_batch(
                 &xs[b * cols..(b + 1) * cols],
                 &deq[b * nblocks..(b + 1) * nblocks],
             )
-            .map_err(|_| StreamError::UnknownTensorType)?;
+            .map_err(dequant_err)?;
         }
     }
     Ok(())

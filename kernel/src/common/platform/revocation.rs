@@ -44,6 +44,11 @@ impl<'a> Der<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
+    fn remaining(&self) -> usize {
+        // Saturating: identical while pos <= len, which
+        // every caller maintains; no underflow.
+        self.buf.len().saturating_sub(self.pos)
+    }
     fn is_empty(&self) -> bool {
         self.pos >= self.buf.len()
     }
@@ -53,7 +58,7 @@ impl<'a> Der<'a> {
     /// (tag, value, full TLV span)
     fn read_tlv(&mut self) -> Result<(u8, &'a [u8], &'a [u8]), &'static str> {
         let start = self.pos;
-        if self.buf.len() - self.pos < 2 {
+        if self.remaining() < 2 {
             return Err("der: truncated");
         }
         let tag = self.buf[self.pos];
@@ -63,18 +68,41 @@ impl<'a> Der<'a> {
         let len: usize = if len_byte & 0x80 == 0 {
             len_byte as usize
         } else {
+            // Long form, 1-3 length bytes, DER-minimal
+            // (no leading zero byte, no long form for a
+            // length that fits the short form). Unrolled.
             let n = (len_byte & 0x7f) as usize;
-            if n == 0 || n > 3 || self.buf.len() - self.pos < n {
+            if n == 0 || n > 3 || self.remaining() < n {
                 return Err("der: bad length");
             }
-            let mut len = 0usize;
-            for _ in 0..n {
-                len = (len << 8) | self.buf[self.pos] as usize;
+            if self.buf[self.pos] == 0 {
+                return Err("der: non-minimal length");
+            }
+            let len = if n == 1 {
+                let b = self.buf[self.pos];
                 self.pos += 1;
+                b as usize
+            } else if n == 2 {
+                let hi = self.buf[self.pos];
+                self.pos += 1;
+                let lo = self.buf[self.pos];
+                self.pos += 1;
+                ((hi as usize) << 8) | lo as usize
+            } else {
+                let b0 = self.buf[self.pos];
+                self.pos += 1;
+                let b1 = self.buf[self.pos];
+                self.pos += 1;
+                let b2 = self.buf[self.pos];
+                self.pos += 1;
+                ((b0 as usize) << 16) | ((b1 as usize) << 8) | b2 as usize
+            };
+            if len < 128 {
+                return Err("der: non-minimal length");
             }
             len
         };
-        if self.buf.len() - self.pos < len {
+        if self.remaining() < len {
             return Err("der: value past end");
         }
         let value = &self.buf[self.pos..self.pos + len];
@@ -109,18 +137,29 @@ fn sig_scheme(alg_value: &[u8]) -> Result<SigScheme, &'static str> {
 /// Rebuild the full Name TLV from its stored contents (CertID
 /// issuerNameHash covers the DER encoding, tag+length included).
 fn name_tlv(contents: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(contents.len() + 4);
+    let mut out = Vec::with_capacity(contents.len().saturating_add(6));
     out.push(0x30);
     let n = contents.len();
     if n < 128 {
-        out.push(n as u8);
+        out.push((n & 0xff) as u8);
     } else if n < 256 {
         out.push(0x81);
-        out.push(n as u8);
-    } else {
+        out.push((n & 0xff) as u8);
+    } else if n < 65536 {
         out.push(0x82);
-        out.push((n >> 8) as u8);
-        out.push(n as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+    } else if n < 16777216 {
+        out.push(0x83);
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+    } else {
+        out.push(0x84);
+        out.push(((n >> 24) & 0xff) as u8);
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
     }
     out.extend_from_slice(contents);
     out
@@ -132,12 +171,19 @@ fn parse_time(tag: u8, v: &[u8]) -> Result<u64, &'static str> {
     // 'Z' only, real calendar dates, no leap second, no
     // pre-1970. CRL/OCSP freshness decisions rest on these.
     let s = core::str::from_utf8(v).map_err(|_| "time: not ascii")?;
+    // Manual digit accumulation: every field is bounded
+    // by its width (2 digits <= 99, 4 digits <= 9999),
+    // which the freshness arithmetic below relies on.
     let digits = |a: usize, b: usize| -> Result<u64, &'static str> {
         let part = s.get(a..b).ok_or("time: short")?;
-        if !part.bytes().all(|c| c.is_ascii_digit()) {
-            return Err("time: not digits");
+        let mut value = 0u64;
+        for c in part.bytes() {
+            if !c.is_ascii_digit() {
+                return Err("time: not digits");
+            }
+            value = value * 10 + (c - b'0') as u64;
         }
-        part.parse::<u64>().map_err(|_| "time: not digits")
+        Ok(value)
     };
     let (year, rest) = if tag == 0x17 {
         if s.len() != 13 || !s.ends_with('Z') {
@@ -197,6 +243,57 @@ fn serial_eq(a: &[u8], b: &[u8]) -> bool {
     strip(a) == strip(b)
 }
 
+/// Validate an X.509 Extensions SEQUENCE contents.
+/// `reject` OIDs are refused outright (semantics this
+/// verifier does not implement: a delta CRL or a scoped
+/// CRL must not be read as a full CRL, an indirect-CRL
+/// entry must not be read as this issuer's); `known`
+/// OIDs are understood/ignorable; any other extension
+/// is refused if critical, ignored if not (RFC 5280).
+fn check_extensions(
+    seq_contents: &[u8],
+    reject: &[&[u8]],
+    known: &[&[u8]],
+) -> Result<(), &'static str> {
+    let mut exts = Der::new(seq_contents);
+    while !exts.is_empty() {
+        let ext = exts.expect(0x30)?;
+        let mut e = Der::new(ext);
+        let oid = e.expect(0x06)?;
+        if reject.iter().any(|o| *o == oid) {
+            return Err("revocation: unsupported extension semantics");
+        }
+        let mut critical = false;
+        if e.peek_tag() == Some(0x01) {
+            let v = e.expect(0x01)?;
+            if v.len() != 1 {
+                return Err("revocation: bad critical flag");
+            }
+            critical = v[0] != 0;
+        }
+        let _ = e.expect(0x04)?; // extnValue
+        if !e.is_empty() {
+            return Err("revocation: trailing data in extension");
+        }
+        if critical && !known.iter().any(|o| *o == oid) {
+            return Err("revocation: unknown critical extension");
+        }
+    }
+    Ok(())
+}
+
+// Extension OIDs (2.5.29.x) relevant here.
+const OID_DELTA_CRL: &[u8] = &[0x55, 0x1d, 0x1b]; // .27
+const OID_ISSUING_DP: &[u8] = &[0x55, 0x1d, 0x1c]; // .28
+const OID_CERT_ISSUER: &[u8] = &[0x55, 0x1d, 0x1d]; // .29
+const OID_CRL_NUMBER: &[u8] = &[0x55, 0x1d, 0x14]; // .20
+const OID_REASON: &[u8] = &[0x55, 0x1d, 0x15]; // .21
+const OID_INVALIDITY_DATE: &[u8] = &[0x55, 0x1d, 0x18]; // .24
+const OID_ISSUER_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x12]; // .18
+const OID_AUTHORITY_KEY_ID: &[u8] = &[0x55, 0x1d, 0x23]; // .35
+const OID_FRESHEST_CRL: &[u8] = &[0x55, 0x1d, 0x2e]; // .46
+const OID_OCSP_NONCE: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x02];
+
 // ---- CRL ----
 
 #[derive(Debug)]
@@ -226,9 +323,20 @@ pub fn verify_crl(der: &[u8], issuer: &Certificate) -> Result<Crl, &'static str>
     x509::verify_signature(scheme, &issuer.public_key, tbs_full, &signature)
         .map_err(|_| "crl: signature verification failed")?;
 
+    // Nothing may follow the signature BIT STRING.
+    if !r.is_empty() {
+        return Err("crl: trailing data");
+    }
     let mut tbs = Der::new(tbs_value);
+    // Version (optional): v1 = 0 / absent, v2 = 1. Any
+    // other value is a CRL version we do not implement.
+    let mut version = 0u8;
     if tbs.peek_tag() == Some(0x02) {
-        let _ = tbs.read_tlv()?; // version (optional)
+        let v = tbs.expect(0x02)?;
+        if v.len() != 1 || v[0] > 1 {
+            return Err("crl: unsupported version");
+        }
+        version = v[0];
     }
     // TBS signature alg must match the outer one (as for certs).
     if tbs.expect(0x30)? != alg_value {
@@ -243,24 +351,85 @@ pub fn verify_crl(der: &[u8], issuer: &Certificate) -> Result<Crl, &'static str>
     let mut next_update = None;
     let mut revoked_serials = Vec::new();
     // Optional nextUpdate (time), optional revokedCertificates
-    // (SEQUENCE OF), optional extensions [0].
+    // (SEQUENCE OF), optional extensions [0] EXPLICIT.
+    // Each at most once, in order; anything else is refused
+    // rather than silently skipped (a delta or scoped CRL
+    // must never be read as a full CRL).
+    let mut seen_entries = false;
+    let mut seen_extensions = false;
     while !tbs.is_empty() {
         let (tag, value, _) = tbs.read_tlv()?;
         match tag {
-            0x17 | 0x18 => next_update = Some(parse_time(tag, value)?),
+            0x17 | 0x18 => {
+                if next_update.is_some() || seen_entries || seen_extensions {
+                    return Err("crl: misplaced nextUpdate");
+                }
+                let next = parse_time(tag, value)?;
+                if next < this_update {
+                    return Err("crl: nextUpdate before thisUpdate");
+                }
+                next_update = Some(next);
+            }
             0x30 => {
+                if seen_entries || seen_extensions {
+                    return Err("crl: duplicate revokedCertificates");
+                }
+                seen_entries = true;
                 let mut entries = Der::new(value);
                 while !entries.is_empty() {
                     let entry = entries.expect(0x30)?;
                     let mut e = Der::new(entry);
-                    let serial = e.expect(0x02)?.to_vec();
+                    let serial = e.expect(0x02)?;
+                    if serial.is_empty() {
+                        return Err("crl: empty entry serial");
+                    }
+                    let serial = serial.to_vec();
+                    // revocationDate is required and must be
+                    // a real date; entry extensions are
+                    // checked (certIssuer = indirect CRL).
+                    let (dt, dv, _) = e.read_tlv()?;
+                    let _ = parse_time(dt, dv)?;
+                    if !e.is_empty() {
+                        let ext_seq = e.expect(0x30)?;
+                        check_extensions(
+                            ext_seq,
+                            &[OID_CERT_ISSUER],
+                            &[OID_REASON, OID_INVALIDITY_DATE],
+                        )?;
+                    }
+                    if !e.is_empty() {
+                        return Err("crl: trailing data in entry");
+                    }
                     revoked_serials.push(serial);
                     if revoked_serials.len() > 100_000 {
                         return Err("crl: too many entries");
                     }
                 }
             }
-            _ => {} // extensions etc: ignored
+            0xA0 => {
+                if seen_extensions {
+                    return Err("crl: duplicate extensions");
+                }
+                seen_extensions = true;
+                if version != 1 {
+                    return Err("crl: extensions require v2");
+                }
+                let mut outer = Der::new(value);
+                let ext_seq = outer.expect(0x30)?;
+                if !outer.is_empty() {
+                    return Err("crl: trailing data in extensions");
+                }
+                check_extensions(
+                    ext_seq,
+                    &[OID_DELTA_CRL, OID_ISSUING_DP, OID_FRESHEST_CRL],
+                    &[
+                        OID_CRL_NUMBER,
+                        OID_ISSUER_ALT_NAME,
+                        OID_AUTHORITY_KEY_ID,
+                    ],
+                )?;
+            }
+            _ => return Err("crl: unexpected field in tbs"),
         }
     }
     Ok(Crl {
@@ -272,9 +441,17 @@ pub fn verify_crl(der: &[u8], issuer: &Certificate) -> Result<Crl, &'static str>
 }
 
 pub fn crl_status(crl: &Crl, serial: &[u8], now: Option<u64>) -> Result<RevocationStatus, &'static str> {
-    if let (Some(now), Some(next)) = (now, crl.next_update) {
-        if now > next {
-            return Err("crl: stale (past nextUpdate)");
+    if let Some(now) = now {
+        // Same 1h clock-skew allowance as OCSP: a CRL
+        // dated in the future is not yet in force and
+        // must not be read as current revocation state.
+        if crl.this_update > now.saturating_add(3600) {
+            return Err("crl: thisUpdate in the future");
+        }
+        if let Some(next) = crl.next_update {
+            if now > next {
+                return Err("crl: stale (past nextUpdate)");
+            }
         }
     }
     if crl.revoked_serials.iter().any(|s| serial_eq(s, serial)) {
@@ -308,14 +485,23 @@ pub fn verify_ocsp_response(
 ) -> Result<OcspVerdict, &'static str> {
     let mut top = Der::new(der);
     let resp_value = top.expect(0x30)?;
+    if !top.is_empty() {
+        return Err("ocsp: trailing data");
+    }
     let mut resp = Der::new(resp_value);
     let status_enum = resp.expect(0x0A)?;
     if status_enum != [0] {
         return Err("ocsp: responder returned an error status");
     }
     let explicit = resp.expect(0xA0)?;
+    if !resp.is_empty() {
+        return Err("ocsp: trailing data in response");
+    }
     let mut rb_outer = Der::new(explicit);
     let rb = rb_outer.expect(0x30)?;
+    if !rb_outer.is_empty() {
+        return Err("ocsp: trailing data in responseBytes");
+    }
     let mut rb_r = Der::new(rb);
     let oid = rb_r.expect(0x06)?;
     // id-pkix-ocsp-basic 1.3.6.1.5.5.7.48.1.1
@@ -323,8 +509,14 @@ pub fn verify_ocsp_response(
         return Err("ocsp: not a basic response");
     }
     let basic_bytes = rb_r.expect(0x04)?;
+    if !rb_r.is_empty() {
+        return Err("ocsp: trailing data in responseBytes");
+    }
     let mut basic_top = Der::new(basic_bytes);
     let basic = basic_top.expect(0x30)?;
+    if !basic_top.is_empty() {
+        return Err("ocsp: trailing data in basic response");
+    }
     let mut b = Der::new(basic);
     let (tag, tbs_value, tbs_full) = b.read_tlv()?;
     if tag != 0x30 {
@@ -358,6 +550,10 @@ pub fn verify_ocsp_response(
         }
     }
 
+    if !b.is_empty() {
+        return Err("ocsp: trailing data in basic response");
+    }
+
     // Signature: issuer key, or a delegated responder cert.
     // Delegation rules (RFC 6960 §4.2.2.2): issued by the CA,
     // OCSP-signing EKU present explicitly (absence or a different
@@ -374,24 +570,6 @@ pub fn verify_ocsp_response(
                 Some(now) => now >= cert.not_before && now <= cert.not_after,
                 None => true,
             };
-            println!(
-                "[revocation] responder cert: issuer_match={} is_ca={:?} eku_ocsp={} in_window={} ({}..{}, now {:?}) ca_sig={} resp_sig={}",
-                cert.issuer == issuer.subject,
-                cert.is_ca,
-                cert.eku_has(eku::OCSP_SIGNING),
-                in_window,
-                cert.not_before,
-                cert.not_after,
-                now,
-                x509::verify_signature(
-                    cert.signature_scheme,
-                    &issuer.public_key,
-                    &cert.tbs,
-                    &cert.signature,
-                )
-                .is_ok(),
-                x509::verify_signature(scheme, &cert.public_key, tbs_full, &signature).is_ok()
-            );
             if cert.issuer == issuer.subject
                 && cert.is_ca != Some(true)
                 && cert.eku_has(eku::OCSP_SIGNING)
@@ -430,6 +608,9 @@ pub fn verify_ocsp_response(
             // EXPLICIT: contents are the Name SEQUENCE TLV.
             let mut inner = Der::new(rid_value);
             let name_contents = inner.expect(0x30)?;
+            if !inner.is_empty() {
+                return Err("ocsp: trailing data in responderID");
+            }
             if name_contents != signer_subject.as_slice() {
                 return Err("ocsp: responderID byName does not match signer");
             }
@@ -441,8 +622,30 @@ pub fn verify_ocsp_response(
         }
         _ => return Err("ocsp: unknown responderID tag"),
     }
-    let _ = tbs.expect(0x18)?; // producedAt GeneralizedTime
+    // producedAt must be a real GeneralizedTime and not
+    // dated in the future (same 1h skew as thisUpdate).
+    let produced_at = parse_time(0x18, tbs.expect(0x18)?)?;
+    if let Some(now) = now {
+        if produced_at > now.saturating_add(3600) {
+            return Err("ocsp: producedAt in the future");
+        }
+    }
     let responses = tbs.expect(0x30)?;
+    // Optional responseExtensions [1] EXPLICIT, then end.
+    // A nonce extension is not honoured (we send none);
+    // unknown critical extensions are refused.
+    if tbs.peek_tag() == Some(0xA1) {
+        let (_, v, _) = tbs.read_tlv()?;
+        let mut outer = Der::new(v);
+        let ext_seq = outer.expect(0x30)?;
+        if !outer.is_empty() {
+            return Err("ocsp: trailing data in extensions");
+        }
+        check_extensions(ext_seq, &[], &[OID_OCSP_NONCE])?;
+    }
+    if !tbs.is_empty() {
+        return Err("ocsp: trailing data in responseData");
+    }
     let mut singles = Der::new(responses);
     while !singles.is_empty() {
         let single = singles.expect(0x30)?;
@@ -453,12 +656,23 @@ pub fn verify_ocsp_response(
         let issuer_name_hash = cid.expect(0x04)?;
         let issuer_key_hash = cid.expect(0x04)?;
         let serial = cid.expect(0x02)?;
+        if serial.is_empty() || !cid.is_empty() {
+            return Err("ocsp: bad CertID");
+        }
         // CertID must be about THIS issuer (Stage 76): hash
         // algorithm SHA-1 (RFC 6960 default) or SHA-256; name
         // hash over the issuer Name TLV, key hash over the
         // issuer subjectPublicKey contents.
         let mut alg_r = Der::new(hash_alg);
         let hash_oid = alg_r.expect(0x06)?;
+        // Optional parameters (NULL for SHA-1/SHA-256),
+        // then nothing.
+        if !alg_r.is_empty() {
+            let _ = alg_r.read_tlv()?;
+        }
+        if !alg_r.is_empty() {
+            return Err("ocsp: trailing data in hash algorithm");
+        }
         const SHA1_OID: &[u8] = &[0x2b, 0x0e, 0x03, 0x02, 0x1a];
         const SHA256_OID: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
         let (want_name, want_key): (Vec<u8>, Vec<u8>) = if hash_oid == SHA1_OID {
@@ -482,11 +696,26 @@ pub fn verify_ocsp_response(
         if !serial_eq(serial, &leaf.serial) {
             continue; // response for a different certificate
         }
-        let (status_tag, _status_value, _) = s.read_tlv()?;
+        let (status_tag, status_value, _) = s.read_tlv()?;
         let status = match status_tag {
-            0x80 => RevocationStatus::Good,    // [0] IMPLICIT NULL
-            0xA1 => RevocationStatus::Revoked, // [1] IMPLICIT RevokedInfo
-            0x82 => RevocationStatus::Unknown, // [2] IMPLICIT UnknownInfo
+            // [0] IMPLICIT NULL / [2] IMPLICIT UnknownInfo
+            // (NULL): payload must be empty.
+            0x80 if status_value.is_empty() => RevocationStatus::Good,
+            0x82 if status_value.is_empty() => RevocationStatus::Unknown,
+            // [1] IMPLICIT RevokedInfo: revocationTime
+            // GeneralizedTime required, optional reason [0].
+            0xA1 => {
+                let mut ri = Der::new(status_value);
+                let (rt, rv, _) = ri.read_tlv()?;
+                let _ = parse_time(rt, rv)?;
+                if ri.peek_tag() == Some(0xA0) {
+                    let _ = ri.read_tlv()?;
+                }
+                if !ri.is_empty() {
+                    return Err("ocsp: trailing data in revokedInfo");
+                }
+                RevocationStatus::Revoked
+            }
             _ => return Err("ocsp: unknown certStatus tag"),
         };
         let (tt, tv, _) = s.read_tlv()?;
@@ -496,17 +725,37 @@ pub fn verify_ocsp_response(
             let (_, v, _) = s.read_tlv()?;
             let mut inner = Der::new(v);
             let (nt, nv, _) = inner.read_tlv()?;
-            next_update = Some(parse_time(nt, nv)?);
+            if !inner.is_empty() {
+                return Err("ocsp: trailing data in nextUpdate");
+            }
+            let next = parse_time(nt, nv)?;
+            if next < this_update {
+                return Err("ocsp: nextUpdate before thisUpdate");
+            }
+            next_update = Some(next);
+        }
+        // Optional singleExtensions [1] EXPLICIT, then end.
+        if s.peek_tag() == Some(0xA1) {
+            let (_, v, _) = s.read_tlv()?;
+            let mut outer = Der::new(v);
+            let ext_seq = outer.expect(0x30)?;
+            if !outer.is_empty() {
+                return Err("ocsp: trailing data in extensions");
+            }
+            check_extensions(ext_seq, &[], &[OID_OCSP_NONCE])?;
+        }
+        if !s.is_empty() {
+            return Err("ocsp: trailing data in singleResponse");
         }
         if let Some(now) = now {
             // Freshness: not from the future (1h skew), not past
             // nextUpdate; without nextUpdate, cap age at 7 days.
-            if this_update > now + 3600 {
+            if this_update > now.saturating_add(3600) {
                 return Err("ocsp: thisUpdate in the future");
             }
             match next_update {
                 Some(next) if now > next => return Err("ocsp: stale (past nextUpdate)"),
-                None if now > this_update + 7 * 86400 => {
+                None if now > this_update.saturating_add(7 * 86400) => {
                     return Err("ocsp: stale (no nextUpdate, older than 7 days)")
                 }
                 _ => {}
@@ -529,14 +778,25 @@ const OCSP_MAX_BYTES: usize = 256 * 1024;
 
 fn der_len(out: &mut Vec<u8>, n: usize) {
     if n < 128 {
-        out.push(n as u8);
+        out.push((n & 0xff) as u8);
     } else if n < 256 {
         out.push(0x81);
-        out.push(n as u8);
-    } else {
+        out.push((n & 0xff) as u8);
+    } else if n < 65536 {
         out.push(0x82);
-        out.push((n >> 8) as u8);
-        out.push(n as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+    } else if n < 16777216 {
+        out.push(0x83);
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+    } else {
+        out.push(0x84);
+        out.push(((n >> 24) & 0xff) as u8);
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
     }
 }
 
@@ -688,22 +948,33 @@ pub fn check_fetched(
 }
 
 fn hex_decode(s: &str) -> Vec<u8> {
+    // Fail-closed: an invalid or odd-length fixture
+    // decodes to nothing, so the fixture parse check
+    // fails loudly instead of testing zero-filled bytes.
     let bytes = s.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(bytes.len() / 2);
     let mut i = 0;
-    while i + 1 < bytes.len() {
-        let v = u8::from_str_radix(core::str::from_utf8(&bytes[i..i + 2]).unwrap_or("00"), 16)
-            .unwrap_or(0);
-        out.push(v);
-        i += 2;
+    while bytes.len().saturating_sub(i) >= 2 {
+        let pair = match core::str::from_utf8(&bytes[i..i + 2]) {
+            Ok(pair) => pair,
+            Err(_) => return Vec::new(),
+        };
+        match u8::from_str_radix(pair, 16) {
+            Ok(v) => out.push(v),
+            Err(_) => return Vec::new(),
+        }
+        i = i.saturating_add(2);
     }
     out
 }
 
 pub fn selftest() -> (u32, u32) {
     use super::fixtures;
-    let mut pass = 0;
-    let mut fail = 0;
+    let mut pass: u32 = 0;
+    let mut fail: u32 = 0;
     let mut check = |name: &str, ok: bool| {
         if ok {
             pass += 1;
@@ -743,7 +1014,9 @@ pub fn selftest() -> (u32, u32) {
     // Tampered CRL must fail signature verification.
     let mut bad_crl = hex_decode(fixtures::CRL_DER_HEX);
     let n = bad_crl.len();
-    bad_crl[n - 10] ^= 0xFF;
+    if n >= 10 {
+        bad_crl[n - 10] ^= 0xFF;
+    }
     check("crl tamper rejected", verify_crl(&bad_crl, &ca).is_err());
 
     check(
@@ -761,7 +1034,9 @@ pub fn selftest() -> (u32, u32) {
     let mut bad_ocsp = hex_decode(fixtures::OCSP_GOOD_HEX);
     // Flip a signature byte (the tail is the embedded responder
     // cert, which the issuer-key path correctly ignores).
-    bad_ocsp[300] ^= 0xFF;
+    if bad_ocsp.len() > 300 {
+        bad_ocsp[300] ^= 0xFF;
+    }
     check(
         "ocsp tamper rejected",
         verify_ocsp_response(&bad_ocsp, &good, &ca, now).is_err(),

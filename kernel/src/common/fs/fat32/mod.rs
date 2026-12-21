@@ -380,8 +380,23 @@ impl Fat32Fs {
 
     /// Read file data from clusters
     fn read_clusters(&self, start_cluster: u32, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
+        if self.bytes_per_cluster == 0
+            || self.bytes_per_cluster > 65536
+            || self.fat.lock().len() > 4194304
+        {
+            return Err(FsError::InvalidFilesystem);
+        }
         let mut current_cluster = start_cluster;
-        let cluster_offset = (offset / self.bytes_per_cluster as u64) as u32;
+        // Round 31 (Rattle prove): the skip count was
+        // `(offset / bytes_per_cluster) as u32`, truncating
+        // huge offsets back to low clusters, and a cyclic
+        // chain walked up to 2^32 steps. No valid chain is
+        // longer than the FAT, so past that is EOF.
+        let skip = offset / self.bytes_per_cluster as u64;
+        if skip > self.fat.lock().len() as u64 + 2 {
+            return Ok(0);
+        }
+        let cluster_offset = skip as u32;
         let byte_offset = (offset % self.bytes_per_cluster as u64) as usize;
         let mut bytes_read = 0;
         let mut buf_offset = 0;
@@ -438,6 +453,9 @@ impl Fat32Fs {
     /// (directory cluster, slot index within that cluster).
     /// `read_dir_entries` is the same scan without the location.
     fn scan_dir_entries(&self, cluster: u32) -> FsResult<Vec<(String, DirEntry, u32, usize)>> {
+        if self.bytes_per_cluster > 65536 || self.fat.lock().len() > 4194304 {
+            return Err(FsError::InvalidFilesystem);
+        }
         let mut entries = Vec::new();
         let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
         let mut current_cluster = cluster;
@@ -448,8 +466,8 @@ impl Fat32Fs {
         // `entries` Vec grew without bound — hang + heap exhaustion
         // from a bad disk. Same bound as `free_chain`/`free_chain_cached`:
         // no valid chain is longer than the FAT has entries.
-        let chain_bound = self.fat.lock().len() as u32 + 2;
-        let mut chain_steps = 0u32;
+        let chain_bound = self.fat.lock().len() + 2;
+        let mut chain_steps = 0usize;
 
         loop {
             if chain_steps >= chain_bound {
@@ -642,6 +660,9 @@ impl Fat32Fs {
 
     /// Lookup path
     fn lookup(&self, path: &str) -> FsResult<DirEntry> {
+        if path.len() > 4096 {
+            return Err(FsError::InvalidArgument);
+        }
         let components: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         let num_components = components.len();
         
@@ -680,7 +701,7 @@ impl Fat32Fs {
 
     /// Entry to cluster number
     fn entry_to_cluster(entry: &DirEntry) -> u32 {
-        ((entry.cluster_high as u32) << 16) | (entry.cluster_low as u32)
+        (entry.cluster_high as u32) * 65536 + (entry.cluster_low as u32)
     }
 
     // ---- Write support (Step 3) ----
@@ -1367,7 +1388,14 @@ impl Fat32Fs {
         if entry.attrs & ATTR_DIRECTORY != 0 {
             return Err(FsError::IsDirectory);
         }
-        let size = entry.size as usize;
+        // Round 31 (Rattle prove): cap the allocation at
+        // the chain capacity (fat entries x cluster size).
+        // A corrupt size of 4 GiB-1 on a small volume used
+        // to attempt a 4 GiB allocation up front; no valid
+        // chain can yield more than the cap.
+        let cap = self.fat.lock().len()
+            .saturating_mul(self.bytes_per_cluster as usize);
+        let size = (entry.size as usize).min(cap);
         let mut buf = vec![0u8; size];
         let start_cluster = Self::entry_to_cluster(&entry);
         let bytes_read = self.read_clusters(start_cluster, 0, &mut buf)?;
@@ -1564,6 +1592,13 @@ impl PagedFile {
         }
         let mut out = 0usize;
         while out < buf.len() && self.pos < self.size {
+            // Round 31: index was `(pos / bpc) as u32`,
+            // truncating for absurd pos/bpc. Unreachable
+            // via open_paged (size is a u32), refused here
+            // rather than wrapping to a low cluster.
+            if self.pos / bpc > 4294967295 {
+                break;
+            }
             let index = (self.pos / bpc) as u32;
             if !self.ensure_window(index)? {
                 break;
@@ -1791,6 +1826,12 @@ impl FileSystem for Fat32Fs {
     }
 
     fn read(&self, inode: INode, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
+        // Round 31 (Rattle prove, exFAT round-30 class):
+        // inode is the start cluster; above u32::MAX it
+        // truncated to a low cluster instead of refusing.
+        if inode.as_u64() > 4294967295 {
+            return Err(FsError::InvalidArgument);
+        }
         let cluster = inode.as_u64() as u32;
         self.read_clusters(cluster, offset, buf)
     }
@@ -1868,6 +1909,12 @@ impl FileSystem for Fat32Fs {
     }
 
     fn lookup(&self, parent: INode, name: &str) -> FsResult<INode> {
+        if name.len() > 1024 {
+            return Err(FsError::InvalidArgument);
+        }
+        if parent.as_u64() > 4294967295 {
+            return Err(FsError::InvalidArgument);
+        }
         let parent_cluster = parent.as_u64() as u32;
         let entry = self.find_entry(parent_cluster, name)?;
         let cluster = Self::entry_to_cluster(&entry);
@@ -1928,6 +1975,9 @@ impl FileSystem for Fat32Fs {
     }
 
     fn read_dir(&self, inode: INode) -> FsResult<Vec<(String, INode)>> {
+        if inode.as_u64() > 4294967295 {
+            return Err(FsError::InvalidArgument);
+        }
         let cluster = inode.as_u64() as u32;
         let entries = self.read_dir_entries(cluster)?;
         

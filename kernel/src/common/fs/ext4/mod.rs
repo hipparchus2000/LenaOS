@@ -89,6 +89,23 @@ const S_IFMT: u16 = 0xF000;
 const S_IFREG: u16 = 0x8000;
 const S_IFDIR: u16 = 0x4000;
 const S_IFLNK: u16 = 0xA000;
+const S_IFCHR: u16 = 0x2000;
+const S_IFBLK: u16 = 0x6000;
+const S_IFIFO: u16 = 0x1000;
+const S_IFSOCK: u16 = 0xC000;
+
+/// Caps so a crafted image (cycling extent/dir blocks) cannot
+/// make a read walk allocate without bound (Rattle round 31).
+const MAX_EXTENTS: usize = 1048576;
+const MAX_DIR_ENTRIES: usize = 1048576;
+
+fn valid_block_size(block_size: u32) -> bool {
+    block_size == 1024 || block_size == 2048 || block_size == 4096
+}
+
+fn valid_inode_size(inode_size: u32) -> bool {
+    matches!(inode_size, 128 | 256 | 512 | 1024 | 2048 | 4096)
+}
 
 const FT_REG: u8 = 1;
 const FT_DIR: u8 = 2;
@@ -379,6 +396,10 @@ impl InodeInfo {
             S_IFREG => FileType::Regular,
             S_IFDIR => FileType::Directory,
             S_IFLNK => FileType::Symlink,
+            S_IFCHR => FileType::CharDevice,
+            S_IFBLK => FileType::BlockDevice,
+            S_IFIFO => FileType::Fifo,
+            S_IFSOCK => FileType::Socket,
             _ => FileType::Unknown,
         }
     }
@@ -393,13 +414,24 @@ impl Inner {
         self.device.block_size().max(512)
     }
 
+    /// Geometry re-validated per method (mount validated it,
+    /// but no method trusts a field combination blindly).
+    fn geometry_ok(&self) -> bool {
+        valid_block_size(self.block_size)
+            && valid_inode_size(self.inode_size)
+            && self.inode_size <= self.block_size
+            && (self.desc_size == 32 || self.desc_size == 64)
+            && self.inodes_per_group != 0
+            && self.blocks_per_group != 0
+    }
+
     /// Read `buf.len()` bytes at byte offset `off` (device-block
     /// granular read-modify for sub-device-block reads).
     fn read_bytes(&self, off: u64, buf: &mut [u8]) -> FsResult<()> {
         let dbs = self.dev_block_size() as u64;
         let mut done = 0usize;
         while done < buf.len() {
-            let pos = off + done as u64;
+            let pos = off.saturating_add(done as u64);
             let dev_block = pos / dbs;
             let within = (pos % dbs) as usize;
             let want = (buf.len() - done).min(dbs as usize - within);
@@ -423,7 +455,7 @@ impl Inner {
         let dbs = self.dev_block_size() as u64;
         let mut done = 0usize;
         while done < data.len() {
-            let pos = off + done as u64;
+            let pos = off.saturating_add(done as u64);
             let dev_block = pos / dbs;
             let within = (pos % dbs) as usize;
             let want = (data.len() - done).min(dbs as usize - within);
@@ -447,11 +479,17 @@ impl Inner {
     }
 
     fn read_block(&self, block: u64) -> FsResult<Vec<u8>> {
+        if !valid_block_size(self.block_size) {
+            return Err(FsError::InvalidFilesystem);
+        }
         if block >= self.blocks_count {
             return Err(FsError::IoError);
         }
         let mut buf = vec![0u8; self.block_size as usize];
-        self.read_bytes(block * self.block_size as u64, &mut buf)?;
+        self.read_bytes(
+            block.saturating_mul(self.block_size as u64),
+            &mut buf,
+        )?;
         Ok(buf)
     }
 
@@ -459,7 +497,7 @@ impl Inner {
         if block >= self.blocks_count || data.len() != self.block_size as usize {
             return Err(FsError::IoError);
         }
-        self.write_bytes(block * self.block_size as u64, data)
+        self.write_bytes(block.saturating_mul(self.block_size as u64), data)
     }
 
     fn flush(&self) -> FsResult<()> {
@@ -467,6 +505,9 @@ impl Inner {
     }
 
     fn free_blocks(&self) -> u64 {
+        if self.sb.len() < 348 {
+            return 0;
+        }
         rd32(&self.sb, 0x0C) as u64 | ((rd32(&self.sb, 0x158) as u64) << 32)
     }
     fn set_free_blocks(&mut self, v: u64) {
@@ -493,16 +534,24 @@ impl Inner {
     }
 
     fn group_desc(&self, group: u32) -> FsResult<Vec<u8>> {
-        let byte_off = self.gdt_block() * self.block_size as u64
-            + group as u64 * self.desc_size as u64;
+        if !self.geometry_ok() || group >= self.groups {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let byte_off = self
+            .gdt_block()
+            .saturating_mul(self.block_size as u64)
+            .saturating_add(group as u64 * self.desc_size as u64);
         let mut buf = vec![0u8; self.desc_size as usize];
         self.read_bytes(byte_off, &mut buf)?;
         Ok(buf)
     }
 
     fn gd_block_bitmap(&self, gd: &[u8]) -> u64 {
+        if gd.len() < 4 {
+            return 0;
+        }
         let lo = rd32(gd, 0) as u64;
-        let hi = if self.desc_size >= 64 {
+        let hi = if self.desc_size >= 64 && gd.len() >= 36 {
             rd32(gd, 32) as u64
         } else {
             0
@@ -510,8 +559,11 @@ impl Inner {
         lo | (hi << 32)
     }
     fn gd_inode_bitmap(&self, gd: &[u8]) -> u64 {
+        if gd.len() < 8 {
+            return 0;
+        }
         let lo = rd32(gd, 4) as u64;
-        let hi = if self.desc_size >= 64 {
+        let hi = if self.desc_size >= 64 && gd.len() >= 40 {
             rd32(gd, 36) as u64
         } else {
             0
@@ -519,8 +571,11 @@ impl Inner {
         lo | (hi << 32)
     }
     fn gd_inode_table(&self, gd: &[u8]) -> u64 {
+        if gd.len() < 12 {
+            return 0;
+        }
         let lo = rd32(gd, 8) as u64;
-        let hi = if self.desc_size >= 64 {
+        let hi = if self.desc_size >= 64 && gd.len() >= 44 {
             rd32(gd, 40) as u64
         } else {
             0
@@ -529,17 +584,30 @@ impl Inner {
     }
 
     fn read_inode(&self, num: u32) -> FsResult<InodeInfo> {
+        if !self.geometry_ok() {
+            return Err(FsError::InvalidFilesystem);
+        }
         if num == 0 || num > self.inodes_count {
             return Err(FsError::NotFound);
         }
         let group = (num - 1) / self.inodes_per_group;
         let index = (num - 1) % self.inodes_per_group;
+        if group >= self.groups {
+            return Err(FsError::InvalidFilesystem);
+        }
         let gd = self.group_desc(group)?;
         let table = self.gd_inode_table(&gd);
-        let off = table * self.block_size as u64
-            + index as u64 * self.inode_size as u64;
+        if table >= self.blocks_count {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let off = table
+            .saturating_mul(self.block_size as u64)
+            .saturating_add(index as u64 * self.inode_size as u64);
         let mut raw = vec![0u8; self.inode_size as usize];
         self.read_bytes(off, &mut raw)?;
+        if raw.len() < 128 {
+            return Err(FsError::InvalidFilesystem);
+        }
         let mode = rd16(&raw, 0);
         let size_lo = rd32(&raw, 4) as u64;
         let size = if mode & S_IFMT == S_IFREG {
@@ -563,12 +631,16 @@ impl Inner {
     /// All data extents of an inode (extent tree or indirect
     /// blocks), sorted by logical block. Holes are simply absent.
     fn extents_of(&self, inode: &InodeInfo) -> FsResult<Vec<Extent>> {
+        if !valid_block_size(self.block_size) || inode.raw.len() < 100 {
+            return Err(FsError::InvalidFilesystem);
+        }
         if inode.flags & EXT4_INLINE_DATA_FL != 0 {
             return Err(FsError::NotImplemented);
         }
         if inode.flags & EXT4_EXTENTS_FL != 0 {
             let mut out = Vec::new();
-            self.walk_extent_node(&inode.raw[40..100], inode, 0, &mut out)?;
+            let mut budget: u32 = 262144;
+            self.walk_extent_node(&inode.raw[40..100], inode, 0, &mut out, &mut budget)?;
             out.sort_by_key(|e| e.logical);
             return Ok(out);
         }
@@ -576,7 +648,7 @@ impl Inner {
         let mut out = Vec::new();
         let ptrs = self.block_size / 4;
         let mut push = |logical: u32, physical: u32, out: &mut Vec<Extent>| {
-            if physical != 0 {
+            if physical != 0 && out.len() < MAX_EXTENTS {
                 out.push(Extent {
                     logical,
                     physical: physical as u64,
@@ -591,21 +663,33 @@ impl Inner {
         if single != 0 {
             let blk = self.read_block(single as u64)?;
             for i in 0..ptrs {
-                push(12 + i, rd32(&blk, i as usize * 4), &mut out);
+                if blk.len() < i as usize * 4 + 4 {
+                    return Err(FsError::InvalidFilesystem);
+                }
+                push(12u32.saturating_add(i), rd32(&blk, i as usize * 4), &mut out);
             }
         }
         let double = rd32(&inode.raw, 40 + 52);
         if double != 0 {
             let blk = self.read_block(double as u64)?;
             for i in 0..ptrs {
+                if blk.len() < i as usize * 4 + 4 {
+                    return Err(FsError::InvalidFilesystem);
+                }
                 let inner = rd32(&blk, i as usize * 4);
                 if inner == 0 {
                     continue;
                 }
                 let iblk = self.read_block(inner as u64)?;
                 for j in 0..ptrs {
+                    if iblk.len() < j as usize * 4 + 4 {
+                        return Err(FsError::InvalidFilesystem);
+                    }
                     push(
-                        12 + ptrs + i * ptrs + j,
+                        12u32
+                            .saturating_add(ptrs)
+                            .saturating_add(i.saturating_mul(ptrs))
+                            .saturating_add(j),
                         rd32(&iblk, j as usize * 4),
                         &mut out,
                     );
@@ -623,10 +707,15 @@ impl Inner {
         inode: &InodeInfo,
         depth_guard: u32,
         out: &mut Vec<Extent>,
+        budget: &mut u32,
     ) -> FsResult<()> {
         if depth_guard > 5 || node.len() < 12 || rd16(node, 0) != EXTENT_MAGIC {
             return Err(FsError::InvalidFilesystem);
         }
+        if out.len() >= MAX_EXTENTS || *budget == 0 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        *budget -= 1;
         let entries = rd16(node, 2) as usize;
         let depth = rd16(node, 6);
         if 12 + entries * 12 > node.len() {
@@ -658,7 +747,7 @@ impl Inner {
             } else {
                 let leaf = rd32(e, 4) as u64 | ((rd16(e, 8) as u64) << 32);
                 let blk = self.read_block(leaf)?;
-                self.walk_extent_node(&blk, inode, depth_guard + 1, out)?;
+                self.walk_extent_node(&blk, inode, depth_guard + 1, out, budget)?;
             }
         }
         Ok(())
@@ -666,12 +755,16 @@ impl Inner {
 
     /// Physical block for a logical block, or None for a hole.
     fn map_block(extents: &[Extent], logical: u32) -> Option<u64> {
-        for e in extents {
-            if logical >= e.logical && logical < e.logical + e.len {
+        for _ei in 0..extents.len() {
+            let e = &extents[_ei];
+            if logical >= e.logical && logical - e.logical < e.len {
                 if e.physical == 0 {
                     return None; // uninitialized extent
                 }
-                return Some(e.physical + (logical - e.logical) as u64);
+                return Some(
+                    e.physical
+                        .saturating_add((logical - e.logical) as u64),
+                );
             }
         }
         None
@@ -683,62 +776,98 @@ impl Inner {
         offset: u64,
         buf: &mut [u8],
     ) -> FsResult<usize> {
-        if offset >= inode.size {
+        if !valid_block_size(self.block_size) || inode.raw.len() < 100 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        if offset >= inode.size || buf.is_empty() {
             return Ok(0);
         }
-        let want = ((inode.size - offset) as usize).min(buf.len());
+        // Mask before cast: cap by the buffer first. A logical
+        // block past u32 is a hole (zeroes), never a wrap to
+        // logical 0.
+        let want = ((inode.size - offset).min(buf.len() as u64)) as usize;
         // Fast symlink target lives in i_block.
         if inode.is_link()
             && inode.flags & EXT4_EXTENTS_FL == 0
             && rd32(&inode.raw, 28) == 0
             && inode.size <= 60
         {
-            let start = offset as usize;
+            let start = offset.min(59) as usize;
+            if 40 + start + want > inode.raw.len() {
+                return Err(FsError::InvalidFilesystem);
+            }
             buf[..want].copy_from_slice(&inode.raw[40 + start..40 + start + want]);
             return Ok(want);
         }
         let extents = self.extents_of(inode)?;
         let bs = self.block_size as u64;
         let mut done = 0usize;
-        while done < want {
-            let pos = offset + done as u64;
-            let logical = (pos / bs) as u32;
-            let within = (pos % bs) as usize;
+        for _step in 0..=want {
+            if done >= want {
+                break;
+            }
+            let pos = offset.saturating_add(done as u64);
+            let logical64 = pos / bs;
+            let within = ((pos % bs).min(bs - 1)) as usize;
             let chunk = (want - done).min(self.block_size as usize - within);
-            match Self::map_block(&extents, logical) {
+            if chunk == 0 {
+                break;
+            }
+            let phys = if logical64 > u32::MAX as u64 {
+                None
+            } else {
+                Self::map_block(&extents, (logical64 & 0xFFFF_FFFF) as u32)
+            };
+            match phys {
                 Some(phys) => {
                     let blk = self.read_block(phys)?;
+                    if blk.len() < within + chunk {
+                        return Err(FsError::IoError);
+                    }
                     buf[done..done + chunk]
                         .copy_from_slice(&blk[within..within + chunk]);
                 }
                 None => {
-                    for b in &mut buf[done..done + chunk] {
-                        *b = 0;
+                    for _bi in 0..chunk {
+                        buf[done + _bi] = 0;
                     }
                 }
             }
             done += chunk;
         }
-        Ok(want)
+        Ok(done)
     }
 
     /// Directory entries (name bytes, inode, file_type), linear
     /// scan. Skips ".", "..", deleted entries, the metadata_csum
     /// tail, dx_root index data and dx interior nodes.
     fn dir_entries(&self, dir: &InodeInfo) -> FsResult<Vec<(Vec<u8>, u32, u8)>> {
+        if !valid_block_size(self.block_size) {
+            return Err(FsError::InvalidFilesystem);
+        }
         if !dir.is_dir() {
             return Err(FsError::NotDirectory);
         }
         let extents = self.extents_of(dir)?;
-        let blocks = (dir.size / self.block_size as u64) as u32;
+        // A directory cannot have more blocks than the
+        // filesystem (cycling extents otherwise walk for the
+        // size field's full range); entries are capped too.
+        let blocks64 = dir.size / self.block_size as u64;
+        if blocks64 > self.blocks_count || blocks64 > 1048576 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let blocks = (blocks64 & 0xFFFF_FFFF) as u32;
         let indexed = dir.flags & EXT4_INDEX_FL != 0;
         let mut out = Vec::new();
         for logical in 0..blocks {
+            if out.len() >= MAX_DIR_ENTRIES {
+                return Err(FsError::InvalidFilesystem);
+            }
             let Some(phys) = Self::map_block(&extents, logical) else {
                 continue;
             };
             let blk = self.read_block(phys)?;
-            self.parse_dir_block(&blk, indexed && logical == 0, &mut out);
+            self.parse_dir_block(&blk, indexed && logical == 0, &mut out)?;
         }
         Ok(out)
     }
@@ -748,15 +877,22 @@ impl Inner {
         blk: &[u8],
         is_dx_root: bool,
         out: &mut Vec<(Vec<u8>, u32, u8)>,
-    ) {
+    ) -> FsResult<()> {
+        if out.len() > MAX_DIR_ENTRIES {
+            return Err(FsError::InvalidFilesystem);
+        }
         let bs = blk.len();
         let mut off = 0usize;
-        while off + 8 <= bs {
+        // Counted loop: each entry advances at least 8 bytes.
+        for _step in 0..=(bs / 8) {
+            if off > bs || bs - off < 8 {
+                break;
+            }
             let inode = rd32(blk, off);
             let rec_len = rd16(blk, off + 4) as usize;
             let name_len = blk[off + 6] as usize;
             let ftype = blk[off + 7];
-            if rec_len < 8 || rec_len % 4 != 0 || off + rec_len > bs {
+            if rec_len < 8 || rec_len % 4 != 0 || off.saturating_add(rec_len) > bs {
                 break;
             }
             if inode == 0 && rec_len == bs && off == 0 {
@@ -766,16 +902,20 @@ impl Inner {
                 break; // checksum tail
             }
             if inode != 0 && name_len > 0 && 8 + name_len <= rec_len {
+                if out.len() >= MAX_DIR_ENTRIES {
+                    return Err(FsError::InvalidFilesystem);
+                }
                 let name = &blk[off + 8..off + 8 + name_len];
                 if name != b"." && name != b".." {
                     out.push((name.to_vec(), inode, ftype));
                 }
             }
-            off += rec_len;
+            off = off.saturating_add(rec_len).min(bs);
             if is_dx_root && off >= 24 {
                 break; // rest of block 0 is the dx index
             }
         }
+        Ok(())
     }
 
     fn lookup_in(&self, dir: &InodeInfo, name: &[u8]) -> FsResult<Option<u32>> {
@@ -803,7 +943,7 @@ impl Inner {
             .filter(|c| !c.is_empty() && *c != ".")
             .map(String::from)
             .collect();
-        let mut hops = 0;
+        let mut hops: u32 = 0;
         let mut i = 0;
         while i < components.len() {
             let comp = components[i].clone();
@@ -825,7 +965,7 @@ impl Inner {
             let child = self.read_inode(child_num)?;
             let is_final = i == components.len() - 1;
             if child.is_link() && (!is_final || follow_final) {
-                hops += 1;
+                hops = hops.saturating_add(1);
                 if hops > 8 {
                     return Err(FsError::InvalidArgument);
                 }
@@ -888,9 +1028,12 @@ impl Ext4Fs {
     /// Probe and mount. `origin` describes where the partition was
     /// found (device/partition) for reporting.
     pub fn new(device: Box<dyn BlockDevice>, origin: String) -> FsResult<Self> {
+        if device.block_size() < 512 || device.block_size() > 1048576 {
+            return Err(FsError::InvalidFilesystem);
+        }
         let mut sb = vec![0u8; 1024];
         // Superblock at byte 1024; device blocks are >=512.
-        let dbs = device.block_size().max(512);
+        let dbs = device.block_size();
         let mut raw = vec![0u8; dbs * 4];
         device
             .read_blocks(1024 / dbs as u64, 4, &mut raw)
@@ -901,7 +1044,7 @@ impl Ext4Fs {
         }
         let log_block_size = rd32(&sb, 0x18);
         if log_block_size > 2 {
-            println!("[ext4] {}: block size {} unsupported", origin, 1024 << log_block_size);
+            println!("[ext4] {}: log_block_size {} unsupported", origin, log_block_size);
             return Err(FsError::InvalidFilesystem);
         }
         let block_size = 1024u32 << log_block_size;
@@ -926,8 +1069,11 @@ impl Ext4Fs {
             return Err(FsError::InvalidFilesystem);
         }
         let rev = rd32(&sb, 0x4C);
+        if rev > 1 {
+            return Err(FsError::InvalidFilesystem);
+        }
         let inode_size = if rev >= 1 { rd16(&sb, 0x58) as u32 } else { 128 };
-        if !(128..=4096).contains(&inode_size) || !inode_size.is_power_of_two() {
+        if !valid_inode_size(inode_size) || inode_size > block_size {
             return Err(FsError::InvalidFilesystem);
         }
         let desc_size = if feature_incompat & INCOMPAT_64BIT != 0 {
@@ -948,14 +1094,19 @@ impl Ext4Fs {
         if blocks_count == 0
             || inodes_count == 0
             || blocks_per_group == 0
+            || blocks_per_group > block_size * 8
             || inodes_per_group == 0
+            || inodes_per_group > block_size * 8
+            || first_data_block != if block_size == 1024 { 1 } else { 0 }
+            || first_data_block as u64 >= blocks_count
         {
             return Err(FsError::InvalidFilesystem);
         }
-        let groups = ((blocks_count - first_data_block as u64)
-            + blocks_per_group as u64
-            - 1)
-            / blocks_per_group as u64;
+        // Checked above: first_data_block < blocks_count, so
+        // the subtraction cannot underflow (it panicked with
+        // overflow checks on a crafted first_data_block).
+        let groups = (blocks_count - first_data_block as u64)
+            .div_ceil(blocks_per_group as u64);
         if groups == 0 || groups > 1_000_000 {
             return Err(FsError::InvalidFilesystem);
         }
@@ -1044,6 +1195,7 @@ impl Ext4Fs {
                     if let Ok(extents) = inner.extents_of(&jinode) {
                         if let Some(phys) = Inner::map_block(&extents, 0) {
                             if let Ok(blk) = inner.read_block(phys) {
+                                if blk.len() >= 32 {
                                 // jbd2 superblock: magic BE at 0,
                                 // s_start BE at offset 28.
                                 let magic = u32::from_be_bytes([
@@ -1057,6 +1209,7 @@ impl Ext4Fs {
                                     inner.ro_reason =
                                         "journal not empty — boot Linux to replay it";
                                 }
+                                }
                             }
                         }
                     }
@@ -1068,7 +1221,7 @@ impl Ext4Fs {
             "[ext4] {} label='{}' {} MiB, {} groups, block {} inode {}, {}",
             inner.origin,
             inner.label,
-            inner.blocks_count * inner.block_size as u64 / (1024 * 1024),
+            inner.blocks_count.saturating_mul(inner.block_size as u64) / (1024 * 1024),
             inner.groups,
             inner.block_size,
             inner.inode_size,
@@ -1100,11 +1253,11 @@ impl Ext4Fs {
     }
     pub fn total_bytes(&self) -> u64 {
         let i = self.inner.lock();
-        i.blocks_count * i.block_size as u64
+        i.blocks_count.saturating_mul(i.block_size as u64)
     }
     pub fn free_bytes(&self) -> u64 {
         let i = self.inner.lock();
-        i.free_blocks() * i.block_size as u64
+        i.free_blocks().saturating_mul(i.block_size as u64)
     }
 
     pub fn read_file(&self, path: &str) -> FsResult<Vec<u8>> {
@@ -1203,34 +1356,51 @@ impl Ext4PagedFile {
         self.pos = offset.min(self.size);
     }
     pub fn read(&mut self, buf: &mut [u8]) -> FsResult<usize> {
-        if self.pos >= self.size {
+        if self.pos >= self.size || buf.is_empty() {
             return Ok(0);
         }
-        let want = ((self.size - self.pos) as usize).min(buf.len());
+        let want = ((self.size - self.pos).min(buf.len() as u64)) as usize;
         let inner = self.fs.inner.lock();
+        if !valid_block_size(inner.block_size) {
+            return Err(FsError::InvalidFilesystem);
+        }
         let bs = inner.block_size as u64;
         let mut done = 0usize;
-        while done < want {
-            let pos = self.pos + done as u64;
-            let logical = (pos / bs) as u32;
-            let within = (pos % bs) as usize;
+        for _step in 0..=want {
+            if done >= want {
+                break;
+            }
+            let pos = self.pos.saturating_add(done as u64);
+            let logical64 = pos / bs;
+            let within = ((pos % bs).min(bs - 1)) as usize;
             let chunk = (want - done).min(inner.block_size as usize - within);
-            match Inner::map_block(&self.extents, logical) {
+            if chunk == 0 {
+                break;
+            }
+            let phys = if logical64 > u32::MAX as u64 {
+                None
+            } else {
+                Inner::map_block(&self.extents, (logical64 & 0xFFFF_FFFF) as u32)
+            };
+            match phys {
                 Some(phys) => {
                     let blk = inner.read_block(phys)?;
+                    if blk.len() < within + chunk {
+                        return Err(FsError::IoError);
+                    }
                     buf[done..done + chunk]
                         .copy_from_slice(&blk[within..within + chunk]);
                 }
                 None => {
-                    for b in &mut buf[done..done + chunk] {
-                        *b = 0;
+                    for _bi in 0..chunk {
+                        buf[done + _bi] = 0;
                     }
                 }
             }
             done += chunk;
         }
-        self.pos += want as u64;
-        Ok(want)
+        self.pos = self.pos.saturating_add(done as u64);
+        Ok(done)
     }
     pub fn read_exact(&mut self, buf: &mut [u8]) -> FsResult<()> {
         let mut done = 0;
@@ -2785,6 +2955,15 @@ impl Ext4Fs {
     }
 }
 
+fn ext4_inode_num(inode: INode) -> FsResult<u32> {
+    // No u64 -> u32 truncation aliasing (2^32+2 was root).
+    if inode.as_u64() > u32::MAX as u64 {
+        Err(FsError::NotFound)
+    } else {
+        Ok((inode.as_u64() & 0xFFFF_FFFF) as u32)
+    }
+}
+
 impl FileSystem for Ext4Fs {
     fn name(&self) -> &str {
         "ext4"
@@ -2794,7 +2973,7 @@ impl FileSystem for Ext4Fs {
     }
     fn read_metadata(&self, inode: INode) -> FsResult<Metadata> {
         let inner = self.inner.lock();
-        let info = inner.read_inode(inode.as_u64() as u32)?;
+        let info = inner.read_inode(ext4_inode_num(inode)?)?;
         let mode = info.mode;
         Ok(Metadata {
             file_type: info.file_type(),
@@ -2810,14 +2989,29 @@ impl FileSystem for Ext4Fs {
                 other_write: mode & 0o002 != 0,
                 other_execute: mode & 0o001 != 0,
             },
-            created: rd32(&info.raw, 144) as u64,
-            modified: rd32(&info.raw, 16) as u64,
-            accessed: rd32(&info.raw, 8) as u64,
+            // crtime lives in the rev>=1 extra area; a
+            // 128-byte inode (mkfs -I 128, rev 0) has none —
+            // reading it panicked. Report 0 there.
+            created: if info.raw.len() >= 148 {
+                rd32(&info.raw, 144) as u64
+            } else {
+                0
+            },
+            modified: if info.raw.len() >= 20 {
+                rd32(&info.raw, 16) as u64
+            } else {
+                0
+            },
+            accessed: if info.raw.len() >= 12 {
+                rd32(&info.raw, 8) as u64
+            } else {
+                0
+            },
             uid: info.uid,
             gid: info.gid,
             nlink: info.links as u32,
             block_size: inner.block_size,
-            blocks: info.size.div_ceil(inner.block_size as u64),
+            blocks: info.size.div_ceil(inner.block_size.max(1) as u64),
         })
     }
     fn write_metadata(&self, _inode: INode, _metadata: &Metadata) -> FsResult<()> {
@@ -2825,7 +3019,7 @@ impl FileSystem for Ext4Fs {
     }
     fn read(&self, inode: INode, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
         let inner = self.inner.lock();
-        let info = inner.read_inode(inode.as_u64() as u32)?;
+        let info = inner.read_inode(ext4_inode_num(inode)?)?;
         inner.read_inode_bytes(&info, offset, buf)
     }
     fn write(&self, _inode: INode, _offset: u64, _buf: &[u8]) -> FsResult<usize> {
@@ -2834,7 +3028,7 @@ impl FileSystem for Ext4Fs {
     }
     fn lookup(&self, parent: INode, name: &str) -> FsResult<INode> {
         let inner = self.inner.lock();
-        let dir = inner.read_inode(parent.as_u64() as u32)?;
+        let dir = inner.read_inode(ext4_inode_num(parent)?)?;
         inner
             .lookup_in(&dir, name.as_bytes())?
             .map(|n| INode::new(n as u64))
@@ -2848,7 +3042,7 @@ impl FileSystem for Ext4Fs {
     }
     fn read_dir(&self, inode: INode) -> FsResult<Vec<(String, INode)>> {
         let inner = self.inner.lock();
-        let dir = inner.read_inode(inode.as_u64() as u32)?;
+        let dir = inner.read_inode(ext4_inode_num(inode)?)?;
         Ok(inner
             .dir_entries(&dir)?
             .into_iter()

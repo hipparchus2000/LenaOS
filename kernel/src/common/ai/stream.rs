@@ -50,6 +50,10 @@ pub enum StreamError {
     UnknownTensorType,
     /// The cluster chain ended before the tensor's bytes did.
     TensorTruncated,
+    /// A weight (or dot total) was NaN/inf: rejected at
+    /// load/dequant rather than silently clamped
+    /// (round 31, Jeff decision).
+    NonFiniteWeight,
 }
 
 impl fmt::Display for StreamError {
@@ -64,6 +68,9 @@ impl fmt::Display for StreamError {
             }
             StreamError::TensorTruncated => {
                 f.write_str("tensor data ends before the tensor does")
+            }
+            StreamError::NonFiniteWeight => {
+                f.write_str("tensor contains a non-finite weight")
             }
         }
     }

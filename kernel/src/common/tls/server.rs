@@ -46,43 +46,143 @@ pub struct ServerIdentity {
     pub spki_pin: String,
 }
 
-fn base64(data: &[u8]) -> String {
-    const ALPHABET: &[u8] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+fn base64_char(idx: usize) -> &'static str
+{
+    match idx {
+        0 => "A",
+        1 => "B",
+        2 => "C",
+        3 => "D",
+        4 => "E",
+        5 => "F",
+        6 => "G",
+        7 => "H",
+        8 => "I",
+        9 => "J",
+        10 => "K",
+        11 => "L",
+        12 => "M",
+        13 => "N",
+        14 => "O",
+        15 => "P",
+        16 => "Q",
+        17 => "R",
+        18 => "S",
+        19 => "T",
+        20 => "U",
+        21 => "V",
+        22 => "W",
+        23 => "X",
+        24 => "Y",
+        25 => "Z",
+        26 => "a",
+        27 => "b",
+        28 => "c",
+        29 => "d",
+        30 => "e",
+        31 => "f",
+        32 => "g",
+        33 => "h",
+        34 => "i",
+        35 => "j",
+        36 => "k",
+        37 => "l",
+        38 => "m",
+        39 => "n",
+        40 => "o",
+        41 => "p",
+        42 => "q",
+        43 => "r",
+        44 => "s",
+        45 => "t",
+        46 => "u",
+        47 => "v",
+        48 => "w",
+        49 => "x",
+        50 => "y",
+        51 => "z",
+        52 => "0",
+        53 => "1",
+        54 => "2",
+        55 => "3",
+        56 => "4",
+        57 => "5",
+        58 => "6",
+        59 => "7",
+        60 => "8",
+        61 => "9",
+        62 => "+",
+        63 => "/",
+        _ => "=",
+    }
+}
+
+fn hex_char(idx: usize) -> &'static str
+{
+    match idx {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "A",
+        11 => "B",
+        12 => "C",
+        13 => "D",
+        14 => "E",
+        15 => "F",
+        _ => "0",
+    }
+}
+
+fn base64(data: &[u8]) -> String
+{
     let mut out = String::new();
-    for chunk in data.chunks(3) {
+    // Counted loop (round 31): same output as chunks(3), but the
+    // invariant length out = i * 4 is stateable. LenaOS mirrors.
+    let n = (data.len() + 2) / 3;
+    for i in 0..n {
+        let start = i * 3;
         let b = [
-            chunk[0] as u32,
-            *chunk.get(1).unwrap_or(&0) as u32,
-            *chunk.get(2).unwrap_or(&0) as u32,
+            data[start] as u32,
+            *data.get(start + 1).unwrap_or(&0) as u32,
+            *data.get(start + 2).unwrap_or(&0) as u32,
         ];
-        let n = (b[0] << 16) | (b[1] << 8) | b[2];
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(n >> 6) as usize & 63] as char
+        let chunk_len = (data.len() - start).min(3);
+        let v = (b[0] << 16) | (b[1] << 8) | b[2];
+        // push_str of 1-char slices (round 31): length-exact
+        // for the prover, same bytes as push(char).
+        out.push_str(base64_char((v >> 18) as usize & 63));
+        out.push_str(base64_char((v >> 12) as usize & 63));
+        if chunk_len > 1 {
+            out.push_str(base64_char((v >> 6) as usize & 63));
         } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[n as usize & 63] as char
+            out.push_str("=");
+        }
+        if chunk_len > 2 {
+            out.push_str(base64_char(v as usize & 63));
         } else {
-            '='
-        });
+            out.push_str("=");
+        }
     }
     out
 }
 
 fn der_len(out: &mut Vec<u8>, len: usize) {
     if len < 0x80 {
-        out.push(len as u8);
+        out.push((len & 0xff) as u8);
     } else if len < 0x100 {
         out.push(0x81);
-        out.push(len as u8);
+        out.push((len & 0xff) as u8);
     } else {
         out.push(0x82);
-        out.push((len >> 8) as u8);
-        out.push(len as u8);
+        out.push(((len >> 8) & 0xff) as u8);
+        out.push((len & 0xff) as u8);
     }
 }
 
@@ -193,6 +293,9 @@ pub fn identity_from_private_key(private_key: &[u8; 32]) -> Option<ServerIdentit
         ),
     ]);
 
+    if spki.len() >= 2305843009213693952 {
+        return None; // SHA-256 length-field limit; unreachable in memory
+    }
     let spki_pin = base64(&sha256::hash(&spki));
 
     let tbs = der_seq(&[
@@ -206,6 +309,9 @@ pub fn identity_from_private_key(private_key: &[u8; 32]) -> Option<ServerIdentit
         der_tlv(0xA3, &extensions), // [3] extensions
     ]);
 
+    if tbs.len() >= 2305843009213693952 {
+        return None;
+    }
     let digest = sha256::hash(&tbs);
     let (r, s) = ecdsa::sign_p256(private_key, &digest)?;
     let signature = der_seq(&[der_int(&r), der_int(&s)]);
@@ -230,14 +336,19 @@ pub fn generate_identity() -> ServerIdentity {
 
 /// SHA-256 fingerprint of a certificate, colon-separated hex —
 /// the form viewers display for verification.
-pub fn fingerprint(cert_der: &[u8]) -> String {
+pub fn fingerprint(cert_der: &[u8]) -> String
+{
     let hash = sha256::hash(cert_der);
     let mut out = String::with_capacity(32 * 3);
-    for (i, byte) in hash.iter().enumerate() {
-        if i > 0 {
-            out.push(':');
-        }
-        out.push_str(&alloc::format!("{:02X}", byte));
+    // Counted loop + manual hex (round 31): same output as the
+    // enumerate/format! form, invariant length out = i * 3 - 1
+    // (i > 0) is stateable. LenaOS mirrors.
+    out.push_str(hex_char((hash[0] >> 4) as usize));
+    out.push_str(hex_char(hash[0] as usize & 15));
+    for i in 1..32 {
+        out.push_str(":");
+        out.push_str(hex_char((hash[i] >> 4) as usize));
+        out.push_str(hex_char(hash[i] as usize & 15));
     }
     out
 }
@@ -588,14 +699,11 @@ impl TlsServerSession {
         if ct.len() > MAX_PLAINTEXT_RECORD_LEN + 1 {
             return Err(TlsError::RecordOverflow);
         }
-        let mut end = ct.len();
-        while end > 0 && ct[end - 1] == 0 {
-            end -= 1;
+        // Inner plaintext is content || type || zero padding.
+        match ct.iter().rposition(|&b| b != 0) {
+            Some(i) => Ok((ct[i], ct[..i].to_vec())),
+            None => Err(TlsError::InvalidMessage),
         }
-        if end == 0 {
-            return Err(TlsError::InvalidMessage);
-        }
-        Ok((ct[end - 1], ct[..end - 1].to_vec()))
     }
 
     /// Encrypt into one or more records (plaintext chunked at
@@ -608,12 +716,19 @@ impl TlsServerSession {
         plaintext: &[u8],
     ) -> Vec<u8> {
         let mut out = Vec::with_capacity(plaintext.len() + 64);
-        let chunks: Vec<&[u8]> = if plaintext.is_empty() {
-            alloc::vec![&[]]
+        // Counted chunk loop (Rattle round 31): same records as
+        // chunks(MAX_PLAINTEXT_RECORD_LEN) with one empty record
+        // for empty plaintext, loop invariant stateable there.
+        let nchunks = if plaintext.is_empty() {
+            1
         } else {
-            plaintext.chunks(MAX_PLAINTEXT_RECORD_LEN).collect()
+            (plaintext.len() + MAX_PLAINTEXT_RECORD_LEN - 1)
+                / MAX_PLAINTEXT_RECORD_LEN
         };
-        for chunk in chunks {
+        for ci in 0..nchunks {
+            let start = ci * MAX_PLAINTEXT_RECORD_LEN;
+            let end = (start + MAX_PLAINTEXT_RECORD_LEN).min(plaintext.len());
+            let chunk = &plaintext[start..end];
             let mut inner = chunk.to_vec();
             inner.push(inner_type);
             let (key, iv, seq) = if handshake_keys {
@@ -627,7 +742,7 @@ impl TlsServerSession {
             };
             let aad = record_header(
                 ContentType::ApplicationData,
-                (inner.len() + 16) as u16,
+                ((inner.len() + 16) & 0xffff) as u16,
             );
             let tag = ChaCha20Poly1305::encrypt_in_place(
                 &key,
@@ -707,6 +822,9 @@ impl TlsServerSession {
                 }
                 // Verify client Finished over CH..server Finished
                 // (the transcript as it stands, before this msg).
+                if self.transcript.len() >= 2305843009213693952 {
+                    return Err(TlsError::InvalidMessage);
+                }
                 let key = finished_key(&self.client_hs_secret);
                 let expected = sha256::hmac(&key, &sha256::hash(&self.transcript));
                 if !crate::crypto::constant_time_eq(&expected, body) {
@@ -749,6 +867,16 @@ impl TlsServerSession {
     /// Certificate, CertificateVerify, Finished).
     fn process_client_hello(&mut self, body: &[u8]) -> Result<Vec<u8>, TlsError> {
         let hello = parse_client_hello(body)?;
+        // Bounds the transcript/certificate arithmetic below;
+        // generated identities are ~363 bytes, ClientHello is
+        // capped at MAX_HANDSHAKE_MSG_LEN by feed.
+        if body.len() > 1000000
+            || hello.session_id.len() > 32
+            || self.identity_cert.len() > 1000000
+            || self.transcript.len() > 1000000
+        {
+            return Err(TlsError::IllegalParameter);
+        }
         if !hello.offers_chacha {
             println!("[tls-server] client does not offer TLS_CHACHA20_POLY1305_SHA256");
             return Err(TlsError::UnsupportedCipherSuite);
@@ -773,7 +901,7 @@ impl TlsServerSession {
         let mut sh_body = Vec::new();
         sh_body.extend_from_slice(&0x0303u16.to_be_bytes());
         sh_body.extend_from_slice(&server_random);
-        sh_body.push(hello.session_id.len() as u8);
+        sh_body.push((hello.session_id.len() & 0xff) as u8);
         sh_body.extend_from_slice(&hello.session_id);
         sh_body.extend_from_slice(&0x1303u16.to_be_bytes()); // ChaCha20-Poly1305
         sh_body.push(0); // null compression
@@ -843,12 +971,15 @@ impl TlsServerSession {
         let signature = der_seq(&[der_int(&r), der_int(&s)]);
         let mut cv_body = Vec::new();
         cv_body.extend_from_slice(&0x0403u16.to_be_bytes()); // ecdsa_secp256r1_sha256
-        cv_body.extend_from_slice(&(signature.len() as u16).to_be_bytes());
+        cv_body.extend_from_slice(&((signature.len() & 0xffff) as u16).to_be_bytes());
         cv_body.extend_from_slice(&signature);
         let cert_verify = handshake_message(15, &cv_body);
         self.transcript.extend_from_slice(&cert_verify);
 
         // Finished.
+        if self.transcript.len() > 10000000 {
+            return Err(TlsError::HandshakeFailure);
+        }
         let verify_data = sha256::hmac(
             &finished_key(&self.server_hs_secret),
             &sha256::hash(&self.transcript),
@@ -856,6 +987,9 @@ impl TlsServerSession {
         let finished = handshake_message(20, &verify_data);
         self.transcript.extend_from_slice(&finished);
 
+        if self.transcript.len() > 10000000 {
+            return Err(TlsError::HandshakeFailure);
+        }
         // Application secrets from CH..server Finished.
         let derived = hkdf::derive_secret(
             &self.handshake_secret,
@@ -884,7 +1018,7 @@ impl TlsServerSession {
         let mut flight = Vec::new();
         flight.extend_from_slice(&record_header(
             ContentType::Handshake,
-            server_hello.len() as u16,
+            (server_hello.len() & 0xffff) as u16,
         ));
         flight.extend_from_slice(&server_hello);
         flight.extend_from_slice(&record_header(ContentType::ChangeCipherSpec, 1));
@@ -925,51 +1059,63 @@ struct ClientHelloInfo {
 /// must reject (RFC 8446 §4.1.2, §4.2).
 fn parse_client_hello(body: &[u8]) -> Result<ClientHelloInfo, TlsError> {
     let mut pos = 0usize;
-    let need = |pos: usize, n: usize| -> Result<(), TlsError> {
-        if body.len() < pos + n {
-            Err(TlsError::InvalidMessage)
-        } else {
-            Ok(())
-        }
-    };
-    need(pos, 2 + 32)?;
+    // Bounds checks inlined (Rattle round 31): the previous
+    // `need` closure was opaque to the prover at indexing sites.
+    if body.len() < pos + 2 + 32 {
+        return Err(TlsError::InvalidMessage);
+    }
     if u16::from_be_bytes([body[pos], body[pos + 1]]) != 0x0303 {
         return Err(TlsError::InvalidMessage); // legacy_version
     }
     pos += 2 + 32; // legacy_version + random
-    need(pos, 1)?;
+    if body.len() < pos + 1 {
+        return Err(TlsError::InvalidMessage);
+    }
     let session_id_len = body[pos] as usize;
     if session_id_len > 32 {
         return Err(TlsError::IllegalParameter);
     }
     pos += 1;
-    need(pos, session_id_len)?;
+    if body.len() < pos + session_id_len {
+        return Err(TlsError::InvalidMessage);
+    }
     let session_id = body[pos..pos + session_id_len].to_vec();
     pos += session_id_len;
-    need(pos, 2)?;
+    if body.len() < pos + 2 {
+        return Err(TlsError::InvalidMessage);
+    }
     let suites_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
     pos += 2;
     if suites_len < 2 || suites_len % 2 != 0 {
         return Err(TlsError::InvalidMessage);
     }
-    need(pos, suites_len)?;
+    if body.len() < pos + suites_len {
+        return Err(TlsError::InvalidMessage);
+    }
     let mut offers_chacha = false;
-    for i in (0..suites_len).step_by(2) {
+    for k in 0..suites_len / 2 {
+        let i = k * 2;
         if u16::from_be_bytes([body[pos + i], body[pos + i + 1]]) == 0x1303 {
             offers_chacha = true;
         }
     }
     pos += suites_len;
-    need(pos, 1)?;
+    if body.len() < pos + 1 {
+        return Err(TlsError::InvalidMessage);
+    }
     let compression_len = body[pos] as usize;
     pos += 1;
-    need(pos, compression_len)?;
+    if body.len() < pos + compression_len {
+        return Err(TlsError::InvalidMessage);
+    }
     // legacy_compression_methods must be exactly [null].
     if compression_len != 1 || body[pos] != 0 {
         return Err(TlsError::IllegalParameter);
     }
     pos += compression_len;
-    need(pos, 2)?;
+    if body.len() < pos + 2 {
+        return Err(TlsError::InvalidMessage);
+    }
     let exts_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
     pos += 2;
     if pos + exts_len != body.len() {
@@ -1009,7 +1155,8 @@ fn parse_client_hello(body: &[u8]) -> Result<ClientHelloInfo, TlsError> {
                 {
                     return Err(TlsError::InvalidMessage);
                 }
-                for i in (0..data[0] as usize).step_by(2) {
+                for k in 0..data[0] as usize / 2 {
+                    let i = k * 2;
                     if u16::from_be_bytes([data[1 + i], data[2 + i]]) == 0x0304 {
                         info.offers_tls13 = true;
                     }
@@ -1061,7 +1208,8 @@ fn parse_client_hello(body: &[u8]) -> Result<ClientHelloInfo, TlsError> {
                 {
                     return Err(TlsError::InvalidMessage);
                 }
-                for i in (0..data.len() - 2).step_by(2) {
+                for k in 0..(data.len() - 2) / 2 {
+                    let i = k * 2;
                     supported_groups
                         .push(u16::from_be_bytes([data[2 + i], data[3 + i]]));
                 }
@@ -1074,7 +1222,8 @@ fn parse_client_hello(body: &[u8]) -> Result<ClientHelloInfo, TlsError> {
                 {
                     return Err(TlsError::InvalidMessage);
                 }
-                for i in (0..data.len() - 2).step_by(2) {
+                for k in 0..(data.len() - 2) / 2 {
+                    let i = k * 2;
                     if u16::from_be_bytes([data[2 + i], data[3 + i]]) == 0x0403 {
                         info.offers_ecdsa_p256 = true;
                     }

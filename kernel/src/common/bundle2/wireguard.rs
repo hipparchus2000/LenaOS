@@ -41,6 +41,27 @@ pub const DEFAULT_PORT: u16 = 51820;
 const CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
 const IDENTIFIER: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
 const LABEL_MAC1: &[u8] = b"mac1----";
+/// WireGuard REJECT_AFTER_MESSAGES (2^64 - 2^13 - 1):
+/// transport counters at or above this are refused in
+/// both directions, so the AEAD nonce (the counter)
+/// can never wrap and repeat under one session key.
+pub const REJECT_AFTER_MESSAGES: u64 = u64::MAX - 8191;
+
+/// Parse "a.b.c.d[/prefix]" with prefix validated to
+/// 0..=32. None on any malformed part, so callers can
+/// reject the whole value instead of silently keeping
+/// or clamping pieces of it.
+fn parse_allowed(allowed: &str) -> Option<(Ipv4Address, u8)> {
+    if let Some((ip, prefix)) = allowed.split_once('/') {
+        let prefix: u8 = prefix.parse().ok()?;
+        if prefix > 32 {
+            return None;
+        }
+        Some((parse_ipv4(ip)?, prefix))
+    } else {
+        Some((parse_ipv4(allowed)?, 32))
+    }
+}
 
 // ---- Noise primitives (BLAKE2s HMAC/HKDF) ----
 
@@ -125,6 +146,7 @@ struct Session {
     send_counter: u64,
     replay_max: u64,
     replay_window: [u64; 32], // 2048 bits
+    replay_started: bool,     // per-session, not global rx count
     endpoint: Option<(Ipv4Address, Port)>,
     established_ms: u64,
     last_rx_ms: u64,
@@ -176,7 +198,10 @@ pub fn init() {
     let kv = read_kv(CONFIG);
     let mut st = STATE.lock();
     st.enabled = kv_get(&kv, "enabled") == Some("1");
-    st.port = kv_get(&kv, "port").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_PORT);
+    st.port = kv_get(&kv, "port")
+        .and_then(|v| v.parse().ok())
+        .filter(|&p| p != 0)
+        .unwrap_or(DEFAULT_PORT);
     if let Some(priv_b64) = kv_get(&kv, "private_key") {
         if let Some(bytes) = b64_decode(priv_b64) {
             if bytes.len() == 32 {
@@ -200,14 +225,16 @@ pub fn init() {
         }
     }
     if let Some(allowed) = kv_get(&kv, "allowed_ips") {
-        if let Some((ip, prefix)) = allowed.split_once('/') {
-            if let Some(ip) = parse_ipv4(ip) {
-                st.allowed_ip = ip;
-                st.allowed_prefix = prefix.parse().unwrap_or(32);
-            }
-        } else if let Some(ip) = parse_ipv4(allowed) {
+        if let Some((ip, prefix)) = parse_allowed(allowed) {
             st.allowed_ip = ip;
-            st.allowed_prefix = 32;
+            st.allowed_prefix = prefix;
+        }
+    }
+    // Persisted handshake timestamp: a captured initiation
+    // replayed after reboot must not replace the session.
+    if let Some(ts) = kv_get(&kv, "last_timestamp").and_then(b64_decode) {
+        if ts.len() == 12 {
+            st.last_timestamp.copy_from_slice(&ts);
         }
     }
     if let Some(tun) = kv_get(&kv, "tunnel_ip").and_then(parse_ipv4) {
@@ -243,6 +270,9 @@ fn persist() {
     if st.preshared != [0u8; 32] {
         kv.push((String::from("preshared_key"), b64_encode(&st.preshared)));
     }
+    if st.last_timestamp != [0u8; 12] {
+        kv.push((String::from("last_timestamp"), b64_encode(&st.last_timestamp)));
+    }
     drop(st);
     if !write_kv(CONFIG, &kv) {
         println!("[wg] WARNING: could not write {}", CONFIG);
@@ -256,8 +286,11 @@ fn start_listening() {
         return;
     }
     drop(st);
-    let _ = udp::bind(Port::new(port));
-    STATE.lock().listening = true;
+    if udp::bind(Port::new(port)).is_ok() {
+        STATE.lock().listening = true;
+    } else {
+        println!("[wg] WARNING: could not bind udp/{}", port);
+    }
 }
 
 fn stop_listening() {
@@ -318,8 +351,8 @@ pub fn handshake_respond(
     last_timestamp: &mut [u8; 12],
     msg: &[u8],
 ) -> Option<(Vec<u8>, SessionKeys)> {
-    if msg.len() != 148 || msg[0] != 1 {
-        return None;
+    if msg.len() != 148 || msg[0] != 1 || msg[1..4] != [0, 0, 0] {
+        return None; // type word is u32 LE 1; reserved zero
     }
     // mac1 over everything before it, keyed by our public key.
     let expect_mac1 = mac1(public_key, &msg[..116]);
@@ -427,11 +460,14 @@ pub fn transport_encrypt(key: &[u8; 32], receiver_index: u32, counter: u64, inne
 }
 
 pub fn transport_decrypt(key: &[u8; 32], msg: &[u8]) -> Option<(u32, u64, Vec<u8>)> {
-    if msg.len() < 32 || msg[0] != 4 {
-        return None;
+    if msg.len() < 32 || msg[0] != 4 || msg[1..4] != [0, 0, 0] {
+        return None; // type word is u32 LE 4; reserved zero
     }
     let receiver = u32::from_le_bytes(msg[4..8].try_into().unwrap());
     let counter = u64::from_le_bytes(msg[8..16].try_into().unwrap());
+    if counter >= REJECT_AFTER_MESSAGES {
+        return None;
+    }
     let plain = aead_decrypt(key, counter, &msg[16..], &[])?;
     Some((receiver, counter, plain))
 }
@@ -494,7 +530,7 @@ pub fn poll() {
         let Some((src, src_port, n)) = udp::receive_from(Port::new(port), &mut buf) else {
             break;
         };
-        handle_packet(&buf[..n], src, src_port);
+        handle_packet(&buf[..core::cmp::min(n, buf.len())], src, src_port);
     }
 }
 
@@ -512,15 +548,15 @@ fn handle_packet(msg: &[u8], src: Ipv4Address, src_port: Port) {
                     st.hs_window_start = now;
                     st.hs_count = 0;
                 }
-                st.hs_count += 1;
+                st.hs_count = st.hs_count.saturating_add(1);
                 if st.hs_count > 20 {
-                    st.drops += 1;
+                    st.drops = st.drops.saturating_add(1);
                     return;
                 }
                 (st.private_key, st.public_key, st.peer_public, st.preshared)
             };
             let (Some(priv_key), Some(pub_key), Some(peer_pub)) = (priv_key, pub_key, peer_pub) else {
-                STATE.lock().drops += 1;
+                { let mut st = STATE.lock(); st.drops = st.drops.saturating_add(1); }
                 return;
             };
             let mut last_ts = STATE.lock().last_timestamp;
@@ -530,7 +566,7 @@ fn handle_packet(msg: &[u8], src: Ipv4Address, src_port: Port) {
                     let _ = udp::send_to(Port::new(port), src, src_port, &resp);
                     let mut st = STATE.lock();
                     st.last_timestamp = last_ts;
-                    st.handshakes += 1;
+                    st.handshakes = st.handshakes.saturating_add(1);
                     st.session = Some(Session {
                         peer_index: keys.peer_index,
                         local_index: keys.local_index,
@@ -539,6 +575,7 @@ fn handle_packet(msg: &[u8], src: Ipv4Address, src_port: Port) {
                         send_counter: 0,
                         replay_max: 0,
                         replay_window: [0; 32],
+                        replay_started: false,
                         endpoint: Some((src, src_port)),
                         established_ms: now,
                         last_rx_ms: now,
@@ -547,9 +584,11 @@ fn handle_packet(msg: &[u8], src: Ipv4Address, src_port: Port) {
                         "[wg] handshake from {}:{} established (peer index {:#x})",
                         fmt_ipv4(src), src_port.as_u16(), keys.peer_index
                     );
+                    drop(st);
+                    persist(); // last_timestamp survives reboot
                 }
                 None => {
-                    STATE.lock().drops += 1;
+                    { let mut st = STATE.lock(); st.drops = st.drops.saturating_add(1); }
                 }
             }
         }
@@ -558,26 +597,26 @@ fn handle_packet(msg: &[u8], src: Ipv4Address, src_port: Port) {
             let now = crate::drivers::timer::elapsed_ms();
             let inner = {
                 let mut st = STATE.lock();
-                let started = st.rx_packets > 0;
                 let Some(session) = st.session.as_mut() else {
-                    st.drops += 1;
+                    st.drops = st.drops.saturating_add(1);
                     return;
                 };
                 let Some((receiver, counter, plain)) = transport_decrypt(&session.recv_key, msg) else {
-                    st.drops += 1;
+                    st.drops = st.drops.saturating_add(1);
                     return;
                 };
                 if receiver != session.local_index {
-                    st.drops += 1;
+                    st.drops = st.drops.saturating_add(1);
                     return;
                 }
-                if !replay_check(&mut session.replay_max, &mut session.replay_window, counter, started) {
-                    st.drops += 1;
+                if !replay_check(&mut session.replay_max, &mut session.replay_window, counter, session.replay_started) {
+                    st.drops = st.drops.saturating_add(1);
                     return;
                 }
+                session.replay_started = true;
                 session.endpoint = Some((src, src_port)); // roaming
                 session.last_rx_ms = now;
-                st.rx_packets += 1;
+                st.rx_packets = st.rx_packets.saturating_add(1);
                 plain
             };
             if inner.is_empty() {
@@ -586,12 +625,12 @@ fn handle_packet(msg: &[u8], src: Ipv4Address, src_port: Port) {
             // Inner IPv4: trim padding by total length, check the
             // source is inside AllowedIPs (cryptokey routing).
             if inner.len() < 20 || inner[0] >> 4 != 4 {
-                STATE.lock().drops += 1;
+                { let mut st = STATE.lock(); st.drops = st.drops.saturating_add(1); }
                 return;
             }
             let total = u16::from_be_bytes([inner[2], inner[3]]) as usize;
             if total < 20 || total > inner.len() {
-                STATE.lock().drops += 1;
+                { let mut st = STATE.lock(); st.drops = st.drops.saturating_add(1); }
                 return;
             }
             let inner_src = Ipv4Address::new([inner[12], inner[13], inner[14], inner[15]]);
@@ -600,14 +639,14 @@ fn handle_packet(msg: &[u8], src: Ipv4Address, src_port: Port) {
                 (st.allowed_ip, st.allowed_prefix)
             };
             if !ip_in_prefix(inner_src, allowed, prefix) {
-                STATE.lock().drops += 1;
+                { let mut st = STATE.lock(); st.drops = st.drops.saturating_add(1); }
                 println!("[wg] dropped inner packet from {} outside AllowedIPs", fmt_ipv4(inner_src));
                 return;
             }
             crate::net::ip::process_ipv4_packet(&inner[..total]);
         }
         _ => {
-            STATE.lock().drops += 1;
+            { let mut st = STATE.lock(); st.drops = st.drops.saturating_add(1); }
         }
     }
 }
@@ -620,10 +659,13 @@ pub fn send_inner(packet: &[u8]) -> bool {
         let Some(session) = st.session.as_mut() else {
             return false;
         };
+        if session.endpoint.is_none() || session.send_counter >= REJECT_AFTER_MESSAGES {
+            return false; // rekey by new handshake; never wrap nonce
+        }
         let counter = session.send_counter;
-        session.send_counter += 1;
+        session.send_counter = session.send_counter.saturating_add(1);
         let out = (session.send_key, session.peer_index, counter, session.endpoint, port);
-        st.tx_packets += 1;
+        st.tx_packets = st.tx_packets.saturating_add(1);
         out
     };
     let Some((dst, dst_port)) = endpoint else {
@@ -664,6 +706,7 @@ pub fn handle_command(rest: &str) {
                 st.private_key = Some(private);
                 st.public_key = Some(public);
                 st.session = None;
+                st.last_timestamp = [0; 12];
             }
             persist();
             println!("[wg] new keypair; public key: {}", b64_encode(&public));
@@ -679,27 +722,42 @@ pub fn handle_command(rest: &str) {
                 println!("[wg] peer key must decode to 32 bytes");
                 return;
             }
+            // Validate every argument before mutating: an
+            // invalid allowed-ips/preshared arg must not
+            // silently keep the old value under a new peer.
+            let allowed = match args.get(2) {
+                Some(a) => match parse_allowed(a) {
+                    Some(v) => Some(v),
+                    None => {
+                        println!("[wg] allowed-ips must be a.b.c.d[/0-32]");
+                        return;
+                    }
+                },
+                None => None,
+            };
+            let psk = match args.get(3) {
+                Some(a) => match b64_decode(a) {
+                    Some(v) if v.len() == 32 => Some(v),
+                    _ => {
+                        println!("[wg] preshared key must decode to 32 bytes");
+                        return;
+                    }
+                },
+                None => None,
+            };
             {
                 let mut st = STATE.lock();
                 let mut k = [0u8; 32];
                 k.copy_from_slice(&peer);
                 st.peer_public = Some(k);
                 st.session = None;
-                if let Some(allowed) = args.get(2) {
-                    if let Some((ip, prefix)) = allowed.split_once('/') {
-                        if let Some(ip) = parse_ipv4(ip) {
-                            st.allowed_ip = ip;
-                            st.allowed_prefix = prefix.parse().unwrap_or(32);
-                        }
-                    } else if let Some(ip) = parse_ipv4(allowed) {
-                        st.allowed_ip = ip;
-                        st.allowed_prefix = 32;
-                    }
+                st.last_timestamp = [0; 12];
+                if let Some((ip, prefix)) = allowed {
+                    st.allowed_ip = ip;
+                    st.allowed_prefix = prefix;
                 }
-                if let Some(psk) = args.get(3).and_then(|s| b64_decode(s)) {
-                    if psk.len() == 32 {
-                        st.preshared.copy_from_slice(&psk);
-                    }
+                if let Some(psk) = psk {
+                    st.preshared.copy_from_slice(&psk);
                 }
             }
             persist();
