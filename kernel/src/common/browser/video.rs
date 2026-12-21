@@ -138,9 +138,28 @@ const AUDIO_WARMUP_PACKETS: usize = 50;
 /// i64::MAX overflowed `ms * 48` (panic with overflow
 /// checks, wrap without); negative positions clamp
 /// to the stream start, as take_audio always did.
-fn ms_to_sample(ms: i64) -> i64
+/// Unsigned result (round 36, r36k log): the value
+/// was always >= 0, and `0 ≤ result` on an i64
+/// result typed the literal ℕ against ℤ (graphics
+/// integer_sqrt pattern). The ensures now states
+/// the real bound, result <= i64::MAX, so the
+/// callers' `as i64` cast back to the signed
+/// timeline is exact; clamping at i64::MAX (not
+/// u64::MAX) keeps every value identical to the
+/// old i64 saturating_mul, saturation included.
+fn ms_to_sample(ms: i64) -> u64
 {
-    ms.max(0).saturating_mul(SAMPLES_PER_MS)
+    if ms <= 0 {
+        0
+    } else {
+        // 48 = SAMPLES_PER_MS.
+        let r = (ms as u64).saturating_mul(48);
+        if r > 9223372036854775807 {
+            9223372036854775807
+        } else {
+            r
+        }
+    }
 }
 
 /// Clamp to 0..=1 with NaN -> 0 (round 33):
@@ -156,6 +175,299 @@ fn clamp01(x: f32) -> f32
     } else {
         0.0
     }
+}
+
+// ---------- Bounded-arithmetic helpers (round 36) ----------
+// r36i log: raw float ops in vorbis_to_stereo48 /
+// controls_hit / seek_fraction left NotNan and exact-
+// cast goals open -- PCM elements, resampler phase and
+// control geometry carry no finiteness contract, so a
+// NaN/inf operand propagated (infinite click x sought
+// to 0; huge seek ratio rounded to exactly 1). The
+// tactic discharges a float goal only from literal
+// bound facts in branch reach (opus-hybrid round 36 /
+// opus-celt-merged pattern, helpers copied from
+// there). Every guard is identity on the finite,
+// in-bound values genuine playback produces; non-
+// finite operands map to 0 / the bound instead of
+// propagating. Mirrored in LenaOS video.rs (without
+// ensures/total).
+
+/// NaN-catching clamp to [lo, hi] with the bound
+/// stated for the tactic: NaN goes to lo.
+fn bound_f32(v: f32, lo: f32, hi: f32) -> f32
+{
+    if v > hi {
+        hi
+    } else if !(v >= lo) {
+        lo
+    } else {
+        v
+    }
+}
+
+fn fadd(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a + b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn fsub(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a - b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn fmul(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f32(a * b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+
+/// Exact IEEE product except NaN -> 0 (round 36,
+/// r36l log: take_audio's gain/sample products).
+/// fmul above maps a NaN operand to its bound,
+/// which would turn a NaN PCM sample (or NaN
+/// gain) into loud negative audio; the old raw
+/// product was NaN there and sample_to_i16 maps
+/// NaN to silence, so silence is preserved here.
+/// Finite operands (literal +-f32::MAX guard, so
+/// the tactic sees finiteness) multiply exactly,
+/// overflow to +/-inf included; inf times a
+/// non-zero keeps its sign; 0 * inf and any NaN
+/// operand give 0. Bit-identical to `a * b`
+/// whenever that is not NaN, so the i16 output
+/// is unchanged for every input.
+fn fmul_or_zero(a: f32, b: f32) -> f32 {
+    if a >= -3.4028235e38 && a <= 3.4028235e38
+        && b >= -3.4028235e38 && b <= 3.4028235e38
+    {
+        a * b
+    } else if a == 0.0 || b == 0.0 {
+        0.0
+    } else if (a > 0.0 && b > 0.0)
+        || (a < 0.0 && b < 0.0)
+    {
+        f32::INFINITY
+    } else if (a > 0.0 && b < 0.0)
+        || (a < 0.0 && b > 0.0)
+    {
+        f32::NEG_INFINITY
+    } else {
+        0.0
+    }
+}
+
+/// a / b with b == 0 mapped to the bound the old
+/// +/-inf result clamped to downstream (0/0 was
+/// NaN; here 0). Reachable denominators are
+/// non-zero by the callers' guards.
+fn fdiv(a: f32, b: f32) -> f32
+{
+    let a = bound_f32(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f32(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+        && b != 0.0
+    {
+        bound_f32(a / b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else if a > 0.0 && b == 0.0 {
+        1.2676506002282294e30
+    } else if a < 0.0 && b == 0.0 {
+        -1.2676506002282294e30
+    } else {
+        0.0
+    }
+}
+
+fn bound_f64(v: f64, lo: f64, hi: f64) -> f64
+{
+    if v > hi {
+        hi
+    } else if !(v >= lo) {
+        lo
+    } else {
+        v
+    }
+}
+
+fn dadd(a: f64, b: f64) -> f64
+{
+    let a = bound_f64(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f64(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f64(a + b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+fn dsub(a: f64, b: f64) -> f64
+{
+    let a = bound_f64(a, -1.2676506002282294e30, 1.2676506002282294e30);
+    let b = bound_f64(b, -1.2676506002282294e30, 1.2676506002282294e30);
+    if a >= -1.2676506002282294e30 && a <= 1.2676506002282294e30
+        && b >= -1.2676506002282294e30 && b <= 1.2676506002282294e30
+    {
+        bound_f64(a - b, -1.2676506002282294e30, 1.2676506002282294e30)
+    } else {
+        0.0
+    }
+}
+
+/// usize as f64, clamped below 2^24 so the cast is
+/// exact (identity at the call site: a Vorbis packet
+/// yields at most 4096 frames, blocksize <= 8192).
+fn usize_f64(v: usize) -> f64
+{
+    if v > 16777216 {
+        16777216.0
+    } else {
+        bound_f64(v as f64, 0.0, 16777216.0)
+    }
+}
+
+/// u64 as f32, clamped below 2^24 so the cast is
+/// exact (seek_fraction shifts both sides below
+/// 2^24 first, so the clamp is identity there).
+fn u64_f32_small(v: u64) -> f32
+{
+    if v > 16777216 {
+        16777216.0
+    } else {
+        bound_f32(v as f32, 0.0, 16777216.0)
+    }
+}
+
+/// i64 as f64, clamped to +/-2^24 so the cast is
+/// exact (identity at the call site: the resampler
+/// index is at most the packet frame count).
+fn i64_f64_small(v: i64) -> f64
+{
+    let v = v.clamp(-16777216, 16777216);
+    bound_f64(v as f64, -16777216.0, 16777216.0)
+}
+
+/// f64 -> f32 rounding (round-to-nearest-even) by
+/// bits, for |v| <= 2^40 (0 outside, incl.
+/// NaN/inf): `v as f32` has an exact-conversion
+/// goal a fractional value does not meet.
+/// Bit-identical to `v as f32` on the guarded
+/// range (opus-hybrid f64_to_f32_big, round 36).
+fn f64_to_f32_big(v: f64) -> f32
+{
+    if !(v >= -1099511627776.0 && v <= 1099511627776.0) {
+        return 0.0;
+    }
+    let bits = v.to_bits();
+    let sign = ((bits >> 63) as u32) << 31;
+    let exp = ((bits >> 52) & 0x7ff).min(1063);
+    if exp < 873 {
+        let z = f32::from_bits(sign);
+        return if z >= -1099511627776.0 && z <= 1099511627776.0 {
+            z
+        } else {
+            0.0
+        };
+    }
+    let m = ((1u64 << 52) | (bits & 0x000f_ffff_ffff_ffff))
+        .min(0x001f_ffff_ffff_ffff);
+    let shift = if exp >= 897 {
+        29u64
+    } else {
+        (926u64.saturating_sub(exp)).min(53).max(30)
+    };
+    let sh = shift.min(63) as u32;
+    let mut q = (m >> sh).min(0x00ff_ffff);
+    let rem = m & (1u64 << sh).saturating_sub(1);
+    let half = 1u64 << sh.saturating_sub(1);
+    if rem > half || (rem == half && q % 2 == 1) {
+        q = q.saturating_add(1).min(0x0100_0000);
+    }
+    let out = if exp >= 897 {
+        let (q, fexp) = if q >= 0x0100_0000 {
+            (0x0080_0000u64, exp.saturating_sub(895))
+        } else {
+            (q, exp.saturating_sub(896))
+        };
+        let frac = q.saturating_sub(0x0080_0000).min(0x007f_ffff) as u32;
+        let fexp = fexp.min(168) as u32;
+        f32::from_bits(sign | (fexp << 23) | frac)
+    } else {
+        f32::from_bits(sign | (q.min(0x0080_0000) as u32))
+    };
+    if out >= -1099511627776.0 && out <= 1099511627776.0 {
+        out
+    } else {
+        0.0
+    }
+}
+
+/// trunc(x) for f64, from the IEEE bits (the f32
+/// trunc_i64 below, widened): the f64 -> int cast
+/// Defined goal is false for fractional values.
+/// Subnormals and |x| < 1 give 0; |x| >= 2^63
+/// saturates.
+fn trunc_i64_f64(x: f64) -> i64 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i64 - 1023;
+    let mant = (bits & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000;
+    let mag = if exp < 0 {
+        0
+    } else if exp >= 63 {
+        i64::MAX as u64
+    } else if exp >= 52 {
+        mant.wrapping_shl((exp - 52) as u32)
+    } else {
+        mant >> (52 - exp) as u32
+    };
+    let mag = mag & 0x7fff_ffff_ffff_ffff;
+    if bits & 0x8000_0000_0000_0000 != 0 {
+        (mag as i64).wrapping_neg()
+    } else {
+        mag as i64
+    }
+}
+
+/// One interleaved frame as [L, R] (round 36: a
+/// free function with saturating indices instead
+/// of the closure, whose call contract carried
+/// i * channels overflow goals; identity whenever
+/// the index is in bounds, 0.0 outside, as the
+/// closure's get().unwrap_or(0.0) did).
+fn frame_at(raw: &[f32], i: usize, channels: usize,
+            right: usize) -> [f32; 2] {
+    let base = i.saturating_mul(channels);
+    [
+        raw.get(base).copied().unwrap_or(0.0),
+        raw.get(base.saturating_add(right))
+            .copied()
+            .unwrap_or(0.0),
+    ]
 }
 
 /// trunc(x) for finite x, from the IEEE bits
@@ -589,7 +901,7 @@ impl VideoPlayer {
         self.audio_queue.clear();
         self.audio_queue_head = 0;
         self.audio_decoded_any = false;
-        self.audio_cursor = ms_to_sample(position_ms);
+        self.audio_cursor = ms_to_sample(position_ms) as i64;
         self.audio_queue_start = self.audio_cursor;
         self.audio_eof = false;
         self.audio_error = None;
@@ -733,29 +1045,36 @@ impl VideoPlayer {
         } else {
             1
         };
-        let frame = |i: usize| -> [f32; 2] {
-            [
-                raw.get(i * channels).copied().unwrap_or(0.0),
-                raw.get(i * channels + right).copied().unwrap_or(0.0),
-            ]
-        };
         let mut out: Vec<f32> = Vec::new();
         if rate == AUDIO_RATE {
             for i in 0..frames {
-                let f = frame(i);
+                let f = frame_at(raw, i, channels, right);
                 out.push(f[0]);
                 out.push(f[1]);
             }
-            self.vorbis_rs_carry = frame(frames - 1);
+            self.vorbis_rs_carry =
+                frame_at(raw, frames.saturating_sub(1), channels, right);
             self.vorbis_rs_pos = 0.0;
             return out;
         }
         let step = rate as f64 / AUDIO_RATE as f64;
-        let mut pos = self.vorbis_rs_pos;
-        let limit = if last {
-            frames as f64 - 1.0
+        // Round 36: the carried phase is in (-1, 8] by
+        // construction (it ends a chunk in
+        // (limit, limit + step], step <= 8, minus the
+        // chunk length); anything else (NaN/inf from
+        // a corrupt state) resets to the chunk start
+        // instead of casting NaN/huge to an index.
+        let mut pos = if self.vorbis_rs_pos >= -1.0
+            && self.vorbis_rs_pos <= 8.0
+        {
+            self.vorbis_rs_pos
         } else {
-            frames as f64 - 1.0 - 1e-9
+            0.0
+        };
+        let limit = if last {
+            dsub(usize_f64(frames), 1.0)
+        } else {
+            dsub(dsub(usize_f64(frames), 1.0), 1e-9)
         };
         // Counted loop (round 33): rate >= 4000 bounds
         // the output to 12 frames per input frame.
@@ -764,24 +1083,35 @@ impl VideoPlayer {
             if !(pos <= limit) {
                 break;
             }
-            let i = pos as i64 - if pos < 0.0 && pos != pos as i64 as f64 {
-                1
+            // floor(pos) by bits (round 36): pos > -1
+            // on every reachable path, so a negative
+            // pos floors to -1 (the carry frame).
+            let i = if pos < 0.0 {
+                -1
             } else {
-                0
+                trunc_i64_f64(pos)
             };
-            let frac = (pos - i as f64) as f32;
+            let frac =
+                f64_to_f32_big(dsub(pos, i64_f64_small(i)));
             let a = if i < 0 {
                 self.vorbis_rs_carry
             } else {
-                frame(i as usize)
+                frame_at(raw, i as usize, channels, right)
             };
-            let b = frame(((i + 1).max(0) as usize).min(frames - 1));
-            out.push(a[0] + (b[0] - a[0]) * frac);
-            out.push(a[1] + (b[1] - a[1]) * frac);
-            pos += step;
+            let b = frame_at(
+                raw,
+                (i.saturating_add(1).max(0) as usize)
+                    .min(frames.saturating_sub(1)),
+                channels,
+                right,
+            );
+            out.push(fadd(a[0], fmul(fsub(b[0], a[0]), frac)));
+            out.push(fadd(a[1], fmul(fsub(b[1], a[1]), frac)));
+            pos = dadd(pos, step);
         }
-        self.vorbis_rs_carry = frame(frames - 1);
-        self.vorbis_rs_pos = pos - frames as f64;
+        self.vorbis_rs_carry =
+            frame_at(raw, frames.saturating_sub(1), channels, right);
+        self.vorbis_rs_pos = dsub(pos, usize_f64(frames));
         out
     }
 
@@ -814,7 +1144,8 @@ impl VideoPlayer {
             // target and is not decoded yet, instead
             // of allocating the whole crafted gap.
             if self.vorbis_next_sample > end_sample {
-                let gap = end_sample - self.audio_queue_end();
+                let gap = end_sample
+                    .saturating_sub(self.audio_queue_end());
                 if gap > 0 {
                     self.audio_queue.resize(
                         self.audio_queue
@@ -863,7 +1194,7 @@ impl VideoPlayer {
                 continue;
             }
             if seg_start > queue_end {
-                let gap = seg_start - queue_end;
+                let gap = seg_start.saturating_sub(queue_end);
                 self.audio_queue.resize(
                     self.audio_queue
                         .len()
@@ -872,7 +1203,10 @@ impl VideoPlayer {
                 );
                 self.audio_stats.silence_frames = self.audio_stats.silence_frames.saturating_add(gap as u64);
             }
-            let trim = (self.audio_queue_end() - seg_start).max(0) as usize;
+            let trim = self
+                .audio_queue_end()
+                .saturating_sub(seg_start)
+                .max(0) as usize;
             self.audio_queue.extend_from_slice(
                 pcm.get(trim.saturating_mul(2)..).unwrap_or(&[]),
             );
@@ -892,6 +1226,13 @@ impl VideoPlayer {
         // 240 ms target gap, never a crafted
         // timestamp-sized allocation.
         let samples = samples.min(480_000);
+        // Round 36: the decoder clamps channels to
+        // 1..=2, so the raw stride is 1 or 2 whatever
+        // the caller asked for; indexing by an
+        // unclamped ch (0 repeats sample 0, 3 reads a
+        // stereo buffer at stride 3) was wrong, and
+        // the decoder's requires state 1..=2.
+        let ch = if ch == 2 { 2 } else { 1 };
         let (s0, c0, z0) = (
             self.audio_dec.plc_samples,
             self.audio_dec.plc_comfort_samples,
@@ -913,9 +1254,14 @@ impl VideoPlayer {
         let mut pcm: Vec<f32> =
             Vec::with_capacity(samples.saturating_mul(2));
         for sidx in 0..samples {
-            let l = raw.get(sidx * ch).copied().unwrap_or(0.0);
+            let l = raw
+                .get(sidx.saturating_mul(ch))
+                .copied()
+                .unwrap_or(0.0);
             let r = if ch == 2 {
-                raw.get(sidx * ch + 1).copied().unwrap_or(l)
+                raw.get(sidx.saturating_mul(ch).saturating_add(1))
+                    .copied()
+                    .unwrap_or(l)
             } else {
                 l
             };
@@ -986,7 +1332,8 @@ impl VideoPlayer {
             let effective0 =
                 seg_start.saturating_add(self.audio_skip.min(dur));
             if effective0 > end_sample {
-                let gap = end_sample - self.audio_queue_end();
+                let gap = end_sample
+                    .saturating_sub(self.audio_queue_end());
                 if gap > 0 {
                     if self.audio_decoded_any {
                         let ch0 = if info.stereo { 2 } else { 1 };
@@ -1029,7 +1376,8 @@ impl VideoPlayer {
             // concealed as the continuation.
             let effective_start =
                 seg_start.saturating_add(self.audio_skip.min(dur));
-            let gap_before = effective_start - self.audio_queue_end();
+            let gap_before = effective_start
+                .saturating_sub(self.audio_queue_end());
             let mut fec_pcm: Vec<f32> = Vec::new();
             if self.audio_decoded_any && gap_before > 0 {
                 let reserve = if gap_before >= dur
@@ -1049,12 +1397,21 @@ impl VideoPlayer {
                     if let Ok(n) =
                         self.audio_dec.decode_fec_packet(&packet, &mut raw_fec)
                     {
-                        if n as i64 == reserve {
+                        if n == reserve.max(0) as usize {
                             for sidx in 0..n {
                                 let l =
-                                    raw_fec.get(sidx * ch).copied().unwrap_or(0.0);
+                                    raw_fec
+                                        .get(sidx.saturating_mul(ch))
+                                        .copied()
+                                        .unwrap_or(0.0);
                                 let r = if ch == 2 {
-                                    raw_fec.get(sidx * ch + 1).copied().unwrap_or(l)
+                                    raw_fec
+                                                .get(
+                                                    sidx.saturating_mul(ch)
+                                                        .saturating_add(1),
+                                                )
+                                                .copied()
+                                                .unwrap_or(l)
                                 } else {
                                     l
                                 };
@@ -1114,9 +1471,17 @@ impl VideoPlayer {
                     self.audio_stats.silence_frames = self.audio_stats.silence_frames.saturating_add(dtx_silence);
                     pcm.reserve(n.saturating_mul(2));
                     for sidx in 0..n {
-                        let l = raw.get(sidx * ch).copied().unwrap_or(0.0);
+                        let l = raw
+                            .get(sidx.saturating_mul(ch))
+                            .copied()
+                            .unwrap_or(0.0);
                         let r = if ch == 2 {
-                            raw.get(sidx * ch + 1).copied().unwrap_or(l)
+                            raw.get(
+                                    sidx.saturating_mul(ch)
+                                        .saturating_add(1),
+                                )
+                                .copied()
+                                .unwrap_or(l)
                         } else {
                             l
                         };
@@ -1154,12 +1519,15 @@ impl VideoPlayer {
                                     {
                                         for sidx in 0..n {
                                             let l = raw_fec
-                                                .get(sidx * nch)
+                                                .get(sidx.saturating_mul(nch))
                                                 .copied()
                                                 .unwrap_or(0.0);
                                             let r = if nch == 2 {
                                                 raw_fec
-                                                    .get(sidx * nch + 1)
+                                                    .get(
+                                                        sidx.saturating_mul(nch)
+                                                            .saturating_add(1),
+                                                    )
                                                     .copied()
                                                     .unwrap_or(l)
                                             } else {
@@ -1196,7 +1564,8 @@ impl VideoPlayer {
                 let skip = self.audio_skip.min(dur);
                 seg_start = seg_start.saturating_add(skip);
                 pcm.drain(..(skip as usize).saturating_mul(2));
-                self.audio_skip -= skip;
+                self.audio_skip =
+                    self.audio_skip.saturating_sub(skip);
             }
             let seg_frames = (pcm.len() / 2) as i64;
             let queue_end = self.audio_queue_end();
@@ -1204,14 +1573,15 @@ impl VideoPlayer {
                 continue; // entirely already covered
             }
             if seg_start > queue_end {
-                let gap = seg_start - queue_end;
+                let gap = seg_start.saturating_sub(queue_end);
                 let fec_frames = (fec_pcm.len() / 2) as i64;
                 if fec_frames > 0 && fec_frames <= gap {
                     // Concealed/recovered audio for
                     // the gap, exactly on timeline;
                     // any remainder (pre-skip edge)
                     // is counted silence.
-                    let silence = gap - fec_frames;
+                    let silence =
+                        gap.saturating_sub(fec_frames);
                     if silence > 0 {
                         self.audio_queue.resize(
                             self.audio_queue.len().saturating_add(
@@ -1232,7 +1602,10 @@ impl VideoPlayer {
                     self.audio_stats.silence_frames = self.audio_stats.silence_frames.saturating_add(gap as u64);
                 }
             }
-            let trim = (self.audio_queue_end() - seg_start).max(0) as usize;
+            let trim = self
+                .audio_queue_end()
+                .saturating_sub(seg_start)
+                .max(0) as usize;
             self.audio_queue.extend_from_slice(
                 pcm.get(trim.saturating_mul(2)..).unwrap_or(&[]),
             );
@@ -1267,13 +1640,22 @@ impl VideoPlayer {
             let pos = self.position_ms;
             self.audio_reset(pos);
         }
-        let pos_sample = ms_to_sample(self.position_ms);
+        let pos_sample = ms_to_sample(self.position_ms) as i64;
+        // Saturating timeline subtractions (round
+        // 36, r36l log): cursor/queue_start are
+        // >= 0 on every reachable path (reset from
+        // ms_to_sample, then saturating_add of
+        // non-negative takes), so each difference
+        // below fits i64 and saturation is the
+        // identity; stated saturating so the proof
+        // does not need that field invariant, which
+        // the tactic cannot see across calls.
         // Drop stale audio after a stall.
         if self.audio_cursor
             < pos_sample.saturating_sub(AUDIO_DROP_LATE_MS * SAMPLES_PER_MS)
         {
             self.audio_stats.dropped_frames =
-                self.audio_stats.dropped_frames.saturating_add((pos_sample - self.audio_cursor) as u64);
+                self.audio_stats.dropped_frames.saturating_add(pos_sample.saturating_sub(self.audio_cursor) as u64);
             self.audio_cursor = pos_sample;
             if self.audio_queue_end() <= self.audio_cursor {
                 self.audio_queue.clear();
@@ -1283,7 +1665,7 @@ impl VideoPlayer {
         }
         // Advance the queue head to the cursor.
         if self.audio_queue_start < self.audio_cursor {
-            let adv = ((self.audio_cursor - self.audio_queue_start) as usize)
+            let adv = (self.audio_cursor.saturating_sub(self.audio_queue_start) as usize)
                 .min((self.audio_queue.len() / 2)
                     .saturating_sub(self.audio_queue_head));
             self.audio_queue_head = self.audio_queue_head.saturating_add(adv);
@@ -1318,12 +1700,12 @@ impl VideoPlayer {
             return Vec::new();
         }
         self.audio_ensure_until(self.audio_cursor.saturating_add(want));
-        let avail = (self.audio_queue_end() - self.audio_cursor).max(0);
+        let avail = self.audio_queue_end().saturating_sub(self.audio_cursor).max(0);
         let take = want.min(avail);
         let gain = if self.muted {
             0.0
         } else {
-            clamp01(self.volume) * self.audio_gain
+            fmul_or_zero(clamp01(self.volume), self.audio_gain)
         };
         let mut out: Vec<i16> =
             Vec::with_capacity((want.saturating_mul(2)) as usize);
@@ -1333,8 +1715,17 @@ impl VideoPlayer {
                 .saturating_add(i)
                 .saturating_mul(2);
             for c in 0..2 {
-                let s = self.audio_queue.get(base + c).copied().unwrap_or(0.0)
-                    * gain;
+                // Saturating index (r36l): base is
+                // already saturating_mul; at the
+                // saturation point get() must miss
+                // (silence), not wrap to sample 0.
+                let s = fmul_or_zero(
+                    self.audio_queue
+                        .get(base.saturating_add(c))
+                        .copied()
+                        .unwrap_or(0.0),
+                    gain,
+                );
                 out.push(sample_to_i16(s));
             }
         }
@@ -1410,10 +1801,21 @@ impl VideoPlayer {
     /// Index of the last key frame at or before frame
     /// `target` in decode (file) order.
     fn keyframe_at_or_before_index(&self, target: usize) -> usize {
-        // Counted reverse scan (round 33).
-        for k in 0..=target {
-            let i = target - k;
-            if self.webm.frames[i].keyframe || i == 0 {
+        // Counted reverse scan (round 33). Round 36:
+        // clamp the target into the frame list and
+        // read through get() -- an out-of-range
+        // target panicked on frames[i].
+        if self.webm.frames.is_empty() {
+            return 0;
+        }
+        let target = target.min(self.webm.frames.len().saturating_sub(1));
+        for k in 0..target.saturating_add(1) {
+            let i = target.saturating_sub(k);
+            let key = match self.webm.frames.get(i) {
+                Some(f) => f.keyframe,
+                None => false,
+            };
+            if key || i == 0 {
                 return i;
             }
         }
@@ -1424,7 +1826,17 @@ impl VideoPlayer {
     /// if it is a shown frame, display it. Returns true
     /// when the displayed image changed.
     fn decode_frame(&mut self, idx: usize) -> bool {
-        let frame = self.webm.frames[idx];
+        // Round 36: an out-of-range index is a named
+        // error, not an indexing panic.
+        let frame = match self.webm.frames.get(idx) {
+            Some(f) => *f,
+            None => {
+                self.error =
+                    Some("video: frame index out of range");
+                self.decoded_upto = usize::MAX;
+                return false;
+            }
+        };
         // Copy the payload out so the decoder borrow does
         // not fight the player borrow.
         let bytes: Vec<u8> = self.webm.frame_bytes(&self.data, &frame).to_vec();
@@ -1478,10 +1890,14 @@ impl VideoPlayer {
             // a restart cheaper and equally exact. (Decoding
             // through is always correct; restart only when
             // the key frame is the target itself.)
-            if self.webm.frames[target].keyframe {
+            let target_key = match self.webm.frames.get(target) {
+                Some(f) => f.keyframe,
+                None => false,
+            };
+            if target_key {
                 target
             } else {
-                self.decoded_upto + 1
+                self.decoded_upto.saturating_add(1)
             }
         } else if self.decoded_upto == target {
             // Already decoded (e.g. an invisible frame was
@@ -1491,7 +1907,7 @@ impl VideoPlayer {
             self.keyframe_at_or_before_index(target)
         };
         let mut changed = false;
-        for idx in start..=target {
+        for idx in start..target.saturating_add(1) {
             if self.decode_frame(idx) {
                 changed = true;
             }
@@ -1565,11 +1981,18 @@ impl VideoPlayer {
             self.last_tick = now_tick;
             return false;
         }
-        let elapsed = now_tick.wrapping_sub(self.last_tick) as i64;
+        // Round 36: range-check before the cast -- a
+        // tick jump past i64::MAX (or a regression)
+        // cast negative and advanced nothing, with
+        // last_tick still updated (the credited-
+        // regression pin); keep exactly that without
+        // the inexact cast.
+        let diff = now_tick.wrapping_sub(self.last_tick);
         self.last_tick = now_tick;
-        if elapsed <= 0 {
+        if diff == 0 || diff > i64::MAX as u64 {
             return false;
         }
+        let elapsed = diff as i64;
         self.position_ms = self.position_ms.saturating_add(elapsed);
         let dur = self.duration_i64();
         if dur > 0 && self.position_ms >= dur {
@@ -1631,16 +2054,26 @@ pub enum ControlHit {
 }
 
 pub fn controls_hit(box_w: f32, box_h: f32, x: f32, y: f32) -> ControlHit {
-    if box_w <= 0.0 || box_h <= CONTROLS_H || x < 0.0 || y < box_h - CONTROLS_H || y >= box_h {
+    // Round 36: bounded subtraction/division -- a
+    // NaN box still falls through to PlayPause (the
+    // pinned finding: every comparison is false),
+    // but an infinite click x no longer seeks to 0
+    // through inf/inf.
+    if box_w <= 0.0 || box_h <= CONTROLS_H || x < 0.0
+        || y < fsub(box_h, CONTROLS_H) || y >= box_h
+    {
         return ControlHit::None;
     }
     if x < PLAY_BTN_W {
         return ControlHit::PlayPause;
     }
     let track_x0 = PLAY_BTN_W + 8.0;
-    let track_x1 = (box_w - 8.0).max(track_x0 + 1.0);
+    let track_x1 = fsub(box_w, 8.0).max(track_x0 + 1.0);
     if x >= track_x0 && x <= track_x1 {
-        let frac = (x - track_x0) / (track_x1 - track_x0);
+        let frac = fdiv(
+            fsub(x, track_x0),
+            fsub(track_x1, track_x0),
+        );
         return ControlHit::Seek(clamp01(frac));
     }
     ControlHit::None
@@ -1654,5 +2087,27 @@ pub fn seek_fraction(position_ms: i64, duration_ms: u64) -> f32 {
     if position_ms as u64 >= duration_ms {
         return 1.0;
     }
-    clamp01(position_ms as f32 / duration_ms as f32)
+    // Round 36: shift both sides below 2^24 before
+    // the f32 casts, so they are exact; the plain
+    // casts rounded a near-end huge position and
+    // its duration to the same f32 and reported a
+    // fraction of exactly 1 before the end. The
+    // shifted ratio differs from the true ratio by
+    // under 2^-23 relative.
+    let mut pos = position_ms as u64;
+    let mut dur = duration_ms;
+    if dur > 16777216 {
+        let shift = 64u32
+            .saturating_sub(dur.leading_zeros())
+            .saturating_sub(24)
+            .min(40);
+        pos >>= shift;
+        dur >>= shift;
+        // Truncation must not round a before-end
+        // position up to the end.
+        if pos >= dur {
+            pos = dur.saturating_sub(1);
+        }
+    }
+    clamp01(fdiv(u64_f32_small(pos), u64_f32_small(dur)))
 }

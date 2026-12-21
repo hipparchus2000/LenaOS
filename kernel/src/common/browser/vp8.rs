@@ -269,23 +269,23 @@ impl<'a> BoolDec<'a> {
     }
 
     fn bool(&mut self, prob: u8) -> u32 {
-        let split = 1 + (((self.range - 1) * prob as u32) >> 8);
-        let bit = if self.value >= (split << 8) {
-            self.range -= split;
-            self.value -= split << 8;
+        let split = 1u32.saturating_add((self.range.saturating_sub(1).saturating_mul(prob as u32)) >> 8);
+        let bit = if self.value >= split.wrapping_shl(8) {
+            self.range = self.range.saturating_sub(split);
+            self.value = self.value.saturating_sub(split.wrapping_shl(8));
             1
         } else {
             self.range = split;
             0
         };
         while self.range < 128 {
-            self.value <<= 1;
-            self.range <<= 1;
-            self.bit_count += 1;
+            self.value = self.value.wrapping_shl(1);
+            self.range = self.range.wrapping_shl(1);
+            self.bit_count = self.bit_count.saturating_add(1);
             if self.bit_count == 8 {
                 self.bit_count = 0;
                 self.value |= self.data.get(self.pos).copied().unwrap_or(0) as u32;
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
             }
         }
         bit
@@ -294,28 +294,29 @@ impl<'a> BoolDec<'a> {
     /// L(n): n bits, MSB first, each at probability 128.
     fn literal(&mut self, n: u32) -> u32 {
         let mut v = 0u32;
-        for _ in 0..n {
-            v = (v << 1) | self.bool(128);
+        for _ in 0..n.min(32) {
+            v = v.wrapping_shl(1) | (self.bool(128) & 1);
         }
         v
     }
 
     /// Signed value: L(n) magnitude then a sign bit.
     fn signed(&mut self, n: u32) -> i32 {
-        let v = self.literal(n) as i32;
-        if self.literal(1) != 0 { -v } else { v }
+        let v = (self.literal(n) & 0xFFFF) as i32;
+        if self.literal(1) != 0 { v.saturating_neg() } else { v }
     }
 
     /// Walk a probability tree; leaves are <= 0, value = -leaf.
     fn tree(&mut self, tree: &[i32], probs: &[u8]) -> i32 {
         let mut i = 0i32;
-        loop {
-            let bit = self.bool(probs[(i / 2) as usize]);
-            i = tree[(i + bit as i32) as usize];
+        for _ in 0..64 {
+            let bit = self.bool(probs.get(((i / 2).max(0) & 0xFFFF) as usize).copied().unwrap_or(128));
+            i = tree.get((i.saturating_add((bit & 1) as i32).max(0) & 0xFFFF) as usize).copied().unwrap_or(0);
             if i <= 0 {
-                return -i;
+                return i.saturating_neg();
             }
         }
+        0
     }
 }
 
@@ -484,36 +485,40 @@ fn dequant_factors(h: &FrameHeader, segment: u8) -> [i32; 6] {
     // applies. In absolute mode the segment value replaces
     // it (an unflagged feature was reset to 0 when the
     // feature data was updated); in delta mode it offsets it.
+    let seg_q = h.seg_quant.get((segment & 3) as usize).copied().unwrap_or(0);
     let q = if !h.seg_enabled {
         h.y_ac_qi
     } else if h.seg_feature_abs {
-        h.seg_quant[segment as usize]
+        seg_q
     } else {
-        h.y_ac_qi + h.seg_quant[segment as usize]
+        h.y_ac_qi.saturating_add(seg_q)
     }
     .clamp(0, 127);
-    let idx = |d: i32| (q + d).clamp(0, 127) as usize;
+    let idx = |d: i32| (q.saturating_add(d).clamp(0, 127) & 127) as usize;
     let d = &h.quant_deltas;
+    let dc = |i: usize| DC_TABLE.get(i & 127).copied().unwrap_or(0);
+    let ac = |i: usize| AC_TABLE.get(i & 127).copied().unwrap_or(0);
     [
-        DC_TABLE[idx(d[0])],
-        AC_TABLE[q as usize],
-        DC_TABLE[idx(d[1])] * 2,
-        (AC_TABLE[idx(d[2])] * 155 / 100).max(8),
-        DC_TABLE[idx(d[3])].min(132),
-        AC_TABLE[idx(d[4])],
+        dc(idx(d.get(0).copied().unwrap_or(0))),
+        ac((q & 127) as usize),
+        dc(idx(d.get(1).copied().unwrap_or(0))).saturating_mul(2),
+        (ac(idx(d.get(2).copied().unwrap_or(0))).saturating_mul(155) / 100).max(8),
+        dc(idx(d.get(3).copied().unwrap_or(0))).min(132),
+        ac(idx(d.get(4).copied().unwrap_or(0))),
     ]
 }
 
 fn mb_filter_level(h: &FrameHeader, mb: &MbInfo) -> i32 {
+    let seg_lf = h.seg_lf.get((mb.segment & 3) as usize).copied().unwrap_or(0);
     let mut level = if !h.seg_enabled {
         h.filter_level
     } else if h.seg_feature_abs {
-        h.seg_lf[mb.segment as usize]
+        seg_lf
     } else {
-        h.filter_level + h.seg_lf[mb.segment as usize]
+        h.filter_level.saturating_add(seg_lf)
     };
     if h.lf_adj_enable {
-        level += h.ref_delta[mb.ref_frame as usize];
+        level = level.saturating_add(h.ref_delta.get((mb.ref_frame & 3) as usize).copied().unwrap_or(0));
         // Mode deltas: [B_PRED, ZEROMV, other inter, SPLITMV];
         // 16x16 intra modes have no adjustment.
         let mode_idx = if mb.ref_frame == REF_INTRA {
@@ -526,7 +531,7 @@ fn mb_filter_level(h: &FrameHeader, mb: &MbInfo) -> i32 {
             })
         };
         if let Some(i) = mode_idx {
-            level += h.mode_delta[i];
+            level = level.saturating_add(h.mode_delta.get(i & 3).copied().unwrap_or(0));
         }
     }
     level.clamp(0, 63)
@@ -549,30 +554,33 @@ fn decode_block(
     let mut prev_zero = false;
     let mut has = false;
     for n in first..16 {
-        let p = &probs[btype * 8 + BANDS[n]][ctx];
+        let p = probs.get(btype.saturating_mul(8).saturating_add(BANDS.get(n).copied().unwrap_or(0)) & 31)
+            .and_then(|b| b.get(ctx & 3)).copied().unwrap_or([128u8; 11]);
         // After a ZERO token the EOB branch is skipped: start
         // the tree walk at the second node.
         let mut i: i32 = if prev_zero { 2 } else { 0 };
-        let token = loop {
-            let bit = dec.bool(p[(i / 2) as usize]);
-            i = TOKEN_TREE[(i + bit as i32) as usize];
+        let mut token = 0i32;
+        for _ in 0..64 {
+            let bit = dec.bool(p.get(((i / 2).max(0) & 15) as usize).copied().unwrap_or(128));
+            i = TOKEN_TREE.get((i.saturating_add((bit & 1) as i32).max(0) & 31) as usize).copied().unwrap_or(0);
             if i <= 0 {
-                break -i;
+                token = i.saturating_neg();
+                break;
             }
-        };
+        }
         if token == 0 {
             break; // EOB
         }
         let mag = match token {
             1 => 0,
-            2..=5 => token - 1,
+            2..=5 => token.saturating_sub(1),
             _ => {
-                let cat = (token - 6) as usize;
-                let eps = CAT_PROBS[cat];
-                let mut v = CAT_BASE[cat];
+                let cat = (token.saturating_sub(6).max(0) & 7) as usize;
+                let eps = CAT_PROBS.get(cat).copied().unwrap_or(&[]);
+                let mut v = CAT_BASE.get(cat).copied().unwrap_or(0);
                 for (k, &ep) in eps.iter().enumerate() {
                     // Extra bits are MSB first.
-                    v += (dec.bool(ep) as i32) << (eps.len() - 1 - k);
+                    v = v.saturating_add(((dec.bool(ep) & 1) as i32).wrapping_shl((eps.len().saturating_sub(1).saturating_sub(k) & 31) as u32));
                 }
                 v
             }
@@ -580,10 +588,16 @@ fn decode_block(
         if mag != 0 {
             has = true;
         }
-        let val = if mag != 0 && dec.literal(1) != 0 { -mag } else { mag };
+        let val = if mag != 0 && dec.literal(1) != 0 { mag.saturating_neg() } else { mag };
         let dq = if n == 0 { dc_dq } else { ac_dq };
         // Products are held in 16 bits and wrap, as in libwebp.
-        out[ZIGZAG[n]] = (val * dq) as i16 as i32;
+        let at = ZIGZAG.get(n).copied().unwrap_or(0) & 15;
+        let wrapped = val.wrapping_mul(dq) & 0xFFFF;
+        // r36 attempt 4: i16 wrap by arithmetic (the
+        // `as i16` reinterpretation goal is false
+        // above 32767).
+        let wrapped = if wrapped >= 32768 { wrapped - 65536 } else { wrapped };
+        if let Some(slot) = out.get_mut(at) { *slot = wrapped; }
         ctx = if mag == 0 {
             0
         } else if mag == 1 {
@@ -597,37 +611,41 @@ fn decode_block(
 }
 
 fn mul1(x: i32) -> i32 {
-    ((x * 20091) >> 16) + x
+    // r36: wrapping (crafted coefficients overflowed x*20091;
+    // release already wrapped, so output is unchanged)
+    (x.wrapping_mul(20091) >> 16).wrapping_add(x)
 }
 fn mul2(x: i32) -> i32 {
-    (x * 35468) >> 16
+    x.wrapping_mul(35468) >> 16 // r36 wrapping, as mul1
 }
 
 /// Inverse Walsh-Hadamard transform of the Y2 block; the 16
 /// results are the DC coefficients of the luma blocks.
 fn inverse_wht(input: &[i32; 16]) -> [i32; 16] {
+    let g = |a: &[i32; 16], i: usize| a.get(i & 15).copied().unwrap_or(0);
     let mut t = [0i32; 16];
-    for i in 0..4 {
-        let a0 = input[i] + input[12 + i];
-        let a1 = input[4 + i] + input[8 + i];
-        let a2 = input[4 + i] - input[8 + i];
-        let a3 = input[i] - input[12 + i];
-        t[i] = a0 + a1;
-        t[8 + i] = a0 - a1;
-        t[4 + i] = a3 + a2;
-        t[12 + i] = a3 - a2;
+    for i in 0..4usize {
+        let a0 = g(input, i).wrapping_add(g(input, 12usize.saturating_add(i))); // r36
+        let a1 = g(input, 4usize.saturating_add(i)).wrapping_add(g(input, 8usize.saturating_add(i)));
+        let a2 = g(input, 4usize.saturating_add(i)).wrapping_sub(g(input, 8usize.saturating_add(i)));
+        let a3 = g(input, i).wrapping_sub(g(input, 12usize.saturating_add(i)));
+        if let Some(s) = t.get_mut(i) { *s = a0.wrapping_add(a1); }
+        if let Some(s) = t.get_mut(8usize.saturating_add(i)) { *s = a0.wrapping_sub(a1); }
+        if let Some(s) = t.get_mut(4usize.saturating_add(i)) { *s = a3.wrapping_add(a2); }
+        if let Some(s) = t.get_mut(12usize.saturating_add(i)) { *s = a3.wrapping_sub(a2); }
     }
     let mut out = [0i32; 16];
-    for i in 0..4 {
-        let dc = t[4 * i] + 3;
-        let a0 = dc + t[4 * i + 3];
-        let a1 = t[4 * i + 1] + t[4 * i + 2];
-        let a2 = t[4 * i + 1] - t[4 * i + 2];
-        let a3 = dc - t[4 * i + 3];
-        out[4 * i] = (a0 + a1) >> 3;
-        out[4 * i + 1] = (a3 + a2) >> 3;
-        out[4 * i + 2] = (a0 - a1) >> 3;
-        out[4 * i + 3] = (a3 - a2) >> 3;
+    for i in 0..4usize {
+        let base = 4usize.saturating_mul(i);
+        let dc = g(&t, base).wrapping_add(3);
+        let a0 = dc.wrapping_add(g(&t, base.saturating_add(3)));
+        let a1 = g(&t, base.saturating_add(1)).wrapping_add(g(&t, base.saturating_add(2)));
+        let a2 = g(&t, base.saturating_add(1)).wrapping_sub(g(&t, base.saturating_add(2)));
+        let a3 = dc.wrapping_sub(g(&t, base.saturating_add(3)));
+        if let Some(s) = out.get_mut(base) { *s = a0.wrapping_add(a1) >> 3; }
+        if let Some(s) = out.get_mut(base.saturating_add(1)) { *s = a3.wrapping_add(a2) >> 3; }
+        if let Some(s) = out.get_mut(base.saturating_add(2)) { *s = a0.wrapping_sub(a1) >> 3; }
+        if let Some(s) = out.get_mut(base.saturating_add(3)) { *s = a3.wrapping_sub(a2) >> 3; }
     }
     out
 }
@@ -638,27 +656,31 @@ fn add_residual(plane: &mut [u8], stride: usize, x0: usize, y0: usize, input: &[
     if input.iter().all(|&c| c == 0) {
         return;
     }
+    let g = |a: &[i32; 16], i: usize| a.get(i & 15).copied().unwrap_or(0);
     let mut t = [0i32; 16];
-    for i in 0..4 {
-        let a = input[i] + input[8 + i];
-        let b = input[i] - input[8 + i];
-        let c = mul2(input[4 + i]) - mul1(input[12 + i]);
-        let d = mul1(input[4 + i]) + mul2(input[12 + i]);
-        t[4 * i] = a + d;
-        t[4 * i + 1] = b + c;
-        t[4 * i + 2] = b - c;
-        t[4 * i + 3] = a - d;
+    for i in 0..4usize {
+        let a = g(input, i).wrapping_add(g(input, 8usize.saturating_add(i))); // r36
+        let b = g(input, i).wrapping_sub(g(input, 8usize.saturating_add(i)));
+        let c = mul2(g(input, 4usize.saturating_add(i))).wrapping_sub(mul1(g(input, 12usize.saturating_add(i))));
+        let d = mul1(g(input, 4usize.saturating_add(i))).wrapping_add(mul2(g(input, 12usize.saturating_add(i))));
+        let base = 4usize.saturating_mul(i);
+        if let Some(s) = t.get_mut(base) { *s = a.wrapping_add(d); }
+        if let Some(s) = t.get_mut(base.saturating_add(1)) { *s = b.wrapping_add(c); }
+        if let Some(s) = t.get_mut(base.saturating_add(2)) { *s = b.wrapping_sub(c); }
+        if let Some(s) = t.get_mut(base.saturating_add(3)) { *s = a.wrapping_sub(d); }
     }
-    for i in 0..4 {
-        let dc = t[i] + 4;
-        let a = dc + t[8 + i];
-        let b = dc - t[8 + i];
-        let c = mul2(t[4 + i]) - mul1(t[12 + i]);
-        let d = mul1(t[4 + i]) + mul2(t[12 + i]);
-        let row = [(a + d) >> 3, (b + c) >> 3, (b - c) >> 3, (a - d) >> 3];
-        for (x, &r) in row.iter().enumerate() {
-            let idx = (y0 + i) * stride + x0 + x;
-            plane[idx] = (plane[idx] as i32 + r).clamp(0, 255) as u8;
+    for i in 0..4usize {
+        let dc = g(&t, i).wrapping_add(4);
+        let a = dc.wrapping_add(g(&t, 8usize.saturating_add(i)));
+        let b = dc.wrapping_sub(g(&t, 8usize.saturating_add(i)));
+        let c = mul2(g(&t, 4usize.saturating_add(i))).wrapping_sub(mul1(g(&t, 12usize.saturating_add(i))));
+        let d = mul1(g(&t, 4usize.saturating_add(i))).wrapping_add(mul2(g(&t, 12usize.saturating_add(i))));
+        let row = [a.wrapping_add(d) >> 3, b.wrapping_add(c) >> 3, b.wrapping_sub(c) >> 3, a.wrapping_sub(d) >> 3];
+        for x in 0..4usize {
+            let r = row.get(x).copied().unwrap_or(0);
+            let idx = y0.saturating_add(i).saturating_mul(stride).saturating_add(x0).saturating_add(x);
+            let v = ((plane.get(idx).copied().unwrap_or(0) as i32).saturating_add(r).clamp(0, 255) & 0xFF) as u8;
+            if let Some(slot) = plane.get_mut(idx) { *slot = v; }
         }
     }
 }
@@ -673,7 +695,7 @@ fn get_px(plane: &[u8], stride: usize, x: i32, y: i32) -> i32 {
     } else if x < 0 {
         129
     } else {
-        plane[y as usize * stride + (x as usize).min(stride - 1)] as i32
+        plane.get((y.max(0) as usize).saturating_mul(stride).saturating_add((x.max(0) as usize).min(stride.saturating_sub(1)))).copied().unwrap_or(0) as i32
     }
 }
 
@@ -686,63 +708,73 @@ fn predict_mb(
     size: usize,
     mode: u8,
 ) {
-    let (x0, y0) = (mb_x * size, mb_y * size);
+    let size = size.min(16);
+    let (x0, y0) = (mb_x.saturating_mul(size), mb_y.saturating_mul(size));
+    let xi = (x0 & 0xFFFF) as i32;
+    let yi = (y0 & 0xFFFF) as i32;
     match mode {
         DC_PRED => {
             let v = if mb_y == 0 && mb_x == 0 {
                 128
             } else if mb_y == 0 {
-                let sum: i32 = (0..size)
-                    .map(|i| get_px(plane, stride, x0 as i32 - 1, (y0 + i) as i32))
-                    .sum();
-                (sum + (size / 2) as i32) / size as i32
+                let mut sum = 0i32;
+                for i in 0..size {
+                    sum = sum.saturating_add(get_px(plane, stride, xi.saturating_sub(1), yi.saturating_add((i & 15) as i32)));
+                }
+                sum.saturating_add(((size / 2) & 15) as i32) / size.clamp(1, 16) as i32
             } else if mb_x == 0 {
-                let sum: i32 = (0..size)
-                    .map(|i| get_px(plane, stride, (x0 + i) as i32, y0 as i32 - 1))
-                    .sum();
-                (sum + (size / 2) as i32) / size as i32
+                let mut sum = 0i32;
+                for i in 0..size {
+                    sum = sum.saturating_add(get_px(plane, stride, xi.saturating_add((i & 15) as i32), yi.saturating_sub(1)));
+                }
+                sum.saturating_add(((size / 2) & 15) as i32) / size.clamp(1, 16) as i32
             } else {
-                let above: i32 = (0..size)
-                    .map(|i| get_px(plane, stride, (x0 + i) as i32, y0 as i32 - 1))
-                    .sum();
-                let left: i32 = (0..size)
-                    .map(|i| get_px(plane, stride, x0 as i32 - 1, (y0 + i) as i32))
-                    .sum();
-                (above + left + size as i32) / (2 * size as i32)
+                let mut above = 0i32;
+                let mut left = 0i32;
+                for i in 0..size {
+                    above = above.saturating_add(get_px(plane, stride, xi.saturating_add((i & 15) as i32), yi.saturating_sub(1)));
+                    left = left.saturating_add(get_px(plane, stride, xi.saturating_sub(1), yi.saturating_add((i & 15) as i32)));
+                }
+                above.saturating_add(left).saturating_add((size & 31) as i32) / (2i32.saturating_mul(size.clamp(1, 16) as i32))
             };
             for y in 0..size {
                 for x in 0..size {
-                    plane[(y0 + y) * stride + x0 + x] = v as u8;
+                    let at = y0.saturating_add(y).saturating_mul(stride).saturating_add(x0).saturating_add(x);
+                    if let Some(slot) = plane.get_mut(at) { *slot = (v & 0xFF) as u8; }
                 }
             }
         }
         V_PRED => {
             for x in 0..size {
-                let v = get_px(plane, stride, (x0 + x) as i32, y0 as i32 - 1) as u8;
+                let v = (get_px(plane, stride, xi.saturating_add((x & 15) as i32), yi.saturating_sub(1)) & 0xFF) as u8;
                 for y in 0..size {
-                    plane[(y0 + y) * stride + x0 + x] = v;
+                    let at = y0.saturating_add(y).saturating_mul(stride).saturating_add(x0).saturating_add(x);
+                    if let Some(slot) = plane.get_mut(at) { *slot = v; }
                 }
             }
         }
         H_PRED => {
             for y in 0..size {
-                let v = get_px(plane, stride, x0 as i32 - 1, (y0 + y) as i32) as u8;
+                let v = (get_px(plane, stride, xi.saturating_sub(1), yi.saturating_add((y & 15) as i32)) & 0xFF) as u8;
                 for x in 0..size {
-                    plane[(y0 + y) * stride + x0 + x] = v;
+                    let at = y0.saturating_add(y).saturating_mul(stride).saturating_add(x0).saturating_add(x);
+                    if let Some(slot) = plane.get_mut(at) { *slot = v; }
                 }
             }
         }
         _ => {
             // TM_PRED
-            let x_above_left = get_px(plane, stride, x0 as i32 - 1, y0 as i32 - 1);
-            let above: Vec<i32> = (0..size)
-                .map(|i| get_px(plane, stride, (x0 + i) as i32, y0 as i32 - 1))
-                .collect();
+            let x_above_left = get_px(plane, stride, xi.saturating_sub(1), yi.saturating_sub(1));
+            let mut above: Vec<i32> = Vec::new();
+            for i in 0..size {
+                above.push(get_px(plane, stride, xi.saturating_add((i & 15) as i32), yi.saturating_sub(1)));
+            }
             for y in 0..size {
-                let left = get_px(plane, stride, x0 as i32 - 1, (y0 + y) as i32);
+                let left = get_px(plane, stride, xi.saturating_sub(1), yi.saturating_add((y & 15) as i32));
                 for x in 0..size {
-                    plane[(y0 + y) * stride + x0 + x] =
-                        (left + above[x] - x_above_left).clamp(0, 255) as u8;
+                    let at = y0.saturating_add(y).saturating_mul(stride).saturating_add(x0).saturating_add(x);
+                    let v = (left.saturating_add(above.get(x).copied().unwrap_or(0)).saturating_sub(x_above_left).clamp(0, 255) & 0xFF) as u8;
+                    if let Some(slot) = plane.get_mut(at) { *slot = v; }
                 }
             }
         }
@@ -750,42 +782,43 @@ fn predict_mb(
 }
 
 fn avg2(a: i32, b: i32) -> i32 {
-    (a + b + 1) >> 1
+    a.saturating_add(b).saturating_add(1) >> 1 // r36
 }
 fn avg3(a: i32, b: i32, c: i32) -> i32 {
-    (a + 2 * b + c + 2) >> 2
+    a.saturating_add(b.saturating_mul(2)).saturating_add(c).saturating_add(2) >> 2 // r36
 }
 
 /// 4x4 B_PRED prediction. `above` is A..H (8 samples),
 /// `left` is I..L, `x` the above-left sample.
 fn predict_b(mode: u8, above: &[i32; 8], left: &[i32; 4], x: i32) -> [u8; 16] {
-    let (a, b, c, d, e, f, g, h) = (
-        above[0], above[1], above[2], above[3], above[4], above[5], above[6], above[7],
-    );
-    let (i, j, k, l) = (left[0], left[1], left[2], left[3]);
+    let ga = |n: usize| above.get(n & 7).copied().unwrap_or(0);
+    let gl = |n: usize| left.get(n & 3).copied().unwrap_or(0);
+    let (a, b, c, d, e, f, g, h) = (ga(0), ga(1), ga(2), ga(3), ga(4), ga(5), ga(6), ga(7));
+    let (i, j, k, l) = (gl(0), gl(1), gl(2), gl(3));
     let mut p = [0i32; 16];
     match mode {
-        0 => p = [(a + b + c + d + i + j + k + l + 4) >> 3; 16], // B_DC
+        0 => p = [a.saturating_add(b).saturating_add(c).saturating_add(d).saturating_add(i).saturating_add(j).saturating_add(k).saturating_add(l).saturating_add(4) >> 3; 16], // B_DC
         1 => {
             // B_TM
-            for yy in 0..4 {
-                for xx in 0..4 {
-                    p[yy * 4 + xx] = (left[yy] + above[xx] - x).clamp(0, 255);
+            for yy in 0..4usize {
+                for xx in 0..4usize {
+                    let v = gl(yy).saturating_add(ga(xx)).saturating_sub(x).clamp(0, 255);
+                    if let Some(slot) = p.get_mut(yy.saturating_mul(4).saturating_add(xx)) { *slot = v; }
                 }
             }
         }
         2 => {
             // B_VE
             let row = [avg3(x, a, b), avg3(a, b, c), avg3(b, c, d), avg3(c, d, e)];
-            for yy in 0..4 {
-                p[yy * 4..yy * 4 + 4].copy_from_slice(&row);
+            for yy in 0..4usize {
+                if let Some(slice) = p.get_mut(yy.saturating_mul(4)..yy.saturating_mul(4).saturating_add(4)) { slice.copy_from_slice(&row); }
             }
         }
         3 => {
             // B_HE
             let col = [avg3(x, i, j), avg3(i, j, k), avg3(j, k, l), avg3(k, l, l)];
-            for yy in 0..4 {
-                p[yy * 4..yy * 4 + 4].copy_from_slice(&[col[yy]; 4]);
+            for yy in 0..4usize {
+                if let Some(slice) = p.get_mut(yy.saturating_mul(4)..yy.saturating_mul(4).saturating_add(4)) { slice.copy_from_slice(&[col.get(yy).copied().unwrap_or(0); 4]); }
             }
         }
         4 => {
@@ -799,9 +832,10 @@ fn predict_b(mode: u8, above: &[i32; 8], left: &[i32; 4], x: i32) -> [u8; 16] {
                 avg3(f, g, h),
                 avg3(g, h, h),
             ];
-            for yy in 0..4 {
-                for xx in 0..4 {
-                    p[yy * 4 + xx] = diag[xx + yy];
+            for yy in 0..4usize {
+                for xx in 0..4usize {
+                    let v = diag.get(xx.saturating_add(yy)).copied().unwrap_or(0);
+                    if let Some(slot) = p.get_mut(yy.saturating_mul(4).saturating_add(xx)) { *slot = v; }
                 }
             }
         }
@@ -816,9 +850,10 @@ fn predict_b(mode: u8, above: &[i32; 8], left: &[i32; 4], x: i32) -> [u8; 16] {
                 avg3(c, b, a),
                 avg3(d, c, b),
             ];
-            for yy in 0..4 {
-                for xx in 0..4 {
-                    p[yy * 4 + xx] = diag[(xx as i32 - yy as i32 + 3) as usize];
+            for yy in 0..4usize {
+                for xx in 0..4usize {
+                    let v = diag.get((xx.saturating_add(3).saturating_sub(yy)) & 7).copied().unwrap_or(0);
+                    if let Some(slot) = p.get_mut(yy.saturating_mul(4).saturating_add(xx)) { *slot = v; }
                 }
             }
         }
@@ -860,8 +895,8 @@ fn predict_b(mode: u8, above: &[i32; 8], left: &[i32; 4], x: i32) -> [u8; 16] {
         }
     }
     let mut out = [0u8; 16];
-    for (o, &v) in out.iter_mut().zip(p.iter()) {
-        *o = v.clamp(0, 255) as u8;
+    for n in 0..16usize {
+        if let Some(slot) = out.get_mut(n) { *slot = (p.get(n).copied().unwrap_or(0).clamp(0, 255) & 0xFF) as u8; }
     }
     out
 }
@@ -883,17 +918,18 @@ fn filter_edge(
     mb_edge: bool,
     simple: bool,
 ) -> [i32; 8] {
-    let (p3, p2, p1, p0, q0, q1, q2, q3) = (s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
-    if 4 * (p0 - q0).abs() + (p1 - q1).abs() > 2 * limit + 1 {
+    let gs = |n: usize| s.get(n & 7).copied().unwrap_or(0);
+    let (p3, p2, p1, p0, q0, q1, q2, q3) = (gs(0), gs(1), gs(2), gs(3), gs(4), gs(5), gs(6), gs(7));
+    if 4i32.saturating_mul(p0.saturating_sub(q0).saturating_abs()).saturating_add(p1.saturating_sub(q1).saturating_abs()) > 2i32.saturating_mul(limit).saturating_add(1) {
         return s;
     }
     let mut out = s;
     let simple_adj = |out: &mut [i32; 8]| {
-        let a = 3 * (q0 - p0) + clamp128(p1 - q1);
-        let a1 = clamp128(a + 4) >> 3;
-        let a2 = clamp128(a + 3) >> 3;
-        out[3] = (p0 + a2).clamp(0, 255);
-        out[4] = (q0 - a1).clamp(0, 255);
+        let a = 3i32.saturating_mul(q0.saturating_sub(p0)).saturating_add(clamp128(p1.saturating_sub(q1)));
+        let a1 = clamp128(a.saturating_add(4)) >> 3;
+        let a2 = clamp128(a.saturating_add(3)) >> 3;
+        if let Some(slot) = out.get_mut(3) { *slot = p0.saturating_add(a2).clamp(0, 255); }
+        if let Some(slot) = out.get_mut(4) { *slot = q0.saturating_sub(a1).clamp(0, 255); }
     };
     if simple {
         simple_adj(&mut out);
@@ -901,38 +937,38 @@ fn filter_edge(
     }
     // Normal filter: all neighbour differences on each side
     // must be within the interior limit.
-    if (p3 - p2).abs() > interior
-        || (p2 - p1).abs() > interior
-        || (p1 - p0).abs() > interior
-        || (q0 - q1).abs() > interior
-        || (q1 - q2).abs() > interior
-        || (q2 - q3).abs() > interior
+    if p3.saturating_sub(p2).saturating_abs() > interior
+        || p2.saturating_sub(p1).saturating_abs() > interior
+        || p1.saturating_sub(p0).saturating_abs() > interior
+        || q0.saturating_sub(q1).saturating_abs() > interior
+        || q1.saturating_sub(q2).saturating_abs() > interior
+        || q2.saturating_sub(q3).saturating_abs() > interior
     {
         return s;
     }
-    let hev = (p1 - p0).abs() > hev_threshold || (q1 - q0).abs() > hev_threshold;
+    let hev = p1.saturating_sub(p0).saturating_abs() > hev_threshold || q1.saturating_sub(q0).saturating_abs() > hev_threshold;
     if hev {
         simple_adj(&mut out);
     } else if mb_edge {
-        let a = clamp128(3 * (q0 - p0) + clamp128(p1 - q1));
-        let a1 = (27 * a + 63) >> 7;
-        let a2 = (18 * a + 63) >> 7;
-        let a3 = (9 * a + 63) >> 7;
-        out[1] = (p2 + a3).clamp(0, 255);
-        out[2] = (p1 + a2).clamp(0, 255);
-        out[3] = (p0 + a1).clamp(0, 255);
-        out[4] = (q0 - a1).clamp(0, 255);
-        out[5] = (q1 - a2).clamp(0, 255);
-        out[6] = (q2 - a3).clamp(0, 255);
+        let a = clamp128(3i32.saturating_mul(q0.saturating_sub(p0)).saturating_add(clamp128(p1.saturating_sub(q1))));
+        let a1 = 27i32.saturating_mul(a).saturating_add(63) >> 7;
+        let a2 = 18i32.saturating_mul(a).saturating_add(63) >> 7;
+        let a3 = 9i32.saturating_mul(a).saturating_add(63) >> 7;
+        if let Some(slot) = out.get_mut(1) { *slot = p2.saturating_add(a3).clamp(0, 255); }
+        if let Some(slot) = out.get_mut(2) { *slot = p1.saturating_add(a2).clamp(0, 255); }
+        if let Some(slot) = out.get_mut(3) { *slot = p0.saturating_add(a1).clamp(0, 255); }
+        if let Some(slot) = out.get_mut(4) { *slot = q0.saturating_sub(a1).clamp(0, 255); }
+        if let Some(slot) = out.get_mut(5) { *slot = q1.saturating_sub(a2).clamp(0, 255); }
+        if let Some(slot) = out.get_mut(6) { *slot = q2.saturating_sub(a3).clamp(0, 255); }
     } else {
-        let a = 3 * (q0 - p0);
-        let a1 = clamp128(a + 4) >> 3;
-        let a2 = clamp128(a + 3) >> 3;
-        let a3 = (a1 + 1) >> 1;
-        out[2] = (p1 + a3).clamp(0, 255);
-        out[3] = (p0 + a2).clamp(0, 255);
-        out[4] = (q0 - a1).clamp(0, 255);
-        out[5] = (q1 - a3).clamp(0, 255);
+        let a = 3i32.saturating_mul(q0.saturating_sub(p0));
+        let a1 = clamp128(a.saturating_add(4)) >> 3;
+        let a2 = clamp128(a.saturating_add(3)) >> 3;
+        let a3 = a1.saturating_add(1) >> 1;
+        if let Some(slot) = out.get_mut(2) { *slot = p1.saturating_add(a3).clamp(0, 255); }
+        if let Some(slot) = out.get_mut(3) { *slot = p0.saturating_add(a2).clamp(0, 255); }
+        if let Some(slot) = out.get_mut(4) { *slot = q0.saturating_sub(a1).clamp(0, 255); }
+        if let Some(slot) = out.get_mut(5) { *slot = q1.saturating_sub(a3).clamp(0, 255); }
     }
     out
 }
@@ -951,21 +987,14 @@ fn filter_vertical(
     mb_edge: bool,
     simple: bool,
 ) {
-    for y in y0..y0 + len {
-        let base = y * stride + x;
-        let s = [
-            plane[base - 4] as i32,
-            plane[base - 3] as i32,
-            plane[base - 2] as i32,
-            plane[base - 1] as i32,
-            plane[base] as i32,
-            plane[base + 1] as i32,
-            plane[base + 2] as i32,
-            plane[base + 3] as i32,
-        ];
+    for y in y0..y0.saturating_add(len) {
+        let base = y.saturating_mul(stride).saturating_add(x);
+        let g = |off: usize| plane.get(base.saturating_add(off).saturating_sub(4)).copied().unwrap_or(0) as i32;
+        let s = [g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7)];
         let o = filter_edge(s, limit, interior, hev, mb_edge, simple);
-        for (k, &v) in o.iter().enumerate() {
-            plane[base - 4 + k] = v as u8;
+        for k in 0..8usize {
+            let v = (o.get(k).copied().unwrap_or(0) & 0xFF) as u8;
+            if let Some(slot) = plane.get_mut(base.saturating_sub(4).saturating_add(k)) { *slot = v; }
         }
     }
 }
@@ -984,21 +1013,15 @@ fn filter_horizontal(
     mb_edge: bool,
     simple: bool,
 ) {
-    for x in x0..x0 + len {
-        let base = y * stride + x;
-        let s = [
-            plane[base - 4 * stride] as i32,
-            plane[base - 3 * stride] as i32,
-            plane[base - 2 * stride] as i32,
-            plane[base - stride] as i32,
-            plane[base] as i32,
-            plane[base + stride] as i32,
-            plane[base + 2 * stride] as i32,
-            plane[base + 3 * stride] as i32,
-        ];
+    for x in x0..x0.saturating_add(len) {
+        let base = y.saturating_mul(stride).saturating_add(x);
+        let g = |k: usize| plane.get(base.saturating_add(k.saturating_mul(stride)).saturating_sub(4usize.saturating_mul(stride))).copied().unwrap_or(0) as i32;
+        let s = [g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7)];
         let o = filter_edge(s, limit, interior, hev, mb_edge, simple);
-        for (k, &v) in o.iter().enumerate() {
-            plane[base + (k as i32 - 4) as usize * stride] = v as u8;
+        for k in 0..8usize {
+            let v = (o.get(k).copied().unwrap_or(0) & 0xFF) as u8;
+            // r36: was (k-4) as usize * stride (overflow)
+            if let Some(slot) = plane.get_mut(base.saturating_add(k.saturating_mul(stride)).saturating_sub(4usize.saturating_mul(stride))) { *slot = v; }
         }
     }
 }
@@ -1014,10 +1037,11 @@ fn loop_filter(
     v_plane: &mut [u8],
 ) {
     let simple = h.filter_type == 1;
-    let (y_stride, c_stride) = (mb_w * 16, mb_w * 8);
+    let (y_stride, c_stride) = (mb_w.saturating_mul(16), mb_w.saturating_mul(8));
     for mb_y in 0..mb_h {
         for mb_x in 0..mb_w {
-            let mb = &mbs[mb_y * mb_w + mb_x];
+            let mb_owned = mbs.get(mb_y.saturating_mul(mb_w).saturating_add(mb_x)).copied().unwrap_or(MbInfo::intra());
+            let mb = &mb_owned;
             let level = mb_filter_level(h, mb);
             if level == 0 {
                 continue;
@@ -1025,11 +1049,11 @@ fn loop_filter(
             let mut interior = level;
             if h.sharpness > 0 {
                 interior >>= if h.sharpness > 4 { 2 } else { 1 };
-                interior = interior.min(9 - h.sharpness);
+                interior = interior.min(9i32.saturating_sub(h.sharpness));
             }
             interior = interior.max(1);
-            let limit_mb = (level + 2) * 2 + interior;
-            let limit_inner = level * 2 + interior;
+            let limit_mb = level.saturating_add(2).saturating_mul(2).saturating_add(interior);
+            let limit_inner = level.saturating_mul(2).saturating_add(interior);
             // High-edge-variance threshold (section 15.4;
             // inter frames use one step higher at level >= 20).
             let hev = if h.keyframe {
@@ -1048,9 +1072,9 @@ fn loop_filter(
             // coefficients (skip flag or all-zero blocks).
             let do_inner = (mb.ref_frame == REF_INTRA && mb.y_mode == B_PRED)
                 || mb.inter_mode == MV_SPLIT
-                || mb_has_coeffs[mb_y * mb_w + mb_x];
-            let (x0, y0) = (mb_x * 16, mb_y * 16);
-            let (cx0, cy0) = (mb_x * 8, mb_y * 8);
+                || mb_has_coeffs.get(mb_y.saturating_mul(mb_w).saturating_add(mb_x)).copied().unwrap_or(false);
+            let (x0, y0) = (mb_x.saturating_mul(16), mb_y.saturating_mul(16));
+            let (cx0, cy0) = (mb_x.saturating_mul(8), mb_y.saturating_mul(8));
             // Left edge, then inner vertical edges.
             if mb_x > 0 {
                 filter_vertical(y_plane, y_stride, x0, y0, 16, limit_mb, interior, hev, true, simple);
@@ -1061,11 +1085,11 @@ fn loop_filter(
             }
             if do_inner {
                 for e in [4usize, 8, 12] {
-                    filter_vertical(y_plane, y_stride, x0 + e, y0, 16, limit_inner, interior, hev, false, simple);
+                    filter_vertical(y_plane, y_stride, x0.saturating_add(e), y0, 16, limit_inner, interior, hev, false, simple);
                 }
                 if !simple {
-                    filter_vertical(u_plane, c_stride, cx0 + 4, cy0, 8, limit_inner, interior, hev, false, false);
-                    filter_vertical(v_plane, c_stride, cx0 + 4, cy0, 8, limit_inner, interior, hev, false, false);
+                    filter_vertical(u_plane, c_stride, cx0.saturating_add(4), cy0, 8, limit_inner, interior, hev, false, false);
+                    filter_vertical(v_plane, c_stride, cx0.saturating_add(4), cy0, 8, limit_inner, interior, hev, false, false);
                 }
             }
             // Top edge, then inner horizontal edges.
@@ -1078,11 +1102,11 @@ fn loop_filter(
             }
             if do_inner {
                 for e in [4usize, 8, 12] {
-                    filter_horizontal(y_plane, y_stride, y0 + e, x0, 16, limit_inner, interior, hev, false, simple);
+                    filter_horizontal(y_plane, y_stride, y0.saturating_add(e), x0, 16, limit_inner, interior, hev, false, simple);
                 }
                 if !simple {
-                    filter_horizontal(u_plane, c_stride, cy0 + 4, cx0, 8, limit_inner, interior, hev, false, false);
-                    filter_horizontal(v_plane, c_stride, cy0 + 4, cx0, 8, limit_inner, interior, hev, false, false);
+                    filter_horizontal(u_plane, c_stride, cy0.saturating_add(4), cx0, 8, limit_inner, interior, hev, false, false);
+                    filter_horizontal(v_plane, c_stride, cy0.saturating_add(4), cx0, 8, limit_inner, interior, hev, false, false);
                 }
             }
         }
@@ -1095,38 +1119,40 @@ fn loop_filter(
 /// points at stays within a 16-pixel margin around the
 /// frame (section 16.3, LEFT_TOP/RIGHT_BOTTOM_MARGIN).
 fn clamp_mv(mv: Mv, mb_x: usize, mb_y: usize, mb_w: usize, mb_h: usize) -> Mv {
-    let min_col = -((mb_x as i32 * 16 + 16) << 3);
-    let max_col = ((mb_w - mb_x) as i32 * 16) << 3;
-    let min_row = -((mb_y as i32 * 16 + 16) << 3);
-    let max_row = ((mb_h - mb_y) as i32 * 16) << 3;
-    (mv.0.clamp(min_row, max_row), mv.1.clamp(min_col, max_col))
+    let min_col = ((mb_x & 0xFFFF) as i32).saturating_mul(16).saturating_add(16).wrapping_shl(3).saturating_neg();
+    let max_col = ((mb_w.saturating_sub(mb_x) & 0xFFFF) as i32).saturating_mul(16).wrapping_shl(3);
+    let min_row = ((mb_y & 0xFFFF) as i32).saturating_mul(16).saturating_add(16).wrapping_shl(3).saturating_neg();
+    let max_row = ((mb_h.saturating_sub(mb_y) & 0xFFFF) as i32).saturating_mul(16).wrapping_shl(3);
+    // min <= 0 <= max by construction, so max/min = clamp
+    (mv.0.max(min_row).min(max_row), mv.1.max(min_col).min(max_col))
 }
 
 /// Decode one motion-vector component (section 17.1):
 /// quarter-pel units, short tree-coded or long bit-coded.
 fn read_mv_component(dec: &mut BoolDec, probs: &[u8; 19]) -> i32 {
     let mut a: i32;
-    if dec.bool(probs[0]) != 0 {
+    let gp = |n: usize| probs.get(n & 31).copied().unwrap_or(128);
+    if dec.bool(gp(0)) != 0 {
         // Long form: bits 0,1,2 then 9 down to 4, then bit 3
         // (implicitly 1 when no higher bit is set).
         a = 0;
-        for i in 0..3 {
-            a += (dec.bool(probs[9 + i]) as i32) << i;
+        for i in 0..3usize {
+            a = a.saturating_add(((dec.bool(gp(9usize.saturating_add(i))) & 1) as i32).wrapping_shl((i & 31) as u32));
         }
-        for i in (4..=9).rev() {
-            a += (dec.bool(probs[9 + i]) as i32) << i;
+        for i in (4..=9usize).rev() {
+            a = a.saturating_add(((dec.bool(gp(9usize.saturating_add(i))) & 1) as i32).wrapping_shl((i & 31) as u32));
         }
-        if a & 0xFF0 == 0 || dec.bool(probs[9 + 3]) != 0 {
-            a += 8;
+        if a & 0xFF0 == 0 || dec.bool(gp(12)) != 0 {
+            a = a.saturating_add(8);
         }
     } else {
         a = dec.tree(
             &[2, 8, 4, 6, 0, -1, -2, -3, 10, 12, -4, -5, -6, -7],
-            &probs[2..9],
+            probs.get(2..9).unwrap_or(&[]),
         );
     }
-    if a != 0 && dec.bool(probs[1]) != 0 {
-        -a
+    if a != 0 && dec.bool(gp(1)) != 0 {
+        a.saturating_neg()
     } else {
         a
     }
@@ -1135,9 +1161,9 @@ fn read_mv_component(dec: &mut BoolDec, probs: &[u8; 19]) -> i32 {
 /// Decode a differential motion vector (row, then column),
 /// returned in stored eighths (quarter-pel value doubled).
 fn read_mv(dec: &mut BoolDec, mv_probs: &[[u8; 19]; 2]) -> Mv {
-    let row = read_mv_component(dec, &mv_probs[0]);
-    let col = read_mv_component(dec, &mv_probs[1]);
-    (row * 2, col * 2)
+    let row = read_mv_component(dec, mv_probs.get(0).unwrap_or(&[128u8; 19]));
+    let col = read_mv_component(dec, mv_probs.get(1).unwrap_or(&[128u8; 19]));
+    (row.saturating_mul(2), col.saturating_mul(2))
 }
 
 /// Neighbour macroblock for the census / split contexts:
@@ -1146,7 +1172,7 @@ fn neighbour(mbs: &[MbInfo], mb_w: usize, x: i32, y: i32) -> MbInfo {
     if x < 0 || y < 0 {
         MbInfo::border()
     } else {
-        mbs[y as usize * mb_w + x as usize]
+        mbs.get((y.max(0) as usize).saturating_mul(mb_w).saturating_add(x.max(0) as usize)).copied().unwrap_or(MbInfo::border())
     }
 }
 
@@ -1164,13 +1190,13 @@ fn find_near_mvs(
     ref_frame: u8,
     sign_bias: &[bool; 4],
 ) -> (Mv, Mv, Mv, [usize; 4]) {
-    let (x, y) = (mb_x as i32, mb_y as i32);
-    let above = neighbour(mbs, mb_w, x, y - 1);
-    let left = neighbour(mbs, mb_w, x - 1, y);
-    let above_left = neighbour(mbs, mb_w, x - 1, y - 1);
+    let (x, y) = ((mb_x & 0xFFFF) as i32, (mb_y & 0xFFFF) as i32);
+    let above = neighbour(mbs, mb_w, x, y.saturating_sub(1));
+    let left = neighbour(mbs, mb_w, x.saturating_sub(1), y);
+    let above_left = neighbour(mbs, mb_w, x.saturating_sub(1), y.saturating_sub(1));
     let bias = |nb: &MbInfo| -> Mv {
-        if sign_bias[nb.ref_frame as usize] != sign_bias[ref_frame as usize] {
-            (-nb.mv.0, -nb.mv.1)
+        if sign_bias.get((nb.ref_frame & 3) as usize).copied().unwrap_or(false) != sign_bias.get((ref_frame & 3) as usize).copied().unwrap_or(false) {
+            (nb.mv.0.saturating_neg(), nb.mv.1.saturating_neg())
         } else {
             nb.mv
         }
@@ -1181,64 +1207,70 @@ fn find_near_mvs(
     let mut cnt = [0usize; 4];
     let mut mv_i = 0usize; // last distinct vector slot
     let mut cnt_i = 0usize; // its count slot
+    let add_cnt = |cnt: &mut [usize; 4], at: usize, by: usize| {
+        if let Some(slot) = cnt.get_mut(at & 3) { *slot = slot.saturating_add(by); }
+    };
     // Above (weight 2).
     if above.ref_frame != REF_INTRA {
         if above.mv != (0, 0) {
-            mv_i += 1;
-            near_mvs[mv_i] = bias(&above);
-            cnt_i += 1;
+            mv_i = mv_i.saturating_add(1);
+            if let Some(slot) = near_mvs.get_mut(mv_i & 3) { *slot = bias(&above); }
+            cnt_i = cnt_i.saturating_add(1);
         }
-        cnt[cnt_i] += 2;
+        add_cnt(&mut cnt, cnt_i, 2);
     }
     // Left (weight 2).
     if left.ref_frame != REF_INTRA {
         if left.mv != (0, 0) {
             let this = bias(&left);
-            if this != near_mvs[mv_i] {
-                mv_i += 1;
-                near_mvs[mv_i] = this;
-                cnt_i += 1;
+            if this != near_mvs.get(mv_i & 3).copied().unwrap_or((0, 0)) {
+                mv_i = mv_i.saturating_add(1);
+                if let Some(slot) = near_mvs.get_mut(mv_i & 3) { *slot = this; }
+                cnt_i = cnt_i.saturating_add(1);
             }
-            cnt[cnt_i] += 2;
+            add_cnt(&mut cnt, cnt_i, 2);
         } else {
-            cnt[0] += 2;
+            add_cnt(&mut cnt, 0, 2);
         }
     }
     // Above-left (weight 1).
     if above_left.ref_frame != REF_INTRA {
         if above_left.mv != (0, 0) {
             let this = bias(&above_left);
-            if this != near_mvs[mv_i] {
-                mv_i += 1;
-                near_mvs[mv_i] = this;
-                cnt_i += 1;
+            if this != near_mvs.get(mv_i & 3).copied().unwrap_or((0, 0)) {
+                mv_i = mv_i.saturating_add(1);
+                if let Some(slot) = near_mvs.get_mut(mv_i & 3) { *slot = this; }
+                cnt_i = cnt_i.saturating_add(1);
             }
-            cnt[cnt_i] += 1;
+            add_cnt(&mut cnt, cnt_i, 1);
         } else {
-            cnt[0] += 1;
+            add_cnt(&mut cnt, 0, 1);
         }
     }
     // Three distinct vectors: merge the third into nearest
     // if it equals it (its count slot is then reused for
     // the split census below).
-    if cnt[3] != 0 && near_mvs[mv_i] == near_mvs[1] {
-        cnt[1] += 1;
+    if cnt.get(3).copied().unwrap_or(0) != 0 && near_mvs.get(mv_i & 3).copied().unwrap_or((0, 0)) == near_mvs.get(1).copied().unwrap_or((0, 0)) {
+        add_cnt(&mut cnt, 1, 1);
     }
-    cnt[3] = ((above.inter_mode == MV_SPLIT) as usize
-        + (left.inter_mode == MV_SPLIT) as usize)
-        * 2
-        + (above_left.inter_mode == MV_SPLIT) as usize;
+    if let Some(slot) = cnt.get_mut(3) {
+        *slot = ((above.inter_mode == MV_SPLIT) as usize)
+            .saturating_add((left.inter_mode == MV_SPLIT) as usize)
+            .saturating_mul(2)
+            .saturating_add((above_left.inter_mode == MV_SPLIT) as usize);
+    }
     // Swap near and nearest if near scored higher.
-    if cnt[2] > cnt[1] {
+    if cnt.get(2).copied().unwrap_or(0) > cnt.get(1).copied().unwrap_or(0) {
         cnt.swap(1, 2);
         near_mvs.swap(1, 2);
     }
     // Best is nearest when it at least ties zero.
-    if cnt[1] >= cnt[0] {
-        near_mvs[0] = near_mvs[1];
+    if cnt.get(1).copied().unwrap_or(0) >= cnt.get(0).copied().unwrap_or(0) {
+        let best = near_mvs.get(1).copied().unwrap_or((0, 0));
+        if let Some(slot) = near_mvs.get_mut(0) { *slot = best; }
     }
     let clamp = |mv: Mv| clamp_mv(mv, mb_x, mb_y, mb_w, mb_h);
-    (clamp(near_mvs[1]), clamp(near_mvs[2]), clamp(near_mvs[0]), cnt)
+    (clamp(near_mvs.get(1).copied().unwrap_or((0, 0))), clamp(near_mvs.get(2).copied().unwrap_or((0, 0))), clamp(near_mvs.get(0).copied().unwrap_or((0, 0))), cnt)
 }
 
 /// Subblock motion vector of a neighbour macroblock, for
@@ -1248,7 +1280,8 @@ fn neighbour_sub_mv(mbs: &[MbInfo], mb_w: usize, mb_x: i32, mb_y: i32, sub: usiz
     if mb_x < 0 || mb_y < 0 {
         (0, 0)
     } else {
-        mbs[mb_y as usize * mb_w + mb_x as usize].sub_mvs[sub]
+        mbs.get((mb_y.max(0) as usize).saturating_mul(mb_w).saturating_add(mb_x.max(0) as usize))
+            .and_then(|mb| mb.sub_mvs.get(sub & 15)).copied().unwrap_or((0, 0))
     }
 }
 
@@ -1265,9 +1298,9 @@ struct RefFrame {
 /// Sample a reference plane with edge replication outside
 /// the (macroblock-padded) plane.
 fn ref_px(plane: &[u8], stride: usize, height: usize, x: i32, y: i32) -> i32 {
-    let cx = x.clamp(0, stride as i32 - 1) as usize;
-    let cy = y.clamp(0, height as i32 - 1) as usize;
-    plane[cy * stride + cx] as i32
+    let cx = x.clamp(0, ((stride & 0xFFFF) as i32).saturating_sub(1)).max(0) as usize;
+    let cy = y.clamp(0, ((height & 0xFFFF) as i32).saturating_sub(1)).max(0) as usize;
+    plane.get(cy.saturating_mul(stride).saturating_add(cx)).copied().unwrap_or(0) as i32
 }
 
 /// Motion-compensate one 4x4 block: copy / interpolate from
@@ -1295,16 +1328,16 @@ fn predict_inter_block(
         mv_row &= !7;
         mv_col &= !7;
     }
-    let src_x = x0 as i32 + (mv_col >> 3);
-    let src_y = y0 as i32 + (mv_row >> 3);
+    let src_x = ((x0 & 0xFFFF) as i32).saturating_add(mv_col >> 3);
+    let src_y = ((y0 & 0xFFFF) as i32).saturating_add(mv_row >> 3);
     let x_frac = (mv_col & 7) as usize;
     let y_frac = (mv_row & 7) as usize;
     if x_frac == 0 && y_frac == 0 {
-        for yy in 0..4 {
-            for xx in 0..4 {
-                dst[(y0 + yy) * dst_stride + x0 + xx] =
-                    ref_px(ref_plane, ref_stride, ref_height, src_x + xx as i32, src_y + yy as i32)
-                        as u8;
+        for yy in 0..4usize {
+            for xx in 0..4usize {
+                let at = y0.saturating_add(yy).saturating_mul(dst_stride).saturating_add(x0).saturating_add(xx);
+                let v = (ref_px(ref_plane, ref_stride, ref_height, src_x.saturating_add((xx & 3) as i32), src_y.saturating_add((yy & 3) as i32)) & 0xFF) as u8;
+                if let Some(slot) = dst.get_mut(at) { *slot = v; }
             }
         }
         return;
@@ -1313,28 +1346,35 @@ fn predict_inter_block(
     // Horizontal pass: 9 rows (2 above, 4 block, 3 below)
     // of 4 samples, each a 6-tap convolution clamped to
     // 0..255, then the vertical pass over those rows.
-    let hfil = &filters[x_frac];
+    let hfil = filters.get(x_frac & 7).copied().unwrap_or([0i32; 6]);
     let mut temp = [[0i32; 4]; 9];
-    for (r, row) in temp.iter_mut().enumerate() {
-        let sy = src_y + r as i32 - 2;
-        for (c, out) in row.iter_mut().enumerate() {
-            let sx = src_x + c as i32;
+    for r in 0..9usize {
+        let sy = src_y.saturating_add((r & 15) as i32).saturating_sub(2);
+        for c in 0..4usize {
+            let sx = src_x.saturating_add((c & 3) as i32);
             let mut acc = 0i32;
-            for (k, &tap) in hfil.iter().enumerate() {
-                acc += tap
-                    * ref_px(ref_plane, ref_stride, ref_height, sx + k as i32 - 2, sy);
+            for k in 0..6usize {
+                let tap = hfil.get(k).copied().unwrap_or(0);
+                acc = acc.saturating_add(tap.saturating_mul(
+                    ref_px(ref_plane, ref_stride, ref_height, sx.saturating_add((k & 7) as i32).saturating_sub(2), sy)));
             }
-            *out = ((acc + 64) >> 7).clamp(0, 255);
+            if let Some(slot) = temp.get_mut(r).and_then(|row| row.get_mut(c)) {
+                *slot = (acc.saturating_add(64) >> 7).clamp(0, 255);
+            }
         }
     }
-    let vfil = &filters[y_frac];
-    for yy in 0..4 {
-        for xx in 0..4 {
+    let vfil = filters.get(y_frac & 7).copied().unwrap_or([0i32; 6]);
+    for yy in 0..4usize {
+        for xx in 0..4usize {
             let mut acc = 0i32;
-            for (k, &tap) in vfil.iter().enumerate() {
-                acc += tap * temp[yy + k][xx];
+            for k in 0..6usize {
+                let tap = vfil.get(k).copied().unwrap_or(0);
+                let sample = temp.get(yy.saturating_add(k)).and_then(|row| row.get(xx)).copied().unwrap_or(0);
+                acc = acc.saturating_add(tap.saturating_mul(sample));
             }
-            dst[(y0 + yy) * dst_stride + x0 + xx] = ((acc + 64) >> 7).clamp(0, 255) as u8;
+            let at = y0.saturating_add(yy).saturating_mul(dst_stride).saturating_add(x0).saturating_add(xx);
+            let v = (((acc.saturating_add(64) >> 7).clamp(0, 255)) & 0xFF) as u8;
+            if let Some(slot) = dst.get_mut(at) { *slot = v; }
         }
     }
 }
@@ -1343,23 +1383,15 @@ fn predict_inter_block(
 /// section 18.1 average of the four corresponding luma
 /// subblock vectors (eighths of a chroma pixel).
 fn chroma_mv(sub_mvs: &[Mv; 16], block: usize) -> Mv {
-    let base = [0usize, 2, 8, 10][block];
+    let base = [0usize, 2, 8, 10].get(block & 3).copied().unwrap_or(0);
     let avg = |c: [i32; 4]| {
-        let s: i32 = c.iter().sum();
-        if s >= 0 { (s + 4) >> 3 } else { -((-s + 4) >> 3) }
+        let s = c.get(0).copied().unwrap_or(0).saturating_add(c.get(1).copied().unwrap_or(0))
+            .saturating_add(c.get(2).copied().unwrap_or(0)).saturating_add(c.get(3).copied().unwrap_or(0));
+        if s >= 0 { s.saturating_add(4) >> 3 } else { (s.saturating_neg().saturating_add(4) >> 3).saturating_neg() }
     };
-    let rows = [
-        sub_mvs[base].0,
-        sub_mvs[base + 1].0,
-        sub_mvs[base + 4].0,
-        sub_mvs[base + 5].0,
-    ];
-    let cols = [
-        sub_mvs[base].1,
-        sub_mvs[base + 1].1,
-        sub_mvs[base + 4].1,
-        sub_mvs[base + 5].1,
-    ];
+    let gm = |off: usize| sub_mvs.get(base.saturating_add(off) & 15).copied().unwrap_or((0, 0));
+    let rows = [gm(0).0, gm(1).0, gm(4).0, gm(5).0];
+    let cols = [gm(0).1, gm(1).1, gm(4).1, gm(5).1];
     (avg(rows), avg(cols))
 }
 
@@ -1408,14 +1440,14 @@ fn parse_header(
         if update_map {
             for p in seg_probs.iter_mut() {
                 if dec.literal(1) != 0 {
-                    *p = dec.literal(8) as u8;
+                    *p = (dec.literal(8) & 0xFF) as u8;
                 }
             }
         }
     }
     let filter_type = dec.literal(1);
-    let filter_level = dec.literal(6) as i32;
-    let sharpness = dec.literal(3) as i32;
+    let filter_level = (dec.literal(6) & 63) as i32;
+    let sharpness = (dec.literal(3) & 7) as i32;
     let mut lf_adj_enable = false;
     if dec.literal(1) != 0 {
         lf_adj_enable = true;
@@ -1434,7 +1466,7 @@ fn parse_header(
         }
     }
     let log2_partitions = dec.literal(2);
-    let y_ac_qi = dec.literal(7) as i32;
+    let y_ac_qi = (dec.literal(7) & 127) as i32;
     let mut quant_deltas = [0i32; 5];
     for d in quant_deltas.iter_mut() {
         if dec.literal(1) != 0 {
@@ -1458,45 +1490,51 @@ fn parse_header(
         if !refresh_altref {
             copy_to_altref = dec.literal(2);
         }
-        sign_bias[REF_GOLDEN as usize] = dec.literal(1) != 0;
-        sign_bias[REF_ALTREF as usize] = dec.literal(1) != 0;
+        if let Some(slot) = sign_bias.get_mut(REF_GOLDEN as usize) { *slot = dec.literal(1) != 0; }
+        if let Some(slot) = sign_bias.get_mut(REF_ALTREF as usize) { *slot = dec.literal(1) != 0; }
         refresh_entropy_probs = dec.literal(1) != 0;
         refresh_last = dec.literal(1) != 0;
     }
     // Coefficient probability updates (section 13.4).
-    for i in 0..32 {
-        for j in 0..3 {
-            for k in 0..11 {
-                if dec.bool(COEFF_UPDATE_PROBS[i][j][k]) != 0 {
-                    entropy.coeff_probs[i][j][k] = dec.literal(8) as u8;
+    for i in 0..32usize {
+        for j in 0..3usize {
+            for k in 0..11usize {
+                let prob = COEFF_UPDATE_PROBS.get(i).and_then(|a| a.get(j)).and_then(|b| b.get(k)).copied().unwrap_or(255);
+                if dec.bool(prob) != 0 {
+                    if let Some(slot) = entropy.coeff_probs.get_mut(i).and_then(|a| a.get_mut(j)).and_then(|b| b.get_mut(k)) {
+                        *slot = (dec.literal(8) & 0xFF) as u8;
+                    }
                 }
             }
         }
     }
     let mb_no_skip = dec.literal(1) != 0;
-    let prob_skip_false = if mb_no_skip { dec.literal(8) as u8 } else { 0 };
+    let prob_skip_false = if mb_no_skip { (dec.literal(8) & 0xFF) as u8 } else { 0 };
     let (mut prob_intra, mut prob_last, mut prob_gf) = (0u8, 0u8, 0u8);
     if !keyframe {
-        prob_intra = dec.literal(8) as u8;
-        prob_last = dec.literal(8) as u8;
-        prob_gf = dec.literal(8) as u8;
+        prob_intra = (dec.literal(8) & 0xFF) as u8;
+        prob_last = (dec.literal(8) & 0xFF) as u8;
+        prob_gf = (dec.literal(8) & 0xFF) as u8;
         if dec.literal(1) != 0 {
             for p in entropy.ymode_probs.iter_mut() {
-                *p = dec.literal(8) as u8;
+                *p = (dec.literal(8) & 0xFF) as u8;
             }
         }
         if dec.literal(1) != 0 {
             for p in entropy.uv_mode_probs.iter_mut() {
-                *p = dec.literal(8) as u8;
+                *p = (dec.literal(8) & 0xFF) as u8;
             }
         }
         // Motion-vector probability updates (section 17.2):
         // a 7-bit value, stored doubled (0 becomes 1).
-        for comp in 0..2 {
-            for i in 0..19 {
-                if dec.bool(MV_UPDATE_PROBS[comp][i]) != 0 {
-                    let x = dec.literal(7) as u8;
-                    entropy.mv_probs[comp][i] = if x == 0 { 1 } else { x << 1 };
+        for comp in 0..2usize {
+            for i in 0..19usize {
+                let prob = MV_UPDATE_PROBS.get(comp).and_then(|a| a.get(i)).copied().unwrap_or(255);
+                if dec.bool(prob) != 0 {
+                    let x = (dec.literal(7) & 127) as u8;
+                    if let Some(slot) = entropy.mv_probs.get_mut(comp).and_then(|a| a.get_mut(i)) {
+                        *slot = if x == 0 { 1 } else { x.wrapping_shl(1) };
+                    }
                 }
             }
         }
@@ -1582,33 +1620,34 @@ impl Vp8Decoder {
         if data.len() < 3 {
             return Err("vp8: truncated frame");
         }
-        let tag = data[0] as u32 | ((data[1] as u32) << 8) | ((data[2] as u32) << 16);
+        let gb = |i: usize| data.get(i).copied().unwrap_or(0) as u32;
+        let tag = gb(0) | (gb(1).wrapping_shl(8)) | (gb(2).wrapping_shl(16));
         let keyframe = tag & 1 == 0;
         let version = (tag >> 1) & 7;
         let show_frame = (tag >> 4) & 1 != 0;
         let first_part_size = (tag >> 5) as usize;
-        let first_start;
+        let first_start: usize;
         if keyframe {
             if data.len() < 10 {
                 return Err("vp8: truncated frame");
             }
-            if &data[3..6] != b"\x9d\x01\x2a" {
+            if data.get(3..6).unwrap_or(&[]) != b"\x9d\x01\x2a" {
                 return Err("vp8: bad start code");
             }
-            let width = (data[6] as u32 | ((data[7] as u32) << 8)) & 0x3FFF;
-            let height = (data[8] as u32 | ((data[9] as u32) << 8)) & 0x3FFF;
+            let width = (gb(6) | (gb(7).wrapping_shl(8))) & 0x3FFF;
+            let height = (gb(8) | (gb(9).wrapping_shl(8))) & 0x3FFF;
             check_dims(width, height)?;
             self.width = width;
             self.height = height;
             first_start = 10;
         } else {
-            if self.width == 0 || self.refs[0].is_none() {
+            if self.width == 0 || self.refs.get(0).map(|r| r.is_none()).unwrap_or(true) {
                 return Err("vp8: inter frame before key frame");
             }
             first_start = 3;
         }
         let (width, height) = (self.width, self.height);
-        let (mb_w, mb_h) = ((width as usize + 15) / 16, (height as usize + 15) / 16);
+        let (mb_w, mb_h) = (((width & 0xFFFF) as usize).saturating_add(15) / 16, ((height & 0xFFFF) as usize).saturating_add(15) / 16);
 
         // Entropy state: reset on a key frame; a frame's
         // updates are discarded afterwards when
@@ -1625,12 +1664,12 @@ impl Vp8Decoder {
         } else {
             self.persistent.clone()
         };
-        if persistent.segment_map.len() != mb_w * mb_h {
-            persistent.segment_map = vec![0; mb_w * mb_h];
+        if persistent.segment_map.len() != mb_w.saturating_mul(mb_h) {
+            persistent.segment_map = vec![0; mb_w.saturating_mul(mb_h)];
         }
 
-        let first_end = (first_start + first_part_size).min(data.len());
-        let mut dec = BoolDec::new(&data[first_start..first_end]);
+        let first_end = first_start.saturating_add(first_part_size).min(data.len());
+        let mut dec = BoolDec::new(data.get(first_start..first_end).unwrap_or(&[]));
         let header = parse_header(
             &mut dec,
             keyframe,
@@ -1642,45 +1681,46 @@ impl Vp8Decoder {
 
         // Token partitions follow the first partition,
         // preceded by (n-1) 24-bit sizes.
-        let n_parts = 1usize << header.log2_partitions;
+        let n_parts = (1usize).wrapping_shl(header.log2_partitions & 3); // r36 literal(2) field, masked
         let mut pos = first_end;
         let mut part_sizes: Vec<usize> = Vec::new();
-        for _ in 0..n_parts - 1 {
-            if pos + 3 > data.len() {
+        for _ in 0..n_parts.saturating_sub(1) {
+            if pos.saturating_add(3) > data.len() {
                 return Err("vp8: truncated partition sizes");
             }
             part_sizes.push(
-                data[pos] as usize
-                    | ((data[pos + 1] as usize) << 8)
-                    | ((data[pos + 2] as usize) << 16),
+                (data.get(pos).copied().unwrap_or(0) as usize)
+                    | ((data.get(pos.saturating_add(1)).copied().unwrap_or(0) as usize).wrapping_shl(8))
+                    | ((data.get(pos.saturating_add(2)).copied().unwrap_or(0) as usize).wrapping_shl(16)),
             );
-            pos += 3;
+            pos = pos.saturating_add(3);
         }
         let mut token_decs: Vec<BoolDec> = Vec::new();
         for i in 0..n_parts {
-            let end = if i + 1 < n_parts {
-                (pos + part_sizes[i]).min(data.len())
+            let end = if i.saturating_add(1) < n_parts {
+                pos.saturating_add(part_sizes.get(i).copied().unwrap_or(0)).min(data.len())
             } else {
                 data.len()
             };
-            token_decs.push(BoolDec::new(&data[pos.min(end)..end]));
+            token_decs.push(BoolDec::new(data.get(pos.min(end)..end).unwrap_or(&[])));
             pos = end;
         }
 
         // Macroblock prediction records from the first
         // partition.
-        let mut mbs: Vec<MbInfo> = Vec::with_capacity(mb_w * mb_h);
+        let mut mbs: Vec<MbInfo> = Vec::with_capacity(mb_w.saturating_mul(mb_h));
         let mut above_eff: Vec<[u8; 16]> = vec![[0; 16]; mb_w];
         let mut new_segment_map = persistent.segment_map.clone();
         for mb_y in 0..mb_h {
             let mut left_eff = [0u8; 16];
             for mb_x in 0..mb_w {
+                let seg_at = mb_y.saturating_mul(mb_w).saturating_add(mb_x);
                 let segment = if header.seg_enabled && header.update_map {
-                    let s = dec.tree(&[2, 4, 0, -1, -2, -3], &header.seg_probs) as u8;
-                    new_segment_map[mb_y * mb_w + mb_x] = s;
+                    let s = (dec.tree(&[2, 4, 0, -1, -2, -3], &header.seg_probs) & 3) as u8;
+                    if let Some(slot) = new_segment_map.get_mut(seg_at) { *slot = s; }
                     s
                 } else if header.seg_enabled {
-                    persistent.segment_map[mb_y * mb_w + mb_x]
+                    persistent.segment_map.get(seg_at).copied().unwrap_or(0)
                 } else {
                     0
                 };
@@ -1692,51 +1732,52 @@ impl Vp8Decoder {
                 if intra {
                     if keyframe {
                         mb.y_mode =
-                            dec.tree(&[-4, 2, 4, 6, 0, -1, -2, -3], &[145, 156, 163, 128]) as u8;
+                            (dec.tree(&[-4, 2, 4, 6, 0, -1, -2, -3], &[145, 156, 163, 128]) & 15) as u8;
                     } else {
                         mb.y_mode =
-                            dec.tree(&[0, 2, 4, 6, -1, -2, -3, -4], &header.entropy.ymode_probs)
+                            (dec.tree(&[0, 2, 4, 6, -1, -2, -3, -4], &header.entropy.ymode_probs) & 15)
                                 as u8;
                     }
                     if mb.y_mode == B_PRED {
-                        for by in 0..4 {
-                            for bx in 0..4 {
-                                if keyframe {
+                        for by in 0..4usize {
+                            for bx in 0..4usize {
+                                let mode = if keyframe {
                                     let above = if by > 0 {
-                                        mb.b_modes[(by - 1) * 4 + bx]
+                                        mb.b_modes.get(by.saturating_sub(1).saturating_mul(4).saturating_add(bx)).copied().unwrap_or(0)
                                     } else {
-                                        above_eff[mb_x][12 + bx]
+                                        above_eff.get(mb_x).and_then(|a| a.get(12usize.saturating_add(bx))).copied().unwrap_or(0)
                                     };
                                     let left = if bx > 0 {
-                                        mb.b_modes[by * 4 + bx - 1]
+                                        mb.b_modes.get(by.saturating_mul(4).saturating_add(bx).saturating_sub(1)).copied().unwrap_or(0)
                                     } else {
-                                        left_eff[by * 4 + 3]
+                                        left_eff.get(by.saturating_mul(4).saturating_add(3)).copied().unwrap_or(0)
                                     };
-                                    let probs =
-                                        &KF_BMODE_PROB[above as usize][left as usize];
-                                    mb.b_modes[by * 4 + bx] = dec.tree(
+                                    let probs = KF_BMODE_PROB.get((above & 15) as usize)
+                                        .and_then(|a| a.get((left & 15) as usize)).copied().unwrap_or([128u8; 9]);
+                                    (dec.tree(
                                         &[
                                             0, 2, -1, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14,
                                             -7, 16, -8, -9,
                                         ],
-                                        probs,
-                                    ) as u8;
+                                        &probs,
+                                    ) & 15) as u8
                                 } else {
-                                    mb.b_modes[by * 4 + bx] = dec.tree(
+                                    (dec.tree(
                                         &[
                                             0, 2, -1, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14,
                                             -7, 16, -8, -9,
                                         ],
                                         &INTER_BMODE_PROBS,
-                                    ) as u8;
-                                }
+                                    ) & 15) as u8
+                                };
+                                if let Some(slot) = mb.b_modes.get_mut(by.saturating_mul(4).saturating_add(bx)) { *slot = mode; }
                             }
                         }
                     }
                     mb.uv_mode = if keyframe {
-                        dec.tree(&[0, 2, -1, 4, -2, -3], &[142, 114, 183]) as u8
+                        (dec.tree(&[0, 2, -1, 4, -2, -3], &[142, 114, 183]) & 15) as u8
                     } else {
-                        dec.tree(&[0, 2, -1, 4, -2, -3], &header.entropy.uv_mode_probs) as u8
+                        (dec.tree(&[0, 2, -1, 4, -2, -3], &header.entropy.uv_mode_probs) & 15) as u8
                     };
                 } else {
                     // Inter macroblock: reference frame, then
@@ -1758,14 +1799,11 @@ impl Vp8Decoder {
                         mb.ref_frame,
                         &header.sign_bias,
                     );
-                    let probs = [
-                        MODE_CONTEXTS[cnt[0]][0],
-                        MODE_CONTEXTS[cnt[1]][1],
-                        MODE_CONTEXTS[cnt[2]][2],
-                        MODE_CONTEXTS[cnt[3]][3],
-                    ];
+                    let mc = |a: usize, b: usize| MODE_CONTEXTS.get(cnt.get(a).copied().unwrap_or(0) & 15)
+                        .and_then(|row| row.get(b)).copied().unwrap_or(128);
+                    let probs = [mc(0, 0), mc(1, 1), mc(2, 2), mc(3, 3)];
                     mb.inter_mode =
-                        dec.tree(&[0, 2, -1, 4, -2, 6, -3, -4], &probs) as u8;
+                        (dec.tree(&[0, 2, -1, 4, -2, 6, -3, -4], &probs) & 15) as u8;
                     match mb.inter_mode {
                         MV_ZERO => mb.mv = (0, 0),
                         MV_NEAREST => mb.mv = nearest,
@@ -1773,7 +1811,7 @@ impl Vp8Decoder {
                         MV_NEW => {
                             let diff = read_mv(&mut dec, &header.entropy.mv_probs);
                             mb.mv = clamp_mv(
-                                (best.0 + diff.0, best.1 + diff.1),
+                                (best.0.saturating_add(diff.0), best.1.saturating_add(diff.1)),
                                 mb_x,
                                 mb_y,
                                 mb_w,
@@ -1810,31 +1848,31 @@ impl Vp8Decoder {
                                 ],
                             };
                             for subset in subsets {
-                                let origin = subset[0];
-                                let (ox, oy) = ((origin % 4) as i32, (origin / 4) as i32);
+                                let origin = subset.get(0).copied().unwrap_or(0) & 15;
+                                let (ox, oy) = (((origin % 4) & 3) as i32, ((origin / 4) & 3) as i32);
                                 // Left / above subblock vectors,
                                 // crossing into neighbour
                                 // macroblocks at the edges.
                                 let left_mv = if ox > 0 {
-                                    mb.sub_mvs[origin - 1]
+                                    mb.sub_mvs.get(origin.saturating_sub(1)).copied().unwrap_or((0, 0))
                                 } else {
                                     neighbour_sub_mv(
                                         &mbs,
                                         mb_w,
-                                        mb_x as i32 - 1,
-                                        mb_y as i32,
-                                        (oy * 4 + 3) as usize,
+                                        ((mb_x & 0xFFFF) as i32).saturating_sub(1),
+                                        (mb_y & 0xFFFF) as i32,
+                                        ((oy.saturating_mul(4).saturating_add(3)) & 15) as usize,
                                     )
                                 };
                                 let above_mv = if oy > 0 {
-                                    mb.sub_mvs[origin - 4]
+                                    mb.sub_mvs.get(origin.saturating_sub(4)).copied().unwrap_or((0, 0))
                                 } else {
                                     neighbour_sub_mv(
                                         &mbs,
                                         mb_w,
-                                        mb_x as i32,
-                                        mb_y as i32 - 1,
-                                        (12 + ox) as usize,
+                                        (mb_x & 0xFFFF) as i32,
+                                        ((mb_y & 0xFFFF) as i32).saturating_sub(1),
+                                        ((12i32.saturating_add(ox)) & 15) as usize,
                                     )
                                 };
                                 let lez = left_mv == (0, 0);
@@ -1853,9 +1891,10 @@ impl Vp8Decoder {
                                 };
                                 // Leaves: 0 left, 1 above,
                                 // 2 zero, 3 new.
+                                let sub_probs = SUB_MV_REF_PROBS.get(ctx & 7).copied().unwrap_or([128u8; 3]);
                                 let sub_mode = dec.tree(
                                     &[0, 2, -1, 4, -2, -3],
-                                    &SUB_MV_REF_PROBS[ctx],
+                                    &sub_probs,
                                 );
                                 let mv = match sub_mode {
                                     0 => left_mv,
@@ -1864,14 +1903,14 @@ impl Vp8Decoder {
                                     _ => {
                                         let diff =
                                             read_mv(&mut dec, &header.entropy.mv_probs);
-                                        (best.0 + diff.0, best.1 + diff.1)
+                                        (best.0.saturating_add(diff.0), best.1.saturating_add(diff.1))
                                     }
                                 };
                                 for &sub in subset.iter() {
-                                    mb.sub_mvs[sub] = mv;
+                                    if let Some(slot) = mb.sub_mvs.get_mut(sub & 15) { *slot = mv; }
                                 }
                             }
-                            mb.mv = mb.sub_mvs[15];
+                            mb.mv = mb.sub_mvs.get(15).copied().unwrap_or((0, 0));
                         }
                     }
                     if mb.inter_mode != MV_SPLIT {
@@ -1879,143 +1918,151 @@ impl Vp8Decoder {
                     }
                 }
                 left_eff = eff_b_modes(&mb);
-                above_eff[mb_x] = left_eff;
+                if let Some(slot) = above_eff.get_mut(mb_x) { *slot = left_eff; }
                 mbs.push(mb);
             }
         }
 
         // Coefficient decode + reconstruction, macroblock by
         // macroblock in raster order.
-        let (y_stride, c_stride) = (mb_w * 16, mb_w * 8);
-        let mut y_plane = vec![0u8; y_stride * mb_h * 16];
-        let mut u_plane = vec![0u8; c_stride * mb_h * 8];
-        let mut v_plane = vec![0u8; c_stride * mb_h * 8];
+        let (y_stride, c_stride) = (mb_w.saturating_mul(16), mb_w.saturating_mul(8));
+        let mut y_plane = vec![0u8; y_stride.saturating_mul(mb_h).saturating_mul(16)];
+        let mut u_plane = vec![0u8; c_stride.saturating_mul(mb_h).saturating_mul(8)];
+        let mut v_plane = vec![0u8; c_stride.saturating_mul(mb_h).saturating_mul(8)];
         // Above context flags (has-coefficient) per column.
-        let mut y_top = vec![0u8; mb_w * 4];
-        let mut u_top = vec![0u8; mb_w * 2];
-        let mut v_top = vec![0u8; mb_w * 2];
+        let mut y_top = vec![0u8; mb_w.saturating_mul(4)];
+        let mut u_top = vec![0u8; mb_w.saturating_mul(2)];
+        let mut v_top = vec![0u8; mb_w.saturating_mul(2)];
         let mut y2_top = vec![0u8; mb_w];
 
-        let mut mb_has_coeffs = vec![false; mb_w * mb_h];
+        let mut mb_has_coeffs = vec![false; mb_w.saturating_mul(mb_h)];
         for mb_y in 0..mb_h {
             let (mut y_left, mut u_left, mut v_left, mut y2_left) =
                 ([0u8; 4], [0u8; 2], [0u8; 2], 0u8);
             for mb_x in 0..mb_w {
-                let mb = &mbs[mb_y * mb_w + mb_x];
+                let mb_owned = mbs.get(mb_y.saturating_mul(mb_w).saturating_add(mb_x)).copied().unwrap_or(MbInfo::intra());
+            let mb = &mb_owned;
                 let dq = dequant_factors(&header, mb.segment);
                 let mut y_coeffs = [[0i32; 16]; 16];
                 let mut u_coeffs = [[0i32; 16]; 4];
                 let mut v_coeffs = [[0i32; 16]; 4];
                 if mb.skip {
-                    for bx in 0..4 {
-                        y_top[mb_x * 4 + bx] = 0;
+                    for bx in 0..4usize {
+                        if let Some(slot) = y_top.get_mut(mb_x.saturating_mul(4).saturating_add(bx)) { *slot = 0; }
                     }
                     y_left = [0; 4];
-                    for bx in 0..2 {
-                        u_top[mb_x * 2 + bx] = 0;
-                        v_top[mb_x * 2 + bx] = 0;
+                    for bx in 0..2usize {
+                        if let Some(slot) = u_top.get_mut(mb_x.saturating_mul(2).saturating_add(bx)) { *slot = 0; }
+                        if let Some(slot) = v_top.get_mut(mb_x.saturating_mul(2).saturating_add(bx)) { *slot = 0; }
                     }
                     u_left = [0; 2];
                     v_left = [0; 2];
                     if mb.has_y2() {
-                        y2_top[mb_x] = 0;
+                        if let Some(slot) = y2_top.get_mut(mb_x) { *slot = 0; }
                         y2_left = 0;
                     }
                 } else {
-                    let dec = &mut token_decs[mb_y % n_parts];
+                    let dec = match token_decs.get_mut(mb_y % n_parts.max(1)) { Some(d) => d, None => return Err("vp8: token partition missing") };
                     let probs = &header.entropy.coeff_probs;
                     if mb.has_y2() {
                         let mut y2 = [0i32; 16];
-                        let ctx = (y2_top[mb_x] + y2_left) as usize;
-                        let has = decode_block(dec, probs, 1, 0, ctx, dq[2], dq[3], &mut y2);
-                        mb_has_coeffs[mb_y * mb_w + mb_x] |= has;
-                        y2_top[mb_x] = has as u8;
+                        let ctx = (y2_top.get(mb_x).copied().unwrap_or(0).saturating_add(y2_left) & 3) as usize;
+                        let has = decode_block(dec, probs, 1, 0, ctx, dq.get(2).copied().unwrap_or(0), dq.get(3).copied().unwrap_or(0), &mut y2);
+                        if let Some(slot) = mb_has_coeffs.get_mut(mb_y.saturating_mul(mb_w).saturating_add(mb_x)) { *slot |= has; }
+                        if let Some(slot) = y2_top.get_mut(mb_x) { *slot = has as u8; }
                         y2_left = has as u8;
                         let dcs = inverse_wht(&y2);
-                        for i in 0..16 {
-                            y_coeffs[i][0] = dcs[i];
+                        for i in 0..16usize {
+                            let dc = dcs.get(i).copied().unwrap_or(0);
+                            if let Some(slot) = y_coeffs.get_mut(i).and_then(|b| b.get_mut(0)) { *slot = dc; }
                         }
                     }
                     let (btype, first) = if mb.has_y2() { (0, 1) } else { (3, 0) };
                     let mut y_has = [0u8; 16];
-                    for by in 0..4 {
-                        for bx in 0..4 {
+                    for by in 0..4usize {
+                        for bx in 0..4usize {
                             let above = if by == 0 {
-                                y_top[mb_x * 4 + bx]
+                                y_top.get(mb_x.saturating_mul(4).saturating_add(bx)).copied().unwrap_or(0)
                             } else {
-                                y_has[(by - 1) * 4 + bx]
+                                y_has.get(by.saturating_sub(1).saturating_mul(4).saturating_add(bx)).copied().unwrap_or(0)
                             };
                             let left =
-                                if bx == 0 { y_left[by] } else { y_has[by * 4 + bx - 1] };
+                                if bx == 0 { y_left.get(by).copied().unwrap_or(0) } else { y_has.get(by.saturating_mul(4).saturating_add(bx).saturating_sub(1)).copied().unwrap_or(0) };
+                            let mut block = y_coeffs.get(by.saturating_mul(4).saturating_add(bx)).copied().unwrap_or([0i32; 16]);
                             let has = decode_block(
                                 dec,
                                 probs,
                                 btype,
                                 first,
-                                (above + left) as usize,
-                                dq[0],
-                                dq[1],
-                                &mut y_coeffs[by * 4 + bx],
+                                (above.saturating_add(left) & 3) as usize,
+                                dq.get(0).copied().unwrap_or(0),
+                                dq.get(1).copied().unwrap_or(0),
+                                &mut block,
                             );
-                            y_has[by * 4 + bx] = has as u8;
-                            mb_has_coeffs[mb_y * mb_w + mb_x] |= has;
+                            if let Some(slot) = y_coeffs.get_mut(by.saturating_mul(4).saturating_add(bx)) { *slot = block; }
+                            if let Some(slot) = y_has.get_mut(by.saturating_mul(4).saturating_add(bx)) { *slot = has as u8; }
+                            if let Some(slot) = mb_has_coeffs.get_mut(mb_y.saturating_mul(mb_w).saturating_add(mb_x)) { *slot |= has; }
                         }
                     }
-                    for bx in 0..4 {
-                        y_top[mb_x * 4 + bx] = y_has[12 + bx];
+                    for bx in 0..4usize {
+                        let v = y_has.get(12usize.saturating_add(bx)).copied().unwrap_or(0);
+                        if let Some(slot) = y_top.get_mut(mb_x.saturating_mul(4).saturating_add(bx)) { *slot = v; }
                     }
-                    for by in 0..4 {
-                        y_left[by] = y_has[by * 4 + 3];
+                    for by in 0..4usize {
+                        let v = y_has.get(by.saturating_mul(4).saturating_add(3)).copied().unwrap_or(0);
+                        if let Some(slot) = y_left.get_mut(by) { *slot = v; }
                     }
                     for (coeffs, top, left_flags) in [
                         (&mut u_coeffs, &mut u_top, &mut u_left),
                         (&mut v_coeffs, &mut v_top, &mut v_left),
                     ] {
                         let mut has = [0u8; 4];
-                        for by in 0..2 {
-                            for bx in 0..2 {
+                        for by in 0..2usize {
+                            for bx in 0..2usize {
                                 let above = if by == 0 {
-                                    top[mb_x * 2 + bx]
+                                    top.get(mb_x.saturating_mul(2).saturating_add(bx)).copied().unwrap_or(0)
                                 } else {
-                                    has[(by - 1) * 2 + bx]
+                                    has.get(by.saturating_sub(1).saturating_mul(2).saturating_add(bx)).copied().unwrap_or(0)
                                 };
                                 let left = if bx == 0 {
-                                    left_flags[by]
+                                    left_flags.get(by).copied().unwrap_or(0)
                                 } else {
-                                    has[by * 2 + bx - 1]
+                                    has.get(by.saturating_mul(2).saturating_add(bx).saturating_sub(1)).copied().unwrap_or(0)
                                 };
+                                let mut block = coeffs.get(by.saturating_mul(2).saturating_add(bx)).copied().unwrap_or([0i32; 16]);
                                 let h = decode_block(
                                     dec,
                                     probs,
                                     2,
                                     0,
-                                    (above + left) as usize,
-                                    dq[4],
-                                    dq[5],
-                                    &mut coeffs[by * 2 + bx],
+                                    (above.saturating_add(left) & 3) as usize,
+                                    dq.get(4).copied().unwrap_or(0),
+                                    dq.get(5).copied().unwrap_or(0),
+                                    &mut block,
                                 );
-                                has[by * 2 + bx] = h as u8;
-                                mb_has_coeffs[mb_y * mb_w + mb_x] |= h;
+                                if let Some(slot) = coeffs.get_mut(by.saturating_mul(2).saturating_add(bx)) { *slot = block; }
+                                if let Some(slot) = has.get_mut(by.saturating_mul(2).saturating_add(bx)) { *slot = h as u8; }
+                                if let Some(slot) = mb_has_coeffs.get_mut(mb_y.saturating_mul(mb_w).saturating_add(mb_x)) { *slot |= h; }
                             }
                         }
-                        top[mb_x * 2] = has[2];
-                        top[mb_x * 2 + 1] = has[3];
-                        left_flags[0] = has[1];
-                        left_flags[1] = has[3];
+                        if let Some(slot) = top.get_mut(mb_x.saturating_mul(2)) { *slot = has.get(2).copied().unwrap_or(0); }
+                        if let Some(slot) = top.get_mut(mb_x.saturating_mul(2).saturating_add(1)) { *slot = has.get(3).copied().unwrap_or(0); }
+                        if let Some(slot) = left_flags.get_mut(0) { *slot = has.get(1).copied().unwrap_or(0); }
+                        if let Some(slot) = left_flags.get_mut(1) { *slot = has.get(3).copied().unwrap_or(0); }
                     }
                 }
 
                 // Prediction + residual.
-                let (x0, y0) = (mb_x * 16, mb_y * 16);
+                let (x0, y0) = (mb_x.saturating_mul(16), mb_y.saturating_mul(16));
                 if mb.ref_frame != REF_INTRA {
-                    let ref_idx = (mb.ref_frame - 1) as usize;
-                    let reference = match &self.refs[ref_idx] {
-                        Some(r) => r,
-                        None => return Err("vp8: reference frame not available"),
+                    let ref_idx = ((mb.ref_frame.saturating_sub(1)) & 3) as usize;
+                    let reference = match self.refs.get(ref_idx) {
+                        Some(Some(r)) => r.clone(),
+                        _ => return Err("vp8: reference frame not available"),
                     };
-                    for by in 0..4 {
-                        for bx in 0..4 {
-                            let (sx, sy) = (x0 + bx * 4, y0 + by * 4);
+                    for by in 0..4usize {
+                        for bx in 0..4usize {
+                            let (sx, sy) = (x0.saturating_add(bx.saturating_mul(4)), y0.saturating_add(by.saturating_mul(4)));
                             predict_inter_block(
                                 &mut y_plane,
                                 y_stride,
@@ -2023,8 +2070,8 @@ impl Vp8Decoder {
                                 sy,
                                 &reference.y,
                                 y_stride,
-                                mb_h * 16,
-                                mb.sub_mvs[by * 4 + bx],
+                                mb_h.saturating_mul(16),
+                                mb.sub_mvs.get(by.saturating_mul(4).saturating_add(bx)).copied().unwrap_or((0, 0)),
                                 header.version,
                             );
                             add_residual(
@@ -2032,7 +2079,7 @@ impl Vp8Decoder {
                                 y_stride,
                                 sx,
                                 sy,
-                                &y_coeffs[by * 4 + bx],
+                                &y_coeffs.get(by.saturating_mul(4).saturating_add(bx)).copied().unwrap_or([0i32; 16]),
                             );
                         }
                     }
@@ -2040,10 +2087,10 @@ impl Vp8Decoder {
                         (&mut u_plane, &reference.u, &u_coeffs),
                         (&mut v_plane, &reference.v, &v_coeffs),
                     ] {
-                        for by in 0..2 {
-                            for bx in 0..2 {
-                                let block = by * 2 + bx;
-                                let (sx, sy) = (mb_x * 8 + bx * 4, mb_y * 8 + by * 4);
+                        for by in 0..2usize {
+                            for bx in 0..2usize {
+                                let block = by.saturating_mul(2).saturating_add(bx);
+                                let (sx, sy) = (mb_x.saturating_mul(8).saturating_add(bx.saturating_mul(4)), mb_y.saturating_mul(8).saturating_add(by.saturating_mul(4)));
                                 predict_inter_block(
                                     plane,
                                     c_stride,
@@ -2051,55 +2098,58 @@ impl Vp8Decoder {
                                     sy,
                                     ref_plane,
                                     c_stride,
-                                    mb_h * 8,
+                                    mb_h.saturating_mul(8),
                                     chroma_mv(&mb.sub_mvs, block),
                                     header.version,
                                 );
-                                add_residual(plane, c_stride, sx, sy, &coeffs[block]);
+                                add_residual(plane, c_stride, sx, sy, &coeffs.get(block).copied().unwrap_or([0i32; 16]));
                             }
                         }
                     }
                 } else if mb.y_mode == B_PRED {
-                    for by in 0..4 {
-                        for bx in 0..4 {
-                            let (sx, sy) = (x0 + bx * 4, y0 + by * 4);
+                    for by in 0..4usize {
+                        for bx in 0..4usize {
+                            let (sx, sy) = (x0.saturating_add(bx.saturating_mul(4)), y0.saturating_add(by.saturating_mul(4)));
                             let mut above = [0i32; 8];
-                            for (k, a) in above.iter_mut().enumerate() {
-                                *a = if bx == 3 && by > 0 && k >= 4 {
+                            for k in 0..8usize {
+                                let v = if bx == 3 && by > 0 && k >= 4 {
                                     // Top-right samples of the
                                     // right column come from the
                                     // row above the macroblock.
                                     get_px(
                                         &y_plane,
                                         y_stride,
-                                        (x0 + 16 + (k - 4)) as i32,
-                                        y0 as i32 - 1,
+                                        ((x0.saturating_add(16).saturating_add(k.saturating_sub(4))) & 0xFFFF) as i32,
+                                        ((y0 & 0xFFFF) as i32).saturating_sub(1),
                                     )
                                 } else {
                                     get_px(
                                         &y_plane,
                                         y_stride,
-                                        (sx + k) as i32,
-                                        sy as i32 - 1,
+                                        ((sx.saturating_add(k)) & 0xFFFF) as i32,
+                                        ((sy & 0xFFFF) as i32).saturating_sub(1),
                                     )
                                 };
+                                if let Some(slot) = above.get_mut(k) { *slot = v; }
                             }
                             let mut left = [0i32; 4];
-                            for (k, l) in left.iter_mut().enumerate() {
-                                *l = get_px(
+                            for k in 0..4usize {
+                                let v = get_px(
                                     &y_plane,
                                     y_stride,
-                                    sx as i32 - 1,
-                                    (sy + k) as i32,
+                                    ((sx & 0xFFFF) as i32).saturating_sub(1),
+                                    ((sy.saturating_add(k)) & 0xFFFF) as i32,
                                 );
+                                if let Some(slot) = left.get_mut(k) { *slot = v; }
                             }
                             let x =
-                                get_px(&y_plane, y_stride, sx as i32 - 1, sy as i32 - 1);
-                            let pred = predict_b(mb.b_modes[by * 4 + bx], &above, &left, x);
-                            for yy in 0..4 {
-                                for xx in 0..4 {
-                                    y_plane[(sy + yy) * y_stride + sx + xx] =
-                                        pred[yy * 4 + xx];
+                                get_px(&y_plane, y_stride, ((sx & 0xFFFF) as i32).saturating_sub(1), ((sy & 0xFFFF) as i32).saturating_sub(1));
+                            let pred = predict_b(mb.b_modes.get(by.saturating_mul(4).saturating_add(bx)).copied().unwrap_or(0), &above, &left, x);
+                            for yy in 0..4usize {
+                                for xx in 0..4usize {
+                                    let at = sy.saturating_add(yy).saturating_mul(y_stride).saturating_add(sx).saturating_add(xx);
+                                    let v = pred.get(yy.saturating_mul(4).saturating_add(xx)).copied().unwrap_or(0);
+                                    if let Some(slot) = y_plane.get_mut(at) { *slot = v; }
                                 }
                             }
                             add_residual(
@@ -2107,49 +2157,49 @@ impl Vp8Decoder {
                                 y_stride,
                                 sx,
                                 sy,
-                                &y_coeffs[by * 4 + bx],
+                                &y_coeffs.get(by.saturating_mul(4).saturating_add(bx)).copied().unwrap_or([0i32; 16]),
                             );
                         }
                     }
                     for (plane, coeffs) in [(&mut u_plane, &u_coeffs), (&mut v_plane, &v_coeffs)]
                     {
                         predict_mb(plane, c_stride, mb_x, mb_y, 8, mb.uv_mode);
-                        for by in 0..2 {
-                            for bx in 0..2 {
+                        for by in 0..2usize {
+                            for bx in 0..2usize {
                                 add_residual(
                                     plane,
                                     c_stride,
-                                    mb_x * 8 + bx * 4,
-                                    mb_y * 8 + by * 4,
-                                    &coeffs[by * 2 + bx],
+                                    mb_x.saturating_mul(8).saturating_add(bx.saturating_mul(4)),
+                                    mb_y.saturating_mul(8).saturating_add(by.saturating_mul(4)),
+                                    &coeffs.get(by.saturating_mul(2).saturating_add(bx)).copied().unwrap_or([0i32; 16]),
                                 );
                             }
                         }
                     }
                 } else {
                     predict_mb(&mut y_plane, y_stride, mb_x, mb_y, 16, mb.y_mode);
-                    for by in 0..4 {
-                        for bx in 0..4 {
+                    for by in 0..4usize {
+                        for bx in 0..4usize {
                             add_residual(
                                 &mut y_plane,
                                 y_stride,
-                                x0 + bx * 4,
-                                y0 + by * 4,
-                                &y_coeffs[by * 4 + bx],
+                                x0.saturating_add(bx.saturating_mul(4)),
+                                y0.saturating_add(by.saturating_mul(4)),
+                                &y_coeffs.get(by.saturating_mul(4).saturating_add(bx)).copied().unwrap_or([0i32; 16]),
                             );
                         }
                     }
                     for (plane, coeffs) in [(&mut u_plane, &u_coeffs), (&mut v_plane, &v_coeffs)]
                     {
                         predict_mb(plane, c_stride, mb_x, mb_y, 8, mb.uv_mode);
-                        for by in 0..2 {
-                            for bx in 0..2 {
+                        for by in 0..2usize {
+                            for bx in 0..2usize {
                                 add_residual(
                                     plane,
                                     c_stride,
-                                    mb_x * 8 + bx * 4,
-                                    mb_y * 8 + by * 4,
-                                    &coeffs[by * 2 + bx],
+                                    mb_x.saturating_mul(8).saturating_add(bx.saturating_mul(4)),
+                                    mb_y.saturating_mul(8).saturating_add(by.saturating_mul(4)),
+                                    &coeffs.get(by.saturating_mul(2).saturating_add(bx)).copied().unwrap_or([0i32; 16]),
                                 );
                             }
                         }
@@ -2174,25 +2224,25 @@ impl Vp8Decoder {
 
         // Reference-buffer updates (sections 9.7/9.8).
         // Copies are taken from the pre-frame buffers.
-        let old_last = self.refs[0].clone();
-        let old_golden = self.refs[1].clone();
-        let old_altref = self.refs[2].clone();
+        let old_last = self.refs.get(0).cloned().unwrap_or(None);
+        let old_golden = self.refs.get(1).cloned().unwrap_or(None);
+        let old_altref = self.refs.get(2).cloned().unwrap_or(None);
         if header.refresh_golden {
-            self.refs[1] = Some(current.clone());
+            if let Some(slot) = self.refs.get_mut(1) { *slot = Some(current.clone()); }
         } else if header.copy_to_golden == 1 {
-            self.refs[1] = old_last.clone();
+            if let Some(slot) = self.refs.get_mut(1) { *slot = old_last.clone(); }
         } else if header.copy_to_golden == 2 {
-            self.refs[1] = old_altref.clone();
+            if let Some(slot) = self.refs.get_mut(1) { *slot = old_altref.clone(); }
         }
         if header.refresh_altref {
-            self.refs[2] = Some(current.clone());
+            if let Some(slot) = self.refs.get_mut(2) { *slot = Some(current.clone()); }
         } else if header.copy_to_altref == 1 {
-            self.refs[2] = old_last.clone();
+            if let Some(slot) = self.refs.get_mut(2) { *slot = old_last.clone(); }
         } else if header.copy_to_altref == 2 {
-            self.refs[2] = old_golden.clone();
+            if let Some(slot) = self.refs.get_mut(2) { *slot = old_golden.clone(); }
         }
         if header.refresh_last {
-            self.refs[0] = Some(current);
+            if let Some(slot) = self.refs.get_mut(0) { *slot = Some(current); }
         }
 
         // Commit persistent state; entropy updates only when
@@ -2215,7 +2265,7 @@ impl Vp8Decoder {
 /// to an opaque Image; alpha from ALPH is applied by the
 /// caller.
 pub fn decode_vp8(data: &[u8]) -> Result<Image, &'static str> {
-    if data.len() < 3 || data[0] & 1 != 0 {
+    if data.len() < 3 || data.get(0).copied().unwrap_or(1) & 1 != 0 {
         return Err("vp8: not a key frame");
     }
     Ok(Vp8Decoder::new().decode(data)?.image)
@@ -2232,11 +2282,11 @@ fn yuv_to_rgb(
     width: u32,
     height: u32,
 ) -> Image {
-    let (w, h) = (width as usize, height as usize);
+    let (w, h) = ((width & 0xFFFF) as usize, (height & 0xFFFF) as usize);
     // Chroma dimensions of the picture (the planes are padded
     // to whole macroblocks; fancy upsampling clamps neighbour
     // coordinates to the picture, not the padding).
-    let (c_w, c_h) = ((w + 1) / 2, (h + 1) / 2);
+    let (c_w, c_h) = (w.saturating_add(1) / 2, h.saturating_add(1) / 2);
     // Fancy upsampling: (9a + 3b + 3c + d + 8) >> 4, where a is
     // the nearest chroma sample, b its horizontal neighbour
     // towards the pixel, c the vertical neighbour and d the
@@ -2245,26 +2295,26 @@ fn yuv_to_rgb(
     // against PIL/libwebp on the Stage 76 fixtures).
     let sample = |plane: &[u8], x: usize, y: usize| -> i32 {
         let (cx, cy) = (x / 2, y / 2);
-        let bx = if x % 2 == 0 { cx.saturating_sub(1) } else { (cx + 1).min(c_w - 1) };
-        let by = if y % 2 == 0 { cy.saturating_sub(1) } else { (cy + 1).min(c_h - 1) };
-        let a = plane[cy * c_stride + cx] as i32;
-        let b = plane[cy * c_stride + bx] as i32;
-        let c = plane[by * c_stride + cx] as i32;
-        let d = plane[by * c_stride + bx] as i32;
-        (9 * a + 3 * b + 3 * c + d + 8) >> 4
+        let bx = if x % 2 == 0 { cx.saturating_sub(1) } else { cx.saturating_add(1).min(c_w.saturating_sub(1)) };
+        let by = if y % 2 == 0 { cy.saturating_sub(1) } else { cy.saturating_add(1).min(c_h.saturating_sub(1)) };
+        let gp = |px: usize, py: usize| plane.get(py.saturating_mul(c_stride).saturating_add(px)).copied().unwrap_or(0) as i32;
+        let (a, b, c, d) = (gp(cx, cy), gp(bx, cy), gp(cx, by), gp(bx, by));
+        (9i32.saturating_mul(a).saturating_add(3i32.saturating_mul(b)).saturating_add(3i32.saturating_mul(c)).saturating_add(d).saturating_add(8)) >> 4
     };
-    let mut pixels = vec![0u32; w * h];
+    let mut pixels = vec![0u32; w.saturating_mul(h)]; // r36 capped by check_dims
     for y in 0..h {
         for x in 0..w {
-            let yy = y_plane[y * y_stride + x] as i32;
+            let yy = y_plane.get(y.saturating_mul(y_stride).saturating_add(x)).copied().unwrap_or(0) as i32;
             let cb = sample(u_plane, x, y);
             let cr = sample(v_plane, x, y);
-            let mulhi = |v: i32, c: i32| (v * c) >> 8;
-            let clip = |v: i32| ((v >> 6).clamp(0, 255)) as u32;
-            let r = clip(mulhi(yy, 19077) + mulhi(cr, 26149) - 14234);
-            let g = clip(mulhi(yy, 19077) - mulhi(cb, 6419) - mulhi(cr, 13320) + 8708);
-            let b = clip(mulhi(yy, 19077) + mulhi(cb, 33050) - 17685);
-            pixels[y * w + x] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            let mulhi = |v: i32, c: i32| v.saturating_mul(c) >> 8;
+            let clip = |v: i32| (((v >> 6).clamp(0, 255)) & 0xFF) as u32;
+            let r = clip(mulhi(yy, 19077).saturating_add(mulhi(cr, 26149)).saturating_sub(14234));
+            let g = clip(mulhi(yy, 19077).saturating_sub(mulhi(cb, 6419)).saturating_sub(mulhi(cr, 13320)).saturating_add(8708));
+            let b = clip(mulhi(yy, 19077).saturating_add(mulhi(cb, 33050)).saturating_sub(17685));
+            if let Some(slot) = pixels.get_mut(y.saturating_mul(w).saturating_add(x)) {
+                *slot = 0xFF00_0000 | r.wrapping_shl(16) | g.wrapping_shl(8) | b;
+            }
         }
     }
     Image { width, height, pixels, intrinsic_width: None, intrinsic_height: None, intrinsic_ratio: None, svg_meet: false }
@@ -2275,25 +2325,27 @@ fn yuv_to_rgb(
 /// filter (bits 2-3: 0 none, 1 horizontal, 2 vertical,
 /// 3 gradient), preprocessing (bits 4-5, encoder-side only).
 pub fn decode_alpha(chunk: &[u8], width: u32, height: u32) -> Result<Vec<u8>, &'static str> {
+    check_dims(width, height)?; // r36: w*h below was unchecked for direct callers
     if chunk.is_empty() {
         return Err("webp: empty ALPH chunk");
     }
-    let (compression, filter) = (chunk[0] & 3, (chunk[0] >> 2) & 3);
-    let (w, h) = (width as usize, height as usize);
+    let head = chunk.get(0).copied().unwrap_or(0);
+    let (compression, filter) = (head & 3, (head >> 2) & 3);
+    let (w, h) = ((width & 0xFFFF) as usize, (height & 0xFFFF) as usize);
     let mut alpha = match compression {
         0 => {
-            if chunk.len() - 1 < w * h {
+            if chunk.len().saturating_sub(1) < w.saturating_mul(h) {
                 return Err("webp: truncated raw alpha");
             }
-            chunk[1..1 + w * h].to_vec()
+            chunk.get(1..1usize.saturating_add(w.saturating_mul(h))).unwrap_or(&[]).to_vec()
         }
         1 => {
-            let img = decode_vp8l_sized(&chunk[1..], width, height)?;
+            let img = decode_vp8l_sized(chunk.get(1..).unwrap_or(&[]), width, height)?;
             if img.width != width || img.height != height {
                 return Err("webp: ALPH dimensions mismatch");
             }
             // Alpha is stored in the green channel.
-            img.pixels.iter().map(|p| ((p >> 8) & 0xFF) as u8).collect()
+            img.pixels.iter().map(|p| (((p >> 8) & 0xFF) & 0xFF) as u8).collect()
         }
         _ => return Err("webp: unknown ALPH compression"),
     };
@@ -2306,10 +2358,12 @@ pub fn decode_alpha(chunk: &[u8], width: u32, height: u32) -> Result<Vec<u8>, &'
             // the pixel above at the start of a row.
             for y in 0..h {
                 if y > 0 {
-                    alpha[y * w] = alpha[y * w].wrapping_add(alpha[(y - 1) * w]);
+                    let pred = alpha.get(y.saturating_sub(1).saturating_mul(w)).copied().unwrap_or(0);
+                    if let Some(slot) = alpha.get_mut(y.saturating_mul(w)) { *slot = slot.wrapping_add(pred); }
                 }
                 for x in 1..w {
-                    alpha[y * w + x] = alpha[y * w + x].wrapping_add(alpha[y * w + x - 1]);
+                    let pred = alpha.get(y.saturating_mul(w).saturating_add(x).saturating_sub(1)).copied().unwrap_or(0);
+                    if let Some(slot) = alpha.get_mut(y.saturating_mul(w).saturating_add(x)) { *slot = slot.wrapping_add(pred); }
                 }
             }
         }
@@ -2317,30 +2371,35 @@ pub fn decode_alpha(chunk: &[u8], width: u32, height: u32) -> Result<Vec<u8>, &'
             // Vertical: predictor is the pixel above, or the
             // left neighbour on the first row.
             for x in 1..w {
-                alpha[x] = alpha[x].wrapping_add(alpha[x - 1]);
+                let pred = alpha.get(x.saturating_sub(1)).copied().unwrap_or(0);
+                if let Some(slot) = alpha.get_mut(x) { *slot = slot.wrapping_add(pred); }
             }
             for y in 1..h {
                 for x in 0..w {
-                    alpha[y * w + x] = alpha[y * w + x].wrapping_add(alpha[(y - 1) * w + x]);
+                    let pred = alpha.get(y.saturating_sub(1).saturating_mul(w).saturating_add(x)).copied().unwrap_or(0);
+                    if let Some(slot) = alpha.get_mut(y.saturating_mul(w).saturating_add(x)) { *slot = slot.wrapping_add(pred); }
                 }
             }
         }
         _ => {
             for y in 0..h {
                 for x in 0..w {
+                    let ga = |px: usize, py: usize| alpha.get(py.saturating_mul(w).saturating_add(px)).copied().unwrap_or(0) as i32;
                     let pred = if x == 0 && y == 0 {
                         0
                     } else if y == 0 {
-                        alpha[y * w + x - 1] as i32
+                        ga(x.saturating_sub(1), y)
                     } else if x == 0 {
-                        alpha[(y - 1) * w + x] as i32
+                        ga(x, y.saturating_sub(1))
                     } else {
-                        let left = alpha[y * w + x - 1] as i32;
-                        let top = alpha[(y - 1) * w + x] as i32;
-                        let top_left = alpha[(y - 1) * w + x - 1] as i32;
-                        (left + top - top_left).clamp(0, 255)
+                        let left = ga(x.saturating_sub(1), y);
+                        let top = ga(x, y.saturating_sub(1));
+                        let top_left = ga(x.saturating_sub(1), y.saturating_sub(1));
+                        (left.saturating_add(top).saturating_sub(top_left)).clamp(0, 255)
                     };
-                    alpha[y * w + x] = alpha[y * w + x].wrapping_add(pred as u8);
+                    if let Some(slot) = alpha.get_mut(y.saturating_mul(w).saturating_add(x)) {
+                        *slot = slot.wrapping_add((pred & 0xFF) as u8);
+                    }
                 }
             }
         }

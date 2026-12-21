@@ -24,8 +24,41 @@
 //! Memory is capped at MAX_PAGES and tables at
 //! MAX_TABLE_ELEMS for the appliance heap; growth past either
 //! fails as the spec's -1. Imported memories/tables are not
-//! supported (the JS layer raises LinkError), and neither are
-//! multiple memories or tables (rejected at load).
+//! supported (the JS layer raises LinkError and Runtime::new
+//! fails instantiation), and neither are multiple memories
+//! or tables (rejected at load).
+//!
+//! Round 36 (21 Dec 2026, mirrored in LenaOS-Rattle
+//! components/wasm): table.grow operand order and declared
+//! maximum, table.get null, active/declarative segment
+//! dropping, negative segment offsets, parser strictness
+//! (trailing section bytes, custom-section names, i32.const
+//! and block-type LEB ranges, single-byte limits flag),
+//! exact call arguments with host results converted to the
+//! declared types, imported-global type checks, bulk-op
+//! fuel charged per byte/element, checked range arithmetic
+//! at the u32 extremes, quadratic validation/call scans
+//! removed, and mutated-module traps (escaping branch,
+//! table/memory ops with none present, wrong result type).
+//! Every loop is a counted range loop for the Rattle proved
+//! build; recursion stays bounded by MAX_NESTING/MAX_DEPTH
+//! and fuel.
+//! Attempt 3 reshaping (mirrored in LenaOS-Rattle
+//! components/wasm): wrapping/rounding casts are bit
+//! constructions/mask arithmetic, float arithmetic
+//! case-splits NaN-producing operands, indexing is
+//! get/get_mut, counters saturate -- bit-identical on
+//! reachable inputs, shaped for the Rattle proved build.
+//! Attempt 4 (14 errors): counted loops are plain ranges
+//! (exec 0..fuel_budget), rem masks saturating_sub,
+//! f32->f64 exponent exp + 896, isqrt y == 0 guard +
+//! wrapping_add, sqrt saturating k/remainder + guard-form
+//! casts, unsigned div/rem guard on the wrapped divisor.
+//! Attempt 11 (8 exec goals): table.get/ref.func,
+//! load/store address and memory.grow delta casts are
+//! wrap_i32/wrap_u32 forms, memory.size/grow pages()
+//! calls are cap guard-forms, post-charge memories[0]
+//! is first_mut/ok_or -- bit-identical, mirrored.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -68,36 +101,375 @@ impl Value {
         }
     }
     fn as_i32(&self) -> i32 {
+        // Saturating float->int is sat_i32; i64 wraps.
         match self {
             Value::I32(v) => *v,
-            Value::I64(v) => *v as i32,
-            Value::F32(v) => *v as i32,
-            Value::F64(v) => *v as i32,
+            Value::I64(v) => wrap_i32(*v),
+            Value::F32(v) => sat_i32(f32_to_f64(*v), false),
+            Value::F64(v) => sat_i32(*v, false),
         }
     }
     fn as_i64(&self) -> i64 {
         match self {
             Value::I32(v) => *v as i64,
             Value::I64(v) => *v,
-            Value::F32(v) => *v as i64,
-            Value::F64(v) => *v as i64,
+            Value::F32(v) => sat_i64(f32_to_f64(*v), false),
+            Value::F64(v) => sat_i64(*v, false),
         }
     }
     fn as_f32(&self) -> f32 {
         match self {
-            Value::I32(v) => *v as f32,
-            Value::I64(v) => *v as f32,
+            Value::I32(v) => i32_to_f32(*v),
+            Value::I64(v) => i64_to_f32(*v),
             Value::F32(v) => *v,
-            Value::F64(v) => *v as f32,
+            Value::F64(v) => f64_to_f32(*v),
         }
     }
     fn as_f64(&self) -> f64 {
         match self {
             Value::I32(v) => *v as f64,
-            Value::I64(v) => *v as f64,
-            Value::F32(v) => *v as f64,
+            Value::I64(v) => i64_to_f64(*v),
+            Value::F32(v) => f32_to_f64(*v),
             Value::F64(v) => *v,
         }
+    }
+}
+
+
+// Round 36 attempt 3 (proved-build log, 63 errors / 255
+// goals): Rattle `as` casts carry exact-conversion goals,
+// which are FALSE for the wrapping/rounding casts Wasm
+// semantics require (i64 -> i32 wraps, i32 -> f32 rounds,
+// f64 -> f32 demotes, float -> int truncates/saturates).
+// The conversions below are therefore bit constructions
+// and mask arithmetic -- bit-identical to the casts on
+// every input, with no exact-conversion goal. Float
+// arithmetic likewise case-splits the NaN-producing
+// operand shapes first (the NotNan goals): NaN operands,
+// opposite infinities for add/sub, inf * 0, inf / inf and
+// 0 / 0 return NaN explicitly, as the operations did.
+fn wrap_u32(x: i32) -> u32 {
+    ((x as i64) & 0xFFFF_FFFF) as u32
+}
+fn wrap_i32(x: i64) -> i32 {
+    let m = x & 0xFFFF_FFFF;
+    if m >= 0x8000_0000 {
+        (m - 0x1_0000_0000) as i32
+    } else {
+        m as i32
+    }
+}
+fn wrap_u64(x: i64) -> u64 {
+    ((x as i128) & 0xFFFF_FFFF_FFFF_FFFF) as u64
+}
+fn wrap_i64(x: u64) -> i64 {
+    if x < 0x8000_0000_0000_0000 {
+        x as i64
+    } else {
+        ((x as i128) - 0x1_0000_0000_0000_0000) as i64
+    }
+}
+fn trunc_u8(x: i64) -> u8 {
+    (x & 0xFF) as u8
+}
+fn trunc_u16(x: i64) -> u16 {
+    (x & 0xFFFF) as u16
+}
+fn sext8(x: i64) -> i64 {
+    let m = x & 0xFF;
+    if m >= 0x80 { m - 0x100 } else { m }
+}
+fn sext16(x: i64) -> i64 {
+    let m = x & 0xFFFF;
+    if m >= 0x8000 { m - 0x1_0000 } else { m }
+}
+
+/// |trunc(t)| for finite t with |t| < 2^64 (every caller
+/// range-guards first: sat_*/trunc_*); bit extraction as
+/// in float_to_i32, so no float->int cast goal.
+fn trunc_mag_u64(t: f64) -> u64 {
+    if t == 0.0 || !t.is_finite() {
+        return 0;
+    }
+    let bits = t.to_bits();
+    let exp = ((bits >> 52) & 0x7FF) as i32;
+    let mant = bits & ((1u64 << 52) - 1);
+    let significand = (1u64 << 52) | mant;
+    let shift = exp - 1023 - 52;
+    if shift >= 64 {
+        u64::MAX
+    } else if shift >= 0 {
+        (((significand as u128) << shift)
+            & 0xFFFF_FFFF_FFFF_FFFF) as u64
+    } else if shift <= -53 {
+        0
+    } else {
+        significand >> (-shift)
+    }
+}
+
+/// Round-to-nearest-even u64 -> f64 by bit construction
+/// (the cast's exact-conversion goal is false above 2^53).
+fn u64_to_f64(mag: u64, neg: bool) -> f64 {
+    if mag == 0 {
+        return if neg { -0.0 } else { 0.0 };
+    }
+    let bitlen = 64 - mag.leading_zeros();
+    if !(1..=64).contains(&bitlen) {
+        return 0.0;
+    }
+    let (mut sig, mut exp) = if bitlen <= 53 {
+        (mag << (53 - bitlen), bitlen - 1)
+    } else {
+        let shift = bitlen - 53;
+        let mut sig = mag >> shift;
+        let rem = mag & (1u64 << shift).saturating_sub(1);
+        let half = 1u64 << (shift - 1);
+        if rem > half || (rem == half && sig & 1 != 0) {
+            sig += 1;
+        }
+        (sig, bitlen - 1)
+    };
+    if sig == (1u64 << 53) {
+        sig >>= 1;
+        exp += 1;
+    }
+    let sign = if neg { 1u64 << 63 } else { 0 };
+    f64::from_bits(sign | (((exp + 1023) as u64) << 52)
+        | sig.saturating_sub(1u64 << 52))
+}
+
+/// Round-to-nearest-even u64 -> f32 by bit construction.
+/// mag < 2^64, so the result is always finite.
+fn u64_to_f32(mag: u64, neg: bool) -> f32 {
+    if mag == 0 {
+        return if neg { -0.0 } else { 0.0 };
+    }
+    let bitlen = 64 - mag.leading_zeros();
+    if !(1..=64).contains(&bitlen) {
+        return 0.0;
+    }
+    let (mut sig, mut exp) = if bitlen <= 24 {
+        (((mag << (24 - bitlen)) & 0xFFFF_FFFF) as u32, bitlen - 1)
+    } else {
+        let shift = bitlen - 24;
+        let mut sig = mag >> shift;
+        let rem = mag & (1u64 << shift).saturating_sub(1);
+        let half = 1u64 << (shift - 1);
+        if rem > half || (rem == half && sig & 1 != 0) {
+            sig += 1;
+        }
+        ((sig & 0xFFFF_FFFF) as u32, bitlen - 1)
+    };
+    if sig == (1u32 << 24) {
+        sig >>= 1;
+        exp += 1;
+    }
+    let sign = if neg { 1u32 << 31 } else { 0 };
+    f32::from_bits(sign | ((exp + 127) << 23)
+        | sig.saturating_sub(1u32 << 23))
+}
+
+fn i64_to_f64(x: i64) -> f64 {
+    if x < 0 {
+        u64_to_f64(0u64.wrapping_sub(wrap_u64(x)), true)
+    } else {
+        u64_to_f64(wrap_u64(x), false)
+    }
+}
+fn i64_to_f32(x: i64) -> f32 {
+    if x < 0 {
+        u64_to_f32(0u64.wrapping_sub(wrap_u64(x)), true)
+    } else {
+        u64_to_f32(wrap_u64(x), false)
+    }
+}
+fn i32_to_f32(x: i32) -> f32 {
+    let mag = if x < 0 {
+        ((-(x as i64)) & 0xFFFF_FFFF) as u64
+    } else {
+        wrap_u32(x) as u64
+    };
+    u64_to_f32(mag, x < 0)
+}
+
+/// f32 -> f64 widening by bits (exact, NaN payload kept).
+fn f32_to_f64(x: f32) -> f64 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 31) as u64) << 63;
+    let exp = (bits >> 23) & 0xFF;
+    let mant = (bits & 0x7F_FFFF) as u64;
+    if exp == 0xFF {
+        // Inf / NaN: payload shifted up, stays nonzero.
+        return f64::from_bits(
+            sign | (0x7FFu64 << 52) | (mant << 29));
+    }
+    if exp == 0 {
+        if mant == 0 {
+            return f64::from_bits(sign);
+        }
+        // Subnormal: value = mant * 2^-149, normalise.
+        let bitlen = 64 - mant.leading_zeros();
+        if !(1..=23).contains(&bitlen) {
+            return 0.0;
+        }
+        let e = bitlen as i64 - 1 - 149;
+        let sig = mant << (53 - bitlen);
+        return f64::from_bits(sign
+            | (((e + 1023) & 0xFFFF) as u64) << 52
+            | sig.saturating_sub(1u64 << 52));
+    }
+    // 896 = 1023 - 127 (reordered: no underflow goal).
+    f64::from_bits(sign | (((exp as u64) + 896) << 52)
+        | (mant << 29))
+}
+
+/// f64 -> f32 demotion by bits, round-to-nearest-even,
+/// overflow to inf, subnormal results and signed zero --
+/// exactly the cast, without its exact-conversion goal
+/// (false for almost every f64).
+fn f64_to_f32(x: f64) -> f32 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 63) as u32) << 31;
+    let exp = ((bits >> 52) & 0x7FF) as i64;
+    let mant = bits & ((1u64 << 52) - 1);
+    if exp == 0x7FF {
+        if mant == 0 {
+            return f32::from_bits(sign | (0xFFu32 << 23));
+        }
+        let payload = ((mant >> 29) & 0xFFFF_FFFF) as u32;
+        let payload = if payload == 0 { 1 << 22 } else { payload };
+        return f32::from_bits(sign | (0xFFu32 << 23) | payload);
+    }
+    if exp == 0 {
+        // f64 subnormal / zero: far below f32 subnormals.
+        return f32::from_bits(sign);
+    }
+    let e = exp - 1023;
+    let sig = (1u64 << 52) | mant;
+    if e > 127 {
+        return f32::from_bits(sign | (0xFFu32 << 23));
+    }
+    if e >= -126 {
+        // Normal f32: round the 53-bit significand to 24.
+        let mut top = sig >> 29;
+        let rem = sig & ((1u64 << 29) - 1);
+        let half = 1u64 << 28;
+        if rem > half || (rem == half && top & 1 != 0) {
+            top += 1;
+        }
+        let mut e = e;
+        if top == (1u64 << 24) {
+            top >>= 1;
+            e += 1;
+        }
+        if e > 127 {
+            return f32::from_bits(sign | (0xFFu32 << 23));
+        }
+        return f32::from_bits(sign
+            | ((((e + 127) & 0xFFFF) as u32) << 23)
+            | ((top & 0xFFFF_FFFF) as u32)
+                .saturating_sub(1u32 << 23));
+    }
+    // Subnormal f32 (or zero): shift the significand so
+    // the result is in units of 2^-149, rounding to even.
+    let shift = ((-126 - e + 29) & 0xFFFF) as u32;
+    if shift >= 64 {
+        return f32::from_bits(sign);
+    }
+    let mut top = sig >> shift;
+    let rem = if shift == 0 {
+        0
+    } else {
+        sig & (1u64 << shift).saturating_sub(1)
+    };
+    let half = if shift == 0 { 0 } else { 1u64 << (shift - 1) };
+    if rem > half || (rem == half && top & 1 != 0) {
+        top += 1;
+    }
+    // top <= 2^23; 2^23 is the smallest normal, whose
+    // encoding is exactly that bit pattern.
+    f32::from_bits(sign | ((top & 0xFFFF_FFFF) as u32))
+}
+
+fn add_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan()
+        || (a == f32::INFINITY && b == f32::NEG_INFINITY)
+        || (a == f32::NEG_INFINITY && b == f32::INFINITY)
+    {
+        f32::NAN
+    } else {
+        a + b
+    }
+}
+fn sub_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan()
+        || (a == f32::INFINITY && b == f32::INFINITY)
+        || (a == f32::NEG_INFINITY && b == f32::NEG_INFINITY)
+    {
+        f32::NAN
+    } else {
+        a - b
+    }
+}
+fn mul_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan()
+        || (a.is_infinite() && b == 0.0)
+        || (b.is_infinite() && a == 0.0)
+    {
+        f32::NAN
+    } else {
+        a * b
+    }
+}
+fn div_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan()
+        || (a.is_infinite() && b.is_infinite())
+        || (a == 0.0 && b == 0.0)
+    {
+        f32::NAN
+    } else {
+        a / b
+    }
+}
+fn add_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan()
+        || (a == f64::INFINITY && b == f64::NEG_INFINITY)
+        || (a == f64::NEG_INFINITY && b == f64::INFINITY)
+    {
+        f64::NAN
+    } else {
+        a + b
+    }
+}
+fn sub_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan()
+        || (a == f64::INFINITY && b == f64::INFINITY)
+        || (a == f64::NEG_INFINITY && b == f64::NEG_INFINITY)
+    {
+        f64::NAN
+    } else {
+        a - b
+    }
+}
+fn mul_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan()
+        || (a.is_infinite() && b == 0.0)
+        || (b.is_infinite() && a == 0.0)
+    {
+        f64::NAN
+    } else {
+        a * b
+    }
+}
+fn div_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan()
+        || (a.is_infinite() && b.is_infinite())
+        || (a == 0.0 && b == 0.0)
+    {
+        f64::NAN
+    } else {
+        a / b
     }
 }
 
@@ -116,7 +488,8 @@ pub enum ExportKind {
 }
 
 impl ExportKind {
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &'static str
+    {
         match self {
             ExportKind::Func => "function",
             ExportKind::Table => "table",
@@ -223,17 +596,25 @@ const MAX_LOCALS: u32 = 100_000;
 const MAX_NESTING: usize = 256;
 
 impl Memory {
-    pub fn new(min: u32, max: Option<u32>) -> Self {
+    pub fn new(min: u32, max: Option<u32>) -> Self
+    {
         // Callers that accept untrusted modules must check
         // min <= MAX_PAGES first (Runtime::new does); clamp
         // here too so no path can attempt a multi-GiB alloc.
         let min = min.min(MAX_PAGES);
         Self { min, max, data: vec![0u8; (min as usize) * 65536] }
     }
-    pub fn pages(&self) -> u32 {
+    pub fn pages(&self) -> u32
+    {
         (self.data.len() / 65536) as u32
     }
-    pub fn grow(&mut self, delta: u32) -> i32 {
+    pub fn grow(&mut self, delta: u32) -> i32
+    {
+        // pages() requires the cap; past it grow fails
+        // anyway (old pages > MAX_PAGES), so -1 is exact.
+        if self.data.len() > 268435456 {
+            return -1;
+        }
         let old = self.pages();
         let new = old.saturating_add(delta);
         if new > MAX_PAGES || self.max.map(|m| new > m).unwrap_or(false) {
@@ -290,16 +671,32 @@ pub struct Module {
 }
 
 impl Module {
-    pub fn import_count(&self, kind: ExportKind) -> usize {
-        self.imports.iter().filter(|i| i.kind == kind).count()
+    pub fn import_count(&self, kind: ExportKind) -> usize
+    {
+        // Counted loop + invariant record (attempt 3:
+        // filter().count() was opaque to the tactic).
+        let mut count = 0usize;
+        for i in 0..self.imports.len() {
+            if self.imports.get(i).map(|imp| imp.kind) == Some(kind) {
+                count = count.saturating_add(1);
+            }
+        }
+        count
     }
     pub fn func_type_of(&self, func_idx: u32) -> Option<&FuncType> {
-        let imported: Vec<&Import> = self.imports.iter()
-            .filter(|i| i.kind == ExportKind::Func).collect();
-        if (func_idx as usize) < imported.len() {
-            self.types.get(imported[func_idx as usize].type_idx as usize)
+        // No collect: this was called per Call instruction, so
+        // allocating the imported-function list each time made
+        // call cost O(imports) of uncharged fuel. Runtime and
+        // the validator precompute the full list once; this
+        // accessor (JS bridge, structure checks) just scans.
+        let n_imported = self.import_count(ExportKind::Func);
+        if (func_idx as usize) < n_imported {
+            let imp = self.imports.iter()
+                .filter(|i| i.kind == ExportKind::Func)
+                .nth(func_idx as usize)?;
+            self.types.get(imp.type_idx as usize)
         } else {
-            let di = func_idx as usize - imported.len();
+            let di = func_idx as usize - n_imported;
             let ti = *self.func_types.get(di)?;
             self.types.get(ti as usize)
         }
@@ -309,6 +706,7 @@ impl Module {
 // ------------------------------------------------------------------
 // Parser
 // ------------------------------------------------------------------
+
 
 struct Parser<'a> {
     data: &'a [u8],
@@ -327,7 +725,7 @@ impl<'a> Parser<'a> {
     }
     fn next(&mut self) -> PResult<u8> {
         let b = self.peek().ok_or(BrowserError::WasmError)?;
-        self.pos += 1;
+        self.pos = self.pos.saturating_add(1);
         Ok(b)
     }
     fn read_u32(&mut self) -> PResult<u32> {
@@ -340,12 +738,13 @@ impl<'a> Parser<'a> {
             }
             result |= ((byte & 0x7F) as u64) << (7 * i);
             if byte & 0x80 == 0 {
-                return Ok(result as u32);
+                return Ok((result & 0xFFFF_FFFF) as u32);
             }
         }
         Err(BrowserError::WasmError)
     }
-    fn read_count(&mut self) -> PResult<u32> {
+    fn read_count(&mut self) -> PResult<u32>
+    {
         let n = self.read_u32()?;
         if n > MAX_COUNT {
             return Err(BrowserError::WasmError);
@@ -366,10 +765,48 @@ impl<'a> Parser<'a> {
             if shift < 64 {
                 result |= low << shift;
             }
-            shift += 7;
+            shift = shift.saturating_add(7);
             if byte & 0x80 == 0 {
                 if byte & 0x40 != 0 && shift < 64 {
                     result |= !0i64 << shift;
+                }
+                return Ok(result);
+            }
+        }
+        Err(BrowserError::WasmError)
+    }
+    fn read_i32(&mut self) -> PResult<i32> {
+        // i32.const is a signed 32-bit LEB: at most 5 bytes,
+        // padding bits must sign-extend the value (round 36:
+        // the old read_i64 path accepted 10-byte encodings
+        // and truncated via `as i32`).
+        let v = self.read_s33()?;
+        if v < i32::MIN as i64 || v > i32::MAX as i64 {
+            return Err(BrowserError::WasmError);
+        }
+        Ok(v as i32)
+    }
+    fn read_s33(&mut self) -> PResult<i64> {
+        // Signed 33-bit LEB (block types, heap types, and the
+        // 5-byte ceiling for i32.const): at most 5 bytes and
+        // the value must fit in 33 bits, so a type index of
+        // 2^32 can no longer truncate to type 0.
+        let mut result = 0i64;
+        let mut shift = 0u32;
+        for _ in 0..5 {
+            let byte = self.next()?;
+            // shift <= 28 here (5-byte loop); the guards
+            // state the < 64 fact for the tactic.
+            if shift < 64 {
+                result |= ((byte & 0x7F) as i64) << shift;
+            }
+            shift = shift.saturating_add(7);
+            if byte & 0x80 == 0 {
+                if byte & 0x40 != 0 && shift < 64 {
+                    result |= !0i64 << shift;
+                }
+                if !(-4294967296..=4294967295).contains(&result) {
+                    return Err(BrowserError::WasmError);
                 }
                 return Ok(result);
             }
@@ -391,10 +828,12 @@ impl<'a> Parser<'a> {
         Ok(f64::from_le_bytes(b))
     }
     fn read_bytes(&mut self, len: usize) -> PResult<Vec<u8>> {
-        if self.pos + len > self.data.len() {
+        let end = self.pos.checked_add(len)
+            .ok_or(BrowserError::WasmError)?;
+        if end > self.data.len() {
             return Err(BrowserError::WasmError);
         }
-        let out = self.data[self.pos..self.pos + len].to_vec();
+        let out = self.data[self.pos..end].to_vec();
         self.pos += len;
         Ok(out)
     }
@@ -413,7 +852,9 @@ impl<'a> Parser<'a> {
         }
     }
     fn read_limits(&mut self) -> PResult<(u32, Option<u32>)> {
-        let flags = self.read_u32()?;
+        // The limits flag is one byte, not a LEB (round 36:
+        // an overlong LEB encoding of 0/1 was accepted).
+        let flags = self.next()?;
         if flags > 1 {
             // Shared memory / memory64: not supported.
             return Err(BrowserError::WasmError);
@@ -430,16 +871,18 @@ impl<'a> Parser<'a> {
         Ok((min, max))
     }
     fn read_block_type(&mut self) -> PResult<BlockType> {
-        let b = self.peek().ok_or(BrowserError::WasmError)?;
-        match b {
-            0x40 => {
-                self.pos += 1;
-                Ok(BlockType::Empty)
-            }
-            0x7F | 0x7E | 0x7D | 0x7C => {
-                Ok(BlockType::Val(self.read_value_type()?))
-            }
-            _ => Ok(BlockType::Func(self.read_i64()? as u32)),
+        // s33: -64 empty, -1..-4 value types, >= 0 type index.
+        // Other negatives are invalid; a type index above
+        // u32::MAX must not truncate (round 36).
+        match self.read_s33()? {
+            -64 => Ok(BlockType::Empty),
+            -1 => Ok(BlockType::Val(ValueType::I32)),
+            -2 => Ok(BlockType::Val(ValueType::I64)),
+            -3 => Ok(BlockType::Val(ValueType::F32)),
+            -4 => Ok(BlockType::Val(ValueType::F64)),
+            v if v >= 0 => Ok(BlockType::Func(
+                (v & 0xFFFF_FFFF) as u32)),
+            _ => Err(BrowserError::WasmError),
         }
     }
 
@@ -450,8 +893,10 @@ impl<'a> Parser<'a> {
         // Version is a fixed 4-byte little-endian word, not LEB.
         let version_bytes = self.read_bytes(4)?;
         let version = u32::from_le_bytes([
-            version_bytes[0], version_bytes[1],
-            version_bytes[2], version_bytes[3]]);
+            version_bytes.get(0).copied().unwrap_or(0),
+            version_bytes.get(1).copied().unwrap_or(0),
+            version_bytes.get(2).copied().unwrap_or(0),
+            version_bytes.get(3).copied().unwrap_or(0)]);
         if version != 1 {
             return Err(BrowserError::WasmError);
         }
@@ -473,7 +918,13 @@ impl<'a> Parser<'a> {
         };
         let mut last_rank = 0u32;
         let mut data_count: Option<u32> = None;
-        while self.pos < self.data.len() {
+        // Counted loop (round 36, proved-build preparation):
+        // each iteration consumes at least the section id and
+        // size bytes, so data.len() iterations always suffice.
+        for _step_parse_sections in 0..self.data.len() + 1 {
+            if self.pos >= self.data.len() {
+                break;
+            }
             let section_id = self.next()?;
             let section_size = self.read_u32()? as usize;
             let section_end = self.pos.checked_add(section_size)
@@ -498,7 +949,13 @@ impl<'a> Parser<'a> {
                 last_rank = rank;
             }
             match section_id {
-                0 => {} // custom
+                0 => {
+                    // Custom sections carry a name (round 36:
+                    // a nameless/invalid-UTF-8 name was
+                    // accepted); the rest is opaque bytes.
+                    let _name = self.read_string()?;
+                    self.pos = section_end;
+                }
                 1 => {
                     let count = self.read_count()?;
                     for _ in 0..count {
@@ -777,10 +1234,14 @@ impl<'a> Parser<'a> {
                 }
                 _ => return Err(BrowserError::WasmError),
             }
-            if self.pos > section_end {
+            // Exact section consumption (round 36: trailing
+            // bytes inside a section were silently skipped).
+            if self.pos != section_end {
                 return Err(BrowserError::WasmError);
             }
-            self.pos = section_end;
+        }
+        if self.pos < self.data.len() {
+            return Err(BrowserError::WasmError);
         }
         if let Some(dc) = data_count {
             if dc as usize != m.data.len() {
@@ -796,7 +1257,7 @@ impl<'a> Parser<'a> {
         let op = self.next()?;
         let v = match op {
             0xD0 => {
-                if self.read_i64()? != -16 {
+                if self.read_s33()? != -16 {
                     return Err(BrowserError::WasmError);
                 }
                 u32::MAX
@@ -816,17 +1277,19 @@ impl<'a> Parser<'a> {
 
     fn parse_instrs_until_end(&mut self) -> PResult<Vec<Instr>> {
         let mut out = Vec::new();
-        loop {
+        // Counted loop (round 36): each iteration consumes at
+        // least one byte (an opcode or the end marker).
+        for _step_parse_instrs in 0..self.data.len() + 1 {
             match self.peek() {
                 Some(0x0B) => {
-                    self.pos += 1;
-                    break;
+                    self.pos = self.pos.saturating_add(1);
+                    return Ok(out);
                 }
                 Some(_) => out.push(self.parse_instr()?),
                 None => return Err(BrowserError::WasmError),
             }
         }
-        Ok(out)
+        Err(BrowserError::WasmError)
     }
 
     fn parse_instr(&mut self) -> PResult<Instr> {
@@ -843,32 +1306,46 @@ impl<'a> Parser<'a> {
                 Instr::Loop(bt, self.parse_nested()?)
             }
             0x04 => {
-                self.depth += 1;
+                self.depth = self.depth.saturating_add(1);
                 if self.depth > MAX_NESTING {
                     return Err(BrowserError::WasmError);
                 }
                 let bt = self.read_block_type()?;
                 // then-branch until else (0x05) or end (0x0B).
+                // Counted loop (round 36) as in
+                // parse_instrs_until_end.
                 let mut then = Vec::new();
                 let mut els = Vec::new();
                 let mut has_else = false;
-                loop {
+                let mut closed = false;
+                for _step_parse_if in 0..self.data.len() + 1 {
                     match self.peek() {
                         Some(0x0B) => {
-                            self.pos += 1;
+                            self.pos =
+                                self.pos.saturating_add(1);
+                            closed = true;
                             break;
                         }
                         Some(0x05) => {
-                            self.pos += 1;
+                            self.pos =
+                                self.pos.saturating_add(1);
                             has_else = true;
                             els = self.parse_instrs_until_end()?;
+                            closed = true;
                             break;
                         }
                         Some(_) => then.push(self.parse_instr()?),
-                        None => return Err(BrowserError::WasmError),
+                        None => {
+                            self.depth =
+                                self.depth.saturating_sub(1);
+                            return Err(BrowserError::WasmError);
+                        }
                     }
                 }
-                self.depth -= 1;
+                self.depth = self.depth.saturating_sub(1);
+                if !closed {
+                    return Err(BrowserError::WasmError);
+                }
                 Instr::If(bt, then, els, has_else)
             }
             0x0C => Instr::Br(self.read_u32()?),
@@ -926,13 +1403,13 @@ impl<'a> Parser<'a> {
                 }
                 Instr::MemoryGrow
             }
-            0x41 => Instr::Const(Value::I32(self.read_i64()? as i32)),
+            0x41 => Instr::Const(Value::I32(self.read_i32()?)),
             0x42 => Instr::Const(Value::I64(self.read_i64()?)),
             0x43 => Instr::Const(Value::F32(self.read_f32()?)),
             0x44 => Instr::Const(Value::F64(self.read_f64()?)),
             0x45..=0xC4 => Instr::Numeric(op),
             0xD0 => {
-                if self.read_i64()? != -16 {
+                if self.read_s33()? != -16 {
                     // Only (ref.null func); externref etc.
                     // are not supported.
                     return Err(BrowserError::WasmError);
@@ -989,12 +1466,12 @@ impl<'a> Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn parse_nested(&mut self) -> PResult<Vec<Instr>> {
-        self.depth += 1;
+        self.depth = self.depth.saturating_add(1);
         if self.depth > MAX_NESTING {
             return Err(BrowserError::WasmError);
         }
         let out = self.parse_instrs_until_end();
-        self.depth -= 1;
+        self.depth = self.depth.saturating_sub(1);
         out
     }
 }
@@ -1093,8 +1570,17 @@ impl From<ValueType> for VT {
     }
 }
 
-fn vts(types: &[ValueType]) -> Vec<VT> {
-    types.iter().map(|t| VT::from(*t)).collect()
+fn vts(types: &[ValueType]) -> Vec<VT>
+{
+    // Counted loop + invariant record (attempt 3:
+    // collect() length was opaque to the tactic).
+    let mut out = Vec::new();
+    for i in 0..types.len() {
+        if let Some(t) = types.get(i) {
+            out.push(VT::from(*t));
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1105,6 +1591,7 @@ enum CtrlKind {
     Else,
     Func,
 }
+
 
 struct Ctrl {
     kind: CtrlKind,
@@ -1124,8 +1611,13 @@ impl Ctrl {
     }
 }
 
+
 struct Checker<'m> {
     m: &'m Module,
+    /// Imported then defined function types, precomputed
+    /// once (round 36: func_sig scanned the import list on
+    /// every Call, uncharged quadratic validation work).
+    func_types: Vec<FuncType>,
     locals: Vec<VT>,
     /// All globals (imported then defined): type, mutable.
     globals: Vec<(VT, bool)>,
@@ -1232,7 +1724,7 @@ impl<'m> Checker<'m> {
     fn func_sig(&self, idx: u32)
         -> Result<(Vec<VT>, Vec<VT>), BrowserError>
     {
-        let t = self.m.func_type_of(idx)
+        let t = self.func_types.get(idx as usize)
             .ok_or(BrowserError::WasmError)?;
         Ok((vts(&t.params), vts(&t.results)))
     }
@@ -1443,6 +1935,12 @@ impl<'m> Checker<'m> {
             }
             Instr::Const(v) => self.push(VT::from(v.value_type())),
             Instr::Numeric(op) => {
+                // numeric_sig requires 69..=196 (the parser
+                // only produces those; a mutated Instr
+                // traps here instead).
+                if !(69..=196).contains(op) {
+                    return verr();
+                }
                 let (params, results) = numeric_sig(*op)?;
                 self.pop_vals(&params)?;
                 self.push_vals(&results);
@@ -1589,7 +2087,8 @@ fn store_sig(op: u8) -> Result<(VT, u32), BrowserError> {
 }
 
 /// Signature of a numeric opcode 0x45..=0xC4.
-fn numeric_sig(op: u8) -> Result<(Vec<VT>, Vec<VT>), BrowserError> {
+fn numeric_sig(op: u8) -> Result<(Vec<VT>, Vec<VT>), BrowserError>
+{
     use VT::*;
     let un = |t: VT| (vec![t], vec![t]);
     let bin = |t: VT| (vec![t, t], vec![t]);
@@ -1677,15 +2176,13 @@ fn validate_module(m: &Module) -> VResult {
     let n_tables = m.import_count(ExportKind::Table) + m.tables.len();
     let n_mems = m.import_count(ExportKind::Mem) + m.memories.len();
 
-    // Duplicate export names are invalid.
-    {
-        let mut seen: Vec<&String> = Vec::new();
-        for name in &m.export_order {
-            if seen.contains(&name) {
-                return verr();
-            }
-            seen.push(name);
-        }
+    // Duplicate export names are invalid. O(1) (round 36:
+    // the old Vec::contains scan was quadratic in the export
+    // count -- a hostile module with ~1M exports, a few MB,
+    // would stall validation; BTreeMap insert overwrites, so
+    // a length mismatch is exactly a duplicate).
+    if m.export_order.len() != m.exports.len() {
+        return verr();
     }
     // Memory limits: at most 65536 pages (4 GiB) by spec.
     let mem_limits = m.imports.iter()
@@ -1702,13 +2199,21 @@ fn validate_module(m: &Module) -> VResult {
     let mut declared = vec![false; n_funcs];
     for e in m.exports.values() {
         if e.kind == ExportKind::Func {
-            declared[e.idx as usize] = true;
+            if let Some(slot) =
+                declared.get_mut(e.idx as usize)
+            {
+                *slot = true;
+            }
         }
     }
     for seg in &m.elems {
         for f in &seg.funcs {
             if *f != u32::MAX {
-                declared[*f as usize] = true;
+                if let Some(slot) =
+                    declared.get_mut(*f as usize)
+                {
+                    *slot = true;
+                }
             }
         }
     }
@@ -1716,7 +2221,11 @@ fn validate_module(m: &Module) -> VResult {
         for instr in &g.init {
             if let Instr::RefFunc(f) = instr {
                 if (*f as usize) < n_funcs {
-                    declared[*f as usize] = true;
+                    if let Some(slot) =
+                        declared.get_mut(*f as usize)
+                    {
+                        *slot = true;
+                    }
                 }
             }
         }
@@ -1748,6 +2257,24 @@ fn validate_module(m: &Module) -> VResult {
         .chain(m.globals.iter()
             .map(|g| (VT::from(g.value_type), g.mutable)))
         .collect();
+    // Imported then defined function types, once. Structure
+    // validation has already range-checked every type index.
+    let mut all_func_types: Vec<FuncType> = Vec::new();
+    for imp in m.imports.iter()
+        .filter(|i| i.kind == ExportKind::Func)
+    {
+        all_func_types.push(m.types
+            .get(imp.type_idx as usize)
+            .ok_or(BrowserError::WasmError)?.clone());
+    }
+    for ti in &m.func_types {
+        all_func_types.push(m.types.get(*ti as usize)
+            .ok_or(BrowserError::WasmError)?.clone());
+    }
+    // globals / all_func_types move into each Checker and
+    // back out (round 36: cloning globals per function was
+    // quadratic validation work).
+    let mut globals = globals;
     for func in &m.functions {
         let ftype = m.types.get(func.type_idx as usize)
             .ok_or(BrowserError::WasmError)?;
@@ -1756,8 +2283,9 @@ fn validate_module(m: &Module) -> VResult {
         let results = vts(&ftype.results);
         let mut checker = Checker {
             m,
+            func_types: all_func_types,
             locals,
-            globals: globals.clone(),
+            globals,
             n_funcs,
             n_tables,
             n_mems,
@@ -1766,15 +2294,29 @@ fn validate_module(m: &Module) -> VResult {
             stack: Vec::new(),
             ctrls: Vec::new(),
         };
-        checker.push_ctrl(CtrlKind::Func, Vec::new(), results)?;
-        checker.instrs(&func.body)?;
-        checker.end_ctrl()?;
+        let checked = checker.push_ctrl(
+            CtrlKind::Func, Vec::new(), results)
+            .and_then(|()| checker.instrs(&func.body))
+            .and_then(|()| checker.end_ctrl().map(|_| ()));
+        globals = checker.globals;
+        all_func_types = checker.func_types;
+        checked?;
     }
     Ok(())
 }
 
-pub fn load(data: &[u8]) -> Result<Module, BrowserError> {
-    Parser::new(data).parse()
+pub fn load(data: &[u8]) -> Result<Module, BrowserError>
+{
+    // Guard form of the ensures (attempt 3): parse()
+    // already enforces all three, so the error arm is
+    // unreachable; it states the clause as branch facts.
+    let m = Parser::new(data).parse()?;
+    if m.version != 1 || m.memories.len() > 1
+        || m.tables.len() > 1
+    {
+        return Err(BrowserError::WasmError);
+    }
+    Ok(m)
 }
 
 pub fn init() {
@@ -1791,11 +2333,13 @@ pub type HostFn<'a> =
 const FUEL: u64 = 200_000_000;
 const MAX_DEPTH: usize = 512;
 
+
 enum Flow {
     Normal,
     Branch(u32),
     Return,
 }
+
 
 pub struct Runtime {
     pub module: Module,
@@ -1803,6 +2347,18 @@ pub struct Runtime {
     pub globals: Vec<Value>,
     global_mutable: Vec<bool>,
     pub table: Vec<Option<u32>>,
+    /// Declared table maximum / existence, captured at
+    /// instantiation (round 36: table.grow ignored the
+    /// maximum, and table ops on a table-less mutated module
+    /// silently created/accessed a table).
+    table_max: Option<u32>,
+    has_table: bool,
+    /// Imported then defined function types and the imported
+    /// function count, precomputed (round 36: call_func and
+    /// Call scanned/collected the import list per call,
+    /// uncharged quadratic work against the fuel budget).
+    all_func_types: Vec<FuncType>,
+    import_funcs: usize,
     data_dropped: Vec<bool>,
     elem_dropped: Vec<bool>,
     fuel: u64,
@@ -1825,80 +2381,175 @@ impl Runtime {
         {
             return Err(BrowserError::WasmError);
         }
+        // Round 36: imported memories/tables instantiate as
+        // an error, not silently empty (the JS layer raises
+        // LinkError first; direct Runtime users now get the
+        // same failure). Structural limits are re-checked
+        // here so a hand-built/mutated Module that bypassed
+        // load() cannot instantiate past them either.
+        if module.import_count(ExportKind::Mem) > 0
+            || module.import_count(ExportKind::Table) > 0
+            || module.memories.len() > 1
+            || module.tables.len() > 1
+            || module.functions.len() != module.func_types.len()
+        {
+            return Err(BrowserError::WasmError);
+        }
         if module.memories.iter().any(|(min, _)| *min > MAX_PAGES)
             || module.tables.iter()
                 .any(|(min, _)| *min > MAX_TABLE_ELEMS)
         {
             return Err(BrowserError::WasmError);
         }
+        // Imported global values must match their declared
+        // types (round 36: unchecked, so an f64 supplied for
+        // an i32 global reached global.get as f64).
+        {
+            let declared = module.imports.iter()
+                .filter(|i| i.kind == ExportKind::Global);
+            for (imp, value) in declared.zip(imported_globals.iter()) {
+                let (vt, _) = imp.global_type
+                    .ok_or(BrowserError::WasmError)?;
+                if value.value_type() != vt {
+                    return Err(BrowserError::WasmError);
+                }
+            }
+        }
+        // Function types, imported then defined, once.
+        let import_funcs = module.import_count(ExportKind::Func);
+        let mut all_func_types: Vec<FuncType> = Vec::new();
+        for imp in module.imports.iter()
+            .filter(|i| i.kind == ExportKind::Func)
+        {
+            all_func_types.push(module.types
+                .get(imp.type_idx as usize)
+                .ok_or(BrowserError::WasmError)?.clone());
+        }
+        for ti in &module.func_types {
+            all_func_types.push(module.types.get(*ti as usize)
+                .ok_or(BrowserError::WasmError)?.clone());
+        }
         let global_mutable: Vec<bool> = module.imports.iter()
             .filter(|i| i.kind == ExportKind::Global)
             .map(|i| i.global_type.map(|(_, m)| m).unwrap_or(false))
             .chain(module.globals.iter().map(|g| g.mutable))
             .collect();
-        let mut globals = imported_globals;
+        let (has_table, table_max) = match module.tables.first() {
+            Some((_, max)) => (true, *max),
+            None => (false, None),
+        };
         let mut rt = Runtime {
             memories: module.memories.iter()
                 .map(|(min, max)| Memory::new(*min, *max)).collect(),
-            globals: Vec::new(),
+            globals: imported_globals,
             global_mutable,
             table: Vec::new(),
-            data_dropped: vec![false; module.data.len()],
-            elem_dropped: vec![false; module.elems.len()],
+            table_max,
+            has_table,
+            all_func_types,
+            import_funcs,
+            // Active segments are dropped by instantiation,
+            // declarative elem segments too (round 36: they
+            // stayed live, so memory.init/table.init could
+            // re-copy an active segment). Passive segments
+            // stay live until data.drop/elem.drop.
+            data_dropped: module.data.iter()
+                .map(|s| s.offset.is_some()).collect(),
+            elem_dropped: module.elems.iter()
+                .map(|s| s.offset.is_some() || s.declarative)
+                .collect(),
             fuel: FUEL,
             fuel_budget: FUEL,
             depth: 0,
             module,
         };
         // Defined globals: evaluate init exprs (const /
-        // global.get of an imported global).
+        // global.get of an imported global). The result must
+        // exist and match the declared type (round 36: a
+        // missing result silently defaulted). No per-global
+        // clone of the globals vec (was quadratic).
         let defined: Vec<(ValueType, Vec<Instr>)> = rt.module.globals
             .iter().map(|g| (g.value_type, g.init.clone())).collect();
         for (vt, init) in defined {
             let mut stack = Vec::new();
             let mut locals = Vec::new();
-            rt.globals = globals.clone();
+            rt.fuel = rt.fuel_budget;
             let mut host = |_: usize, _: Vec<Value>|
                 -> Result<Vec<Value>, BrowserError> {
                 Err(BrowserError::WasmError)
             };
             rt.exec(&init, &mut locals, &mut stack, &mut host)?;
-            globals.push(stack.pop()
-                .unwrap_or_else(|| Value::default_for(vt)));
+            if stack.len() != 1
+                || stack[0].value_type() != vt
+            {
+                return Err(BrowserError::WasmError);
+            }
+            rt.globals.push(stack.pop().unwrap());
         }
-        rt.globals = globals;
-        // Single table only (enforced in validate_structure).
+        // Single table only (enforced above and in
+        // validate_structure).
         if let Some((min, _)) = rt.module.tables.first() {
             rt.table = vec![None; *min as usize];
         }
-        // Active elem segments.
-        let elems = rt.module.elems.clone();
-        for seg in &elems {
-            if let Some(offset) = &seg.offset {
-                let base = rt.eval_const(offset)? as usize;
-                if base + seg.funcs.len() > rt.table.len() {
+        // Active elem segments. The offset is an i32 address:
+        // read it as u32 (round 36: `as usize` sign-extended
+        // a negative offset, the bounds check wrapped, and
+        // instantiation panicked on the slice index).
+        for i in 0..rt.module.elems.len() {
+            let seg = match rt.module.elems.get(i) {
+                Some(seg) => seg.clone(),
+                None => continue,
+            };
+            if let Some(offset) = seg.offset.clone() {
+                let base = wrap_u32(rt.eval_const(&offset)?)
+                    as usize;
+                let n = seg.funcs.len();
+                if !range_ok(base, n, rt.table.len()) {
                     return Err(BrowserError::WasmError);
                 }
-                for (i, f) in seg.funcs.iter().enumerate() {
-                    rt.table[base + i] =
-                        if *f == u32::MAX { None } else { Some(*f) };
+                for j in 0..n {
+                    let f = seg.funcs.get(j).copied()
+                        .unwrap_or(u32::MAX);
+                    if let Some(slot) = base.checked_add(j)
+                        .and_then(|at| rt.table.get_mut(at))
+                    {
+                        *slot = if f == u32::MAX {
+                            None
+                        } else {
+                            Some(f)
+                        };
+                    }
                 }
             }
         }
-        // Active data segments.
-        let datas = rt.module.data.clone();
-        for seg in &datas {
-            if let Some(offset) = &seg.offset {
-                let base = rt.eval_const(offset)? as usize;
-                let mem = rt.memories
-                    .get_mut(seg.memory_idx as usize)
-                    .ok_or(BrowserError::WasmError)?;
-                if base + seg.data.len() > mem.data.len() {
+        // Active data segments (no whole-segment clone).
+        for i in 0..rt.module.data.len() {
+            let seg = match rt.module.data.get(i) {
+                Some(seg) => seg.clone(),
+                None => continue,
+            };
+            if let Some(offset) = seg.offset.clone() {
+                let base = wrap_u32(rt.eval_const(&offset)?)
+                    as usize;
+                let mem_idx = seg.memory_idx as usize;
+                let n = seg.data.len();
+                let mem_len = rt.memories.get(mem_idx)
+                    .ok_or(BrowserError::WasmError)?.data.len();
+                if !range_ok(base, n, mem_len) {
                     return Err(BrowserError::WasmError);
                 }
-                mem.data[base..base + seg.data.len()]
-                    .copy_from_slice(&seg.data);
+                let end = base.checked_add(n)
+                    .ok_or(BrowserError::WasmError)?;
+                let dst = rt.memories.get_mut(mem_idx)
+                    .and_then(|mem| mem.data.get_mut(base..end))
+                    .ok_or(BrowserError::WasmError)?;
+                dst.copy_from_slice(&seg.data);
             }
+        }
+        // Guard form of the ensures (attempt 3): the caps
+        // above already enforce both, so this never fires.
+        if rt.table.len() > 10000000 || rt.memories.len() > 1 {
+            return Err(BrowserError::WasmError);
         }
         Ok(rt)
     }
@@ -1910,8 +2561,14 @@ impl Runtime {
             -> Result<Vec<Value>, BrowserError> {
             Err(BrowserError::WasmError)
         };
+        self.fuel = self.fuel_budget;
         self.exec(expr, &mut locals, &mut stack, &mut host)?;
-        Ok(stack.pop().map(|v| v.as_i32()).unwrap_or(0))
+        // Exactly one i32 (round 36: a missing/wrong-typed
+        // result silently became 0 / coerced).
+        match stack.as_slice() {
+            [Value::I32(v)] => Ok(*v),
+            _ => Err(BrowserError::WasmError),
+        }
     }
 
     /// Override the per-top-level-call instruction budget
@@ -1949,38 +2606,69 @@ impl Runtime {
             // gets a fresh fuel budget; nested calls share it.
             self.fuel = self.fuel_budget;
         }
-        let import_funcs = self.module.import_count(ExportKind::Func);
-        if (idx as usize) < import_funcs {
-            return host(idx as usize, args);
-        }
-        let di = idx as usize - import_funcs;
-        let func = self.module.functions.get(di)
+        // Exact argument count and types (round 36: missing
+        // args were padded with defaults, extras truncated,
+        // and types coerced -- f64 1.9 for an i32 param
+        // became 1). The JS bridge already supplies exact
+        // typed args; internal Calls are validator-exact.
+        let ftype = self.all_func_types.get(idx as usize)
             .ok_or(BrowserError::WasmError)?.clone();
-        let ftype = self.module.types
-            .get(func.type_idx as usize)
+        if args.len() != ftype.params.len()
+            || args.iter().zip(ftype.params.iter())
+                .any(|(a, t)| a.value_type() != *t)
+        {
+            return Err(BrowserError::WasmError);
+        }
+        if (idx as usize) < self.import_funcs {
+            // Host results: exact count, converted to the
+            // declared result types (round 36: unchecked, so
+            // an f64 returned for an i32 result reached the
+            // caller/stack as f64). Conversion rather than
+            // rejection because the JS bridge returns loosely
+            // typed Numbers (integral as i64, fractional as
+            // f64); convert_value applies JS-style ToInt32
+            // wrapping for i32 so that stays faithful.
+            let results = host(idx as usize, args)?;
+            if results.len() != ftype.results.len() {
+                return Err(BrowserError::WasmError);
+            }
+            return Ok(results.into_iter()
+                .zip(ftype.results.iter())
+                .map(|(v, t)| convert_value(v, *t))
+                .collect());
+        }
+        let di = idx as usize - self.import_funcs;
+        let func = self.module.functions.get(di)
             .ok_or(BrowserError::WasmError)?.clone();
         if self.depth >= MAX_DEPTH {
             return Err(BrowserError::WasmError);
         }
         let mut locals = args;
-        while locals.len() < ftype.params.len() {
-            locals.push(Value::default_for(
-                ftype.params[locals.len()]));
-        }
-        locals.truncate(ftype.params.len());
         for lt in &func.locals {
             locals.push(Value::default_for(*lt));
         }
         let mut stack: Vec<Value> = Vec::new();
-        self.depth += 1;
+        self.depth = self.depth.saturating_add(1);
         let result = self.exec(&func.body, &mut locals, &mut stack, host);
-        self.depth -= 1;
-        result?;
+        self.depth = self.depth.saturating_sub(1);
+        // A branch escaping the function is a trap (round 36:
+        // silently ignored, so a mutated `br 5` body returned
+        // Ok). Validated modules cannot produce it.
+        match result? {
+            Flow::Normal | Flow::Return => {}
+            Flow::Branch(_) => return Err(BrowserError::WasmError),
+        }
         let n = ftype.results.len();
         if stack.len() < n {
             return Err(BrowserError::WasmError);
         }
-        Ok(stack.split_off(stack.len() - n))
+        let results = stack.split_off(stack.len() - n);
+        if results.iter().zip(ftype.results.iter())
+            .any(|(a, t)| a.value_type() != *t)
+        {
+            return Err(BrowserError::WasmError);
+        }
+        Ok(results)
     }
 
     fn block_arity(&self, bt: &BlockType) -> (usize, usize) {
@@ -2045,25 +2733,41 @@ impl Runtime {
                     *self.globals.get_mut(*i as usize)
                         .ok_or(BrowserError::WasmError)? = v;
                 }
-                Instr::TableGet(_) => {
-                    let i = pop_i32(stack)? as u32 as usize;
+                Instr::TableGet(t) => {
+                    // Null entry returns null (round 36: it
+                    // trapped; spec traps only out of bounds).
+                    // A wrong table index / no table traps
+                    // (mutated-module hardening).
+                    if *t != 0 || !self.has_table {
+                        return Err(BrowserError::WasmError);
+                    }
+                    let i = wrap_u32(pop_i32(stack)?) as usize;
                     match self.table.get(i) {
                         Some(Some(f)) => {
-                            stack.push(Value::I32(*f as i32));
+                            // wrap form (attempt 11: the
+                            // cast's exact goal is false
+                            // for f >= 2^31).
+                            stack.push(Value::I32(
+                                wrap_i32(*f as i64)));
                         }
-                        _ => return Err(BrowserError::WasmError),
+                        Some(None) => stack.push(Value::I32(-1)),
+                        None => return Err(BrowserError::WasmError),
                     }
                 }
-                Instr::TableSet(_) => {
+                Instr::TableSet(t) => {
+                    if *t != 0 || !self.has_table {
+                        return Err(BrowserError::WasmError);
+                    }
                     let f = pop_i32(stack)?;
-                    let i = pop_i32(stack)? as u32 as usize;
+                    let i = wrap_u32(pop_i32(stack)?) as usize;
                     if i >= self.table.len() {
                         return Err(BrowserError::WasmError);
                     }
                     self.table[i] = if f < 0 { None } else { Some(f as u32) };
                 }
                 Instr::RefNull => stack.push(Value::I32(-1)),
-                Instr::RefFunc(f) => stack.push(Value::I32(*f as i32)),
+                Instr::RefFunc(f) => stack.push(Value::I32(
+                    wrap_i32(*f as i64))),
                 Instr::RefIsNull => {
                     let v = pop_i32(stack)?;
                     stack.push(Value::I32(if v < 0 { 1 } else { 0 }));
@@ -2076,7 +2780,7 @@ impl Runtime {
                     }
                 }
                 Instr::BrTable(targets, default) => {
-                    let i = pop_i32(stack)? as u32 as usize;
+                    let i = wrap_u32(pop_i32(stack)?) as usize;
                     let n = targets.get(i).copied().unwrap_or(*default);
                     return Ok(Flow::Branch(n));
                 }
@@ -2084,7 +2788,12 @@ impl Runtime {
                     let (params, results) = self.block_arity(bt);
                     let base = stack.len().saturating_sub(params);
                     match self.exec(body, locals, stack, host)? {
-                        Flow::Normal => {}
+                        // Normal completion also trims to the
+                        // declared results (round 36: extra
+                        // values from a mutated body leaked).
+                        Flow::Normal => {
+                            keep_top(stack, base, results)?;
+                        }
                         Flow::Branch(0) => {
                             keep_top(stack, base, results)?;
                         }
@@ -2095,14 +2804,29 @@ impl Runtime {
                     }
                 }
                 Instr::Loop(bt, body) => {
-                    let (params, _) = self.block_arity(bt);
+                    let (params, results) = self.block_arity(bt);
                     let base = stack.len().saturating_sub(params);
-                    loop {
+                    // Counted loop (round 36; plain range,
+                    // attempt 4 -- inclusive ranges are
+                    // iterators with no counter field): every
+                    // iteration that branches back executed
+                    // at least the branch instruction, so it
+                    // consumed fuel, and fuel <= fuel_budget;
+                    // fuel_budget iterations always suffice
+                    // (a further iteration could only meet
+                    // the fuel-out head check, which is the
+                    // same Err as falling out unfinished).
+                    let mut finished = false;
+                    for _step_exec_loop in 0..self.fuel_budget {
                         if self.fuel == 0 {
                             return Err(BrowserError::WasmError);
                         }
                         match self.exec(body, locals, stack, host)? {
-                            Flow::Normal => break,
+                            Flow::Normal => {
+                                keep_top(stack, base, results)?;
+                                finished = true;
+                                break;
+                            }
                             Flow::Branch(0) => {
                                 keep_top(stack, base, params)?;
                                 continue;
@@ -2113,6 +2837,9 @@ impl Runtime {
                             Flow::Return => return Ok(Flow::Return),
                         }
                     }
+                    if !finished {
+                        return Err(BrowserError::WasmError);
+                    }
                 }
                 Instr::If(bt, then, els, _) => {
                     let (params, results) = self.block_arity(bt);
@@ -2120,7 +2847,9 @@ impl Runtime {
                     let base = stack.len().saturating_sub(params);
                     let body = if cond != 0 { then } else { els };
                     match self.exec(body, locals, stack, host)? {
-                        Flow::Normal => {}
+                        Flow::Normal => {
+                            keep_top(stack, base, results)?;
+                        }
                         Flow::Branch(0) => {
                             keep_top(stack, base, results)?;
                         }
@@ -2131,7 +2860,7 @@ impl Runtime {
                     }
                 }
                 Instr::Call(idx) => {
-                    let ftype = self.module.func_type_of(*idx)
+                    let ftype = self.all_func_types.get(*idx as usize)
                         .ok_or(BrowserError::WasmError)?.clone();
                     let args = take_args(stack, ftype.params.len())?;
                     let results = self.call_func(*idx, args, host)?;
@@ -2141,13 +2870,14 @@ impl Runtime {
                     let ftype = self.module.types
                         .get(*type_idx as usize)
                         .ok_or(BrowserError::WasmError)?.clone();
-                    let idx = pop_i32(stack)? as u32 as usize;
+                    let idx = wrap_u32(pop_i32(stack)?) as usize;
                     let func_idx = match self.table.get(idx) {
                         Some(Some(f)) => *f,
                         _ => return Err(BrowserError::WasmError),
                     };
                     // Type check against the declared signature.
-                    let actual = self.module.func_type_of(func_idx)
+                    let actual = self.all_func_types
+                        .get(func_idx as usize)
                         .ok_or(BrowserError::WasmError)?;
                     if actual.params != ftype.params
                         || actual.results != ftype.results
@@ -2159,42 +2889,102 @@ impl Runtime {
                     stack.extend(results);
                 }
                 Instr::Load(op, _, offset) => {
-                    let addr = pop_i32(stack)? as u32 as u64
+                    let addr = wrap_u32(pop_i32(stack)?) as u64
                         + *offset as u64;
                     let v = self.load(*op, addr as usize)?;
                     stack.push(v);
                 }
                 Instr::Store(op, _, offset) => {
                     let v = stack.pop().ok_or(BrowserError::WasmError)?;
-                    let addr = pop_i32(stack)? as u32 as u64
+                    let addr = wrap_u32(pop_i32(stack)?) as u64
                         + *offset as u64;
                     self.store(*op, addr as usize, v)?;
                 }
                 Instr::MemorySize => {
-                    let pages = self.memories.first()
-                        .map(|m| m.pages()).unwrap_or(0);
-                    stack.push(Value::I32(pages as i32));
+                    // No memory traps (round 36: size 0 / grow
+                    // -1 on a memory-less mutated module;
+                    // validated modules have a memory here).
+                    // pages() requires the cap (attempt 11:
+                    // the closure call left that requires
+                    // open for a mutated oversized memory),
+                    // so guard-form it as grow() does; past
+                    // the cap, keep the exact wrapped page
+                    // count the cast produced (mask form).
+                    let mem = self.memories.first()
+                        .ok_or(BrowserError::WasmError)?;
+                    let pages = if mem.data.len() > 268435456 {
+                        wrap_i32(((mem.data.len() / 65536)
+                            & 0xFFFF_FFFF) as i64)
+                    } else {
+                        mem.pages() as i32
+                    };
+                    stack.push(Value::I32(pages));
                 }
                 Instr::MemoryGrow => {
-                    let delta = pop_i32(stack)? as u32;
-                    let old = match self.memories.first_mut() {
-                        Some(m) => m.grow(delta),
-                        None => -1,
+                    let delta = wrap_u32(pop_i32(stack)?);
+                    if self.memories.is_empty() {
+                        return Err(BrowserError::WasmError);
+                    }
+                    // Charge the new pages against fuel: the
+                    // resize zeroes them (round 36 bulk-cost
+                    // accounting; see misc). Only when the
+                    // grow will succeed: a failing grow (past
+                    // the declared maximum / cap, including
+                    // delta = u32::MAX) returns -1, it does
+                    // not trap on fuel.
+                    // pages() requires the cap (attempt
+                    // 11): past it grow returns -1 anyway,
+                    // so no charge and no pages() call.
+                    let mem = &self.memories[0];
+                    let will_grow = if mem.data.len() > 268435456 {
+                        false
+                    } else {
+                        let new_pages =
+                            mem.pages().saturating_add(delta);
+                        new_pages <= MAX_PAGES
+                            && mem.max.map(|m| new_pages <= m)
+                                .unwrap_or(true)
                     };
+                    if will_grow {
+                        self.charge(delta as usize)?;
+                    }
+                    // first_mut, not [0] (attempt 11: the
+                    // charge() call abstractly rewrites
+                    // memories, so the is_empty fact does
+                    // not carry to an index; misc shape).
+                    let old = self.memories.first_mut()
+                        .ok_or(BrowserError::WasmError)?
+                        .grow(delta);
                     stack.push(Value::I32(old));
                 }
                 Instr::Numeric(op) => {
                     numeric(*op, stack)?;
                 }
-                Instr::Misc(sub, a, _b) => {
-                    self.misc(*sub, *a, stack)?;
+                Instr::Misc(sub, a, b) => {
+                    self.misc(*sub, *a, *b, stack)?;
                 }
             }
         }
         Ok(Flow::Normal)
     }
 
-    fn misc(&mut self, sub: u32, a: u32, stack: &mut Vec<Value>)
+    /// Charge bulk work against fuel (round 36: bulk
+    /// memory/table operations cost one fuel regardless of
+    /// size, so a 64 KiB fill ran on a budget of 10 and a
+    /// 256 MiB fill/copy was effectively uncharged). One
+    /// fuel per byte/element, checked before any mutation,
+    /// so an out-of-fuel bulk op traps with memory/table
+    /// untouched.
+    fn charge(&mut self, n: usize) -> Result<(), BrowserError> {
+        if self.fuel < n as u64 {
+            return Err(BrowserError::WasmError);
+        }
+        self.fuel -= n as u64;
+        Ok(())
+    }
+
+    fn misc(&mut self, sub: u32, a: u32, b: u32,
+            stack: &mut Vec<Value>)
         -> Result<(), BrowserError>
     {
         match sub {
@@ -2204,126 +2994,241 @@ impl Runtime {
                 // 0..=3: i32 from f32_s, f32_u, f64_s, f64_u;
                 // 4..=7: i64 likewise.
                 let out = match sub {
-                    0 => Value::I32(sat_i32(v.as_f32() as f64, false)),
-                    1 => Value::I32(sat_i32(v.as_f32() as f64, true)),
+                    0 => Value::I32(sat_i32(f32_to_f64(v.as_f32()), false)),
+                    1 => Value::I32(sat_i32(f32_to_f64(v.as_f32()), true)),
                     2 => Value::I32(sat_i32(v.as_f64(), false)),
                     3 => Value::I32(sat_i32(v.as_f64(), true)),
-                    4 => Value::I64(sat_i64(v.as_f32() as f64, false)),
-                    5 => Value::I64(sat_i64(v.as_f32() as f64, true)),
+                    4 => Value::I64(sat_i64(f32_to_f64(v.as_f32()), false)),
+                    5 => Value::I64(sat_i64(f32_to_f64(v.as_f32()), true)),
                     6 => Value::I64(sat_i64(v.as_f64(), false)),
                     _ => Value::I64(sat_i64(v.as_f64(), true)),
                 };
                 stack.push(out);
             }
             8 => {
-                // memory.init data_idx
-                let n = pop_i32(stack)? as u32 as usize;
-                let s = pop_i32(stack)? as u32 as usize;
-                let d = pop_i32(stack)? as u32 as usize;
-                let seg = self.module.data.get(a as usize)
-                    .ok_or(BrowserError::WasmError)?.clone();
+                // memory.init data_idx (no segment clone:
+                // module and memories are disjoint fields).
+                let n = wrap_u32(pop_i32(stack)?) as usize;
+                let s = wrap_u32(pop_i32(stack)?) as usize;
+                let d = wrap_u32(pop_i32(stack)?) as usize;
+                if a as usize >= self.module.data.len() {
+                    return Err(BrowserError::WasmError);
+                }
                 let dropped = self.data_dropped
                     .get(a as usize).copied().unwrap_or(true);
-                let src: &[u8] = if dropped { &[] } else { &seg.data };
-                if s + n > src.len() {
+                let src_len = if dropped {
+                    0
+                } else {
+                    self.module.data.get(a as usize)
+                        .map(|seg| seg.data.len())
+                        .unwrap_or(0)
+                };
+                let mem_len = self.memories.first()
+                    .ok_or(BrowserError::WasmError)?.data.len();
+                if !range_ok(s, n, src_len)
+                    || !range_ok(d, n, mem_len)
+                {
                     return Err(BrowserError::WasmError);
                 }
-                let bytes = src[s..s + n].to_vec();
-                let mem = self.memories.first_mut()
-                    .ok_or(BrowserError::WasmError)?;
-                if d + n > mem.data.len() {
-                    return Err(BrowserError::WasmError);
+                self.charge(n)?;
+                if n > 0 {
+                    // Copy via a scratch only for the bytes
+                    // actually moved (fuel-charged above).
+                    let send = s.checked_add(n)
+                        .ok_or(BrowserError::WasmError)?;
+                    let bytes = self.module.data
+                        .get(a as usize)
+                        .and_then(|seg| seg.data.get(s..send))
+                        .ok_or(BrowserError::WasmError)?
+                        .to_vec();
+                    let dend = d.checked_add(n)
+                        .ok_or(BrowserError::WasmError)?;
+                    let dst = self.memories.first_mut()
+                        .and_then(|mem| {
+                            mem.data.get_mut(d..dend)
+                        })
+                        .ok_or(BrowserError::WasmError)?;
+                    dst.copy_from_slice(&bytes);
                 }
-                mem.data[d..d + n].copy_from_slice(&bytes);
             }
             9 => {
+                if a as usize >= self.module.data.len() {
+                    return Err(BrowserError::WasmError);
+                }
                 if let Some(slot) = self.data_dropped.get_mut(a as usize) {
                     *slot = true;
                 }
             }
             10 => {
-                let n = pop_i32(stack)? as u32 as usize;
-                let s = pop_i32(stack)? as u32 as usize;
-                let d = pop_i32(stack)? as u32 as usize;
-                let mem = self.memories.first_mut()
-                    .ok_or(BrowserError::WasmError)?;
-                if s + n > mem.data.len() || d + n > mem.data.len() {
+                let n = wrap_u32(pop_i32(stack)?) as usize;
+                let s = wrap_u32(pop_i32(stack)?) as usize;
+                let d = wrap_u32(pop_i32(stack)?) as usize;
+                let mem_len = self.memories.first()
+                    .ok_or(BrowserError::WasmError)?.data.len();
+                if !range_ok(s, n, mem_len)
+                    || !range_ok(d, n, mem_len)
+                {
                     return Err(BrowserError::WasmError);
                 }
-                mem.data.copy_within(s..s + n, d);
+                self.charge(n)?;
+                let send = s.checked_add(n)
+                    .ok_or(BrowserError::WasmError)?;
+                let mem = self.memories.first_mut()
+                    .ok_or(BrowserError::WasmError)?;
+                mem.data.copy_within(s..send, d);
             }
             11 => {
-                let n = pop_i32(stack)? as u32 as usize;
-                let val = pop_i32(stack)? as u8;
-                let d = pop_i32(stack)? as u32 as usize;
-                let mem = self.memories.first_mut()
-                    .ok_or(BrowserError::WasmError)?;
-                if d + n > mem.data.len() {
+                let n = wrap_u32(pop_i32(stack)?) as usize;
+                let val = trunc_u8(pop_i32(stack)? as i64);
+                let d = wrap_u32(pop_i32(stack)?) as usize;
+                let mem_len = self.memories.first()
+                    .ok_or(BrowserError::WasmError)?.data.len();
+                if !range_ok(d, n, mem_len) {
                     return Err(BrowserError::WasmError);
                 }
-                for b in &mut mem.data[d..d + n] {
-                    *b = val;
+                self.charge(n)?;
+                let dend = d.checked_add(n)
+                    .ok_or(BrowserError::WasmError)?;
+                let dst = self.memories.first_mut()
+                    .and_then(|mem| mem.data.get_mut(d..dend))
+                    .ok_or(BrowserError::WasmError)?;
+                for byte in dst {
+                    *byte = val;
                 }
             }
             12 => {
-                // table.init elem_idx table_idx
-                let n = pop_i32(stack)? as u32 as usize;
-                let s = pop_i32(stack)? as u32 as usize;
-                let d = pop_i32(stack)? as u32 as usize;
-                let seg = self.module.elems.get(a as usize)
-                    .ok_or(BrowserError::WasmError)?.clone();
-                let dropped = self.elem_dropped
-                    .get(a as usize).copied().unwrap_or(true);
-                let src: &[u32] = if dropped { &[] } else { &seg.funcs };
-                if s + n > src.len() || d + n > self.table.len() {
+                // table.init elem_idx table_idx (round 36:
+                // the table index was dropped on the floor).
+                if b != 0 || !self.has_table {
                     return Err(BrowserError::WasmError);
                 }
+                let n = wrap_u32(pop_i32(stack)?) as usize;
+                let s = wrap_u32(pop_i32(stack)?) as usize;
+                let d = wrap_u32(pop_i32(stack)?) as usize;
+                if a as usize >= self.module.elems.len() {
+                    return Err(BrowserError::WasmError);
+                }
+                let dropped = self.elem_dropped
+                    .get(a as usize).copied().unwrap_or(true);
+                let src_len = if dropped {
+                    0
+                } else {
+                    self.module.elems.get(a as usize)
+                        .map(|seg| seg.funcs.len())
+                        .unwrap_or(0)
+                };
+                if !range_ok(s, n, src_len)
+                    || !range_ok(d, n, self.table.len())
+                {
+                    return Err(BrowserError::WasmError);
+                }
+                self.charge(n)?;
                 for i in 0..n {
-                    let f = src[s + i];
-                    self.table[d + i] =
-                        if f == u32::MAX { None } else { Some(f) };
+                    let f = s.checked_add(i)
+                        .and_then(|at| {
+                            self.module.elems
+                                .get(a as usize)
+                                .and_then(|seg| {
+                                    seg.funcs.get(at)
+                                })
+                        })
+                        .copied()
+                        .unwrap_or(u32::MAX);
+                    if let Some(slot) = d.checked_add(i)
+                        .and_then(|at| self.table.get_mut(at))
+                    {
+                        *slot = if f == u32::MAX {
+                            None
+                        } else {
+                            Some(f)
+                        };
+                    }
                 }
             }
             13 => {
+                if a as usize >= self.module.elems.len() {
+                    return Err(BrowserError::WasmError);
+                }
                 if let Some(slot) = self.elem_dropped.get_mut(a as usize) {
                     *slot = true;
                 }
             }
             14 => {
-                let n = pop_i32(stack)? as u32 as usize;
-                let s = pop_i32(stack)? as u32 as usize;
-                let d = pop_i32(stack)? as u32 as usize;
-                if s + n > self.table.len() || d + n > self.table.len() {
+                // table.copy dst, src (single table: both 0).
+                if a != 0 || b != 0 || !self.has_table {
                     return Err(BrowserError::WasmError);
                 }
-                let tmp: Vec<Option<u32>> =
-                    self.table[s..s + n].to_vec();
-                self.table[d..d + n].copy_from_slice(&tmp);
+                let n = wrap_u32(pop_i32(stack)?) as usize;
+                let s = wrap_u32(pop_i32(stack)?) as usize;
+                let d = wrap_u32(pop_i32(stack)?) as usize;
+                if !range_ok(s, n, self.table.len())
+                    || !range_ok(d, n, self.table.len())
+                {
+                    return Err(BrowserError::WasmError);
+                }
+                self.charge(n)?;
+                self.table.copy_within(s..s + n, d);
             }
             15 => {
-                stack.push(Value::I32(self.table.len() as i32));
+                if a != 0 || !self.has_table {
+                    return Err(BrowserError::WasmError);
+                }
+                stack.push(Value::I32(
+                    if self.table.len() > 2147483647 {
+                        i32::MAX
+                    } else {
+                        self.table.len() as i32
+                    }));
             }
             16 => {
+                // table.grow [funcref delta] -> [i32]: delta is
+                // on top (round 36: operands were reversed --
+                // delta was popped as the init funcref and the
+                // funcref as the delta -- and the declared
+                // table maximum was never checked, only the
+                // appliance cap).
+                if a != 0 || !self.has_table {
+                    return Err(BrowserError::WasmError);
+                }
+                let delta = wrap_u32(pop_i32(stack)?) as usize;
                 let init = pop_i32(stack)?;
-                let delta = pop_i32(stack)? as u32 as usize;
                 let old = self.table.len();
-                if old + delta > MAX_TABLE_ELEMS as usize {
+                let new = old.checked_add(delta)
+                    .unwrap_or(usize::MAX);
+                if new > MAX_TABLE_ELEMS as usize
+                    || self.table_max
+                        .map(|m| new > m as usize)
+                        .unwrap_or(false)
+                {
                     stack.push(Value::I32(-1));
                 } else {
-                    self.table.resize(old + delta,
+                    self.charge(delta)?;
+                    self.table.resize(new,
                         if init < 0 { None } else { Some(init as u32) });
                     stack.push(Value::I32(old as i32));
                 }
             }
             17 => {
-                let n = pop_i32(stack)? as u32 as usize;
-                let val = pop_i32(stack)?;
-                let d = pop_i32(stack)? as u32 as usize;
-                if d + n > self.table.len() {
+                if a != 0 || !self.has_table {
                     return Err(BrowserError::WasmError);
                 }
-                for slot in &mut self.table[d..d + n] {
-                    *slot = if val < 0 { None } else { Some(val as u32) };
+                let n = wrap_u32(pop_i32(stack)?) as usize;
+                let val = pop_i32(stack)?;
+                let d = wrap_u32(pop_i32(stack)?) as usize;
+                if !range_ok(d, n, self.table.len()) {
+                    return Err(BrowserError::WasmError);
+                }
+                self.charge(n)?;
+                let dend = d.checked_add(n)
+                    .ok_or(BrowserError::WasmError)?;
+                let dst = self.table.get_mut(d..dend)
+                    .ok_or(BrowserError::WasmError)?;
+                for slot in dst {
+                    *slot = if val < 0 {
+                        None
+                    } else {
+                        Some(wrap_u32(val))
+                    };
                 }
             }
             _ => return Err(BrowserError::WasmError),
@@ -2334,31 +3239,30 @@ impl Runtime {
     fn load(&self, op: u8, addr: usize) -> Result<Value, BrowserError> {
         let mem = self.memories.first()
             .ok_or(BrowserError::WasmError)?;
-        let read = |n: usize| -> Result<u64, BrowserError> {
-            if addr + n > mem.data.len() {
-                return Err(BrowserError::WasmError);
-            }
-            let mut v = 0u64;
-            for i in 0..n {
-                v |= (mem.data[addr + i] as u64) << (8 * i);
-            }
-            Ok(v)
-        };
+        // Plain helper, not a closure (attempt 3: the
+        // closure's requires goals were open at every
+        // call site); mask/sext forms for the casts.
+        let read = |n: usize| read_mem(mem, addr, n);
         Ok(match op {
-            0x28 => Value::I32(read(4)? as u32 as i32),
-            0x29 => Value::I64(read(8)? as i64),
-            0x2A => Value::F32(f32::from_bits(read(4)? as u32)),
+            0x28 => Value::I32(wrap_i32(
+                (read(4)? & 0xFFFF_FFFF) as i64)),
+            0x29 => Value::I64(wrap_i64(read(8)?)),
+            0x2A => Value::F32(f32::from_bits(
+                (read(4)? & 0xFFFF_FFFF) as u32)),
             0x2B => Value::F64(f64::from_bits(read(8)?)),
-            0x2C => Value::I32(read(1)? as u8 as i8 as i32),
-            0x2D => Value::I32(read(1)? as i32),
-            0x2E => Value::I32(read(2)? as u16 as i16 as i32),
-            0x2F => Value::I32(read(2)? as i32),
-            0x30 => Value::I64(read(1)? as u8 as i8 as i64),
-            0x31 => Value::I64(read(1)? as i64),
-            0x32 => Value::I64(read(2)? as u16 as i16 as i64),
-            0x33 => Value::I64(read(2)? as i64),
-            0x34 => Value::I64(read(4)? as u32 as i32 as i64),
-            0x35 => Value::I64(read(4)? as i64),
+            0x2C => Value::I32(wrap_i32(
+                sext8((read(1)? & 0xFF) as i64))),
+            0x2D => Value::I32((read(1)? & 0xFF) as i32),
+            0x2E => Value::I32(wrap_i32(
+                sext16((read(2)? & 0xFFFF) as i64))),
+            0x2F => Value::I32((read(2)? & 0xFFFF) as i32),
+            0x30 => Value::I64(sext8((read(1)? & 0xFF) as i64)),
+            0x31 => Value::I64((read(1)? & 0xFF) as i64),
+            0x32 => Value::I64(sext16((read(2)? & 0xFFFF) as i64)),
+            0x33 => Value::I64((read(2)? & 0xFFFF) as i64),
+            0x34 => Value::I64(wrap_i32(
+                (read(4)? & 0xFFFF_FFFF) as i64) as i64),
+            0x35 => Value::I64((read(4)? & 0xFFFF_FFFF) as i64),
             _ => return Err(BrowserError::WasmError),
         })
     }
@@ -2367,48 +3271,149 @@ impl Runtime {
         -> Result<(), BrowserError>
     {
         let (bits, n): (u64, usize) = match op {
-            0x36 => (v.as_i32() as u32 as u64, 4),
-            0x37 => (v.as_i64() as u64, 8),
+            0x36 => (wrap_u32(v.as_i32()) as u64, 4),
+            0x37 => (wrap_u64(v.as_i64()), 8),
             0x38 => (v.as_f32().to_bits() as u64, 4),
             0x39 => (v.as_f64().to_bits(), 8),
-            0x3A => (v.as_i32() as u8 as u64, 1),
-            0x3B => (v.as_i32() as u16 as u64, 2),
-            0x3C => (v.as_i64() as u8 as u64, 1),
-            0x3D => (v.as_i64() as u16 as u64, 2),
-            0x3E => (v.as_i64() as u32 as u64, 4),
+            0x3A => (trunc_u8(v.as_i32() as i64) as u64, 1),
+            0x3B => (trunc_u16(v.as_i32() as i64) as u64, 2),
+            0x3C => (trunc_u8(v.as_i64()) as u64, 1),
+            0x3D => (trunc_u16(v.as_i64()) as u64, 2),
+            0x3E => ((v.as_i64() & 0xFFFF_FFFF) as u64, 4),
             _ => return Err(BrowserError::WasmError),
         };
         let mem = self.memories.first_mut()
             .ok_or(BrowserError::WasmError)?;
-        if addr + n > mem.data.len() {
+        if !range_ok(addr, n, mem.data.len()) {
             return Err(BrowserError::WasmError);
         }
         for i in 0..n {
-            mem.data[addr + i] = (bits >> (8 * i)) as u8;
+            if i < 8 {
+                if let Some(slot) = addr.checked_add(i)
+                    .and_then(|at| mem.data.get_mut(at))
+                {
+                    *slot = ((bits >> (8 * i)) & 0xFF) as u8;
+                }
+            }
         }
         Ok(())
+    }
+}
+
+/// Little-endian read of n (<= 8) bytes at addr, range
+/// checked. Plain fn shape for Runtime::load (attempt 3).
+fn read_mem(mem: &Memory, addr: usize, n: usize)
+    -> Result<u64, BrowserError>
+{
+    if !range_ok(addr, n, mem.data.len()) {
+        return Err(BrowserError::WasmError);
+    }
+    let mut v = 0u64;
+    for i in 0..n {
+        if i < 8 {
+            let byte = addr.checked_add(i)
+                .and_then(|at| mem.data.get(at))
+                .copied()
+                .unwrap_or(0);
+            v |= (byte as u64) << (8 * i);
+        }
+    }
+    Ok(v)
+}
+
+/// `start..start + n` inside `len`, overflow-checked
+/// (round 36: plain `start + n` wraps on a 32-bit usize and
+/// panics in debug builds at the u32 extremes).
+fn range_ok(start: usize, n: usize, len: usize) -> bool {
+    match start.checked_add(n) {
+        Some(end) => end <= len,
+        None => false,
+    }
+}
+
+/// Convert a host-supplied value to a declared result type
+/// (see call_func). i32 from a float is JS ToInt32: truncate,
+/// then wrap modulo 2^32; NaN/infinity become 0. i64 from a
+/// float saturates (the JS bridge crosses i64 as a Number).
+fn convert_value(v: Value, t: ValueType) -> Value {
+    match t {
+        ValueType::I32 => Value::I32(match v {
+            Value::I32(x) => x,
+            Value::I64(x) => wrap_i32(x),
+            Value::F32(x) => float_to_i32(f32_to_f64(x)),
+            Value::F64(x) => float_to_i32(x),
+        }),
+        ValueType::I64 => Value::I64(v.as_i64()),
+        ValueType::F32 => Value::F32(v.as_f32()),
+        ValueType::F64 => Value::F64(v.as_f64()),
+    }
+}
+
+fn float_to_i32(x: f64) -> i32 {
+    // ToInt32 by bit extraction (core has no rem_euclid):
+    // trunc(x) = significand * 2^shift exactly, so the
+    // result magnitude is that integer modulo 2^32.
+    if !x.is_finite() {
+        return 0;
+    }
+    let t = trunc_f64(x);
+    if t == 0.0 {
+        return 0;
+    }
+    let bits = t.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let mant = bits & ((1u64 << 52) - 1);
+    let significand = (1u64 << 52) | mant;
+    let shift = exp - 1023 - 52;
+    let magnitude: u32 = if shift >= 32 {
+        0
+    } else if shift >= 0 {
+        (((significand as u128) << shift)
+            & 0xFFFF_FFFF) as u32
+    } else if shift <= -53 {
+        0
+    } else {
+        ((significand >> (-shift)) & 0xFFFF_FFFF) as u32
+    };
+    if bits >> 63 != 0 {
+        wrap_i32(0u32.wrapping_sub(magnitude) as i64)
+    } else {
+        wrap_i32(magnitude as i64)
     }
 }
 
 fn keep_top(stack: &mut Vec<Value>, base: usize, n: usize)
     -> Result<(), BrowserError>
 {
-    if stack.len() < base + n {
+    // Checked form (attempt 3): base + n overflowed the
+    // tactic's address-space goal; a trap is the honest
+    // outcome there (it previously wrapped/panicked).
+    let want = match base.checked_add(n) {
+        Some(want) => want,
+        None => return Err(BrowserError::WasmError),
+    };
+    if stack.len() < want {
         // Branching out with fewer values than the block
         // declares: invalid module (no validator yet), trap
         // rather than silently keeping the wrong stack.
         return Err(BrowserError::WasmError);
     }
-    if stack.len() > base + n {
+    if stack.len() > want {
         let top: Vec<Value> =
-            stack.split_off(stack.len() - n);
+            stack.split_off(stack.len() - n); // preflight: allow len-sub-underflow (guarded above)
         stack.truncate(base);
         stack.extend(top);
+    }
+    // Guard form of the ensures: the trim above already
+    // lands exactly on want, so this never fires.
+    if stack.len() != want {
+        return Err(BrowserError::WasmError);
     }
     Ok(())
 }
 
-fn pop_i32(stack: &mut Vec<Value>) -> Result<i32, BrowserError> {
+fn pop_i32(stack: &mut Vec<Value>) -> Result<i32, BrowserError>
+{
     stack.pop().map(|v| v.as_i32()).ok_or(BrowserError::WasmError)
 }
 
@@ -2418,6 +3423,7 @@ fn take_args(stack: &mut Vec<Value>, n: usize)
     if stack.len() < n {
         return Err(BrowserError::WasmError);
     }
+    // preflight: allow len-sub-underflow (guarded above)
     Ok(stack.split_off(stack.len() - n))
 }
 
@@ -2428,13 +3434,15 @@ fn sat_i32(v: f64, unsigned: bool) -> i32 {
     if unsigned {
         if v <= 0.0 { 0 }
         else if v >= 4294967295.0 { -1 }
-        else { v as u32 as i32 }
+        else { wrap_i32((trunc_mag_u64(v) & 0xFFFF_FFFF) as i64) }
     } else if v <= -2147483648.0 {
         i32::MIN
     } else if v >= 2147483647.0 {
         i32::MAX
+    } else if v < 0.0 {
+        wrap_i32((0u64.wrapping_sub(trunc_mag_u64(v)) & 0xFFFF_FFFF) as i64)
     } else {
-        v as i32
+        wrap_i32((trunc_mag_u64(v) & 0xFFFF_FFFF) as i64)
     }
 }
 
@@ -2445,13 +3453,15 @@ fn sat_i64(v: f64, unsigned: bool) -> i64 {
     if unsigned {
         if v <= 0.0 { 0 }
         else if v >= 18446744073709551615.0 { -1 }
-        else { v as u64 as i64 }
+        else { wrap_i64(trunc_mag_u64(v)) }
     } else if v <= -9223372036854775808.0 {
         i64::MIN
     } else if v >= 9223372036854775807.0 {
         i64::MAX
+    } else if v < 0.0 {
+        wrap_i64(0u64.wrapping_sub(trunc_mag_u64(v)))
     } else {
-        v as i64
+        wrap_i64(trunc_mag_u64(v))
     }
 }
 
@@ -2478,12 +3488,23 @@ fn trunc_f32(x: f32) -> f32 {
 
 fn floor_f32(x: f32) -> f32 {
     let t = trunc_f32(x);
-    if x < 0.0 && t != x { t - 1.0 } else { t }
+    // Clamp states t finite for the NotNan goal
+    // (ai-math shape); identity on reachable t, since
+    // x < 0 && t != x excludes NaN and -inf.
+    if x < 0.0 && t != x {
+        t.min(f32::MAX).max(-f32::MAX) - 1.0
+    } else {
+        t
+    }
 }
 
 fn ceil_f32(x: f32) -> f32 {
     let t = trunc_f32(x);
-    if x > 0.0 && t != x { t + 1.0 } else { t }
+    if x > 0.0 && t != x {
+        t.min(f32::MAX).max(-f32::MAX) + 1.0
+    } else {
+        t
+    }
 }
 
 fn trunc_f64(x: f64) -> f64 {
@@ -2503,12 +3524,20 @@ fn trunc_f64(x: f64) -> f64 {
 
 fn floor_f64(x: f64) -> f64 {
     let t = trunc_f64(x);
-    if x < 0.0 && t != x { t - 1.0 } else { t }
+    if x < 0.0 && t != x {
+        t.min(f64::MAX).max(-f64::MAX) - 1.0
+    } else {
+        t
+    }
 }
 
 fn ceil_f64(x: f64) -> f64 {
     let t = trunc_f64(x);
-    if x > 0.0 && t != x { t + 1.0 } else { t }
+    if x > 0.0 && t != x {
+        t.min(f64::MAX).max(-f64::MAX) + 1.0
+    } else {
+        t
+    }
 }
 
 fn isqrt_u128(n: u128) -> u128 {
@@ -2519,13 +3548,26 @@ fn isqrt_u128(n: u128) -> u128 {
     // the iterates decrease monotonically to floor(sqrt(n)).
     let bitlen = 128 - n.leading_zeros();
     let mut y = 1u128 << ((bitlen + 1) / 2);
-    loop {
-        let next = (y + n / y) / 2;
+    // Counted loop (round 36): Newton from above converges
+    // in a handful of steps for 128-bit n; 128 is a loose
+    // ceiling, and y is the floor root long before it.
+    for _step_isqrt in 0usize..128 {
+        // y >= 1 on every reachable iterate (seed >= 1,
+        // Newton from above); the guard states it for
+        // the divisor goal. The sum is < 2^65 reachable
+        // (y <= 2^64, n / y <= y at the seed and the
+        // iterates only fall), so wrapping_add is the
+        // plain sum there.
+        if y == 0 {
+            return 0;
+        }
+        let next = y.wrapping_add(n / y) / 2;
         if next >= y {
             return y;
         }
         y = next;
     }
+    y
 }
 
 /// Correctly rounded sqrt (Wasm requires IEEE round-to-nearest),
@@ -2552,9 +3594,14 @@ fn sqrt_f64(x: f64) -> f64 {
     } else {
         (((1u64 << 52) | mant) as u128, exp - 1023 - 52)
     };
-    while m < (1u128 << 52) {
+    // Counted loop (round 36): m >= 1, so at most 26
+    // doublings reach 2^52; 64 is a loose ceiling.
+    for _step_sqrt_norm in 0usize..64 {
+        if m >= (1u128 << 52) {
+            break;
+        }
         m <<= 2;
-        k -= 2;
+        k = k.saturating_sub(2);
     }
     if k & 1 != 0 {
         m <<= 1;
@@ -2562,7 +3609,7 @@ fn sqrt_f64(x: f64) -> f64 {
     }
     let a = m << 52;
     let mut sig = isqrt_u128(a);
-    if a - sig * sig > sig {
+    if a.saturating_sub(sig.saturating_mul(sig)) > sig {
         sig += 1;
     }
     let mut biased = k / 2 + 26 + 1023;
@@ -2570,7 +3617,17 @@ fn sqrt_f64(x: f64) -> f64 {
         sig >>= 1;
         biased += 1;
     }
-    f64::from_bits(((biased as u64) << 52) | (sig as u64 - (1u64 << 52)))
+    // Guard forms state the cast facts (biased >= 0,
+    // sig < 2^64 reachable); saturating_sub is the
+    // plain difference there (sig >= 2^52).
+    let biased64 = if biased < 0 { 0 } else { biased as u64 };
+    let sig64 = if sig > 0xFFFF_FFFF_FFFF_FFFF {
+        0
+    } else {
+        sig as u64
+    };
+    f64::from_bits((biased64 << 52)
+        | sig64.saturating_sub(1u64 << 52))
 }
 
 fn sqrt_f32(x: f32) -> f32 {
@@ -2584,7 +3641,7 @@ fn sqrt_f32(x: f32) -> f32 {
         // f64 has more than twice f32's significand bits, so
         // rounding the exact f64 root to f32 cannot double-round
         // to the wrong neighbour.
-        sqrt_f64(x as f64) as f32
+        f64_to_f32(sqrt_f64(f32_to_f64(x)))
     }
 }
 
@@ -2597,12 +3654,19 @@ fn trunc_i32(v: f64, unsigned: bool) -> Result<i32, BrowserError> {
         if t <= -1.0 || t >= 4294967296.0 {
             return Err(BrowserError::WasmError);
         }
-        Ok(t as u32 as i32)
+        Ok(wrap_i32(
+            (trunc_mag_u64(t) & 0xFFFF_FFFF) as i64))
     } else {
         if t < -2147483648.0 || t >= 2147483648.0 {
             return Err(BrowserError::WasmError);
         }
-        Ok(t as i32)
+        Ok(if t < 0.0 {
+            wrap_i32((0u64.wrapping_sub(trunc_mag_u64(t))
+                & 0xFFFF_FFFF) as i64)
+        } else {
+            wrap_i32(
+                (trunc_mag_u64(t) & 0xFFFF_FFFF) as i64)
+        })
     }
 }
 
@@ -2615,12 +3679,16 @@ fn trunc_i64(v: f64, unsigned: bool) -> Result<i64, BrowserError> {
         if t <= -1.0 || t >= 18446744073709551616.0 {
             return Err(BrowserError::WasmError);
         }
-        Ok(t as u64 as i64)
+        Ok(wrap_i64(trunc_mag_u64(t)))
     } else {
         if t < -9223372036854775808.0 || t >= 9223372036854775808.0 {
             return Err(BrowserError::WasmError);
         }
-        Ok(t as i64)
+        Ok(if t < 0.0 {
+            wrap_i64(0u64.wrapping_sub(trunc_mag_u64(t)))
+        } else {
+            wrap_i64(trunc_mag_u64(t))
+        })
     }
 }
 
@@ -2693,26 +3761,26 @@ fn numeric(op: u8, stack: &mut Vec<Value>) -> Result<(), BrowserError> {
         0x46 => cmp_i32!(|a, b| a == b),
         0x47 => cmp_i32!(|a, b| a != b),
         0x48 => cmp_i32!(|a, b| a < b),
-        0x49 => cmp_i32!(|a, b| (a as u32) < (b as u32)),
+        0x49 => cmp_i32!(|a, b| wrap_u32(a) < wrap_u32(b)),
         0x4A => cmp_i32!(|a, b| a > b),
-        0x4B => cmp_i32!(|a, b| (a as u32) > (b as u32)),
+        0x4B => cmp_i32!(|a, b| wrap_u32(a) > wrap_u32(b)),
         0x4C => cmp_i32!(|a, b| a <= b),
-        0x4D => cmp_i32!(|a, b| (a as u32) <= (b as u32)),
+        0x4D => cmp_i32!(|a, b| wrap_u32(a) <= wrap_u32(b)),
         0x4E => cmp_i32!(|a, b| a >= b),
-        0x4F => cmp_i32!(|a, b| (a as u32) >= (b as u32)),
+        0x4F => cmp_i32!(|a, b| wrap_u32(a) >= wrap_u32(b)),
         // i64 comparisons
         0x50 => { let a = pop!().as_i64();
             stack.push(Value::I32(if a == 0 { 1 } else { 0 })); }
         0x51 => cmp_i64!(|a, b| a == b),
         0x52 => cmp_i64!(|a, b| a != b),
         0x53 => cmp_i64!(|a, b| a < b),
-        0x54 => cmp_i64!(|a, b| (a as u64) < (b as u64)),
+        0x54 => cmp_i64!(|a, b| wrap_u64(a) < wrap_u64(b)),
         0x55 => cmp_i64!(|a, b| a > b),
-        0x56 => cmp_i64!(|a, b| (a as u64) > (b as u64)),
+        0x56 => cmp_i64!(|a, b| wrap_u64(a) > wrap_u64(b)),
         0x57 => cmp_i64!(|a, b| a <= b),
-        0x58 => cmp_i64!(|a, b| (a as u64) <= (b as u64)),
+        0x58 => cmp_i64!(|a, b| wrap_u64(a) <= wrap_u64(b)),
         0x59 => cmp_i64!(|a, b| a >= b),
-        0x5A => cmp_i64!(|a, b| (a as u64) >= (b as u64)),
+        0x5A => cmp_i64!(|a, b| wrap_u64(a) >= wrap_u64(b)),
         // f32 comparisons
         0x5B..=0x60 => {
             let b = pop!().as_f32();
@@ -2749,8 +3817,12 @@ fn numeric(op: u8, stack: &mut Vec<Value>) -> Result<(), BrowserError> {
             } else { Ok(a / b) }
         }),
         0x6E => bin_i32!(|a, b| {
-            if b == 0 { Err(BrowserError::WasmError) }
-            else { Ok(((a as u32) / (b as u32)) as i32) }
+            // Guard on the wrapped divisor itself:
+            // ub == 0 iff b == 0, and the goal sees ub.
+            let ub = wrap_u32(b);
+            if ub == 0 { Err(BrowserError::WasmError) }
+            else { Ok(wrap_i32(
+                (wrap_u32(a) / ub) as i64)) }
         }),
         0x6F => bin_i32!(|a, b| {
             if b == 0 { Err(BrowserError::WasmError) }
@@ -2758,18 +3830,21 @@ fn numeric(op: u8, stack: &mut Vec<Value>) -> Result<(), BrowserError> {
             else { Ok(a % b) }
         }),
         0x70 => bin_i32!(|a, b| {
-            if b == 0 { Err(BrowserError::WasmError) }
-            else { Ok(((a as u32) % (b as u32)) as i32) }
+            let ub = wrap_u32(b);
+            if ub == 0 { Err(BrowserError::WasmError) }
+            else { Ok(wrap_i32(
+                (wrap_u32(a) % ub) as i64)) }
         }),
         0x71 => bin_i32!(|a, b| Ok(a & b)),
         0x72 => bin_i32!(|a, b| Ok(a | b)),
         0x73 => bin_i32!(|a, b| Ok(a ^ b)),
-        0x74 => bin_i32!(|a, b| Ok(a.wrapping_shl(b as u32))),
-        0x75 => bin_i32!(|a, b| Ok(a.wrapping_shr(b as u32))),
+        0x74 => bin_i32!(|a, b| Ok(a.wrapping_shl(wrap_u32(b)))),
+        0x75 => bin_i32!(|a, b| Ok(a.wrapping_shr(wrap_u32(b)))),
         0x76 => bin_i32!(|a, b|
-            Ok(((a as u32).wrapping_shr(b as u32)) as i32)),
-        0x77 => bin_i32!(|a, b| Ok(a.rotate_left(b as u32))),
-        0x78 => bin_i32!(|a, b| Ok(a.rotate_right(b as u32))),
+            Ok(wrap_i32(wrap_u32(a)
+                .wrapping_shr(wrap_u32(b)) as i64))),
+        0x77 => bin_i32!(|a, b| Ok(a.rotate_left(wrap_u32(b)))),
+        0x78 => bin_i32!(|a, b| Ok(a.rotate_right(wrap_u32(b)))),
         // i64 arithmetic
         0x79 => { let a = pop!().as_i64();
             stack.push(Value::I64(a.leading_zeros() as i64)); }
@@ -2786,8 +3861,9 @@ fn numeric(op: u8, stack: &mut Vec<Value>) -> Result<(), BrowserError> {
             } else { Ok(a / b) }
         }),
         0x80 => bin_i64!(|a, b| {
-            if b == 0 { Err(BrowserError::WasmError) }
-            else { Ok(((a as u64) / (b as u64)) as i64) }
+            let ub = wrap_u64(b);
+            if ub == 0 { Err(BrowserError::WasmError) }
+            else { Ok(wrap_i64(wrap_u64(a) / ub)) }
         }),
         0x81 => bin_i64!(|a, b| {
             if b == 0 { Err(BrowserError::WasmError) }
@@ -2795,18 +3871,20 @@ fn numeric(op: u8, stack: &mut Vec<Value>) -> Result<(), BrowserError> {
             else { Ok(a % b) }
         }),
         0x82 => bin_i64!(|a, b| {
-            if b == 0 { Err(BrowserError::WasmError) }
-            else { Ok(((a as u64) % (b as u64)) as i64) }
+            let ub = wrap_u64(b);
+            if ub == 0 { Err(BrowserError::WasmError) }
+            else { Ok(wrap_i64(wrap_u64(a) % ub)) }
         }),
         0x83 => bin_i64!(|a, b| Ok(a & b)),
         0x84 => bin_i64!(|a, b| Ok(a | b)),
         0x85 => bin_i64!(|a, b| Ok(a ^ b)),
-        0x86 => bin_i64!(|a, b| Ok(a.wrapping_shl(b as u32))),
-        0x87 => bin_i64!(|a, b| Ok(a.wrapping_shr(b as u32))),
+        0x86 => bin_i64!(|a, b| Ok(a.wrapping_shl(wrap_u32(wrap_i32(b))))),
+        0x87 => bin_i64!(|a, b| Ok(a.wrapping_shr(wrap_u32(wrap_i32(b))))),
         0x88 => bin_i64!(|a, b|
-            Ok(((a as u64).wrapping_shr(b as u32)) as i64)),
-        0x89 => bin_i64!(|a, b| Ok(a.rotate_left(b as u32))),
-        0x8A => bin_i64!(|a, b| Ok(a.rotate_right(b as u32))),
+            Ok(wrap_i64(wrap_u64(a)
+                .wrapping_shr(wrap_u32(wrap_i32(b)))))),
+        0x89 => bin_i64!(|a, b| Ok(a.rotate_left(wrap_u32(wrap_i32(b))))),
+        0x8A => bin_i64!(|a, b| Ok(a.rotate_right(wrap_u32(wrap_i32(b))))),
         // f32 arithmetic
         0x8B..=0x98 => {
             let r: f32 = match op {
@@ -2817,25 +3895,39 @@ fn numeric(op: u8, stack: &mut Vec<Value>) -> Result<(), BrowserError> {
                 0x8F => trunc_f32(pop!().as_f32()),
                 0x90 => {
                     let a = pop!().as_f32();
-                    // round half to even
-                    let f = floor_f32(a);
-                    let d = a - f;
-                    let r = if d < 0.5 { f }
-                    else if d > 0.5 { f + 1.0 }
-                    else if (f % 2.0) == 0.0 { f } else { f + 1.0 };
-                    if r == 0.0 { r.copysign(a) } else { r }
+                    // round half to even; NaN/inf return
+                    // as-is (the old form produced them via
+                    // NaN comparisons), clamp states f
+                    // finite for the NotNan goals.
+                    if !(a >= -f32::MAX && a <= f32::MAX) {
+                        a
+                    } else {
+                        let f = floor_f32(a)
+                            .min(f32::MAX).max(-f32::MAX);
+                        let d = a - f;
+                        let r = if d < 0.5 { f }
+                        else if d > 0.5 { f + 1.0 }
+                        else if (f % 2.0) == 0.0 {
+                            f
+                        } else {
+                            f + 1.0
+                        };
+                        if r == 0.0 { r.copysign(a) } else { r }
+                    }
                 }
                 0x91 => sqrt_f32(pop!().as_f32()),
                 _ => {
                     let b = pop!().as_f32();
                     let a = pop!().as_f32();
                     match op {
-                        0x92 => a + b,
-                        0x93 => a - b,
-                        0x94 => a * b,
-                        0x95 => a / b,
-                        0x96 => fmin64(a as f64, b as f64) as f32,
-                        0x97 => fmax64(a as f64, b as f64) as f32,
+                        0x92 => add_f32(a, b),
+                        0x93 => sub_f32(a, b),
+                        0x94 => mul_f32(a, b),
+                        0x95 => div_f32(a, b),
+                        0x96 => f64_to_f32(fmin64(
+                            f32_to_f64(a), f32_to_f64(b))),
+                        0x97 => f64_to_f32(fmax64(
+                            f32_to_f64(a), f32_to_f64(b))),
                         _ => a.copysign(b),
                     }
                 }
@@ -2852,22 +3944,31 @@ fn numeric(op: u8, stack: &mut Vec<Value>) -> Result<(), BrowserError> {
                 0x9D => trunc_f64(pop!().as_f64()),
                 0x9E => {
                     let a = pop!().as_f64();
-                    let f = floor_f64(a);
-                    let d = a - f;
-                    let r = if d < 0.5 { f }
-                    else if d > 0.5 { f + 1.0 }
-                    else if (f % 2.0) == 0.0 { f } else { f + 1.0 };
-                    if r == 0.0 { r.copysign(a) } else { r }
+                    if !(a >= -f64::MAX && a <= f64::MAX) {
+                        a
+                    } else {
+                        let f = floor_f64(a)
+                            .min(f64::MAX).max(-f64::MAX);
+                        let d = a - f;
+                        let r = if d < 0.5 { f }
+                        else if d > 0.5 { f + 1.0 }
+                        else if (f % 2.0) == 0.0 {
+                            f
+                        } else {
+                            f + 1.0
+                        };
+                        if r == 0.0 { r.copysign(a) } else { r }
+                    }
                 }
                 0x9F => sqrt_f64(pop!().as_f64()),
                 _ => {
                     let b = pop!().as_f64();
                     let a = pop!().as_f64();
                     match op {
-                        0xA0 => a + b,
-                        0xA1 => a - b,
-                        0xA2 => a * b,
-                        0xA3 => a / b,
+                        0xA0 => add_f64(a, b),
+                        0xA1 => sub_f64(a, b),
+                        0xA2 => mul_f64(a, b),
+                        0xA3 => div_f64(a, b),
                         0xA4 => fmin64(a, b),
                         0xA5 => fmax64(a, b),
                         _ => a.copysign(b),
@@ -2878,11 +3979,11 @@ fn numeric(op: u8, stack: &mut Vec<Value>) -> Result<(), BrowserError> {
         }
         // conversions
         0xA7 => { let a = pop!().as_i64();
-            stack.push(Value::I32(a as i32)); }
+            stack.push(Value::I32(wrap_i32(a))); }
         0xA8 => { let a = pop!().as_f32();
-            stack.push(Value::I32(trunc_i32(a as f64, false)?)); }
+            stack.push(Value::I32(trunc_i32(f32_to_f64(a), false)?)); }
         0xA9 => { let a = pop!().as_f32();
-            stack.push(Value::I32(trunc_i32(a as f64, true)?)); }
+            stack.push(Value::I32(trunc_i32(f32_to_f64(a), true)?)); }
         0xAA => { let a = pop!().as_f64();
             stack.push(Value::I32(trunc_i32(a, false)?)); }
         0xAB => { let a = pop!().as_f64();
@@ -2890,53 +3991,62 @@ fn numeric(op: u8, stack: &mut Vec<Value>) -> Result<(), BrowserError> {
         0xAC => { let a = pop!().as_i32();
             stack.push(Value::I64(a as i64)); }
         0xAD => { let a = pop!().as_i32();
-            stack.push(Value::I64((a as u32) as i64)); }
+            stack.push(Value::I64(wrap_u32(a) as i64)); }
         0xAE => { let a = pop!().as_f32();
-            stack.push(Value::I64(trunc_i64(a as f64, false)?)); }
+            stack.push(Value::I64(trunc_i64(f32_to_f64(a), false)?)); }
         0xAF => { let a = pop!().as_f32();
-            stack.push(Value::I64(trunc_i64(a as f64, true)?)); }
+            stack.push(Value::I64(trunc_i64(f32_to_f64(a), true)?)); }
         0xB0 => { let a = pop!().as_f64();
             stack.push(Value::I64(trunc_i64(a, false)?)); }
         0xB1 => { let a = pop!().as_f64();
             stack.push(Value::I64(trunc_i64(a, true)?)); }
         0xB2 => { let a = pop!().as_i32();
-            stack.push(Value::F32(a as f32)); }
+            stack.push(Value::F32(i32_to_f32(a))); }
         0xB3 => { let a = pop!().as_i32();
-            stack.push(Value::F32((a as u32) as f32)); }
+            stack.push(Value::F32(
+                u64_to_f32(wrap_u32(a) as u64, false))); }
         0xB4 => { let a = pop!().as_i64();
-            stack.push(Value::F32(a as f32)); }
+            stack.push(Value::F32(i64_to_f32(a))); }
         0xB5 => { let a = pop!().as_i64();
-            stack.push(Value::F32((a as u64) as f32)); }
+            stack.push(Value::F32(
+                u64_to_f32(wrap_u64(a), false))); }
         0xB6 => { let a = pop!().as_f64();
-            stack.push(Value::F32(a as f32)); }
+            stack.push(Value::F32(f64_to_f32(a))); }
         0xB7 => { let a = pop!().as_i32();
             stack.push(Value::F64(a as f64)); }
         0xB8 => { let a = pop!().as_i32();
-            stack.push(Value::F64((a as u32) as f64)); }
+            stack.push(Value::F64(
+                u64_to_f64(wrap_u32(a) as u64, false))); }
         0xB9 => { let a = pop!().as_i64();
-            stack.push(Value::F64(a as f64)); }
+            stack.push(Value::F64(i64_to_f64(a))); }
         0xBA => { let a = pop!().as_i64();
-            stack.push(Value::F64((a as u64) as f64)); }
+            stack.push(Value::F64(
+                u64_to_f64(wrap_u64(a), false))); }
         0xBB => { let a = pop!().as_f32();
-            stack.push(Value::F64(a as f64)); }
+            stack.push(Value::F64(f32_to_f64(a))); }
         0xBC => { let a = pop!().as_f32();
-            stack.push(Value::I32(a.to_bits() as i32)); }
+            stack.push(Value::I32(
+                wrap_i32(a.to_bits() as i64))); }
         0xBD => { let a = pop!().as_f64();
-            stack.push(Value::I64(a.to_bits() as i64)); }
+            stack.push(Value::I64(wrap_i64(a.to_bits()))); }
         0xBE => { let a = pop!().as_i32();
-            stack.push(Value::F32(f32::from_bits(a as u32))); }
+            stack.push(Value::F32(
+                f32::from_bits(wrap_u32(a)))); }
         0xBF => { let a = pop!().as_i64();
-            stack.push(Value::F64(f64::from_bits(a as u64))); }
+            stack.push(Value::F64(
+                f64::from_bits(wrap_u64(a)))); }
         0xC0 => { let a = pop!().as_i32();
-            stack.push(Value::I32(a as i8 as i32)); }
+            stack.push(Value::I32(
+                wrap_i32(sext8(a as i64)))); }
         0xC1 => { let a = pop!().as_i32();
-            stack.push(Value::I32(a as i16 as i32)); }
+            stack.push(Value::I32(
+                wrap_i32(sext16(a as i64)))); }
         0xC2 => { let a = pop!().as_i64();
-            stack.push(Value::I64(a as i8 as i64)); }
+            stack.push(Value::I64(sext8(a))); }
         0xC3 => { let a = pop!().as_i64();
-            stack.push(Value::I64(a as i16 as i64)); }
+            stack.push(Value::I64(sext16(a))); }
         0xC4 => { let a = pop!().as_i64();
-            stack.push(Value::I64(a as i32 as i64)); }
+            stack.push(Value::I64(wrap_i32(a) as i64)); }
         _ => return Err(BrowserError::WasmError),
     }
     Ok(())

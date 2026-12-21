@@ -109,8 +109,24 @@ fn valid_inode_size(inode_size: u32) -> bool {
 
 const FT_REG: u8 = 1;
 const FT_DIR: u8 = 2;
+const FT_CHAR: u8 = 3;
+const FT_BLOCK: u8 = 4;
+const FT_FIFO: u8 = 5;
+const FT_SOCKET: u8 = 6;
 const FT_SYMLINK: u8 = 7;
 const FT_TAIL: u8 = 0xDE;
+
+// Group descriptor bg_flags (offset 18): lazy-init groups
+// whose bitmaps/inode table were never initialised.
+// Allocating from them as if the bitmap were valid is
+// how a write spills into BLOCK_UNINIT groups and
+// e2fsck flags tens of thousands of errors (round 36).
+const BG_INODE_UNINIT: u16 = 0x0001;
+const BG_BLOCK_UNINIT: u16 = 0x0002;
+
+/// Path length cap for write operations (fat32-write
+/// round 34 pattern): no unbounded component walk.
+const MAX_PATH: usize = 4096;
 
 /// Whole-file write cap (streaming writer buffers in RAM; the
 /// boot-disk FAT/exFAT writers stream, this one honestly does not).
@@ -148,7 +164,8 @@ const CRC32C_TABLE: [u32; 256] = {
 };
 
 fn crc32c(mut crc: u32, data: &[u8]) -> u32 {
-    for &byte in data {
+    for _crc_i in 0..data.len() {
+        let byte = data[_crc_i];
         crc = CRC32C_TABLE[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
     crc
@@ -211,7 +228,7 @@ fn half_md4_transform(buf: &mut [u32; 4], inp: &[u32; 8]) {
 fn tea_transform(buf: &mut [u32; 4], inp: &[u32; 4]) {
     let (mut b0, mut b1) = (buf[0], buf[1]);
     let mut sum: u32 = 0;
-    for _ in 0..16 {
+    for _tea_i in 0usize..16 {
         sum = sum.wrapping_add(0x9E37_79B9);
         b0 = b0.wrapping_add(
             ((b1 << 4).wrapping_add(inp[0]))
@@ -230,28 +247,36 @@ fn tea_transform(buf: &mut [u32; 4], inp: &[u32; 4]) {
 
 fn str2hashbuf(msg: &[u8], signed: bool, out: &mut [u32]) {
     let len = msg.len();
-    let pad = (len as u32) | ((len as u32) << 8);
+    let pad = ((len & 0xFFFF_FFFF) as u32) | (((len & 0xFFFF_FFFF) as u32) << 8);
     let pad = pad | (pad << 16);
     let mut val = pad;
-    let n = len.min(out.len() * 4);
+    let n = len.min(out.len().saturating_mul(4));
     let mut idx = 0;
-    for i in 0..n {
-        let ch = if signed {
-            msg[i] as i8 as i32 as u32
+    for _sh_i in 0..n {
+        // Signed-byte value by arithmetic: the `as i8`
+        // reinterpretation cast's InRange goal is false
+        // above 127 (attempt 8). Bit-identical.
+        let ch = if signed && msg[_sh_i] >= 128 {
+            0xFFFF_FF00 | msg[_sh_i] as u32
         } else {
-            msg[i] as u32
+            msg[_sh_i] as u32
         };
         val = ch.wrapping_add(val << 8);
-        if i % 4 == 3 {
-            out[idx] = val;
-            idx += 1;
+        if _sh_i % 4 == 3 {
+            if idx < out.len() {
+                out[idx] = val;
+                idx += 1;
+            }
             val = pad;
         }
     }
     if idx < out.len() {
         out[idx] = val;
         idx += 1;
-        while idx < out.len() {
+        for _sh_step in 0..out.len() + 1 {
+            if idx >= out.len() {
+                break;
+            }
             out[idx] = pad;
             idx += 1;
         }
@@ -262,7 +287,7 @@ fn str2hashbuf(msg: &[u8], signed: bool, out: &mut [u32]) {
 /// bit cleared by the caller convention (dx hashes are even; the
 /// low bit marks continuation entries in the index).
 fn dir_hash(version: u8, signed: bool, seed: [u32; 4], name: &[u8]) -> (u32, u32) {
-    let mut buf = if seed.iter().all(|&x| x == 0) {
+    let mut buf = if seed[0] == 0 && seed[1] == 0 && seed[2] == 0 && seed[3] == 0 {
         [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476]
     } else {
         seed
@@ -272,9 +297,10 @@ fn dir_hash(version: u8, signed: bool, seed: [u32; 4], name: &[u8]) -> (u32, u32
             // Legacy hash (dx_hack_hash).
             let mut hash0: u32 = 0x12A3_FE2D;
             let mut hash1: u32 = 0x37AB_E8F9;
-            for &ch in name {
-                let c = if signed {
-                    ch as i8 as i32 as u32
+            for _dh_i in 0..name.len() {
+                let ch = name[_dh_i];
+                let c = if signed && ch >= 128 {
+                    0xFFFF_FF00 | ch as u32
                 } else {
                     ch as u32
                 };
@@ -290,7 +316,10 @@ fn dir_hash(version: u8, signed: bool, seed: [u32; 4], name: &[u8]) -> (u32, u32
         }
         2 | 5 => {
             let mut p = name;
-            while !p.is_empty() {
+            for _tea_step in 0..(name.len() / 16 + 1) {
+                if p.is_empty() {
+                    break;
+                }
                 let mut inp = [0u32; 4];
                 str2hashbuf(p, signed, &mut inp);
                 tea_transform(&mut buf, &inp);
@@ -301,7 +330,10 @@ fn dir_hash(version: u8, signed: bool, seed: [u32; 4], name: &[u8]) -> (u32, u32
         _ => {
             // Half-MD4 (1, 4, and anything else sane).
             let mut p = name;
-            while !p.is_empty() {
+            for _md4_step in 0..(name.len() / 32 + 1) {
+                if p.is_empty() {
+                    break;
+                }
                 let mut inp = [0u32; 8];
                 str2hashbuf(p, signed, &mut inp);
                 half_md4_transform(&mut buf, &inp);
@@ -318,9 +350,12 @@ fn now_unix() -> u64 {
 
 /// Set an ext4 timestamp (seconds + extra epoch/ns field).
 fn set_time(inode: &mut [u8], sec_off: usize, extra_off: Option<usize>, t: u64) {
-    wr32(inode, sec_off, t as u32);
+    if inode.len() < 4 || sec_off > inode.len() - 4 {
+        return;
+    }
+    wr32(inode, sec_off, (t & 0xFFFF_FFFF) as u32);
     if let Some(off) = extra_off {
-        if off + 4 <= inode.len() {
+        if inode.len() >= 4 && off <= inode.len() - 4 {
             // Low 2 bits: epoch extension (bits 32-33 of seconds).
             wr32(inode, off, ((t >> 32) & 3) as u32);
         }
@@ -357,6 +392,9 @@ struct Inner {
     ro_reason: &'static str,
     /// Superblock currently marked dirty on disk (mid-operation).
     dirty: bool,
+    /// Mount count already bumped for this mount (it is
+    /// a mount count, not a write-operation count).
+    mnt_counted: bool,
     /// Where it was found, for `drives` reporting.
     origin: String,
 }
@@ -366,6 +404,13 @@ struct Extent {
     logical: u32,
     physical: u64,
     len: u32,
+    /// Uninitialised extent (len field > 32768 on disk):
+    /// reads as zeroes, but the blocks are owned and
+    /// must be freed on delete/overwrite. The physical
+    /// start is real; only the read path treats it as
+    /// a hole (round 36: it used to be overwritten
+    /// with a 0 sentinel, leaking the blocks).
+    uninit: bool,
 }
 
 #[derive(Clone)]
@@ -423,24 +468,42 @@ impl Inner {
             && (self.desc_size == 32 || self.desc_size == 64)
             && self.inodes_per_group != 0
             && self.blocks_per_group != 0
+            && self.blocks_per_group <= self.block_size * 8
+            && self.inodes_per_group <= self.block_size * 8
+            && self.groups != 0
+            && self.blocks_count != 0
+            && self.first_data_block
+                == if self.block_size == 1024 { 1 } else { 0 }
+            && (self.first_data_block as u64) < self.blocks_count
+            && self.sb.len() >= 1024
     }
 
     /// Read `buf.len()` bytes at byte offset `off` (device-block
     /// granular read-modify for sub-device-block reads).
     fn read_bytes(&self, off: u64, buf: &mut [u8]) -> FsResult<()> {
-        let dbs = self.dev_block_size() as u64;
+        let dbs_raw = self.device.block_size();
+        if !(512..=1048576).contains(&dbs_raw) {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let dbs = dbs_raw as u64;
         let mut done = 0usize;
-        while done < buf.len() {
+        for _rb_step in 0..=buf.len() {
+            if done >= buf.len() {
+                break;
+            }
             let pos = off.saturating_add(done as u64);
             let dev_block = pos / dbs;
-            let within = (pos % dbs) as usize;
-            let want = (buf.len() - done).min(dbs as usize - within);
-            if within == 0 && want == dbs as usize {
+            let within = ((pos % dbs).min(dbs - 1)) as usize;
+            let want = (buf.len() - done).min(dbs_raw - within);
+            if want == 0 {
+                break;
+            }
+            if within == 0 && want == dbs_raw {
                 self.device
                     .read_blocks(dev_block, 1, &mut buf[done..done + want])
                     .map_err(|_| FsError::IoError)?;
             } else {
-                let mut tmp = vec![0u8; dbs as usize];
+                let mut tmp = vec![0u8; dbs_raw];
                 self.device
                     .read_blocks(dev_block, 1, &mut tmp)
                     .map_err(|_| FsError::IoError)?;
@@ -452,19 +515,29 @@ impl Inner {
     }
 
     fn write_bytes(&self, off: u64, data: &[u8]) -> FsResult<()> {
-        let dbs = self.dev_block_size() as u64;
+        let dbs_raw = self.device.block_size();
+        if !(512..=1048576).contains(&dbs_raw) {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let dbs = dbs_raw as u64;
         let mut done = 0usize;
-        while done < data.len() {
+        for _wb_step in 0..=data.len() {
+            if done >= data.len() {
+                break;
+            }
             let pos = off.saturating_add(done as u64);
             let dev_block = pos / dbs;
-            let within = (pos % dbs) as usize;
-            let want = (data.len() - done).min(dbs as usize - within);
-            if within == 0 && want == dbs as usize {
+            let within = ((pos % dbs).min(dbs - 1)) as usize;
+            let want = (data.len() - done).min(dbs_raw - within);
+            if want == 0 {
+                break;
+            }
+            if within == 0 && want == dbs_raw {
                 self.device
                     .write_blocks(dev_block, 1, &data[done..done + want])
                     .map_err(|_| FsError::IoError)?;
             } else {
-                let mut tmp = vec![0u8; dbs as usize];
+                let mut tmp = vec![0u8; dbs_raw];
                 self.device
                     .read_blocks(dev_block, 1, &mut tmp)
                     .map_err(|_| FsError::IoError)?;
@@ -494,7 +567,10 @@ impl Inner {
     }
 
     fn write_block(&self, block: u64, data: &[u8]) -> FsResult<()> {
-        if block >= self.blocks_count || data.len() != self.block_size as usize {
+        if !valid_block_size(self.block_size)
+            || block >= self.blocks_count
+            || data.len() != self.block_size as usize
+        {
             return Err(FsError::IoError);
         }
         self.write_bytes(block.saturating_mul(self.block_size as u64), data)
@@ -511,16 +587,29 @@ impl Inner {
         rd32(&self.sb, 0x0C) as u64 | ((rd32(&self.sb, 0x158) as u64) << 32)
     }
     fn set_free_blocks(&mut self, v: u64) {
-        wr32(&mut self.sb, 0x0C, v as u32);
+        if self.sb.len() < 0x15C {
+            return;
+        }
+        let v = v.min(self.blocks_count);
+        wr32(&mut self.sb, 0x0C, (v & 0xFFFF_FFFF) as u32);
         wr32(&mut self.sb, 0x158, (v >> 32) as u32);
     }
     fn free_inodes(&self) -> u32 {
+        if self.sb.len() < 0x14 {
+            return 0;
+        }
         rd32(&self.sb, 0x10)
     }
     fn set_free_inodes(&mut self, v: u32) {
-        wr32(&mut self.sb, 0x10, v);
+        if self.sb.len() < 0x14 {
+            return;
+        }
+        wr32(&mut self.sb, 0x10, v.min(self.inodes_count));
     }
     fn reserved_blocks(&self) -> u64 {
+        if self.sb.len() < 0x158 {
+            return 0;
+        }
         rd32(&self.sb, 0x08) as u64 | ((rd32(&self.sb, 0x154) as u64) << 32)
     }
 
@@ -603,6 +692,11 @@ impl Inner {
         let off = table
             .saturating_mul(self.block_size as u64)
             .saturating_add(index as u64 * self.inode_size as u64);
+        if off.saturating_add(self.inode_size as u64)
+            > self.blocks_count.saturating_mul(self.block_size as u64)
+        {
+            return Err(FsError::InvalidFilesystem);
+        }
         let mut raw = vec![0u8; self.inode_size as usize];
         self.read_bytes(off, &mut raw)?;
         if raw.len() < 128 {
@@ -637,6 +731,22 @@ impl Inner {
         if inode.flags & EXT4_INLINE_DATA_FL != 0 {
             return Err(FsError::NotImplemented);
         }
+        // Only regular files, directories and slow
+        // symlinks own data blocks. A fast symlink's
+        // i_block is the target text and a device
+        // inode's is a device number: reading either
+        // as block pointers is the round-36 delete
+        // hang / bogus-free class.
+        if !inode.is_reg() && !inode.is_dir() && !inode.is_link() {
+            return Ok(Vec::new());
+        }
+        if inode.is_link()
+            && inode.flags & EXT4_EXTENTS_FL == 0
+            && rd32(&inode.raw, 28) == 0
+            && inode.size <= 60
+        {
+            return Ok(Vec::new());
+        }
         if inode.flags & EXT4_EXTENTS_FL != 0 {
             let mut out = Vec::new();
             let mut budget: u32 = 262144;
@@ -647,50 +757,59 @@ impl Inner {
         // Indirect-block mapping (ext2-style), read support.
         let mut out = Vec::new();
         let ptrs = self.block_size / 4;
-        let mut push = |logical: u32, physical: u32, out: &mut Vec<Extent>| {
-            if physical != 0 && out.len() < MAX_EXTENTS {
+        let blocks_count = self.blocks_count;
+        let push = |logical: u32, physical: u32, out: &mut Vec<Extent>| {
+            if physical != 0
+                && (physical as u64) < blocks_count
+                && out.len() < MAX_EXTENTS
+            {
                 out.push(Extent {
                     logical,
                     physical: physical as u64,
                     len: 1,
+                    uninit: false,
                 });
             }
         };
-        for i in 0..12u32 {
-            push(i, rd32(&inode.raw, 40 + i as usize * 4), &mut out);
+        for _ex_direct_i in 0..12u32 {
+            push(_ex_direct_i, rd32(&inode.raw, 40 + _ex_direct_i as usize * 4), &mut out);
         }
         let single = rd32(&inode.raw, 40 + 48);
         if single != 0 {
             let blk = self.read_block(single as u64)?;
-            for i in 0..ptrs {
-                if blk.len() < i as usize * 4 + 4 {
+            for _ex_single_i in 0..ptrs {
+                if blk.len() < _ex_single_i as usize * 4 + 4 {
                     return Err(FsError::InvalidFilesystem);
                 }
-                push(12u32.saturating_add(i), rd32(&blk, i as usize * 4), &mut out);
+                push(
+                    12u32.saturating_add(_ex_single_i),
+                    rd32(&blk, _ex_single_i as usize * 4),
+                    &mut out,
+                );
             }
         }
         let double = rd32(&inode.raw, 40 + 52);
         if double != 0 {
             let blk = self.read_block(double as u64)?;
-            for i in 0..ptrs {
-                if blk.len() < i as usize * 4 + 4 {
+            for _ex_double_i in 0..ptrs {
+                if blk.len() < _ex_double_i as usize * 4 + 4 {
                     return Err(FsError::InvalidFilesystem);
                 }
-                let inner = rd32(&blk, i as usize * 4);
+                let inner = rd32(&blk, _ex_double_i as usize * 4);
                 if inner == 0 {
                     continue;
                 }
                 let iblk = self.read_block(inner as u64)?;
-                for j in 0..ptrs {
-                    if iblk.len() < j as usize * 4 + 4 {
+                for _ex_inner_j in 0..ptrs {
+                    if iblk.len() < _ex_inner_j as usize * 4 + 4 {
                         return Err(FsError::InvalidFilesystem);
                     }
                     push(
                         12u32
                             .saturating_add(ptrs)
-                            .saturating_add(i.saturating_mul(ptrs))
-                            .saturating_add(j),
-                        rd32(&iblk, j as usize * 4),
+                            .saturating_add(_ex_double_i.saturating_mul(ptrs))
+                            .saturating_add(_ex_inner_j),
+                        rd32(&iblk, _ex_inner_j as usize * 4),
                         &mut out,
                     );
                 }
@@ -721,27 +840,32 @@ impl Inner {
         if 12 + entries * 12 > node.len() {
             return Err(FsError::InvalidFilesystem);
         }
-        for i in 0..entries {
-            let e = &node[12 + i * 12..12 + i * 12 + 12];
+        for _walk_i in 0..entries {
+            let e = &node[12 + _walk_i * 12..12 + _walk_i * 12 + 12];
             if depth == 0 {
                 let logical = rd32(e, 0);
                 let mut len = rd16(e, 4) as u32;
                 let physical = rd32(e, 8) as u64 | ((rd16(e, 6) as u64) << 32);
+                if out.len() >= MAX_EXTENTS {
+                    return Err(FsError::InvalidFilesystem);
+                }
                 if len > 32768 {
-                    // Uninitialized extent: reads as zeroes. Mark
-                    // by pushing with physical 0 sentinel handled
-                    // in read paths (len adjusted).
+                    // Uninitialized extent: reads as
+                    // zeroes (map_block), but the blocks
+                    // are owned and freed on delete.
                     len -= 32768;
                     out.push(Extent {
                         logical,
-                        physical: 0,
+                        physical,
                         len,
+                        uninit: true,
                     });
                 } else if len > 0 {
                     out.push(Extent {
                         logical,
                         physical,
                         len,
+                        uninit: false,
                     });
                 }
             } else {
@@ -758,8 +882,8 @@ impl Inner {
         for _ei in 0..extents.len() {
             let e = &extents[_ei];
             if logical >= e.logical && logical - e.logical < e.len {
-                if e.physical == 0 {
-                    return None; // uninitialized extent
+                if e.physical == 0 || e.uninit {
+                    return None; // hole / uninitialized
                 }
                 return Some(
                     e.physical
@@ -919,9 +1043,10 @@ impl Inner {
     }
 
     fn lookup_in(&self, dir: &InodeInfo, name: &[u8]) -> FsResult<Option<u32>> {
-        for (entry_name, inode, _) in self.dir_entries(dir)? {
-            if entry_name == name {
-                return Ok(Some(inode));
+        let entries = self.dir_entries(dir)?;
+        for _lk_i in 0..entries.len() {
+            if entries[_lk_i].0 == name {
+                return Ok(Some(entries[_lk_i].1));
             }
         }
         Ok(None)
@@ -937,6 +1062,9 @@ impl Inner {
         path: &str,
         follow_final: bool,
     ) -> FsResult<(InodeInfo, u32, String)> {
+        if path.len() > MAX_PATH {
+            return Err(FsError::InvalidArgument);
+        }
         let mut stack: Vec<u32> = vec![ROOT_INO];
         let mut components: Vec<String> = path
             .split('/')
@@ -945,7 +1073,12 @@ impl Inner {
             .collect();
         let mut hops: u32 = 0;
         let mut i = 0;
-        while i < components.len() {
+        // Counted loop: at most 9 symlink restarts, each
+        // walking at most MAX_PATH components.
+        for _resolve_step in 0..(MAX_PATH * 10 + 1) {
+            if i >= components.len() {
+                break;
+            }
             let comp = components[i].clone();
             if comp == ".." {
                 if stack.len() > 1 {
@@ -981,7 +1114,9 @@ impl Inner {
                     .filter(|c| !c.is_empty() && *c != ".")
                     .map(String::from)
                     .collect();
-                rest.extend(components[i + 1..].iter().cloned());
+                for _rs_i in (i + 1)..components.len() {
+                    rest.push(components[_rs_i].clone());
+                }
                 components = rest;
                 i = 0;
                 continue;
@@ -994,6 +1129,9 @@ impl Inner {
             }
             stack.push(child_num);
             i += 1;
+        }
+        if i < components.len() {
+            return Err(FsError::InvalidArgument);
         }
         // Path was "/" or empty or ended in "..".
         let num = *stack.last().unwrap();
@@ -1008,6 +1146,9 @@ impl Inner {
 
     /// Split path into (parent dir inode, final name).
     fn resolve_parent(&self, path: &str) -> FsResult<(InodeInfo, String)> {
+        if path.len() > MAX_PATH {
+            return Err(FsError::InvalidArgument);
+        }
         let trimmed = path.trim_end_matches('/');
         let (parent_path, name) = match trimmed.rfind('/') {
             Some(idx) => (&trimmed[..idx], &trimmed[idx + 1..]),
@@ -1111,10 +1252,13 @@ impl Ext4Fs {
             return Err(FsError::InvalidFilesystem);
         }
         let label_bytes = &sb[0x78..0x88];
-        let label_end = label_bytes
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(label_bytes.len());
+        let mut label_end = label_bytes.len();
+        for _lb_i in 0..label_bytes.len() {
+            if label_bytes[_lb_i] == 0 {
+                label_end = _lb_i;
+                break;
+            }
+        }
         let label = String::from_utf8_lossy(&label_bytes[..label_end]).into_owned();
         let mut uuid = [0u8; 16];
         uuid.copy_from_slice(&sb[0x68..0x78]);
@@ -1158,6 +1302,9 @@ impl Ext4Fs {
             ro_reason = "no metadata_csum (pre-2012 mkfs) — read-only in LenaOS";
         }
 
+        let device_bytes = device
+            .block_count()
+            .saturating_mul(device.block_size() as u64);
         let mut inner = Inner {
             device,
             sb,
@@ -1183,8 +1330,21 @@ impl Ext4Fs {
             write_enabled,
             ro_reason,
             dirty: false,
+            mnt_counted: false,
             origin,
         };
+        // A device smaller than the filesystem claims
+        // (truncated image/partition) mounts read-only:
+        // writes would fail part-way and leave the fs
+        // marked dirty. block_count 0 = unknown.
+        if inner.write_enabled
+            && device_bytes != 0
+            && device_bytes
+                < inner.blocks_count.saturating_mul(inner.block_size as u64)
+        {
+            inner.write_enabled = false;
+            inner.ro_reason = "device smaller than filesystem — read-only";
+        }
 
         // Journal non-empty check: journal superblock s_start != 0
         // means recovery is pending even if RECOVER was cleared.
@@ -1279,10 +1439,13 @@ impl Ext4Fs {
         let inner = self.inner.lock();
         let (inode, _, _) = inner.resolve(path, true)?;
         let entries = inner.dir_entries(&inode)?;
-        Ok(entries
-            .into_iter()
-            .map(|(name, _, _)| String::from_utf8_lossy(&name).into_owned())
-            .collect())
+        let mut out = Vec::new();
+        for _ld_i in 0..entries.len() {
+            out.push(
+                String::from_utf8_lossy(&entries[_ld_i].0).into_owned(),
+            );
+        }
+        Ok(out)
     }
 
     pub fn is_dir(&self, path: &str) -> bool {
@@ -1331,6 +1494,9 @@ impl Ext4Fs {
     ) -> FsResult<Ext4StreamWriter> {
         if size > MAX_WRITE_FILE {
             return Err(FsError::NoSpace);
+        }
+        if path.len() > MAX_PATH {
+            return Err(FsError::InvalidArgument);
         }
         Ok(Ext4StreamWriter {
             fs: self.clone(),
@@ -1404,7 +1570,10 @@ impl Ext4PagedFile {
     }
     pub fn read_exact(&mut self, buf: &mut [u8]) -> FsResult<()> {
         let mut done = 0;
-        while done < buf.len() {
+        for _re_step in 0..=buf.len() {
+            if done >= buf.len() {
+                break;
+            }
             let n = self.read(&mut buf[done..])?;
             if n == 0 {
                 return Err(FsError::IoError);
@@ -1426,7 +1595,9 @@ pub struct Ext4StreamWriter {
 
 impl Ext4StreamWriter {
     pub fn write_chunk(&mut self, data: &[u8]) -> FsResult<()> {
-        if self.buf.len() as u64 + data.len() as u64 > MAX_WRITE_FILE {
+        if (self.buf.len() as u64).saturating_add(data.len() as u64)
+            > MAX_WRITE_FILE
+        {
             return Err(FsError::NoSpace);
         }
         self.buf.extend_from_slice(data);
@@ -1460,34 +1631,51 @@ struct Tx {
     /// Reserved (not yet bitmap-committed) block runs.
     reserved: Vec<(u64, u32)>,
     reserved_inodes: Vec<u32>,
+    /// Superblock snapshot taken after begin_write.
+    /// Planning mutates the in-memory free counts as it
+    /// stages bitmap updates; if the operation then
+    /// fails before commit, the counts must roll back
+    /// or the next successful op persists them against
+    /// bitmaps that never changed (round 36).
+    sb_snapshot: Vec<u8>,
 }
 
 impl Tx {
-    fn new() -> Self {
+    fn new(sb_snapshot: Vec<u8>) -> Self {
         Self {
             staged: Vec::new(),
             reserved: Vec::new(),
             reserved_inodes: Vec::new(),
+            sb_snapshot,
         }
     }
     fn stage(&mut self, phase: u8, block: u64, data: Vec<u8>) {
-        if let Some(slot) = self
-            .staged
-            .iter_mut()
-            .find(|(p, b, _)| *p == phase && *b == block)
-        {
-            slot.2 = data;
-        } else {
-            self.staged.push((phase, block, data));
+        for _st_i in 0..self.staged.len() {
+            if self.staged[_st_i].0 == phase && self.staged[_st_i].1 == block {
+                self.staged[_st_i].2 = data;
+                return;
+            }
         }
+        self.staged.push((phase, block, data));
     }
     fn staged_block(&self, block: u64) -> Option<&Vec<u8>> {
         // Latest phase wins (planning reads see all staged writes).
-        self.staged
-            .iter()
-            .filter(|(_, b, _)| *b == block)
-            .max_by_key(|(p, _, _)| *p)
-            .map(|(_, _, d)| d)
+        let mut best: Option<usize> = None;
+        for _sb_i in 0..self.staged.len() {
+            if self.staged[_sb_i].1 == block {
+                let better = match best {
+                    Some(b) if b < self.staged.len() => self.staged[_sb_i].0 >= self.staged[b].0,
+                    _ => true,
+                };
+                if better {
+                    best = Some(_sb_i);
+                }
+            }
+        }
+        match best {
+            Some(b) if b < self.staged.len() => Some(&self.staged[b].2),
+            _ => None,
+        }
     }
 }
 
@@ -1501,7 +1689,10 @@ impl Inner {
 
     fn tx_commit_phase(&self, tx: &mut Tx, phase: u8) -> FsResult<()> {
         let mut i = 0;
-        while i < tx.staged.len() {
+        for _tcp_step in 0..=tx.staged.len() {
+            if i >= tx.staged.len() {
+                break;
+            }
             if tx.staged[i].0 == phase {
                 let (_, block, data) = tx.staged.remove(i);
                 self.write_block(block, &data)?;
@@ -1513,8 +1704,11 @@ impl Inner {
     }
 
     fn write_superblock(&mut self, state: u16) -> FsResult<()> {
+        if self.sb.len() < 1024 {
+            return Err(FsError::InvalidFilesystem);
+        }
         wr16(&mut self.sb, 0x3A, state);
-        wr32(&mut self.sb, 0x30, now_unix() as u32); // wtime
+        wr32(&mut self.sb, 0x30, (now_unix() & 0xFFFF_FFFF) as u32); // wtime
         if self.metadata_csum {
             wr32(&mut self.sb, 0x3FC, 0);
             let csum = crc32c(0xFFFF_FFFF, &self.sb[..0x3FC]);
@@ -1530,17 +1724,25 @@ impl Inner {
             println!("[ext4] write refused: {}", self.ro_reason);
             return Err(FsError::ReadOnly);
         }
-        if self.inode_size > self.block_size {
-            return Err(FsError::ReadOnly);
+        if !self.geometry_ok() {
+            return Err(FsError::InvalidFilesystem);
         }
         if !self.dirty {
-            let mnt = rd16(&self.sb, 0x34).wrapping_add(1);
-            wr16(&mut self.sb, 0x34, mnt);
+            if !self.mnt_counted {
+                let mnt = rd16(&self.sb, 0x34).wrapping_add(1);
+                wr16(&mut self.sb, 0x34, mnt);
+                self.mnt_counted = true;
+            }
             // last_mounted
-            for b in &mut self.sb[0x88..0xC8] {
-                *b = 0;
+            for _lm_i in 0x88..0xC8 {
+                if _lm_i < self.sb.len() {
+                    self.sb[_lm_i] = 0;
+                }
             }
             let path = b"LenaOS /linux";
+            if self.sb.len() < 0x88 + path.len() {
+                return Err(FsError::InvalidFilesystem);
+            }
             self.sb[0x88..0x88 + path.len()].copy_from_slice(path);
             self.write_superblock(2)?; // EXT2_ERROR_FS until sync
             self.dirty = true;
@@ -1551,25 +1753,50 @@ impl Inner {
     fn sync_locked(&mut self) -> FsResult<()> {
         self.flush()?;
         if self.dirty {
+            if !self.write_enabled {
+                // A write error mid-commit may have
+                // partially applied: marking clean here
+                // would hide that from fsck (round 36).
+                return Err(FsError::IoError);
+            }
             self.write_superblock(1)?; // EXT2_VALID_FS
             self.dirty = false;
         }
         Ok(())
     }
 
-    /// Finish a write op: commit phases in order, then mark clean.
-    /// On error the fs stays marked dirty and further writes are
-    /// refused — Linux fsck is the recovery path, by design.
+    /// Finish a write op: commit phases in order, then
+    /// mark clean. A planning failure commits nothing:
+    /// staged metadata is discarded, the superblock
+    /// counts roll back to the snapshot, and the fs is
+    /// marked clean again (direct data writes only ever
+    /// landed in still-free blocks). A commit-phase
+    /// failure may have partially applied: the fs stays
+    /// marked dirty, writes are disabled, and sync()
+    /// refuses to mark it clean — fsck is the recovery
+    /// path, by design.
     fn finish_write(&mut self, tx: &mut Tx, result: FsResult<()>) -> FsResult<()> {
-        let result = result.and_then(|()| {
-            self.tx_commit_phase(tx, 2)?;
-            // Superblock counts now match bitmaps/gd; keep state
-            // dirty until everything is flushed.
-            self.write_superblock(2)?;
-            self.tx_commit_phase(tx, 3)?;
-            self.tx_commit_phase(tx, 4)?;
-            self.sync_locked()
-        });
+        let result = match result {
+            Ok(()) => self
+                .tx_commit_phase(tx, 2)
+                .and_then(|()| self.write_superblock(2))
+                .and_then(|()| self.tx_commit_phase(tx, 3))
+                .and_then(|()| self.tx_commit_phase(tx, 4))
+                .and_then(|()| self.sync_locked()),
+            Err(e) => {
+                self.sb = tx.sb_snapshot.clone();
+                tx.staged.clear();
+                return match self.sync_locked() {
+                    Ok(()) => Err(e),
+                    Err(se) => {
+                        self.write_enabled = false;
+                        self.ro_reason =
+                            "write error — fsck in Linux before writing again";
+                        Err(se)
+                    }
+                };
+            }
+        };
         if let Err(e) = result {
             if e == FsError::IoError {
                 self.write_enabled = false;
@@ -1589,11 +1816,19 @@ impl Inner {
         group: u32,
         f: F,
     ) -> FsResult<()> {
-        let byte_off = self.gdt_block() * self.block_size as u64
-            + group as u64 * self.desc_size as u64;
+        if !self.geometry_ok() || group >= self.groups {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let byte_off = self
+            .gdt_block()
+            .saturating_mul(self.block_size as u64)
+            .saturating_add(group as u64 * self.desc_size as u64);
         let block = byte_off / self.block_size as u64;
         let within = (byte_off % self.block_size as u64) as usize;
         let mut blk = self.tx_read_block(tx, block)?;
+        if within + self.desc_size as usize > blk.len() {
+            return Err(FsError::InvalidFilesystem);
+        }
         f(&mut blk[within..within + self.desc_size as usize]);
         if self.metadata_csum {
             let desc = &mut blk[within..within + self.desc_size as usize];
@@ -1607,12 +1842,173 @@ impl Inner {
     }
 
     fn gd_read_tx(&self, tx: &Tx, group: u32) -> FsResult<Vec<u8>> {
-        let byte_off = self.gdt_block() * self.block_size as u64
-            + group as u64 * self.desc_size as u64;
+        if !self.geometry_ok() || group >= self.groups {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let byte_off = self
+            .gdt_block()
+            .saturating_mul(self.block_size as u64)
+            .saturating_add(group as u64 * self.desc_size as u64);
         let block = byte_off / self.block_size as u64;
         let within = (byte_off % self.block_size as u64) as usize;
         let blk = self.tx_read_block(tx, block)?;
+        if within + self.desc_size as usize > blk.len() {
+            return Err(FsError::InvalidFilesystem);
+        }
         Ok(blk[within..within + self.desc_size as usize].to_vec())
+    }
+
+    fn gd_flags(&self, gd: &[u8]) -> u16 {
+        if gd.len() < 20 {
+            return 0;
+        }
+        rd16(gd, 18)
+    }
+
+    /// First block after the superblock + GDT: no
+    /// bitmap or inode table may alias those.
+    fn metadata_floor(&self) -> u64 {
+        let gdt_bytes = (self.groups as u64).saturating_mul(self.desc_size as u64);
+        let gdt_blocks = gdt_bytes.div_ceil(self.block_size.max(1) as u64);
+        self.gdt_block().saturating_add(gdt_blocks)
+    }
+
+    fn itable_blocks(&self) -> u64 {
+        (self.inodes_per_group as u64)
+            .saturating_mul(self.inode_size as u64)
+            .div_ceil(self.block_size.max(1) as u64)
+    }
+
+    /// Validate a group descriptor's metadata pointers
+    /// before any write trusts them: in range, past the
+    /// superblock/GDT, mutually distinct, inode table
+    /// run inside the filesystem. With `strict`, the
+    /// blocks must also be marked used in their block
+    /// bitmap (a bitmap pointer aliasing a directory
+    /// block fails its own self-bit; an inode table
+    /// aliasing data fails the all-marked run check).
+    /// Returns (block_bitmap, inode_bitmap, table).
+    fn validate_gd(
+        &self,
+        tx: Option<&Tx>,
+        group: u32,
+        gd: &[u8],
+        strict: bool,
+    ) -> FsResult<(u64, u64, u64)> {
+        if !self.geometry_ok() || group >= self.groups {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let bb = self.gd_block_bitmap(gd);
+        let ib = self.gd_inode_bitmap(gd);
+        let table = self.gd_inode_table(gd);
+        let floor = self.metadata_floor();
+        let table_end = table.saturating_add(self.itable_blocks());
+        if bb < floor
+            || ib < floor
+            || table < floor
+            || bb >= self.blocks_count
+            || ib >= self.blocks_count
+            || table_end > self.blocks_count
+            || bb == ib
+            || bb >= table && bb < table_end
+            || ib >= table && ib < table_end
+        {
+            return Err(FsError::InvalidFilesystem);
+        }
+        if strict {
+            // Block bitmap must mark itself used.
+            if !self.block_marked_used(tx, bb, Some(bb))? {
+                return Err(FsError::InvalidFilesystem);
+            }
+            if !self.block_marked_used(tx, ib, None)? {
+                return Err(FsError::InvalidFilesystem);
+            }
+            for _tb_step in 0..self.itable_blocks() {
+                let b = table.saturating_add(_tb_step);
+                if !self.block_marked_used(tx, b, None)? {
+                    return Err(FsError::InvalidFilesystem);
+                }
+            }
+        }
+        Ok((bb, ib, table))
+    }
+
+    /// Is `block` marked used in its group's block
+    /// bitmap? `bitmap_override` reads that block as
+    /// the bitmap itself (the self-bit check).
+    fn block_marked_used(
+        &self,
+        tx: Option<&Tx>,
+        block: u64,
+        bitmap_override: Option<u64>,
+    ) -> FsResult<bool> {
+        if block < self.first_data_block as u64 || block >= self.blocks_count {
+            return Ok(false);
+        }
+        let group = (((block - self.first_data_block as u64)
+            / self.blocks_per_group.max(1) as u64)
+            & 0xFFFF_FFFF) as u32;
+        if group >= self.groups {
+            return Ok(false);
+        }
+        let (start, _end) = self.group_range(group);
+        let bitmap_block = match bitmap_override {
+            Some(b) => b,
+            None => {
+                let gd = match tx {
+                    Some(tx) => self.gd_read_tx(tx, group)?,
+                    None => self.group_desc(group)?,
+                };
+                let bb = self.gd_block_bitmap(&gd);
+                if bb < self.metadata_floor() || bb >= self.blocks_count {
+                    return Err(FsError::InvalidFilesystem);
+                }
+                bb
+            }
+        };
+        let bitmap = match tx {
+            Some(tx) => self.tx_read_block(tx, bitmap_block)?,
+            None => self.read_block(bitmap_block)?,
+        };
+        let bit = block.saturating_sub(start) as usize;
+        if bit / 8 >= bitmap.len() {
+            return Ok(false);
+        }
+        Ok(bitmap[bit / 8] >> (bit % 8) & 1 != 0)
+    }
+
+    /// Clip runs to [first_data_block, blocks_count),
+    /// sort and merge overlaps/duplicates so freeing
+    /// (or allocating) counts each block once and a
+    /// run past the end terminates instead of looping.
+    fn normalize_runs(&self, runs: &[(u64, u32)]) -> Vec<(u64, u32)> {
+        let lo = self.first_data_block as u64;
+        let hi = self.blocks_count;
+        let mut clipped: Vec<(u64, u64)> = Vec::new();
+        for _nr_i in 0..runs.len() {
+            let (start, len) = runs[_nr_i];
+            let end = start.saturating_add(len as u64);
+            let s = start.max(lo);
+            let e = end.min(hi);
+            if s < e {
+                clipped.push((s, e));
+            }
+        }
+        clipped.sort_by_key(|r| r.0);
+        let mut out: Vec<(u64, u32)> = Vec::new();
+        for _nr_j in 0..clipped.len() {
+            let (s, e) = clipped[_nr_j];
+            if let Some(last) = out.last_mut() {
+                let last_end = last.0.saturating_add(last.1 as u64);
+                if s <= last_end {
+                    let merged_end = last_end.max(e);
+                    last.1 = (merged_end.saturating_sub(last.0).min(u32::MAX as u64) & 0xFFFF_FFFF) as u32;
+                    continue;
+                }
+            }
+            out.push((s, (e.saturating_sub(s).min(u32::MAX as u64) & 0xFFFF_FFFF) as u32));
+        }
+        out
     }
 
     /// After staging a bitmap block, refresh its checksum in the gd.
@@ -1632,17 +2028,24 @@ impl Inner {
         } else {
             self.inodes_per_group
         };
-        let csum = crc32c(self.csum_seed, &bitmap[..(bits as usize).div_ceil(8)]);
+        let nbytes = (bits as usize).div_ceil(8);
+        if nbytes > bitmap.len() {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let csum = crc32c(self.csum_seed, &bitmap[..nbytes]);
         let desc64 = self.desc_size >= 64;
         self.gd_patch(tx, phase, group, |gd| {
+            if gd.len() < 28 {
+                return;
+            }
             if is_block_bitmap {
-                wr16(gd, 24, csum as u16);
-                if desc64 {
+                wr16(gd, 24, (csum & 0xFFFF) as u16);
+                if desc64 && gd.len() >= 60 {
                     wr16(gd, 56, (csum >> 16) as u16);
                 }
             } else {
-                wr16(gd, 26, csum as u16);
-                if desc64 {
+                wr16(gd, 26, (csum & 0xFFFF) as u16);
+                if desc64 && gd.len() >= 60 {
                     wr16(gd, 58, (csum >> 16) as u16);
                 }
             }
@@ -1650,14 +2053,29 @@ impl Inner {
     }
 
     fn group_range(&self, group: u32) -> (u64, u64) {
-        let start = self.first_data_block as u64
-            + group as u64 * self.blocks_per_group as u64;
-        let end = (start + self.blocks_per_group as u64).min(self.blocks_count);
-        (start, end)
+        if group >= self.groups {
+            return (self.blocks_count, self.blocks_count);
+        }
+        let start = (self.first_data_block as u64).saturating_add(
+            group as u64 * self.blocks_per_group as u64,
+        );
+        let end = start
+            .saturating_add(self.blocks_per_group as u64)
+            .min(self.blocks_count);
+        // start.min(end) == start.min(blocks_count) here
+        // (end = min(start + bpg, blocks_count)).
+        (start.min(end), end)
     }
 
-    /// Reserve `n` blocks as up to `max_runs` contiguous runs.
-    /// Bitmaps are not touched until `commit_alloc`.
+    /// Reserve `n` blocks as up to `max_runs` contiguous
+    /// runs. Bitmaps are not touched until
+    /// `commit_alloc`. Groups still marked BLOCK_UNINIT
+    /// are skipped: their bitmap was never initialised,
+    /// so scanning it would hand out metadata blocks
+    /// and leave the group flagged for e2fsck. Known
+    /// metadata blocks (superblock/GDT, every group's
+    /// bitmaps and inode table) are never handed out
+    /// even if a crafted bitmap marks them free.
     fn reserve_blocks(
         &self,
         tx: &mut Tx,
@@ -1668,27 +2086,66 @@ impl Inner {
         if n == 0 {
             return Ok(Vec::new());
         }
+        if !self.geometry_ok() || max_runs == 0 {
+            return Err(FsError::InvalidFilesystem);
+        }
         if self.free_blocks().saturating_sub(self.reserved_blocks()) < n as u64 {
             return Err(FsError::NoSpace);
         }
-        let is_reserved = |tx: &Tx, block: u64| {
-            tx.reserved
-                .iter()
-                .any(|(s, l)| block >= *s && block < *s + *l as u64)
-        };
+        // Metadata ranges that must never be allocated.
+        let mut metadata: Vec<(u64, u64)> =
+            vec![(0, self.metadata_floor())];
+        for _mg in 0..self.groups {
+            let gd = self.gd_read_tx(tx, _mg)?;
+            let bb = self.gd_block_bitmap(&gd);
+            let ib = self.gd_inode_bitmap(&gd);
+            let table = self.gd_inode_table(&gd);
+            metadata.push((bb, bb.saturating_add(1)));
+            metadata.push((ib, ib.saturating_add(1)));
+            metadata.push((
+                table,
+                table.saturating_add(self.itable_blocks()),
+            ));
+        }
+        let saved_reserved = tx.reserved.len();
         // First try one contiguous run.
         for gi in 0..self.groups {
-            let group = (goal_group + gi) % self.groups;
+            let group = (goal_group.wrapping_add(gi)) % self.groups;
             let gd = self.gd_read_tx(tx, group)?;
-            let bitmap_block = self.gd_block_bitmap(&gd);
+            if self.gd_flags(&gd) & BG_BLOCK_UNINIT != 0 {
+                continue;
+            }
+            let (bitmap_block, _, _) =
+                self.validate_gd(Some(tx), group, &gd, true)?;
             let bitmap = self.tx_read_block(tx, bitmap_block)?;
             let (start, end) = self.group_range(group);
+            let mut local_metadata: Vec<(u64, u64)> = Vec::new();
+            for _lm in 0..metadata.len() {
+                let (ms, me) = metadata[_lm];
+                if ms < end && me > start {
+                    local_metadata.push((ms, me));
+                }
+            }
             let mut run_start: Option<u64> = None;
             let mut run_len = 0u32;
             for block in start..end {
                 let bit = (block - start) as usize;
-                let used = bitmap[bit / 8] >> (bit % 8) & 1 != 0
-                    || is_reserved(tx, block);
+                if bit / 8 >= bitmap.len() {
+                    return Err(FsError::InvalidFilesystem);
+                }
+                let mut used = bitmap[bit / 8] >> (bit % 8) & 1 != 0;
+                for _ri in 0..tx.reserved.len() {
+                    let (rs, rl) = tx.reserved[_ri];
+                    if block >= rs && block < rs.saturating_add(rl as u64) {
+                        used = true;
+                    }
+                }
+                for _mi in 0..local_metadata.len() {
+                    let (ms, me) = local_metadata[_mi];
+                    if block >= ms && block < me {
+                        used = true;
+                    }
+                }
                 if used {
                     run_start = None;
                     run_len = 0;
@@ -1696,7 +2153,7 @@ impl Inner {
                     if run_start.is_none() {
                         run_start = Some(block);
                     }
-                    run_len += 1;
+                    run_len = run_len.saturating_add(1);
                     if run_len >= n {
                         let run = (run_start.unwrap(), n);
                         tx.reserved.push(run);
@@ -1705,48 +2162,100 @@ impl Inner {
                 }
             }
         }
-        // Fragmented: collect runs (largest first per group scan).
+        // Fragmented: collect runs per group scan.
         let mut runs: Vec<(u64, u32)> = Vec::new();
         let mut remaining = n;
-        for gi in 0..self.groups {
+        for gi2 in 0..self.groups {
             if remaining == 0 || runs.len() >= max_runs {
                 break;
             }
-            let group = (goal_group + gi) % self.groups;
+            let group = (goal_group.wrapping_add(gi2)) % self.groups;
             let gd = self.gd_read_tx(tx, group)?;
-            let bitmap = self.tx_read_block(tx, self.gd_block_bitmap(&gd))?;
+            if self.gd_flags(&gd) & BG_BLOCK_UNINIT != 0 {
+                continue;
+            }
+            let (bitmap_block, _, _) =
+                self.validate_gd(Some(tx), group, &gd, true)?;
+            let bitmap = self.tx_read_block(tx, bitmap_block)?;
             let (start, end) = self.group_range(group);
+            let mut local_metadata: Vec<(u64, u64)> = Vec::new();
+            for _lm2 in 0..metadata.len() {
+                let (ms, me) = metadata[_lm2];
+                if ms < end && me > start {
+                    local_metadata.push((ms, me));
+                }
+            }
             let mut block = start;
-            while block < end && remaining > 0 && runs.len() < max_runs {
-                let bit = (block - start) as usize;
-                let used = bitmap[bit / 8] >> (bit % 8) & 1 != 0
-                    || is_reserved(tx, block);
+            for _frag_step in 0..end.saturating_sub(start).saturating_add(1) {
+                if block >= end || remaining == 0 || runs.len() >= max_runs {
+                    break;
+                }
+                let bit = block.saturating_sub(start) as usize;
+                if bit / 8 >= bitmap.len() {
+                    tx.reserved.truncate(saved_reserved);
+                    return Err(FsError::InvalidFilesystem);
+                }
+                let mut used = bitmap[bit / 8] >> (bit % 8) & 1 != 0;
+                for _ri2 in 0..tx.reserved.len() {
+                    let (rs, rl) = tx.reserved[_ri2];
+                    if block >= rs && block < rs.saturating_add(rl as u64) {
+                        used = true;
+                    }
+                }
+                for _mi2 in 0..local_metadata.len() {
+                    let (ms, me) = local_metadata[_mi2];
+                    if block >= ms && block < me {
+                        used = true;
+                    }
+                }
                 if used {
-                    block += 1;
+                    block = block.saturating_add(1);
                     continue;
                 }
                 let run_start = block;
-                while block < end {
-                    let bit = (block - start) as usize;
-                    if bitmap[bit / 8] >> (bit % 8) & 1 != 0
-                        || is_reserved(tx, block)
-                    {
+                for _run_step in 0..end.saturating_sub(block).saturating_add(1) {
+                    if block >= end {
                         break;
                     }
-                    block += 1;
+                    let bit = block.saturating_sub(start) as usize;
+                    if bit / 8 >= bitmap.len() {
+                        break;
+                    }
+                    let mut u = bitmap[bit / 8] >> (bit % 8) & 1 != 0;
+                    for _ri3 in 0..tx.reserved.len() {
+                        let (rs, rl) = tx.reserved[_ri3];
+                        if block >= rs
+                            && block < rs.saturating_add(rl as u64)
+                        {
+                            u = true;
+                        }
+                    }
+                    for _mi3 in 0..local_metadata.len() {
+                        let (ms, me) = local_metadata[_mi3];
+                        if block >= ms && block < me {
+                            u = true;
+                        }
+                    }
+                    if u {
+                        break;
+                    }
+                    block = block.saturating_add(1);
                 }
-                let avail = (block - run_start) as u32;
+                let avail = (block.saturating_sub(run_start).min(u32::MAX as u64) & 0xFFFF_FFFF) as u32;
                 let take = avail.min(remaining);
+                if take == 0 {
+                    break;
+                }
                 runs.push((run_start, take));
                 tx.reserved.push((run_start, take));
                 remaining -= take;
             }
         }
         if remaining > 0 {
-            // Roll back reservations made by this call.
-            for run in &runs {
-                tx.reserved.retain(|r| r != run);
-            }
+            // Roll back only this call's reservations
+            // (retain-by-value also removed identical
+            // runs reserved earlier in the transaction).
+            tx.reserved.truncate(saved_reserved);
             return Err(FsError::NoSpace);
         }
         Ok(runs)
@@ -1754,108 +2263,142 @@ impl Inner {
 
     /// Stage bitmap/gd/sb updates for reserved runs (phase 2).
     fn commit_alloc(&mut self, tx: &mut Tx, runs: &[(u64, u32)]) -> FsResult<()> {
-        let mut total = 0u64;
-        for &(start, len) in runs {
-            total += len as u64;
-            let mut block = start;
-            while block < start + len as u64 {
-                let group = ((block - self.first_data_block as u64)
-                    / self.blocks_per_group as u64) as u32;
-                let (gstart, gend) = self.group_range(group);
-                let chunk_end = (start + len as u64).min(gend);
-                let gd = self.gd_read_tx(tx, group)?;
-                let bitmap_block = self.gd_block_bitmap(&gd);
-                let mut bitmap = self.tx_read_block(tx, bitmap_block)?;
-                for b in block..chunk_end {
-                    let bit = (b - gstart) as usize;
-                    bitmap[bit / 8] |= 1 << (bit % 8);
-                }
-                let count = (chunk_end - block) as u32;
-                tx.stage(2, bitmap_block, bitmap.clone());
-                self.bitmap_csum_patch(tx, 2, group, true, &bitmap)?;
-                let desc64 = self.desc_size >= 64;
-                self.gd_patch(tx, 2, group, |gd| {
-                    let free = rd16(gd, 12) as u32
-                        | if desc64 {
-                            (rd16(gd, 44) as u32) << 16
-                        } else {
-                            0
-                        };
-                    let free = free.saturating_sub(count);
-                    wr16(gd, 12, free as u16);
-                    if desc64 {
-                        wr16(gd, 44, (free >> 16) as u16);
-                    }
-                })?;
-                block = chunk_end;
-            }
-        }
-        let free = self.free_blocks().saturating_sub(total);
-        self.set_free_blocks(free);
-        Ok(())
+        self.commit_runs(tx, runs, 2, true)
     }
 
     /// Stage bitmap/gd/sb updates freeing runs (phase 4).
+    /// Runs are clipped to the filesystem and merged
+    /// first: a crafted extent past blocks_count used
+    /// to loop forever here, and duplicate/overlapping
+    /// extents inflated the free counts (round 36).
     fn commit_free(&mut self, tx: &mut Tx, runs: &[(u64, u32)]) -> FsResult<()> {
+        self.commit_runs(tx, runs, 4, false)
+    }
+
+    fn commit_runs(
+        &mut self,
+        tx: &mut Tx,
+        runs: &[(u64, u32)],
+        phase: u8,
+        alloc: bool,
+    ) -> FsResult<()> {
+        if !self.geometry_ok() {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let runs = self.normalize_runs(runs);
         let mut total = 0u64;
-        for &(start, len) in runs {
-            if start == 0 {
-                continue;
-            }
-            total += len as u64;
+        for _cr_i in 0..runs.len() {
+            let (start, len) = runs[_cr_i];
+            total = total.saturating_add(len as u64);
+            let run_end = start.saturating_add(len as u64);
             let mut block = start;
-            while block < start + len as u64 {
-                let group = ((block - self.first_data_block as u64)
-                    / self.blocks_per_group as u64) as u32;
+            for _cr_step in 0..len.saturating_add(1) {
+                if block >= run_end {
+                    break;
+                }
+                if block < self.first_data_block as u64
+                    || self.blocks_per_group == 0
+                {
+                    return Err(FsError::InvalidFilesystem);
+                }
+                let group = (((block - self.first_data_block as u64)
+                    / self.blocks_per_group as u64)
+                    & 0xFFFF_FFFF) as u32;
                 let (gstart, gend) = self.group_range(group);
-                let chunk_end = (start + len as u64).min(gend);
+                let chunk_end = run_end.min(gend);
+                if chunk_end <= block {
+                    return Err(FsError::InvalidFilesystem);
+                }
                 let gd = self.gd_read_tx(tx, group)?;
-                let bitmap_block = self.gd_block_bitmap(&gd);
+                let (bitmap_block, _, _) =
+                    self.validate_gd(Some(tx), group, &gd, false)?;
                 let mut bitmap = self.tx_read_block(tx, bitmap_block)?;
                 for b in block..chunk_end {
-                    let bit = (b - gstart) as usize;
-                    bitmap[bit / 8] &= !(1 << (bit % 8));
+                    let bit = b.saturating_sub(gstart) as usize;
+                    if bit / 8 >= bitmap.len() {
+                        return Err(FsError::InvalidFilesystem);
+                    }
+                    if alloc {
+                        bitmap[bit / 8] |= 1 << (bit % 8);
+                    } else {
+                        bitmap[bit / 8] &= !(1 << (bit % 8));
+                    }
                 }
-                let count = (chunk_end - block) as u32;
-                tx.stage(4, bitmap_block, bitmap.clone());
-                self.bitmap_csum_patch(tx, 4, group, true, &bitmap)?;
+                let count = (chunk_end.saturating_sub(block).min(u32::MAX as u64) & 0xFFFF_FFFF) as u32;
+                tx.stage(phase, bitmap_block, bitmap.clone());
+                self.bitmap_csum_patch(tx, phase, group, true, &bitmap)?;
                 let desc64 = self.desc_size >= 64;
-                self.gd_patch(tx, 4, group, |gd| {
+                let bpg = self.blocks_per_group;
+                self.gd_patch(tx, phase, group, |gd| {
+                    if gd.len() < 14 {
+                        return;
+                    }
                     let free = rd16(gd, 12) as u32
-                        | if desc64 {
+                        | if desc64 && gd.len() >= 46 {
                             (rd16(gd, 44) as u32) << 16
                         } else {
                             0
                         };
-                    let free = free + count;
-                    wr16(gd, 12, free as u16);
-                    if desc64 {
+                    let free = if alloc {
+                        free.saturating_sub(count)
+                    } else {
+                        free.saturating_add(count).min(bpg)
+                    };
+                    wr16(gd, 12, (free & 0xFFFF) as u16);
+                    if desc64 && gd.len() >= 46 {
                         wr16(gd, 44, (free >> 16) as u16);
                     }
                 })?;
                 block = chunk_end;
             }
         }
-        let free = self.free_blocks() + total;
+        let free = if alloc {
+            self.free_blocks().saturating_sub(total)
+        } else {
+            self.free_blocks().saturating_add(total)
+        };
         self.set_free_blocks(free);
         Ok(())
     }
 
     fn reserve_inode(&self, tx: &mut Tx, goal_group: u32) -> FsResult<u32> {
-        let first_ino = rd32(&self.sb, 0x54).max(11);
+        if !self.geometry_ok() || self.sb.len() < 0x58 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let first_ino = rd32(&self.sb, 0x54).max(11) as u64;
         for gi in 0..self.groups {
-            let group = (goal_group + gi) % self.groups;
+            let group = (goal_group.wrapping_add(gi)) % self.groups;
             let gd = self.gd_read_tx(tx, group)?;
-            let bitmap = self.tx_read_block(tx, self.gd_inode_bitmap(&gd))?;
-            for i in 0..self.inodes_per_group {
-                let num = group * self.inodes_per_group + i + 1;
-                if num < first_ino || num > self.inodes_count {
+            if self.gd_flags(&gd) & BG_INODE_UNINIT != 0 {
+                continue;
+            }
+            let (_, bitmap_block, _) =
+                self.validate_gd(Some(tx), group, &gd, true)?;
+            let bitmap = self.tx_read_block(tx, bitmap_block)?;
+            for _ri_inode_i in 0..self.inodes_per_group {
+                // u64 arithmetic: group * ipg overflowed
+                // u32 and aliased a low inode (round 36).
+                let num = group as u64 * self.inodes_per_group as u64
+                    + _ri_inode_i as u64
+                    + 1;
+                if num < first_ino || num < 11
+                    || num > self.inodes_count as u64
+                    || num > u32::MAX as u64
+                {
                     continue;
                 }
-                let used = bitmap[i as usize / 8] >> (i % 8) & 1 != 0;
-                if !used && !tx.reserved_inodes.contains(&num) {
-                    tx.reserved_inodes.push(num);
-                    return Ok(num);
+                if _ri_inode_i as usize / 8 >= bitmap.len() {
+                    return Err(FsError::InvalidFilesystem);
+                }
+                let used = bitmap[_ri_inode_i as usize / 8] >> (_ri_inode_i % 8) & 1 != 0;
+                // Exact cast: 11 <= num <= inodes_count
+                // (a u32) checked above. Masking here hid
+                // that bound from the ensures proof
+                // (attempt 10); the value is unchanged.
+                let num32 = num as u32;
+                if !used && !tx.reserved_inodes.contains(&num32) {
+                    tx.reserved_inodes.push(num32);
+                    return Ok(num32);
                 }
             }
         }
@@ -1863,33 +2406,43 @@ impl Inner {
     }
 
     fn commit_alloc_inode(&mut self, tx: &mut Tx, num: u32) -> FsResult<()> {
+        if !self.geometry_ok() || num == 0 || num > self.inodes_count {
+            return Err(FsError::InvalidFilesystem);
+        }
         let group = (num - 1) / self.inodes_per_group;
         let index = (num - 1) % self.inodes_per_group;
         let gd = self.gd_read_tx(tx, group)?;
-        let bitmap_block = self.gd_inode_bitmap(&gd);
+        let (_, bitmap_block, _) =
+            self.validate_gd(Some(tx), group, &gd, false)?;
         let mut bitmap = self.tx_read_block(tx, bitmap_block)?;
+        if index as usize / 8 >= bitmap.len() {
+            return Err(FsError::InvalidFilesystem);
+        }
         bitmap[index as usize / 8] |= 1 << (index % 8);
         tx.stage(2, bitmap_block, bitmap.clone());
         self.bitmap_csum_patch(tx, 2, group, false, &bitmap)?;
         let desc64 = self.desc_size >= 64;
         let ipg = self.inodes_per_group;
         self.gd_patch(tx, 2, group, |gd| {
+            if gd.len() < 30 {
+                return;
+            }
             let free = rd16(gd, 14) as u32
-                | if desc64 { (rd16(gd, 46) as u32) << 16 } else { 0 };
+                | if desc64 && gd.len() >= 48 { (rd16(gd, 46) as u32) << 16 } else { 0 };
             let free = free.saturating_sub(1);
-            wr16(gd, 14, free as u16);
-            if desc64 {
+            wr16(gd, 14, (free & 0xFFFF) as u16);
+            if desc64 && gd.len() >= 48 {
                 wr16(gd, 46, (free >> 16) as u16);
             }
             // bg_itable_unused: inodes at the end of the table that
             // have never been used; shrink it if we allocated into
             // that region.
             let unused = rd16(gd, 28) as u32
-                | if desc64 { (rd16(gd, 50) as u32) << 16 } else { 0 };
+                | if desc64 && gd.len() >= 52 { (rd16(gd, 50) as u32) << 16 } else { 0 };
             if index >= ipg.saturating_sub(unused) {
-                let unused = ipg - index - 1;
-                wr16(gd, 28, unused as u16);
-                if desc64 {
+                let unused = ipg.saturating_sub(index).saturating_sub(1);
+                wr16(gd, 28, (unused & 0xFFFF) as u16);
+                if desc64 && gd.len() >= 52 {
                     wr16(gd, 50, (unused >> 16) as u16);
                 }
             }
@@ -1900,41 +2453,70 @@ impl Inner {
     }
 
     fn commit_free_inode(&mut self, tx: &mut Tx, num: u32) -> FsResult<()> {
+        if !self.geometry_ok() || num == 0 || num > self.inodes_count {
+            return Err(FsError::InvalidFilesystem);
+        }
         let group = (num - 1) / self.inodes_per_group;
         let index = (num - 1) % self.inodes_per_group;
         let gd = self.gd_read_tx(tx, group)?;
-        let bitmap_block = self.gd_inode_bitmap(&gd);
+        let (_, bitmap_block, _) =
+            self.validate_gd(Some(tx), group, &gd, false)?;
         let mut bitmap = self.tx_read_block(tx, bitmap_block)?;
+        if index as usize / 8 >= bitmap.len() {
+            return Err(FsError::InvalidFilesystem);
+        }
         bitmap[index as usize / 8] &= !(1 << (index % 8));
         tx.stage(4, bitmap_block, bitmap.clone());
         self.bitmap_csum_patch(tx, 4, group, false, &bitmap)?;
         let desc64 = self.desc_size >= 64;
+        let ipg = self.inodes_per_group;
         self.gd_patch(tx, 4, group, |gd| {
+            if gd.len() < 16 {
+                return;
+            }
             let free = rd16(gd, 14) as u32
-                | if desc64 { (rd16(gd, 46) as u32) << 16 } else { 0 };
-            let free = free + 1;
-            wr16(gd, 14, free as u16);
-            if desc64 {
+                | if desc64 && gd.len() >= 48 { (rd16(gd, 46) as u32) << 16 } else { 0 };
+            // Cap at the group size, as commit_runs caps
+            // free blocks at blocks_per_group: a crafted
+            // gd count at/above ipg inflated past it and
+            // u16::MAX + 1 wrapped to 0 (attempt 10).
+            let free = free.saturating_add(1).min(ipg);
+            wr16(gd, 14, (free & 0xFFFF) as u16);
+            if desc64 && gd.len() >= 48 {
                 wr16(gd, 46, (free >> 16) as u16);
             }
         })?;
-        let free = self.free_inodes() + 1;
+        let free = self.free_inodes().saturating_add(1);
         self.set_free_inodes(free);
         Ok(())
     }
 
     fn gd_used_dirs(&self, tx: &mut Tx, group: u32, delta: i32) -> FsResult<()> {
         let desc64 = self.desc_size >= 64;
+        let ipg = self.inodes_per_group;
         self.gd_patch(tx, 3, group, |gd| {
-            let used = rd16(gd, 16) as i32
-                | if desc64 {
-                    ((rd16(gd, 48) as i32) << 16)
+            if gd.len() < 18 {
+                return;
+            }
+            let used = rd16(gd, 16) as u32
+                | if desc64 && gd.len() >= 50 {
+                    ((rd16(gd, 48) as u32) << 16)
                 } else {
                     0
                 };
-            let used = (used + delta).max(0) as u32;
-            wr16(gd, 16, used as u16);
-            if desc64 {
+            // u32 arithmetic + cap at the group size: the
+            // old i32 read sign-flipped a crafted hi
+            // half negative (count collapsed to 0) and
+            // an at/above-ipg count inflated past ipg
+            // (u16::MAX + 1 wrapped to 0; attempt 10).
+            let used = if delta >= 0 {
+                used.saturating_add(delta as u32)
+            } else {
+                used.saturating_sub(delta.unsigned_abs())
+            }
+            .min(ipg);
+            wr16(gd, 16, (used & 0xFFFF) as u16);
+            if desc64 && gd.len() >= 50 {
                 wr16(gd, 48, (used >> 16) as u16);
             }
         })
@@ -1942,27 +2524,39 @@ impl Inner {
 
     /// Stage an inode (phase 3), refreshing its checksum.
     fn stage_inode(&self, tx: &mut Tx, num: u32, raw: &[u8]) -> FsResult<()> {
+        if !self.geometry_ok()
+            || num == 0
+            || num > self.inodes_count
+            || raw.len() < 128
+            || raw.len() > self.inode_size as usize
+        {
+            return Err(FsError::InvalidFilesystem);
+        }
         let group = (num - 1) / self.inodes_per_group;
         let index = (num - 1) % self.inodes_per_group;
         let gd = self.gd_read_tx(tx, group)?;
-        let table = self.gd_inode_table(&gd);
-        let byte_off = table * self.block_size as u64
-            + index as u64 * self.inode_size as u64;
+        let (_, _, table) = self.validate_gd(Some(tx), group, &gd, true)?;
+        let byte_off = table
+            .saturating_mul(self.block_size as u64)
+            .saturating_add(index as u64 * self.inode_size as u64);
         let block = byte_off / self.block_size as u64;
         let within = (byte_off % self.block_size as u64) as usize;
         let mut blk = self.tx_read_block(tx, block)?;
+        if within + raw.len() > blk.len() {
+            return Err(FsError::InvalidFilesystem);
+        }
         let mut raw = raw.to_vec();
         if self.metadata_csum {
             wr16(&mut raw, 124, 0);
-            if raw.len() > 130 {
+            if raw.len() >= 132 {
                 wr16(&mut raw, 130, 0);
             }
             let generation = rd32(&raw, 100);
             let mut crc = crc32c(self.csum_seed, &num.to_le_bytes());
             crc = crc32c(crc, &generation.to_le_bytes());
             crc = crc32c(crc, &raw);
-            wr16(&mut raw, 124, crc as u16);
-            if raw.len() > 130 {
+            wr16(&mut raw, 124, (crc & 0xFFFF) as u16);
+            if raw.len() >= 132 {
                 wr16(&mut raw, 130, (crc >> 16) as u16);
             }
         }
@@ -1972,7 +2566,7 @@ impl Inner {
     }
 
     fn dir_block_csum(&self, dir: &InodeInfo, blk: &mut [u8]) {
-        if !self.metadata_csum {
+        if !self.metadata_csum || blk.len() < 12 {
             return;
         }
         let bs = blk.len();
@@ -1988,7 +2582,7 @@ impl Inner {
     }
 
     fn dx_block_csum(&self, dir: &InodeInfo, blk: &mut [u8], entries_off: usize) {
-        if !self.metadata_csum {
+        if !self.metadata_csum || blk.len() < 8 || entries_off > blk.len() {
             return;
         }
         let bs = blk.len();
@@ -1998,9 +2592,12 @@ impl Inner {
         // Verified against e2fsck-created indexes: crc over
         // blk[..entries_off + (count + 1) * 8].
         let (_, count) = dx_countlimit(blk, entries_off);
-        let crc_end = (entries_off + (count as usize + 1) * 8).min(bs - 8);
-        for b in &mut blk[crc_end - 8..crc_end] {
-            *b = 0;
+        let crc_end = entries_off
+            .saturating_add((count as usize).saturating_add(1) * 8)
+            .min(bs - 8)
+            .max(8);
+        for _dxc_i in (crc_end - 8)..crc_end {
+            blk[_dxc_i] = 0;
         }
         wr32(blk, bs - 8, 0);
         let mut crc = crc32c(self.csum_seed, &dir.num.to_le_bytes());
@@ -2010,7 +2607,7 @@ impl Inner {
     }
 
     fn extent_leaf_csum(&self, inode_num: u32, generation: u32, blk: &mut [u8]) {
-        if !self.metadata_csum {
+        if !self.metadata_csum || blk.len() < 4 {
             return;
         }
         let bs = blk.len();
@@ -2033,20 +2630,55 @@ impl Inner {
         goal_group: u32,
         leaf_phase: u8,
     ) -> FsResult<([u8; 60], Vec<u64>)> {
+        if !valid_block_size(self.block_size) {
+            return Err(FsError::InvalidFilesystem);
+        }
+        // An extent length field holds at most 32768
+        // (above that is the uninitialised flag): split
+        // longer runs instead of truncating them.
+        let mut split_extents: Vec<Extent> = Vec::new();
+        for _be_i in 0..extents.len() {
+            let e = &extents[_be_i];
+            if e.len == 0 || e.physical >= self.blocks_count {
+                return Err(FsError::InvalidFilesystem);
+            }
+            let mut done = 0u32;
+            for _be_step in 0..e.len.saturating_add(1) {
+                if done >= e.len {
+                    break;
+                }
+                let take = (e.len - done).min(32768);
+                split_extents.push(Extent {
+                    logical: e.logical.saturating_add(done),
+                    physical: e.physical.saturating_add(done as u64),
+                    len: take,
+                    uninit: false,
+                });
+                done = done.saturating_add(take);
+            }
+        }
+        let extents: &[Extent] = &split_extents;
         let mut i_block = [0u8; 60];
         let write_extent = |dst: &mut [u8], e: &Extent| {
             wr32(dst, 0, e.logical);
-            wr16(dst, 4, e.len.min(32768) as u16);
-            wr16(dst, 6, (e.physical >> 32) as u16);
-            wr32(dst, 8, e.physical as u32);
+            wr16(dst, 4, (e.len & 0xFFFF) as u16);
+            wr16(dst, 6, ((e.physical >> 32) & 0xFFFF) as u16);
+            wr32(dst, 8, (e.physical & 0xFFFF_FFFF) as u32);
         };
         if extents.len() <= 4 {
             wr16(&mut i_block, 0, EXTENT_MAGIC);
             wr16(&mut i_block, 2, extents.len() as u16);
             wr16(&mut i_block, 4, 4);
             wr16(&mut i_block, 6, 0);
-            for (i, e) in extents.iter().enumerate() {
-                write_extent(&mut i_block[12 + i * 12..12 + i * 12 + 12], e);
+            for _be_root_i in 0..extents.len() {
+                if 12 + _be_root_i * 12 + 12 > i_block.len() {
+                    return Err(FsError::InvalidFilesystem);
+                }
+                write_extent(
+                    &mut i_block
+                        [12 + _be_root_i * 12..12 + _be_root_i * 12 + 12],
+                    &extents[_be_root_i],
+                );
             }
             return Ok((i_block, Vec::new()));
         }
@@ -2058,24 +2690,37 @@ impl Inner {
         }
         let leaf_runs = self.reserve_blocks(tx, leaves_needed as u32, 4, goal_group)?;
         let mut leaf_blocks: Vec<u64> = Vec::new();
-        for (start, len) in &leaf_runs {
-            for i in 0..*len {
-                leaf_blocks.push(start + i as u64);
+        for _be_lr_i in 0..leaf_runs.len() {
+            let (start, len) = leaf_runs[_be_lr_i];
+            for _be_lb_i in 0..len {
+                leaf_blocks.push(start.saturating_add(_be_lb_i as u64));
             }
         }
         wr16(&mut i_block, 0, EXTENT_MAGIC);
         wr16(&mut i_block, 2, leaves_needed as u16);
         wr16(&mut i_block, 4, 4);
         wr16(&mut i_block, 6, 1);
-        for (li, chunk) in extents.chunks(per_leaf).enumerate() {
+        for li in 0..leaves_needed {
+            let chunk_start = li * per_leaf;
+            let chunk_end = (chunk_start + per_leaf).min(extents.len());
+            let chunk = &extents[chunk_start..chunk_end];
+            if chunk.is_empty() || li >= leaf_blocks.len() {
+                return Err(FsError::InvalidFilesystem);
+            }
             let leaf = leaf_blocks[li];
             let mut blk = vec![0u8; self.block_size as usize];
             wr16(&mut blk, 0, EXTENT_MAGIC);
             wr16(&mut blk, 2, chunk.len() as u16);
             wr16(&mut blk, 4, per_leaf as u16);
             wr16(&mut blk, 6, 0);
-            for (i, e) in chunk.iter().enumerate() {
-                write_extent(&mut blk[12 + i * 12..12 + i * 12 + 12], e);
+            for _be_leaf_i in 0..chunk.len() {
+                if 12 + _be_leaf_i * 12 + 12 > blk.len() {
+                    return Err(FsError::InvalidFilesystem);
+                }
+                write_extent(
+                    &mut blk[12 + _be_leaf_i * 12..12 + _be_leaf_i * 12 + 12],
+                    &chunk[_be_leaf_i],
+                );
             }
             self.extent_leaf_csum(inode_num, generation, &mut blk);
             if leaf_phase == 0 {
@@ -2086,8 +2731,8 @@ impl Inner {
             // Index entry in root.
             let e = &mut i_block[12 + li * 12..12 + li * 12 + 12];
             wr32(e, 0, chunk[0].logical);
-            wr32(e, 4, leaf as u32);
-            wr16(e, 8, (leaf >> 32) as u16);
+            wr32(e, 4, (leaf & 0xFFFF_FFFF) as u32);
+            wr16(e, 8, ((leaf >> 32) & 0xFFFF) as u16);
             wr16(e, 10, 0);
         }
         self.commit_alloc(tx, &leaf_runs)?;
@@ -2097,17 +2742,41 @@ impl Inner {
     /// All blocks owned by an inode: data runs + tree/indirect
     /// blocks, as (start, len) runs for freeing.
     fn collect_blocks(&self, inode: &InodeInfo) -> FsResult<Vec<(u64, u32)>> {
+        if inode.raw.len() < 100 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        // Fast symlinks and device/fifo/socket inodes
+        // own no blocks; extents_of already returns
+        // none for them, and the indirect pointers
+        // below must not be read either.
+        if !inode.is_reg() && !inode.is_dir() && !inode.is_link() {
+            return Ok(Vec::new());
+        }
+        if inode.is_link()
+            && inode.flags & EXT4_EXTENTS_FL == 0
+            && rd32(&inode.raw, 28) == 0
+            && inode.size <= 60
+        {
+            return Ok(Vec::new());
+        }
         let mut runs: Vec<(u64, u32)> = Vec::new();
-        for e in self.extents_of(inode)? {
-            if e.physical != 0 {
-                runs.push((e.physical, e.len));
+        let owned = self.extents_of(inode)?;
+        for _cb_i in 0..owned.len() {
+            if owned[_cb_i].physical != 0 {
+                runs.push((owned[_cb_i].physical, owned[_cb_i].len));
             }
         }
         if inode.flags & EXT4_EXTENTS_FL != 0 {
             let mut leaves = Vec::new();
-            self.collect_extent_leaves(&inode.raw[40..100], 0, &mut leaves)?;
-            for leaf in leaves {
-                runs.push((leaf, 1));
+            let mut budget: u32 = 262144;
+            self.collect_extent_leaves(
+                &inode.raw[40..100],
+                0,
+                &mut leaves,
+                &mut budget,
+            )?;
+            for _cb_leaf_i in 0..leaves.len() {
+                runs.push((leaves[_cb_leaf_i], 1));
             }
         } else {
             let single = rd32(&inode.raw, 40 + 48);
@@ -2118,8 +2787,11 @@ impl Inner {
             if double != 0 {
                 runs.push((double as u64, 1));
                 let blk = self.read_block(double as u64)?;
-                for i in 0..(self.block_size / 4) {
-                    let inner = rd32(&blk, i as usize * 4);
+                for _cb_double_i in 0..(self.block_size / 4) {
+                    if _cb_double_i as usize * 4 + 4 > blk.len() {
+                        return Err(FsError::InvalidFilesystem);
+                    }
+                    let inner = rd32(&blk, _cb_double_i as usize * 4);
                     if inner != 0 {
                         runs.push((inner as u64, 1));
                     }
@@ -2139,21 +2811,35 @@ impl Inner {
         node: &[u8],
         depth_guard: u32,
         out: &mut Vec<u64>,
+        budget: &mut u32,
     ) -> FsResult<()> {
         if depth_guard > 5 || node.len() < 12 || rd16(node, 0) != EXTENT_MAGIC {
             return Err(FsError::InvalidFilesystem);
         }
+        if *budget == 0 || out.len() >= MAX_EXTENTS {
+            return Err(FsError::InvalidFilesystem);
+        }
+        *budget -= 1;
         let entries = rd16(node, 2) as usize;
         let depth = rd16(node, 6);
+        if 12 + entries * 12 > node.len() {
+            return Err(FsError::InvalidFilesystem);
+        }
         if depth == 0 {
             return Ok(());
         }
-        for i in 0..entries {
-            let e = &node[12 + i * 12..12 + i * 12 + 12];
+        for _cel_i in 0..entries {
+            let e = &node[12 + _cel_i * 12..12 + _cel_i * 12 + 12];
             let leaf = rd32(e, 4) as u64 | ((rd16(e, 8) as u64) << 32);
+            if leaf >= self.blocks_count {
+                return Err(FsError::InvalidFilesystem);
+            }
+            if out.len() >= MAX_EXTENTS {
+                return Err(FsError::InvalidFilesystem);
+            }
             out.push(leaf);
             let blk = self.read_block(leaf)?;
-            self.collect_extent_leaves(&blk, depth_guard + 1, out)?;
+            self.collect_extent_leaves(&blk, depth_guard + 1, out, budget)?;
         }
         Ok(())
     }
@@ -2171,7 +2857,10 @@ struct DirEntryRaw {
 fn parse_dir_entries_raw(blk: &[u8]) -> Vec<DirEntryRaw> {
     let mut out = Vec::new();
     let mut off = 0usize;
-    while off + 8 <= blk.len() {
+    for _pdr_step in 0..=(blk.len() / 8) {
+        if off + 8 > blk.len() {
+            break;
+        }
         let inode = rd32(blk, off);
         let rec_len = rd16(blk, off + 4) as usize;
         let name_len = blk[off + 6] as usize;
@@ -2191,13 +2880,14 @@ fn parse_dir_entries_raw(blk: &[u8]) -> Vec<DirEntryRaw> {
                 ftype,
             });
         }
-        off += rec_len;
+        off = off.saturating_add(rec_len).min(blk.len());
     }
     out
 }
 
 fn entry_needed(name_len: usize) -> usize {
-    (8 + name_len + 3) & !3
+    let needed = 8usize.saturating_add(name_len);
+    needed.saturating_add((4 - needed % 4) % 4)
 }
 
 /// Try to insert into a directory leaf block image. Returns true
@@ -2209,11 +2899,20 @@ fn insert_into_leaf(
     ftype: u8,
     has_tail: bool,
 ) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
     let bs = blk.len();
+    if bs < 12 {
+        return false;
+    }
     let limit = if has_tail { bs - 12 } else { bs };
     let needed = entry_needed(name.len());
     let mut off = 0usize;
-    while off + 8 <= limit {
+    for _iil_step in 0..=(limit / 8) {
+        if off + 8 > limit {
+            break;
+        }
         let rec_len = rd16(blk, off + 4) as usize;
         let name_len = blk[off + 6] as usize;
         if rec_len < 8 || rec_len % 4 != 0 || off + rec_len > limit {
@@ -2224,7 +2923,7 @@ fn insert_into_leaf(
         } else {
             entry_needed(name_len)
         };
-        if rec_len - cur_needed >= needed {
+        if rec_len >= cur_needed && rec_len - cur_needed >= needed {
             let new_off = off + cur_needed;
             let new_rec = rec_len - cur_needed;
             if cur_needed > 0 {
@@ -2237,7 +2936,7 @@ fn insert_into_leaf(
             blk[new_off + 8..new_off + 8 + name.len()].copy_from_slice(name);
             return true;
         }
-        off += rec_len;
+        off = off.saturating_add(rec_len).min(limit);
     }
     false
 }
@@ -2249,30 +2948,55 @@ fn build_leaf(
     entries: &[(Vec<u8>, u32, u8)],
     has_tail: bool,
 ) -> Option<Vec<u8>> {
+    if bs < 12 || bs > 65535 {
+        return None;
+    }
     let limit = if has_tail { bs - 12 } else { bs };
-    let total: usize = entries.iter().map(|(n, _, _)| entry_needed(n.len())).sum();
+    let mut total = 0usize;
+    for _bl_i in 0..entries.len() {
+        if entries[_bl_i].0.is_empty() || entries[_bl_i].0.len() > 255 {
+            return None;
+        }
+        total = total.saturating_add(entry_needed(entries[_bl_i].0.len()));
+    }
     if total > limit {
         return None;
     }
     let mut blk = vec![0u8; bs];
+    if blk.len() < 12 {
+        return None;
+    }
     let mut off = 0usize;
-    for (i, (name, inode, ftype)) in entries.iter().enumerate() {
-        let rec = if i + 1 == entries.len() {
-            limit - off
+    for _bl_entry_i in 0..entries.len() {
+        let (name, inode, ftype) = &entries[_bl_entry_i];
+        if name.is_empty()
+            || name.len() > 255
+            || off + 8 + name.len() > blk.len()
+        {
+            return None;
+        }
+        let rec = if _bl_entry_i + 1 == entries.len() {
+            limit.saturating_sub(off)
         } else {
             entry_needed(name.len())
         };
+        if rec > 65535 {
+            return None;
+        }
         wr32(&mut blk, off, *inode);
-        wr16(&mut blk, off + 4, rec as u16);
-        blk[off + 6] = name.len() as u8;
+        wr16(&mut blk, off + 4, (rec & 0xFFFF) as u16);
+        blk[off + 6] = (name.len() & 0xFF) as u8;
         blk[off + 7] = *ftype;
         blk[off + 8..off + 8 + name.len()].copy_from_slice(name);
-        off += rec;
+        off = off.saturating_add(rec).min(limit);
     }
     if entries.is_empty() {
+        if blk.len() < 8 {
+            return None;
+        }
         // One deleted entry spanning the block.
         wr32(&mut blk, 0, 0);
-        wr16(&mut blk, 4, limit as u16);
+        wr16(&mut blk, 4, (limit & 0xFFFF) as u16);
         blk[6] = 0;
         blk[7] = 0;
     }
@@ -2295,10 +3019,28 @@ impl Inner {
         if parent.flags & EXT4_EXTENTS_FL == 0 {
             return Err(FsError::ReadOnly);
         }
+        if name.is_empty() || name.len() > 255 || !self.geometry_ok() {
+            return Err(FsError::InvalidArgument);
+        }
+        if parent.flags & EXT4_INDEX_FL != 0
+            && self.feature_compat & COMPAT_DIR_INDEX == 0
+        {
+            // Indexed inode without the compat feature:
+            // a linear insert would write into the dx
+            // index area of block 0.
+            return Err(FsError::InvalidFilesystem);
+        }
         let bs = self.block_size as usize;
         let has_tail = self.metadata_csum;
         let mut extents = self.extents_of(parent)?;
-        let mut blocks = (parent.size / bs as u64) as u32;
+        let blocks64 = parent.size / bs as u64;
+        if blocks64 > self.blocks_count || blocks64 > 1048576 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        if parent.num == 0 || self.inodes_per_group == 0 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let mut blocks = (blocks64 & 0xFFFF_FFFF) as u32;
         let goal = (parent.num - 1) / self.inodes_per_group;
 
         if parent.flags & EXT4_INDEX_FL != 0
@@ -2323,6 +3065,9 @@ impl Inner {
         }
         // Append a new block.
         let runs = self.reserve_blocks(tx, 1, 1, goal)?;
+        if runs.is_empty() {
+            return Err(FsError::NoSpace);
+        }
         let phys = runs[0].0;
         self.commit_alloc(tx, &runs)?;
         let mut blk = build_leaf(bs, &[(name.to_vec(), child, ftype)], has_tail)
@@ -2344,10 +3089,17 @@ impl Inner {
         phys: u64,
         goal: u32,
     ) -> FsResult<()> {
+        if phys >= self.blocks_count
+            || parent.raw.len() < 100
+            || parent.size.saturating_add(self.block_size as u64)
+                > u32::MAX as u64
+        {
+            return Err(FsError::NoSpace);
+        }
         // Merge into extents.
         if let Some(last) = extents.last_mut() {
-            if last.logical + last.len == logical
-                && last.physical + last.len as u64 == phys
+            if last.logical.saturating_add(last.len) == logical
+                && last.physical.saturating_add(last.len as u64) == phys
                 && last.len < 32768
             {
                 last.len += 1;
@@ -2356,6 +3108,7 @@ impl Inner {
                     logical,
                     physical: phys,
                     len: 1,
+                    uninit: false,
                 });
             }
         } else {
@@ -2363,10 +3116,17 @@ impl Inner {
                 logical,
                 physical: phys,
                 len: 1,
+                uninit: false,
             });
         }
         let mut old_leaves = Vec::new();
-        self.collect_extent_leaves(&parent.raw[40..100], 0, &mut old_leaves)?;
+        let mut leaf_budget: u32 = 262144;
+        self.collect_extent_leaves(
+            &parent.raw[40..100],
+            0,
+            &mut old_leaves,
+            &mut leaf_budget,
+        )?;
         let (i_block, tree_leaves) = self.build_extent_tree(
             tx,
             parent.num,
@@ -2376,22 +3136,30 @@ impl Inner {
             3,
         )?;
         parent.raw[40..100].copy_from_slice(&i_block);
-        parent.size += self.block_size as u64;
-        wr32(&mut parent.raw, 4, parent.size as u32);
-        let data_blocks: u64 = extents.iter().map(|e| e.len as u64).sum();
-        self.set_i_blocks(parent, data_blocks + tree_leaves.len() as u64);
+        parent.size = parent.size.saturating_add(self.block_size as u64);
+        wr32(&mut parent.raw, 4, (parent.size & 0xFFFF_FFFF) as u32);
+        let mut data_blocks: u64 = 0;
+        for _dab_i in 0..extents.len() {
+            data_blocks = data_blocks.saturating_add(extents[_dab_i].len as u64);
+        }
+        self.set_i_blocks(parent, data_blocks.saturating_add(tree_leaves.len() as u64));
         if !old_leaves.is_empty() {
-            let runs: Vec<(u64, u32)> =
-                old_leaves.into_iter().map(|b| (b, 1)).collect();
+            let mut runs: Vec<(u64, u32)> = Vec::new();
+            for _ol_i in 0..old_leaves.len() {
+                runs.push((old_leaves[_ol_i], 1));
+            }
             self.commit_free(tx, &runs)?;
         }
         Ok(())
     }
 
     fn set_i_blocks(&self, inode: &mut InodeInfo, fs_blocks: u64) {
-        let units = fs_blocks * (self.block_size as u64 / 512);
-        wr32(&mut inode.raw, 28, units as u32);
-        wr16(&mut inode.raw, 116, (units >> 32) as u16);
+        if inode.raw.len() < 118 {
+            return;
+        }
+        let units = fs_blocks.saturating_mul(self.block_size as u64 / 512);
+        wr32(&mut inode.raw, 28, (units & 0xFFFF_FFFF) as u32);
+        wr16(&mut inode.raw, 116, ((units >> 32) & 0xFFFF) as u16);
     }
 
     fn dir_insert_indexed(
@@ -2420,11 +3188,14 @@ impl Inner {
             return Err(FsError::InvalidFilesystem);
         }
         let indirect_levels = root_blk[30];
+        if indirect_levels > 5 {
+            return Err(FsError::InvalidFilesystem);
+        }
         // Path of (physical block, entries offset) index nodes.
         let mut path: Vec<(u64, usize)> = vec![(root_phys, 32)];
         let mut node_blk = root_blk;
         let mut node_off = 32usize;
-        for _ in 0..indirect_levels {
+        for _dx_level in 0..indirect_levels {
             let leaf_logical = dx_lookup(&node_blk, node_off, hash);
             let phys =
                 Self::map_block(extents, leaf_logical).ok_or(FsError::IoError)?;
@@ -2449,22 +3220,27 @@ impl Inner {
             return Err(FsError::NoSpace);
         }
         let entries = parse_dir_entries_raw(&leaf_blk);
-        let mut hashed: Vec<(u32, Vec<u8>, u32, u8)> = entries
-            .into_iter()
-            .map(|e| {
-                let (h, _) = dir_hash(
-                    self.hash_version,
-                    self.hash_signed,
-                    self.hash_seed,
-                    &e.name,
-                );
-                (h, e.name, e.inode, e.ftype)
-            })
-            .collect();
+        let mut hashed: Vec<(u32, Vec<u8>, u32, u8)> = Vec::new();
+        for _dxh_i in 0..entries.len() {
+            let e = &entries[_dxh_i];
+            let (h, _) = dir_hash(
+                self.hash_version,
+                self.hash_signed,
+                self.hash_seed,
+                &e.name,
+            );
+            hashed.push((h, e.name.clone(), e.inode, e.ftype));
+        }
         hashed.sort_by_key(|(h, _, _, _)| *h);
+        if hashed.len() < 2 {
+            return Err(FsError::NoSpace);
+        }
         // Split near the middle at a hash boundary.
-        let mut split = hashed.len() / 2;
-        while split < hashed.len() && hashed[split].0 == hashed[split - 1].0 {
+        let mut split = (hashed.len() / 2).max(1);
+        for _dxs_step in 0..hashed.len() {
+            if split >= hashed.len() || hashed[split].0 != hashed[split - 1].0 {
+                break;
+            }
             split += 1;
         }
         if split >= hashed.len() {
@@ -2474,17 +3250,20 @@ impl Inner {
         }
         let new_hash = hashed[split].0;
         let (old_entries, new_entries) = hashed.split_at(split);
-        let to_tuples = |v: &[(u32, Vec<u8>, u32, u8)]| {
-            v.iter()
-                .map(|(_, n, i, t)| (n.clone(), *i, *t))
-                .collect::<Vec<_>>()
-        };
+        let mut old_tuples: Vec<(Vec<u8>, u32, u8)> = Vec::new();
+        for _dxt_old_i in 0..old_entries.len() {
+            let e = &old_entries[_dxt_old_i];
+            old_tuples.push((e.1.clone(), e.2, e.3));
+        }
+        let mut new_tuples: Vec<(Vec<u8>, u32, u8)> = Vec::new();
+        for _dxt_new_i in 0..new_entries.len() {
+            let e = &new_entries[_dxt_new_i];
+            new_tuples.push((e.1.clone(), e.2, e.3));
+        }
         let mut old_blk =
-            build_leaf(bs, &to_tuples(old_entries), has_tail)
-                .ok_or(FsError::NoSpace)?;
+            build_leaf(bs, &old_tuples, has_tail).ok_or(FsError::NoSpace)?;
         let mut new_blk =
-            build_leaf(bs, &to_tuples(new_entries), has_tail)
-                .ok_or(FsError::NoSpace)?;
+            build_leaf(bs, &new_tuples, has_tail).ok_or(FsError::NoSpace)?;
         // Insert the new entry into whichever half its hash wants.
         let target_new = hash >= new_hash;
         let inserted = if target_new {
@@ -2497,6 +3276,9 @@ impl Inner {
         }
         // Allocate the new leaf block, append to the directory.
         let runs = self.reserve_blocks(tx, 1, 1, goal)?;
+        if runs.is_empty() {
+            return Err(FsError::NoSpace);
+        }
         let new_phys = runs[0].0;
         self.commit_alloc(tx, &runs)?;
         let new_logical = *blocks;
@@ -2507,12 +3289,14 @@ impl Inner {
         // Index entry into the parent node, keeping hash order.
         let (node_phys, node_entries_off) = *path.last().unwrap();
         let mut node = self.tx_read_block(tx, node_phys)?;
-        dx_insert(&mut node, node_entries_off, new_hash, new_logical);
+        if !dx_insert(&mut node, node_entries_off, new_hash, new_logical) {
+            return Err(FsError::NoSpace);
+        }
         self.dx_block_csum(parent, &mut node, node_entries_off);
         tx.stage(3, node_phys, node);
         // Grow the directory (size/extents/i_blocks on parent).
         self.dir_append_block(tx, parent, extents, new_logical, new_phys, goal)?;
-        *blocks += 1;
+        *blocks = blocks.saturating_add(1);
         Ok(())
     }
 
@@ -2526,24 +3310,39 @@ impl Inner {
         if parent.flags & EXT4_EXTENTS_FL == 0 {
             return Err(FsError::ReadOnly);
         }
+        if !self.geometry_ok() {
+            return Err(FsError::InvalidFilesystem);
+        }
         let extents = self.extents_of(parent)?;
-        let blocks = (parent.size / self.block_size as u64) as u32;
+        let blocks64 = parent.size / self.block_size as u64;
+        if blocks64 > self.blocks_count || blocks64 > 1048576 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let blocks = (blocks64 & 0xFFFF_FFFF) as u32;
         for logical in 0..blocks {
             let Some(phys) = Self::map_block(&extents, logical) else {
                 continue;
             };
             let mut blk = self.tx_read_block(tx, phys)?;
             let entries = parse_dir_entries_raw(&blk);
-            for (idx, e) in entries.iter().enumerate() {
+            for idx in 0..entries.len() {
+                let e = &entries[idx];
                 if e.name != name {
                     continue;
                 }
-                if idx == 0 || entries[idx - 1].off + entries[idx - 1].rec_len != e.off {
+                if idx == 0 || entries[idx - 1].off.saturating_add(entries[idx - 1].rec_len) != e.off {
+                    if e.off.saturating_add(4) > blk.len() {
+                        return Err(FsError::InvalidFilesystem);
+                    }
                     // First entry in block (or gap): mark deleted.
                     wr32(&mut blk, e.off, 0);
                 } else {
                     let prev = &entries[idx - 1];
-                    wr16(&mut blk, prev.off + 4, (prev.rec_len + e.rec_len) as u16);
+                    let merged = prev.rec_len.saturating_add(e.rec_len);
+                    if prev.off.saturating_add(6) > blk.len() || merged > u16::MAX as usize {
+                        return Err(FsError::InvalidFilesystem);
+                    }
+                    wr16(&mut blk, prev.off + 4, (merged & 0xFFFF) as u16);
                 }
                 self.dir_block_csum(parent, &mut blk);
                 tx.stage(3, phys, blk);
@@ -2557,16 +3356,28 @@ impl Inner {
 /// dx index node: entries at `off`, entry 0 overlays countlimit
 /// (limit u16, count u16 in the hash field; block = first leaf).
 fn dx_countlimit(blk: &[u8], off: usize) -> (u16, u16) {
+    if off.saturating_add(4) > blk.len() {
+        return (0, 0);
+    }
     (rd16(blk, off), rd16(blk, off + 2))
 }
 
 fn dx_lookup(blk: &[u8], off: usize, hash: u32) -> u32 {
+    if off.saturating_add(8) > blk.len() {
+        return 0;
+    }
     let (_, count) = dx_countlimit(blk, off);
+    // A crafted count must not walk past the block.
+    let max_entries = blk.len().saturating_sub(off) / 8;
+    let count = (count as usize).min(max_entries);
     let mut block = rd32(blk, off + 4);
-    for i in 1..count as usize {
-        let h = rd32(blk, off + i * 8) & !1;
+    for _dxl_i in 0..count {
+        if _dxl_i == 0 {
+            continue;
+        }
+        let h = rd32(blk, off + _dxl_i * 8) & !1;
         if hash >= h {
-            block = rd32(blk, off + i * 8 + 4);
+            block = rd32(blk, off + _dxl_i * 8 + 4);
         } else {
             break;
         }
@@ -2574,19 +3385,31 @@ fn dx_lookup(blk: &[u8], off: usize, hash: u32) -> u32 {
     block
 }
 
-fn dx_insert(blk: &mut [u8], off: usize, hash: u32, block: u32) {
+fn dx_insert(blk: &mut [u8], off: usize, hash: u32, block: u32) -> bool {
     let (limit, count) = dx_countlimit(blk, off);
-    debug_assert!(count < limit);
+    if count >= limit
+        || off
+            .saturating_add((count as usize).saturating_add(1) * 8)
+            > blk.len()
+    {
+        return false;
+    }
     let mut pos = count as usize;
-    for i in 1..count as usize {
-        if hash < (rd32(blk, off + i * 8) & !1) {
-            pos = i;
+    for _dxi_pos_i in 0..count as usize {
+        if _dxi_pos_i == 0 {
+            continue;
+        }
+        if hash < (rd32(blk, off + _dxi_pos_i * 8) & !1) {
+            pos = _dxi_pos_i;
             break;
         }
     }
     // Shift entries pos..count up by one.
     let mut i = count as usize;
-    while i > pos {
+    for _dxi_step in 0..=count {
+        if i <= pos {
+            break;
+        }
         let src = off + (i - 1) * 8;
         let dst = off + i * 8;
         if i - 1 == 0 {
@@ -2610,18 +3433,22 @@ fn dx_insert(blk: &mut [u8], off: usize, hash: u32, block: u32) {
         wr32(blk, off + pos * 8, hash);
         wr32(blk, off + pos * 8 + 4, block);
     }
-    wr16(blk, off + 2, count + 1);
+    wr16(blk, off + 2, count.saturating_add(1));
+    true
 }
 
 // ---- write operations ---------------------------------------------------
 impl Inner {
     fn new_inode_raw(&self, mode: u16, uid: u32, gid: u32, links: u16) -> Vec<u8> {
         let mut raw = vec![0u8; self.inode_size as usize];
+        if raw.len() < 128 {
+            return raw;
+        }
         wr16(&mut raw, 0, mode);
-        wr16(&mut raw, 2, uid as u16);
-        wr16(&mut raw, 24, gid as u16);
-        wr16(&mut raw, 120, (uid >> 16) as u16);
-        wr16(&mut raw, 122, (gid >> 16) as u16);
+        wr16(&mut raw, 2, (uid & 0xFFFF) as u16);
+        wr16(&mut raw, 24, (gid & 0xFFFF) as u16);
+        wr16(&mut raw, 120, ((uid >> 16) & 0xFFFF) as u16);
+        wr16(&mut raw, 122, ((gid >> 16) & 0xFFFF) as u16);
         wr16(&mut raw, 26, links);
         wr32(&mut raw, 32, EXT4_EXTENTS_FL);
         let now = now_unix();
@@ -2630,8 +3457,10 @@ impl Inner {
         set_time(&mut raw, 8, extra.map(|o| o + 8), now); // atime
         set_time(&mut raw, 16, extra, now); // mtime (extra at 136)
         if self.inode_size > 128 {
-            let extra_isize = (self.inode_size - 128).min(32) as u16;
-            wr16(&mut raw, 128, extra_isize);
+            let extra_isize = ((self.inode_size - 128).min(32) & 0xFFFF) as u16;
+            if raw.len() >= 130 {
+                wr16(&mut raw, 128, extra_isize);
+            }
             if self.inode_size >= 152 {
                 set_time(&mut raw, 144, Some(148), now); // crtime
             }
@@ -2643,6 +3472,9 @@ impl Inner {
     }
 
     fn touch(&self, inode: &mut InodeInfo) {
+        if inode.raw.len() < 128 {
+            return;
+        }
         let now = now_unix();
         let extra = if self.inode_size > 128 { Some(132) } else { None };
         set_time(&mut inode.raw, 12, extra.map(|o| o + 4), now);
@@ -2650,27 +3482,37 @@ impl Inner {
     }
 
     fn write_file_inner(&mut self, path: &str, data: &[u8]) -> FsResult<()> {
+        if path.len() > MAX_PATH {
+            return Err(FsError::InvalidArgument);
+        }
         if data.len() as u64 > MAX_WRITE_FILE {
             return Err(FsError::NoSpace);
         }
         self.begin_write()?;
-        let mut tx = Tx::new();
+        let mut tx = Tx::new(self.sb.clone());
         let result = self.write_file_tx(&mut tx, path, data);
         self.finish_write(&mut tx, result)
     }
 
     fn write_file_tx(&mut self, tx: &mut Tx, path: &str, data: &[u8]) -> FsResult<()> {
+        if !valid_block_size(self.block_size)
+            || data.len() as u64 > MAX_WRITE_FILE
+        {
+            return Err(FsError::InvalidFilesystem);
+        }
         let bs = self.block_size as usize;
         let (mut parent, name) = self.resolve_parent(path)?;
+        if parent.num == 0 || self.inodes_per_group == 0 {
+            return Err(FsError::InvalidFilesystem);
+        }
         let existing = self.lookup_in(&parent, name.as_bytes())?;
         let goal = (parent.num - 1) / self.inodes_per_group;
-        let nblocks = (data.len() as u64).div_ceil(bs as u64) as u32;
+        let nblocks = ((data.len() as u64).div_ceil(bs as u64) & 0xFFFF_FFFF) as u32;
 
-        // Reserve data blocks (runs become extents; cap runs so a
-        // depth-1 tree can hold them).
-        let max_runs = ((bs - 16) / 12) * 4;
-        let runs = self.reserve_blocks(tx, nblocks, max_runs, goal)?;
-
+        // Check/collect the existing inode before
+        // reserving anything: refusing an overwrite
+        // (directory, symlink, inline-data, triple
+        // indirect) must not consume reservations.
         let (inode_num, mut inode, old_blocks) = match existing {
             Some(num) => {
                 let inode = self.read_inode(num)?;
@@ -2687,6 +3529,9 @@ impl Inner {
             None => {
                 let num = self.reserve_inode(tx, goal)?;
                 let raw = self.new_inode_raw(0o100_644, parent.uid, parent.gid, 1);
+                if raw.len() < 128 {
+                    return Err(FsError::InvalidFilesystem);
+                }
                 let inode = InodeInfo {
                     num,
                     mode: 0o100_644,
@@ -2702,24 +3547,37 @@ impl Inner {
             }
         };
 
+        if inode.raw.len() < 128 || parent.raw.len() < 128 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        // Reserve data blocks (runs become extents; cap
+        // runs so a depth-1 tree can hold them).
+        let max_runs = ((bs - 16) / 12) * 4;
+        let runs = self.reserve_blocks(tx, nblocks, max_runs, goal)?;
+
         // Phase 1: write data blocks directly, then flush.
         let mut extents: Vec<Extent> = Vec::new();
         let mut logical = 0u32;
         let mut offset = 0usize;
-        for &(start, len) in &runs {
+        for _wf_run_i in 0..runs.len() {
+            let (start, len) = runs[_wf_run_i];
             extents.push(Extent {
                 logical,
                 physical: start,
                 len,
+                uninit: false,
             });
-            for i in 0..len {
+            for _wf_block_i in 0..len {
                 let mut blk = vec![0u8; bs];
-                let chunk = (data.len() - offset).min(bs);
+                let chunk = data.len().saturating_sub(offset).min(bs);
+                if offset + chunk > data.len() || chunk > blk.len() {
+                    return Err(FsError::InvalidFilesystem);
+                }
                 blk[..chunk].copy_from_slice(&data[offset..offset + chunk]);
-                self.write_block(start + i as u64, &blk)?;
+                self.write_block(start.saturating_add(_wf_block_i as u64), &blk)?;
                 offset += chunk;
             }
-            logical += len;
+            logical = logical.saturating_add(len);
         }
         // Extent tree leaves are also phase-1 data (leaf_phase 0),
         // but build_extent_tree commits their bitmap allocation
@@ -2742,11 +3600,16 @@ impl Inner {
 
         // Phase 3: inode + parent dir entry.
         inode.raw[40..100].copy_from_slice(&i_block);
-        inode.flags |= EXT4_EXTENTS_FL;
+        // Plaintext extent file now: a preserved
+        // ENCRYPT_FL would mark the new data encrypted
+        // and INDEX_FL belongs only on directories.
+        inode.flags = (inode.flags | EXT4_EXTENTS_FL)
+            & !EXT4_ENCRYPT_FL
+            & !EXT4_INDEX_FL;
         wr32(&mut inode.raw, 32, inode.flags);
         inode.size = data.len() as u64;
-        wr32(&mut inode.raw, 4, inode.size as u32);
-        wr32(&mut inode.raw, 108, (inode.size >> 32) as u32);
+        wr32(&mut inode.raw, 4, (inode.size & 0xFFFF_FFFF) as u32);
+        wr32(&mut inode.raw, 108, ((inode.size >> 32) & 0xFFFF_FFFF) as u32);
         self.set_i_blocks(&mut inode, nblocks as u64 + tree_leaves.len() as u64);
         self.touch(&mut inode);
         self.stage_inode(tx, inode_num, &inode.raw)?;
@@ -2765,7 +3628,40 @@ impl Inner {
 
     fn delete_inner(&mut self, path: &str, want_dir: bool) -> FsResult<()> {
         self.begin_write()?;
-        let mut tx = Tx::new();
+        let mut tx = Tx::new(self.sb.clone());
+        let result = self.delete_tx(&mut tx, path, want_dir);
+        self.finish_write(&mut tx, result)
+    }
+
+    /// Delete whatever the final component is, without
+    /// following a final symlink: deleting a link
+    /// removes the link (fast or slow, to a file or a
+    /// directory), never its target.
+    fn delete_any_inner(&mut self, path: &str) -> FsResult<()> {
+        if path.len() > MAX_PATH {
+            return Err(FsError::InvalidArgument);
+        }
+        self.begin_write()?;
+        let mut tx = Tx::new(self.sb.clone());
+        let want_dir = match self.resolve_parent(path) {
+            Ok((parent, name)) => match self.lookup_in(&parent, name.as_bytes()) {
+                Ok(Some(num)) => match self.read_inode(num) {
+                    Ok(child) => child.is_dir(),
+                    Err(e) => {
+                        return self.finish_write(&mut tx, Err(e));
+                    }
+                },
+                Ok(None) => {
+                    return self.finish_write(&mut tx, Err(FsError::NotFound));
+                }
+                Err(e) => {
+                    return self.finish_write(&mut tx, Err(e));
+                }
+            },
+            Err(e) => {
+                return self.finish_write(&mut tx, Err(e));
+            }
+        };
         let result = self.delete_tx(&mut tx, path, want_dir);
         self.finish_write(&mut tx, result)
     }
@@ -2776,6 +3672,13 @@ impl Inner {
             .lookup_in(&parent, name.as_bytes())?
             .ok_or(FsError::NotFound)?;
         let mut child = self.read_inode(child_num)?;
+        if child_num == 0
+            || self.inodes_per_group == 0
+            || parent.raw.len() < 128
+            || child.raw.len() < 128
+        {
+            return Err(FsError::InvalidFilesystem);
+        }
         if want_dir != child.is_dir() {
             return Err(if child.is_dir() {
                 FsError::IsDirectory
@@ -2795,6 +3698,9 @@ impl Inner {
         if child.is_dir() {
             parent.links = parent.links.saturating_sub(1);
             wr16(&mut parent.raw, 26, parent.links);
+            if self.inodes_per_group == 0 {
+                return Err(FsError::InvalidFilesystem);
+            }
             let group = (child_num - 1) / self.inodes_per_group;
             self.gd_used_dirs(tx, group, -1)?;
         }
@@ -2808,9 +3714,12 @@ impl Inner {
         if child.links == 0 {
             // Zero the inode (mode 0, dtime set) and free everything.
             let mut raw = child.raw.clone();
+            if raw.len() < 128 {
+                return Err(FsError::InvalidFilesystem);
+            }
             wr16(&mut raw, 0, 0);
             wr16(&mut raw, 26, 0);
-            wr32(&mut raw, 20, now_unix() as u32); // dtime
+            wr32(&mut raw, 20, (now_unix() & 0xFFFF_FFFF) as u32); // dtime
             self.stage_inode(tx, child_num, &raw)?;
             self.commit_free(tx, &blocks)?;
             self.commit_free_inode(tx, child_num)?;
@@ -2823,26 +3732,44 @@ impl Inner {
     }
 
     fn create_dir_inner(&mut self, path: &str) -> FsResult<()> {
+        if path.len() > MAX_PATH {
+            return Err(FsError::InvalidArgument);
+        }
         self.begin_write()?;
-        let mut tx = Tx::new();
+        let mut tx = Tx::new(self.sb.clone());
         let result = self.create_dir_tx(&mut tx, path);
         self.finish_write(&mut tx, result)
     }
 
     fn create_dir_tx(&mut self, tx: &mut Tx, path: &str) -> FsResult<()> {
+        if !valid_block_size(self.block_size) {
+            return Err(FsError::InvalidFilesystem);
+        }
         let bs = self.block_size as usize;
         let (mut parent, name) = self.resolve_parent(path)?;
+        if parent.num == 0
+            || self.inodes_per_group == 0
+            || parent.raw.len() < 128
+        {
+            return Err(FsError::InvalidFilesystem);
+        }
         if self.lookup_in(&parent, name.as_bytes())?.is_some() {
             return Err(FsError::AlreadyExists);
         }
         let goal = (parent.num - 1) / self.inodes_per_group;
         let inode_num = self.reserve_inode(tx, goal)?;
         let runs = self.reserve_blocks(tx, 1, 1, goal)?;
+        if runs.is_empty() {
+            return Err(FsError::NoSpace);
+        }
         let phys = runs[0].0;
         self.commit_alloc(tx, &runs)?;
         self.commit_alloc_inode(tx, inode_num)?;
 
         let raw = self.new_inode_raw(0o040_755, parent.uid, parent.gid, 2);
+        if raw.len() < 128 {
+            return Err(FsError::InvalidFilesystem);
+        }
         let mut inode = InodeInfo {
             num: inode_num,
             mode: 0o040_755,
@@ -2858,24 +3785,31 @@ impl Inner {
             logical: 0,
             physical: phys,
             len: 1,
+            uninit: false,
         }];
         let (i_block, _) =
             self.build_extent_tree(tx, inode_num, inode.generation, &extents, goal, 3)?;
         inode.raw[40..100].copy_from_slice(&i_block);
-        wr32(&mut inode.raw, 4, bs as u32);
+        wr32(&mut inode.raw, 4, (bs as u64 & 0xFFFF_FFFF) as u32);
         self.set_i_blocks(&mut inode, 1);
         self.stage_inode(tx, inode_num, &inode.raw)?;
 
         // Directory block: "." and ".." plus checksum tail.
         let limit = if self.metadata_csum { bs - 12 } else { bs };
+        if limit < 12 || limit > 65535 {
+            return Err(FsError::InvalidFilesystem);
+        }
         let mut blk = vec![0u8; bs];
+        if blk.len() < 22 {
+            return Err(FsError::InvalidFilesystem);
+        }
         wr32(&mut blk, 0, inode_num);
         wr16(&mut blk, 4, 12);
         blk[6] = 1;
         blk[7] = FT_DIR;
         blk[8] = b'.';
         wr32(&mut blk, 12, parent.num);
-        wr16(&mut blk, 16, (limit - 12) as u16);
+        wr16(&mut blk, 16, ((limit - 12) & 0xFFFF) as u16);
         blk[18] = 2;
         blk[19] = FT_DIR;
         blk[20] = b'.';
@@ -2884,7 +3818,10 @@ impl Inner {
         tx.stage(3, phys, blk);
 
         self.dir_insert(tx, &mut parent, name.as_bytes(), inode_num, FT_DIR)?;
-        parent.links += 1;
+        if parent.raw.len() < 28 || inode_num == 0 || self.inodes_per_group == 0 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        parent.links = parent.links.saturating_add(1);
         wr16(&mut parent.raw, 26, parent.links);
         self.touch(&mut parent);
         self.stage_inode(tx, parent.num, &parent.raw)?;
@@ -2894,8 +3831,11 @@ impl Inner {
     }
 
     fn rename_inner(&mut self, src: &str, dst: &str) -> FsResult<()> {
+        if src.len() > MAX_PATH || dst.len() > MAX_PATH {
+            return Err(FsError::InvalidArgument);
+        }
         self.begin_write()?;
-        let mut tx = Tx::new();
+        let mut tx = Tx::new(self.sb.clone());
         let result = self.rename_tx(&mut tx, src, dst);
         self.finish_write(&mut tx, result)
     }
@@ -2906,7 +3846,7 @@ impl Inner {
         let child_num = self
             .lookup_in(&src_parent, src_name.as_bytes())?
             .ok_or(FsError::NotFound)?;
-        let child = self.read_inode(child_num)?;
+        let mut child = self.read_inode(child_num)?;
         if child.is_dir() && src_parent.num != dst_parent.num {
             // Cross-directory dir rename needs ".." + link-count
             // surgery; refused honestly for now.
@@ -2918,9 +3858,15 @@ impl Inner {
         let ftype = match child.mode & S_IFMT {
             S_IFDIR => FT_DIR,
             S_IFLNK => FT_SYMLINK,
+            S_IFCHR => FT_CHAR,
+            S_IFBLK => FT_BLOCK,
+            S_IFIFO => FT_FIFO,
+            S_IFSOCK => FT_SOCKET,
             _ => FT_REG,
         };
         self.dir_remove(tx, &src_parent, src_name.as_bytes())?;
+        self.touch(&mut child);
+        self.stage_inode(tx, child_num, &child.raw)?;
         // Re-read dst parent if it is the same dir (staged changes
         // are visible through tx_read_block in dir_insert).
         self.dir_insert(tx, &mut dst_parent, dst_name.as_bytes(), child_num, ftype)?;
@@ -2939,9 +3885,9 @@ impl Ext4Fs {
         self.inner.lock().write_file_inner(path, data)
     }
     pub fn delete_file(&self, path: &str) -> FsResult<()> {
-        // Accept files and empty directories (shell `rm`).
-        let is_dir = self.is_dir(path);
-        self.inner.lock().delete_inner(path, is_dir)
+        // Accept files, empty directories and symlinks
+        // (shell `rm`); a final symlink is not followed.
+        self.inner.lock().delete_any_inner(path)
     }
     pub fn create_dir(&self, path: &str) -> FsResult<()> {
         self.inner.lock().create_dir_inner(path)

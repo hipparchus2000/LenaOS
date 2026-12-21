@@ -104,6 +104,13 @@ pub fn set_wake_armed(on: bool) {
             WAKE_ARMED.store(false, Ordering::Relaxed);
             return;
         }
+        // Round 36: store the flag here too. The accessibility
+        // layer also sets it back (load_privacy), but arming
+        // must not depend on that round-trip: capture_allowed
+        // requires wake_armed() AND WakeWord mode, so a setter
+        // that only logged ARMED left background capture
+        // refused while reporting success.
+        WAKE_ARMED.store(true, Ordering::Relaxed);
         println!("[privacy] wake word ARMED: template spotter watches capture windows for the wake phrase (mute wins)");
     } else {
         WAKE_ARMED.store(false, Ordering::Relaxed);
@@ -155,7 +162,13 @@ pub fn note_capture_stop() {
 pub fn privacy_report() -> String {
     format!(
         "microphone {}, wake word {}, capturing now {}, captures started {}, refused {}; background listening: {}",
-        if mic_muted() { "MUTED" } else { "explicit-only" },
+        if mic_muted() {
+            "MUTED"
+        } else if wake_armed() {
+            "unmuted (wake-word armed)"
+        } else {
+            "explicit-only"
+        },
         if wake_armed() { "armed (template spotter watching capture windows)" } else { "off" },
         capture_active(),
         CAPTURES_STARTED.load(Ordering::Relaxed),
@@ -229,19 +242,37 @@ pub fn validate_nvram(text: &[u8]) -> Result<usize, &'static str> {
     let s = core::str::from_utf8(text).map_err(|_| "nvram not UTF-8")?;
     let mut params = 0usize;
     let mut have_mac = false;
+    let mut seen: Vec<String> = Vec::new();
     for line in s.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let (k, v) = line.split_once('=').ok_or("nvram line without '='")?;
-        if k.is_empty() || k.len() > 64 || v.len() > 256 {
+        let (k, v) = (k.trim(), v.trim());
+        if k.is_empty()
+            || k.len() > 64
+            || v.len() > 256
+            || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || v.chars().any(|c| c.is_control())
+        {
             return Err("nvram key/value out of bounds");
         }
-        if k == "macaddr" {
-            have_mac = parse_mac(v.trim()).is_some();
+        // Round 36: duplicate keys are ambiguous (firmware
+        // takes first or last unpredictably) and a later
+        // invalid macaddr= used to silently clear an earlier
+        // valid one. Both refuse now.
+        if seen.iter().any(|s| s == k) {
+            return Err("nvram duplicate key");
         }
-        params += 1;
+        seen.push(k.to_string());
+        if k == "macaddr" {
+            if parse_mac(v).is_none() {
+                return Err("nvram macaddr invalid");
+            }
+            have_mac = true;
+        }
+        params = params.saturating_add(1);
     }
     if params == 0 {
         return Err("nvram has no parameters");
@@ -263,6 +294,10 @@ pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
         *slot = u8::from_str_radix(p, 16).ok()?;
     }
     if parts.next().is_some() {
+        return None;
+    }
+    // Round 36: not a usable station address.
+    if out == [0; 6] || out == [0xFF; 6] || out[0] & 1 != 0 {
         return None;
     }
     Some(out)
@@ -314,23 +349,119 @@ pub fn wifi_assessment() -> Vec<String> {
 // =====================================================================
 
 pub fn hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{:02x}", b));
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    // Counted loop (invariant in proofs/Invariants.antt,
+    // permissions hex shape); saturating capacity hint.
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
     }
-    s
+    out
 }
 
-pub fn base64_encode(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+fn base64_char(idx: usize) -> &'static str
+{
+    match idx {
+        0 => "A",
+        1 => "B",
+        2 => "C",
+        3 => "D",
+        4 => "E",
+        5 => "F",
+        6 => "G",
+        7 => "H",
+        8 => "I",
+        9 => "J",
+        10 => "K",
+        11 => "L",
+        12 => "M",
+        13 => "N",
+        14 => "O",
+        15 => "P",
+        16 => "Q",
+        17 => "R",
+        18 => "S",
+        19 => "T",
+        20 => "U",
+        21 => "V",
+        22 => "W",
+        23 => "X",
+        24 => "Y",
+        25 => "Z",
+        26 => "a",
+        27 => "b",
+        28 => "c",
+        29 => "d",
+        30 => "e",
+        31 => "f",
+        32 => "g",
+        33 => "h",
+        34 => "i",
+        35 => "j",
+        36 => "k",
+        37 => "l",
+        38 => "m",
+        39 => "n",
+        40 => "o",
+        41 => "p",
+        42 => "q",
+        43 => "r",
+        44 => "s",
+        45 => "t",
+        46 => "u",
+        47 => "v",
+        48 => "w",
+        49 => "x",
+        50 => "y",
+        51 => "z",
+        52 => "0",
+        53 => "1",
+        54 => "2",
+        55 => "3",
+        56 => "4",
+        57 => "5",
+        58 => "6",
+        59 => "7",
+        60 => "8",
+        61 => "9",
+        62 => "+",
+        63 => "/",
+        _ => "=",
+    }
+}
+
+pub fn base64_encode(data: &[u8]) -> String
+{
+    // Counted loop (tls-server base64 shape): same output
+    // as chunks(3), invariant length out = i * 4 stateable.
+    // Saturating group count: a data length within 2 of
+    // usize::MAX is infeasible, and saturation keeps the
+    // arithmetic total there instead of wrapping.
+    let n = data.len().saturating_add(2) / 3;
     let mut out = String::new();
-    for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(T[(n >> 18) as usize & 63] as char);
-        out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    for i in 0..n {
+        let start = i.saturating_mul(3);
+        let b = [
+            *data.get(start).unwrap_or(&0) as u32,
+            *data.get(start.saturating_add(1)).unwrap_or(&0) as u32,
+            *data.get(start.saturating_add(2)).unwrap_or(&0) as u32,
+        ];
+        let chunk_len = data.len().saturating_sub(start).min(3);
+        let v = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push_str(base64_char((v >> 18) as usize & 63));
+        out.push_str(base64_char((v >> 12) as usize & 63));
+        if chunk_len > 1 {
+            out.push_str(base64_char((v >> 6) as usize & 63));
+        } else {
+            out.push_str("=");
+        }
+        if chunk_len > 2 {
+            out.push_str(base64_char(v as usize & 63));
+        } else {
+            out.push_str("=");
+        }
     }
     out
 }
@@ -352,7 +483,7 @@ pub fn xml_unescape(s: &str) -> String {
             rest = &rest[pos + 1..];
             continue;
         }
-        match &tail[1..semi] {
+        match tail.get(1..semi).unwrap_or("") {
             "amp" => out.push('&'),
             "lt" => out.push('<'),
             "gt" => out.push('>'),
@@ -361,14 +492,20 @@ pub fn xml_unescape(s: &str) -> String {
             other => {
                 if let Some(num) = other.strip_prefix("#x").or_else(|| other.strip_prefix("#X")) {
                     if let Ok(n) = u32::from_str_radix(num, 16) {
+                        // Round 36: no NUL/control injection
+                        // via numeric entities (tab/LF/CR ok).
                         if let Some(c) = char::from_u32(n) {
-                            out.push(c);
+                            if !c.is_control() || matches!(c, '\t' | '\n' | '\r') {
+                                out.push(c);
+                            }
                         }
                     }
                 } else if let Some(num) = other.strip_prefix('#') {
                     if let Ok(n) = num.parse::<u32>() {
                         if let Some(c) = char::from_u32(n) {
-                            out.push(c);
+                            if !c.is_control() || matches!(c, '\t' | '\n' | '\r') {
+                                out.push(c);
+                            }
                         }
                     }
                 } else {
@@ -412,7 +549,7 @@ fn ical_lines(text: &str) -> Vec<String> {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         if (line.starts_with(' ') || line.starts_with('\t')) && !out.is_empty() {
             let last = out.last_mut().unwrap();
-            last.push_str(&line[1..]);
+            last.push_str(line.get(1..).unwrap_or(""));
         } else if !line.is_empty() {
             out.push(line.to_string());
         }
@@ -500,9 +637,9 @@ pub fn parse_caldav_multistatus(xml: &str) -> Vec<(String, String, String)> {
         // Find <[prefix:]local ...>text</[prefix:]local> at/after `from`.
         let mut search = from;
         loop {
-            let lt = xml[search..].find('<')? + search;
-            let gt = xml[lt..].find('>')? + lt;
-            let inside = &xml[lt + 1..gt];
+            let lt = xml.get(search..)?.find('<')?.saturating_add(search);
+            let gt = xml.get(lt..)?.find('>')?.saturating_add(lt);
+            let inside = xml.get(lt.saturating_add(1)..gt).unwrap_or("");
             let name = inside.split_whitespace().next().unwrap_or("");
             let lname = name.rsplit(':').next().unwrap_or(name);
             if lname == local && !inside.starts_with('/') {
@@ -510,14 +647,24 @@ pub fn parse_caldav_multistatus(xml: &str) -> Vec<(String, String, String)> {
                     return Some((String::new(), gt + 1));
                 }
                 // CDATA?
-                let rest = &xml[gt + 1..];
+                let rest = xml.get(gt.saturating_add(1)..).unwrap_or("");
                 if let Some(cdata) = rest.strip_prefix("<![CDATA[") {
                     let end = cdata.find("]]>")?;
                     return Some((cdata[..end].to_string(), gt + 1 + 9 + end + 3));
                 }
+                // Round 36: the close tag must be exactly
+                // this name (</D:hrefx> must not close href).
                 let close = format!("</{}", name);
-                let end = rest.find(&close)?;
-                return Some((xml_unescape(&rest[..end]), gt + 1 + end));
+                let mut from = 0usize;
+                let end = loop {
+                    let p = rest.get(from..)?.find(&close)?.saturating_add(from);
+                    let after = rest.get(p.saturating_add(close.len())..).unwrap_or("").chars().next();
+                    if matches!(after, Some('>') | Some(' ') | Some('\t') | Some('\r') | Some('\n')) {
+                        break p;
+                    }
+                    from = p + close.len();
+                };
+                return Some((xml_unescape(rest.get(..end).unwrap_or("")), gt.saturating_add(1).saturating_add(end)));
             }
             search = gt + 1;
             if search >= xml.len() {
@@ -549,6 +696,26 @@ pub fn parse_caldav_multistatus(xml: &str) -> Vec<(String, String, String)> {
     out
 }
 
+/// Escape a value for a double-quoted XML attribute.
+/// Round 36: caldav_query_body interpolated start/end raw,
+/// so a quote in either broke out of the attribute and
+/// injected arbitrary XML into the REPORT body.
+fn xml_escape_attr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// CalDAV calendar-query REPORT body for a time range
 /// (UTC iCalendar timestamps). Depth: 1 is set by caller.
 pub fn caldav_query_body(start_utc: &str, end_utc: &str) -> String {
@@ -559,7 +726,8 @@ pub fn caldav_query_body(start_utc: &str, end_utc: &str) -> String {
          <C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"VEVENT\">\n\
          <C:time-range start=\"{}\" end=\"{}\"/>\n\
          </C:comp-filter></C:comp-filter></C:filter></C:calendar-query>\n",
-        start_utc, end_utc
+        xml_escape_attr(start_utc),
+        xml_escape_attr(end_utc)
     )
 }
 
@@ -569,12 +737,12 @@ pub fn caldav_query_body(start_utc: &str, end_utc: &str) -> String {
 /// Returns (added, updated, removed). Pure: the caller owns
 /// persistence, so this is fixture-testable.
 pub fn merge_cal_events(local: &mut Vec<CalEvent>, fetched: Vec<CalEvent>) -> (usize, usize, usize) {
-    let (mut added, mut updated, mut removed) = (0, 0, 0);
+    let (mut added, mut updated, mut removed) = (0usize, 0usize, 0usize);
     for ev in fetched {
         if ev.deleted {
             let before = local.len();
             local.retain(|e| e.uid != ev.uid);
-            removed += before - local.len();
+            removed = removed.saturating_add(before.saturating_sub(local.len()));
             continue;
         }
         match local.iter_mut().find(|e| e.uid == ev.uid) {
@@ -583,13 +751,13 @@ pub fn merge_cal_events(local: &mut Vec<CalEvent>, fetched: Vec<CalEvent>) -> (u
                     || (ev.sequence == slot.sequence && ev.etag != slot.etag && !ev.etag.is_empty())
                 {
                     *slot = ev;
-                    updated += 1;
+                    updated = updated.saturating_add(1);
                 }
             }
             None => {
                 if local.len() < SYNC_MAX_ITEMS {
                     local.push(ev);
-                    added += 1;
+                    added = added.saturating_add(1);
                 }
             }
         }
@@ -603,13 +771,37 @@ pub fn merge_cal_events(local: &mut Vec<CalEvent>, fetched: Vec<CalEvent>) -> (u
 /// summaries — the same audit-file style as the app store
 /// registry). This is the local sync target; the calendar
 /// app's .jcal remains its own format.
+/// Escape one index field. Round 36: every field is
+/// escaped, not just summary/subject — a '|' or newline in
+/// uid/etag/href/from used to corrupt the line or forge
+/// extra index entries on round-trip. CR is escaped too
+/// (it was previously passed through raw in mail fields).
+fn escape_index_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn cal_index_serialise(events: &[CalEvent]) -> String {
     let mut out = String::from("# LenaOS CalDAV local index v1 (uid|dtstart|dtend|sequence|etag|href|summary)\n");
     for e in events {
-        let summary = e.summary.replace('\\', "\\\\").replace('|', "\\|").replace('\n', "\\n");
         out.push_str(&format!(
             "{}|{}|{}|{}|{}|{}|{}\n",
-            e.uid, e.dtstart, e.dtend, e.sequence, e.etag, e.href, summary
+            escape_index_field(&e.uid),
+            escape_index_field(&e.dtstart),
+            escape_index_field(&e.dtend),
+            e.sequence,
+            escape_index_field(&e.etag),
+            escape_index_field(&e.href),
+            escape_index_field(&e.summary)
         ));
     }
     out
@@ -625,6 +817,7 @@ fn split_escaped(line: &str, max_fields: usize) -> Vec<String> {
         match c {
             '\\' => match chars.next() {
                 Some('n') => cur.push('\n'),
+                Some('r') => cur.push('\r'),
                 Some(other) => cur.push(other),
                 None => cur.push('\\'),
             },
@@ -645,7 +838,7 @@ pub fn cal_index_parse(text: &str) -> Vec<CalEvent> {
             continue;
         }
         let fields = split_escaped(line, 7);
-        if fields.len() == 7 {
+        if fields.len() == 7 && !fields[0].is_empty() {
             out.push(CalEvent {
                 uid: fields[0].clone(),
                 dtstart: fields[1].clone(),
@@ -683,7 +876,7 @@ pub struct MailHeader {
 /// CR/LF are refused by the caller — they would be command
 /// injection into the session.
 pub fn imap_quote(s: &str) -> Option<String> {
-    if s.contains('\r') || s.contains('\n') || s.contains('\0') {
+    if s.chars().any(|c| c.is_control()) {
         return None;
     }
     let mut out = String::from("\"");
@@ -709,7 +902,7 @@ pub fn parse_imap_fetch(data: &[u8]) -> Vec<MailHeader> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while out.len() < SYNC_MAX_ITEMS {
-        let Some(rel) = text[pos..].find("FETCH (") else { break };
+        let Some(rel) = text.get(pos..).unwrap_or("").find("FETCH (") else { break };
         let start = pos + rel;
         // The response runs to the matching close paren at
         // depth 0, skipping over a {n} literal.
@@ -717,28 +910,53 @@ pub fn parse_imap_fetch(data: &[u8]) -> Vec<MailHeader> {
         let mut i = start + "FETCH ".len();
         let mut depth = 0i32;
         let mut literal: Option<(usize, usize)> = None; // (start, len)
+        let mut truncated = false;
         while i < bytes.len() {
             match bytes[i] {
-                b'(' => depth += 1,
+                b'(' => depth = depth.saturating_add(1),
                 b')' => {
-                    depth -= 1;
+                    depth = depth.saturating_sub(1);
                     if depth == 0 {
                         break;
                     }
                 }
                 b'{' => {
-                    if let Some(close) = text[i..].find('}') {
-                        if let Ok(n) = text[i + 1..i + close].parse::<usize>() {
-                            // Literal starts after the CRLF.
-                            let mut lit_start = i + close + 1;
-                            if text[lit_start..].starts_with("\r\n") {
-                                lit_start += 2;
-                            } else if text[lit_start..].starts_with('\n') {
-                                lit_start += 1;
+                    // Literal marker {n}: digits only, close
+                    // brace within a bounded window (round 36:
+                    // an unbounded find('}') could pair with a
+                    // brace in a later response).
+                    let window_end = (i + 14).min(bytes.len());
+                    if let Some(close) = text.get(i..window_end).unwrap_or("").find('}') {
+                        let digits = text.get(i.saturating_add(1)..i.saturating_add(close)).unwrap_or("");
+                        if !digits.is_empty()
+                            && digits.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            if let Ok(n) = digits.parse::<usize>() {
+                                // Literal starts after the CRLF.
+                                let mut lit_start = i + close + 1;
+                                if text.get(lit_start..).unwrap_or("").starts_with("
+") {
+                                    lit_start += 2;
+                                } else if text.get(lit_start..).unwrap_or("").starts_with('\n') {
+                                    lit_start += 1;
+                                }
+                                // Round 36: a declared literal
+                                // running past the data (or past
+                                // the sync cap) is a truncated /
+                                // oversize response: stop, do
+                                // not push a partial header whose
+                                // fields were scanned from a
+                                // jumped-over span.
+                                if n > SYNC_MAX_BYTES
+                                    || lit_start.saturating_add(n) > bytes.len()
+                                {
+                                    truncated = true;
+                                    break;
+                                }
+                                literal = Some((lit_start, n));
+                                i = lit_start + n;
+                                continue;
                             }
-                            literal = Some((lit_start, n.min(SYNC_MAX_BYTES)));
-                            i = (lit_start + n).min(bytes.len());
-                            continue;
                         }
                     }
                 }
@@ -746,7 +964,28 @@ pub fn parse_imap_fetch(data: &[u8]) -> Vec<MailHeader> {
             }
             i += 1;
         }
-        let resp = &text[start..i.min(text.len())];
+        if truncated {
+            break;
+        }
+        let resp_end = i.min(text.len());
+        // Round 36: UID/FLAGS/RFC822.SIZE are searched only
+        // outside the header literal. Searching the whole
+        // response let a crafted Subject (e.g. "UID 999")
+        // spoof the fields of its own message.
+        let masked: String = match literal {
+            Some((lit_start, lit_len)) if lit_start >= start && lit_start <= resp_end => {
+                let mut m = String::with_capacity(resp_end - start);
+                m.push_str(text.get(start..lit_start).unwrap_or(""));
+                for _ in 0..lit_len.min(resp_end - lit_start) {
+                    m.push(' ');
+                }
+                let after = lit_start.saturating_add(lit_len).min(resp_end);
+                m.push_str(text.get(after..resp_end).unwrap_or(""));
+                m
+            }
+            _ => text.get(start..resp_end).unwrap_or("").to_string(),
+        };
+        let resp = masked.as_str();
         let field_u32 = |key: &str| -> u32 {
             resp.find(key)
                 .and_then(|p| {
@@ -767,13 +1006,18 @@ pub fn parse_imap_fetch(data: &[u8]) -> Vec<MailHeader> {
             .unwrap_or_default();
         let (mut from, mut subject, mut date) = (String::new(), String::new(), String::new());
         if let Some((lit_start, lit_len)) = literal {
-            let lit = &text[lit_start..(lit_start + lit_len).min(text.len())];
+            let lit = text.get(lit_start..lit_start.saturating_add(lit_len).min(text.len())).unwrap_or("");
             for line in ical_lines(lit) {
                 if let Some((name, value)) = line.split_once(':') {
+                    // First occurrence wins: a duplicated
+                    // header later in the literal must not
+                    // overwrite the real one.
                     match name.trim().to_ascii_lowercase().as_str() {
-                        "from" => from = value.trim().to_string(),
-                        "subject" => subject = value.trim().to_string(),
-                        "date" => date = value.trim().to_string(),
+                        "from" if from.is_empty() => from = value.trim().to_string(),
+                        "subject" if subject.is_empty() => {
+                            subject = value.trim().to_string()
+                        }
+                        "date" if date.is_empty() => date = value.trim().to_string(),
                         _ => {}
                     }
                 }
@@ -790,7 +1034,7 @@ pub fn parse_imap_fetch(data: &[u8]) -> Vec<MailHeader> {
                 date,
             });
         }
-        pos = (i + 1).min(text.len());
+        pos = i.saturating_add(1).min(text.len());
         if pos >= text.len() {
             break;
         }
@@ -806,19 +1050,19 @@ pub fn parse_imap_fetch(data: &[u8]) -> Vec<MailHeader> {
 /// from a full fetch are NOT deleted here (a partial fetch
 /// must never look like an expunge).
 pub fn merge_mail_headers(local: &mut Vec<MailHeader>, fetched: Vec<MailHeader>) -> (usize, usize) {
-    let (mut added, mut updated) = (0, 0);
+    let (mut added, mut updated) = (0usize, 0usize);
     for m in fetched {
         match local.iter_mut().find(|e| e.uid == m.uid) {
             Some(slot) => {
                 if *slot != m {
                     *slot = m;
-                    updated += 1;
+                    updated = updated.saturating_add(1);
                 }
             }
             None => {
                 if local.len() < SYNC_MAX_ITEMS {
                     local.push(m);
-                    added += 1;
+                    added = added.saturating_add(1);
                 }
             }
         }
@@ -830,15 +1074,14 @@ pub fn merge_mail_headers(local: &mut Vec<MailHeader>, fetched: Vec<MailHeader>)
 pub fn mail_index_serialise(uidvalidity: u32, mail: &[MailHeader]) -> String {
     let mut out = format!("# LenaOS IMAP local index v1 uidvalidity={}\n", uidvalidity);
     for m in mail {
-        let clean = |s: &str| s.replace('\\', "\\\\").replace('|', "\\|").replace('\n', " ");
         out.push_str(&format!(
             "{}|{}|{}|{}|{}|{}\n",
             m.uid,
-            clean(&m.flags),
+            escape_index_field(&m.flags),
             m.size,
-            clean(&m.date),
-            clean(&m.from),
-            clean(&m.subject)
+            escape_index_field(&m.date),
+            escape_index_field(&m.from),
+            escape_index_field(&m.subject)
         ));
     }
     out
@@ -858,6 +1101,9 @@ pub fn mail_index_parse(text: &str) -> (u32, Vec<MailHeader>) {
         let p = split_escaped(line, 6);
         if p.len() == 6 {
             if let Ok(uid) = p[0].parse::<u32>() {
+                if uid == 0 {
+                    continue;
+                }
                 out.push(MailHeader {
                     uid,
                     flags: p[1].clone(),
@@ -879,48 +1125,384 @@ pub fn mail_index_parse(text: &str) -> (u32, Vec<MailHeader>) {
 // 4. Offline maps (OSM raster tile pack)
 // =====================================================================
 
+/// Truncating f32 -> i64 from the IEEE bits (pcm /
+/// piper trunc_i64 pattern): a float -> int cast is
+/// an exact-conversion goal in the model, false for
+/// fractional values (attempt-3 cast-x counterexample:
+/// whole = false), so `x as i64` cannot be proved
+/// however tight the guard. Bit-identical to
+/// `x as i64` on the finite guarded ranges below
+/// (|value| <= 2097152); NaN/inf patterns saturate in
+/// magnitude, unreachable after the alias guards.
+fn trunc_i64(x: f32) -> i64 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i64 - 127;
+    let mant = ((bits & 0x007f_ffff) | 0x0080_0000) as u64;
+    let mag = if exp < 0 {
+        0
+    } else if exp >= 63 {
+        i64::MAX as u64
+    } else if exp >= 23 {
+        mant.wrapping_shl((exp - 23) as u32)
+    } else {
+        mant >> (23 - exp) as u32
+    };
+    // mag < 2^63 above, so the mask is a no-op;
+    // it states the i64 range for the cast.
+    let mag = mag & 0x7fff_ffff_ffff_ffff;
+    if bits & 0x8000_0000 != 0 {
+        (mag as i64).wrapping_neg()
+    } else {
+        mag as i64
+    }
+}
+
 /// Slippy-map tile for a coordinate (OSM wiki formula).
 /// Latitude is clamped to the Web-Mercator limit; zoom
 /// 0..=19. Returns (x, y) tile indices.
 pub fn tile_for(lat_deg: f32, lon_deg: f32, zoom: u8) -> (u32, u32) {
     let z = zoom.min(19);
-    let n = (1u64 << z) as f32;
-    let lon = lon_deg.clamp(-180.0, 179.99999);
-    let lat = lat_deg.clamp(-85.05112878, 85.05112878);
-    let x = ((lon + 180.0) / 360.0 * n) as i64;
+    let n_tiles = 1u32 << z;
+    let n = n_tiles as f32;
+    // Round 36: NaN/inf coordinates clamp to 0 degrees
+    // rather than flowing through clamp/cast as tile (0, y)
+    // by accident of float-to-int conversion.
+    // Attempt 3: manual guards, not clamp() (opaque
+    // ensures; pcm precedent), and stepwise guarded
+    // lets reusing the target name, so each NotNan/
+    // cast goal sees one operation (attempt-2 grind
+    // hit case-split depth / abstracted 2^z terms).
+    let lon = if !lon_deg.is_finite() {
+        0.0
+    } else if lon_deg < -180.0 {
+        -180.0
+    } else if lon_deg > 179.99999 {
+        179.99999
+    } else {
+        lon_deg
+    };
+    let lat = if !lat_deg.is_finite() {
+        0.0
+    } else if lat_deg < -85.05112878 {
+        -85.05112878
+    } else if lat_deg > 85.05112878 {
+        85.05112878
+    } else {
+        lat_deg
+    };
+    let x = lon + 180.0;
+    let x = x / 360.0;
+    // Attempt 4: operand bounds restated on fresh
+    // aliases with negated guards (piper attempt-5
+    // shape) so the mul-x answer can grind only
+    // those facts; full-context grind hit its step
+    // limit. Identity: x in [0, 1], n in [1, 524288]
+    // (zoom <= 19) here, so the returns are dead.
+    let x_g = x;
+    if !(x_g > -1.0 && x_g <= 1.0) {
+        return (0, 0);
+    }
+    let n_g = n;
+    if !(n_g >= 1.0 && n_g <= 524288.0) {
+        return (0, 0);
+    }
+    let x = x_g * n_g;
+    let x = trunc_i64(x);
     // y = (1 - ln(tan(lat) + sec(lat)) / pi) / 2 * n
-    let lat_rad = lat * core::f32::consts::PI / 180.0;
+    // Attempt 2: host math results are sanitised to
+    // finite bounded values before use (a NaN/inf or
+    // zero cos from the host edge must not flow into
+    // the casts); identity on true sin/cos/ln values
+    // for clamped latitudes.
+    let lat_rad = lat * core::f32::consts::PI;
+    let lat_rad = lat_rad / 180.0;
     let (sin, cos) = crate::ai::math::sin_cos_f32(lat_rad);
+    let sin = if sin.is_finite() && sin >= -1.0 && sin <= 1.0 {
+        sin
+    } else {
+        0.0
+    };
+    // True cos for |lat| <= 85.05112878 is in
+    // [0.086, 1]; guarding away from zero (attempt 2
+    // only excluded exactly 0) keeps tan/sec finite,
+    // so tan + sec cannot be inf + -inf (the one
+    // remaining tile_for goal, not_nan_add-lnv).
+    let cos = if cos.is_finite() && cos >= 0.08 && cos <= 1.0 {
+        cos
+    } else {
+        1.0
+    };
     let tan = sin / cos;
     let sec = 1.0 / cos;
-    let y = ((1.0 - crate::ai::math::ln_f32(tan + sec) / core::f32::consts::PI) / 2.0 * n) as i64;
-    let max = (n as i64 - 1).max(0);
-    (x.clamp(0, max) as u32, y.clamp(0, max) as u32)
+    // Attempt 4 alias guards (see x_g): tan in
+    // [-12.5, 12.5], sec in [1, 12.5] for sin in
+    // [-1, 1], cos in [0.08, 1]; returns are dead.
+    let tan_g = tan;
+    if !(tan_g >= -13.0 && tan_g <= 13.0) {
+        return (0, 0);
+    }
+    let sec_g = sec;
+    if !(sec_g > -1.0 && sec_g <= 13.0) {
+        return (0, 0);
+    }
+    let ln_arg = tan_g + sec_g;
+    let ln_arg = if ln_arg.is_finite() && ln_arg >= 0.001 && ln_arg <= 100.0 {
+        ln_arg
+    } else {
+        1.0
+    };
+    let lnv = crate::ai::math::ln_f32(ln_arg);
+    let lnv = if lnv.is_finite() && lnv >= -20.0 && lnv <= 20.0 {
+        lnv
+    } else {
+        0.0
+    };
+    let y = lnv / core::f32::consts::PI;
+    let y = 1.0 - y;
+    let y = y / 2.0;
+    // Attempt 4 alias guards: y in [-2.69, 3.69]
+    // for lnv in [-20, 20]; returns are dead.
+    let y_g = y;
+    if !(y_g >= -4.0 && y_g <= 4.0) {
+        return (0, 0);
+    }
+    let ny_g = n;
+    if !(ny_g >= 1.0 && ny_g <= 524288.0) {
+        return (0, 0);
+    }
+    let y = y_g * ny_g;
+    let y = trunc_i64(y);
+    let max = n_tiles.saturating_sub(1) as i64;
+    (
+        x.clamp(0, max).clamp(0, 524287) as u32,
+        y.clamp(0, max).clamp(0, 524287) as u32,
+    )
+}
+
+/// atan(v) via the half-angle identity
+/// atan(v) = 2*atan(v / (1 + sqrt(1+v^2))) applied
+/// three times, then Taylor around 0 (|v| now
+/// small). Attempt 3: extracted from the
+/// tile_nw_corner closure and unrolled (the loop
+/// invariant was top, so v/scale were abstract at
+/// each step and every NotNan goal hit grind
+/// depth); stepwise guarded lets, manual guards,
+/// literal scale 8. Identity on true values:
+/// each half-angle step lands in (-1, 1).
+fn atan_approx(v: f32) -> f32 {
+    let v = if v.is_finite() && v >= -1000000.0 && v <= 1000000.0 {
+        v
+    } else {
+        0.0
+    };
+    let s = v * v;
+    let s = 1.0 + s;
+    let s = crate::ai::math::sqrt_f32(s);
+    let s = if s.is_finite() && s >= 1.0 && s <= 1000000.0 {
+        s
+    } else {
+        1.0
+    };
+    let s = 1.0 + s;
+    // Attempt 4 alias guards (piper shape): v in
+    // [-1000000, 1000000], s = 1 + guarded sqrt in
+    // [2, 1000001]; the return is dead.
+    let v1_g = v;
+    if !(v1_g >= -1000000.0 && v1_g <= 1000000.0) {
+        return 0.0;
+    }
+    let s1_g = s;
+    if !(s1_g >= 1.0 && s1_g <= 1000001.0) {
+        return 0.0;
+    }
+    let v = v1_g / s1_g;
+    let v = if v.is_finite() && v >= -1.0 && v <= 1.0 {
+        v
+    } else {
+        0.0
+    };
+    let s = v * v;
+    let s = 1.0 + s;
+    let s = crate::ai::math::sqrt_f32(s);
+    let s = if s.is_finite() && s >= 1.0 && s <= 1000000.0 {
+        s
+    } else {
+        1.0
+    };
+    let s = 1.0 + s;
+    // Attempt 4 alias guards: v in [-1, 1] after
+    // the previous half-angle step, s in
+    // [2, 1000001]; the return is dead.
+    let v2_g = v;
+    if !(v2_g >= -1.0 && v2_g <= 1.0) {
+        return 0.0;
+    }
+    let s2_g = s;
+    if !(s2_g >= 1.0 && s2_g <= 1000001.0) {
+        return 0.0;
+    }
+    let v = v2_g / s2_g;
+    let v = if v.is_finite() && v >= -1.0 && v <= 1.0 {
+        v
+    } else {
+        0.0
+    };
+    let s = v * v;
+    let s = 1.0 + s;
+    let s = crate::ai::math::sqrt_f32(s);
+    let s = if s.is_finite() && s >= 1.0 && s <= 1000000.0 {
+        s
+    } else {
+        1.0
+    };
+    let s = 1.0 + s;
+    // Attempt 4 alias guards: v in [-1, 1] after
+    // the previous half-angle step, s in
+    // [2, 1000001]; the return is dead.
+    let v3_g = v;
+    if !(v3_g >= -1.0 && v3_g <= 1.0) {
+        return 0.0;
+    }
+    let s3_g = s;
+    if !(s3_g >= 1.0 && s3_g <= 1000001.0) {
+        return 0.0;
+    }
+    let v = v3_g / s3_g;
+    let v = if v.is_finite() && v >= -1.0 && v <= 1.0 {
+        v
+    } else {
+        0.0
+    };
+    let result = v * v;
+    let result = result * v;
+    let result = result / 3.0;
+    let result = v - result;
+    let fifth = v * v;
+    let fifth = fifth * v;
+    let fifth = fifth * v;
+    let fifth = fifth * v;
+    let fifth = fifth / 5.0;
+    // Attempt 4 alias guards: result = v - v^3/3 in
+    // [-1.34, 1.34], fifth = v^5/5 in [-0.2, 0.2]
+    // for v in [-1, 1]; returns are dead.
+    let result_g = result;
+    if !(result_g >= -2.0 && result_g <= 2.0) {
+        return 0.0;
+    }
+    let fifth_g = fifth;
+    if !(fifth_g >= -1.0 && fifth_g <= 1.0) {
+        return 0.0;
+    }
+    let result = result_g + fifth_g;
+    let result2_g = result;
+    if !(result2_g >= -2.0 && result2_g <= 2.0) {
+        return 0.0;
+    }
+    let result = 8.0 * result2_g;
+    if result.is_finite() && result >= -2.0 && result <= 2.0 {
+        result
+    } else {
+        0.0
+    }
 }
 
 /// North-west corner coordinate of a tile (inverse, for
 /// viewport labelling). Uses atan via the identity
 /// atan(sinh(t)) computed with exp/ln from ai::math.
 pub fn tile_nw_corner(x: u32, y: u32, zoom: u8) -> (f32, f32) {
-    let n = (1u64 << zoom.min(19)) as f32;
-    let lon = x as f32 / n * 360.0 - 180.0;
-    let t = core::f32::consts::PI * (1.0 - 2.0 * y as f32 / n);
+    let n_tiles = 1u32 << zoom.min(19);
+    let n = n_tiles as f32;
+    // Round 36: out-of-range tile indices clamp to the
+    // edge tile instead of labelling a corner off the map.
+    let x = x.min(n_tiles.saturating_sub(1));
+    let y = y.min(n_tiles.saturating_sub(1));
+    let lon = x as f32;
+    // Attempt 4 alias guards (piper shape), one
+    // stepwise op at a time: lon = clamped x in
+    // [0, 524287], n in [1, 524288], then lon/n in
+    // [0, 1], then *360 in [0, 360]; returns dead.
+    let lon_g = lon;
+    if !(lon_g > -1.0 && lon_g <= 524288.0) {
+        return (0.0, 0.0);
+    }
+    let nlon_g = n;
+    if !(nlon_g >= 1.0 && nlon_g <= 524288.0) {
+        return (0.0, 0.0);
+    }
+    let lon = lon_g / nlon_g;
+    let lon2_g = lon;
+    if !(lon2_g > -1.0 && lon2_g <= 1.0) {
+        return (0.0, 0.0);
+    }
+    let lon = lon2_g * 360.0;
+    let lon3_g = lon;
+    if !(lon3_g > -1.0 && lon3_g <= 360.0) {
+        return (0.0, 0.0);
+    }
+    let lon = lon3_g - 180.0;
+    // Attempt 6 alias guard: clamped y in
+    // [0, 524287], restated on a fresh alias so
+    // the cast-t answer can grind only that fact;
+    // full-context grind (with all the lon facts
+    // in reach) hit its step limit, the sole
+    // attempt-5 error. Return is dead.
+    let y_g = y;
+    if !(y_g <= 524287) {
+        return (0.0, 0.0);
+    }
+    let t = y_g as f32;
+    let t = 2.0 * t;
+    // Attempt 4 alias guards: t = 2*clamped y in
+    // [0, 1048574], n in [1, 524288], t/n in [0, 2],
+    // 1 - t/n in [-1, 1]; returns are dead.
+    let t_g = t;
+    if !(t_g > -1.0 && t_g <= 1048576.0) {
+        return (0.0, 0.0);
+    }
+    let nt_g = n;
+    if !(nt_g >= 1.0 && nt_g <= 524288.0) {
+        return (0.0, 0.0);
+    }
+    let t = t_g / nt_g;
+    let t2_g = t;
+    if !(t2_g > -1.0 && t2_g <= 2.0) {
+        return (0.0, 0.0);
+    }
+    let t = 1.0 - t2_g;
+    let t3_g = t;
+    if !(t3_g >= -1.0 && t3_g <= 1.0) {
+        return (0.0, 0.0);
+    }
+    let t = core::f32::consts::PI * t3_g;
     // sinh(t) = (e^t - e^-t)/2 ; lat = atan(sinh(t))
+    // Attempt 2: sanitise host exp/sqrt results to
+    // finite bounded values (identity on true values
+    // for in-grid tiles, |t| <= pi).
     let e = crate::ai::math::exp_f32(t);
-    let sinh = (e - 1.0 / e) / 2.0;
-    // atan(v) = pi/2 - atan(1/v) for v>0 (and sign symmetry);
-    // series is poor near 1, so use atan2-free half-angle:
-    // atan(v) = 2*atan(v / (1 + sqrt(1+v^2))) applied twice.
-    let atan = |mut v: f32| -> f32 {
-        let mut scale = 1.0f32;
-        for _ in 0..3 {
-            v = v / (1.0 + crate::ai::math::sqrt_f32(1.0 + v * v));
-            scale *= 2.0;
-        }
-        // Taylor around 0, |v| now small.
-        scale * (v - v * v * v / 3.0 + v * v * v * v * v / 5.0)
+    let e = if e.is_finite() && e >= 0.000001 && e <= 1000000.0 {
+        e
+    } else {
+        1.0
     };
-    let lat = atan(sinh) * 180.0 / core::f32::consts::PI;
+    let sinh = 1.0 / e;
+    let sinh = e - sinh;
+    let sinh = sinh / 2.0;
+    let lat = atan_approx(sinh);
+    // Attempt 4 alias guards: atan_approx returns
+    // in [-2, 2] (its own final guard; no ensures
+    // clause states it for this caller, so the
+    // mul/div goals were abstractly open), then
+    // lat*180 in [-360, 360]; returns are dead.
+    let lat_g = lat;
+    if !(lat_g >= -2.0 && lat_g <= 2.0) {
+        return (0.0, 0.0);
+    }
+    let lat = lat_g * 180.0;
+    let lat2_g = lat;
+    if !(lat2_g >= -360.0 && lat2_g <= 360.0) {
+        return (0.0, 0.0);
+    }
+    let lat = lat2_g / core::f32::consts::PI;
     (lat, lon)
 }
 
@@ -949,16 +1531,33 @@ pub fn map_pack_parse(data: Vec<u8>) -> Result<MapPack, String> {
     if attr_len == 0 || attr_len > 512 || 10 + attr_len + 4 > data.len() {
         return Err("map pack attribution missing/implausible (OSM credit is required)".to_string());
     }
-    let attribution = String::from_utf8_lossy(&data[10..10 + attr_len]).into_owned();
+    // Round 36: attribution must be real UTF-8 text, not
+    // lossy-replaced bytes (the credit is printed to the
+    // user as the licence notice).
+    let attribution = match core::str::from_utf8(&data[10..10 + attr_len]) {
+        Ok(s) if !s.trim().is_empty() && !s.chars().any(|c| c.is_control()) => {
+            s.to_string()
+        }
+        _ => {
+            return Err(
+                "map pack attribution missing/implausible (OSM credit is required)"
+                    .to_string(),
+            )
+        }
+    };
     let mut pos = 10 + attr_len;
     let count = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
     pos += 4;
-    if count > 200_000 {
+    if count == 0 || count > 200_000 {
         return Err("map pack tile count implausible".to_string());
     }
+    // Tile bytes must start after header + index; an offset
+    // into the header/index would let index bytes pose as a
+    // tile (round 36).
+    let index_end = pos.saturating_add(count.saturating_mul(53));
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
-        if pos + 1 + 4 + 4 + 8 + 4 + 32 > data.len() {
+        if pos.saturating_add(53) > data.len() {
             return Err("map pack index truncated".to_string());
         }
         let zoom = data[pos];
@@ -968,13 +1567,32 @@ pub fn map_pack_parse(data: Vec<u8>) -> Result<MapPack, String> {
         let len = u32::from_le_bytes(data[pos + 17..pos + 21].try_into().unwrap());
         let mut sha = [0u8; 32];
         sha.copy_from_slice(&data[pos + 21..pos + 53]);
-        if zoom > 19 || offset.checked_add(len as u64).map_or(true, |end| end > data.len() as u64) {
+        // Round 36: x/y must lie inside the zoom grid
+        // (x,y < 2^zoom), the tile must be non-empty, and
+        // its bytes must not overlap header/index.
+        let grid = 1u64 << zoom.min(19);
+        if zoom > 19
+            || x as u64 >= grid
+            || y as u64 >= grid
+            || len == 0
+            || offset < index_end as u64
+            || offset.checked_add(len as u64).map_or(true, |end| end > data.len() as u64)
+        {
             return Err("map pack entry out of bounds".to_string());
         }
         entries.push((zoom, x, y, offset, len, sha));
         pos += 53;
     }
     entries.sort_by_key(|e| (e.0, e.1, e.2));
+    // Round 36: duplicate (zoom,x,y) entries made lookup
+    // pick an arbitrary one of the two tiles.
+    for w in entries.windows(2) {
+        if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
+        if (a.0, a.1, a.2) == (b.0, b.1, b.2) {
+            return Err("map pack duplicate tile entry".to_string());
+        }
+        }
+    }
     Ok(MapPack { attribution, entries, data })
 }
 
@@ -994,7 +1612,7 @@ impl MapPack {
             .binary_search_by_key(&(zoom, x, y), |e| (e.0, e.1, e.2))
             .ok()?;
         let (_, _, _, offset, len, sha) = &self.entries[idx];
-        let bytes = &self.data[*offset as usize..*offset as usize + *len as usize];
+        let bytes = self.data.get((*offset as usize)..(*offset as usize).saturating_add(*len as usize))?;
         if crate::crypto::sha256::hash(bytes) != *sha {
             println!("[maps] tile {}/{}/{} hash mismatch — refused", zoom, x, y);
             return None;
@@ -1010,8 +1628,16 @@ pub fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     if data.len() < 24 || &data[..8] != b"\x89PNG\r\n\x1a\n" || &data[12..16] != b"IHDR" {
         return None;
     }
+    // Round 36: IHDR chunk length is exactly 13 and a tile
+    // dimension of 0 (or an absurd one) is not a tile.
+    if u32::from_be_bytes(data[8..12].try_into().unwrap()) != 13 {
+        return None;
+    }
     let w = u32::from_be_bytes(data[16..20].try_into().unwrap());
     let h = u32::from_be_bytes(data[20..24].try_into().unwrap());
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return None;
+    }
     Some((w, h))
 }
 
@@ -1056,7 +1682,7 @@ pub fn backup_path_allowed(path: &str) -> bool {
         return false;
     }
     // 8.3 components, same rule as OTA paths.
-    path[1..].split('/').all(|comp| {
+    path.get(1..).unwrap_or("").split('/').all(|comp| {
         let (name, ext) = match comp.split_once('.') {
             Some((n, e)) => (n, Some(e)),
             None => (comp, None),
@@ -1080,13 +1706,18 @@ fn backup_nonce(index: u64) -> [u8; 24] {
 }
 
 pub fn backup_create(passphrase: &str, files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
-    if passphrase.len() < 8 {
+    // Round 36: the minimum is 8 characters, as the message
+    // always said — byte length let 3 multibyte characters
+    // pass as an 8-"character" passphrase.
+    if passphrase.chars().count() < 8 {
         return Err("backup passphrase too short (8+ characters)".to_string());
     }
     if files.is_empty() || files.len() > BACKUP_MAX_FILES {
         return Err("backup file count out of bounds".to_string());
     }
-    let total: u64 = files.iter().map(|(_, d)| d.len() as u64).sum();
+    let total: u64 = files
+        .iter()
+        .fold(0u64, |acc, (_, d)| acc.saturating_add(d.len() as u64));
     if total > BACKUP_MAX_TOTAL {
         return Err(format!("backup too large ({} bytes, cap {})", total, BACKUP_MAX_TOTAL));
     }
@@ -1109,7 +1740,7 @@ pub fn backup_create(passphrase: &str, files: &[(String, Vec<u8>)]) -> Result<Ve
     let mut plain = Vec::new();
     plain.extend_from_slice(&(files.len() as u32).to_le_bytes());
     for (path, data) in files {
-        plain.extend_from_slice(&(path.len() as u16).to_le_bytes());
+        plain.extend_from_slice(&(path.len().min(65535) as u16).to_le_bytes());
         plain.extend_from_slice(path.as_bytes());
         plain.extend_from_slice(&(data.len() as u64).to_le_bytes());
         plain.extend_from_slice(&crate::crypto::sha256::hash(data));
@@ -1157,12 +1788,29 @@ pub fn backup_open(passphrase: &str, data: &[u8]) -> Result<Vec<(String, Vec<u8>
     }
     let salt: [u8; 16] = data[8..24].try_into().unwrap();
     let iterations = u32::from_le_bytes(data[24..28].try_into().unwrap());
-    if iterations == 0 || iterations > 2_000_000 {
+    // Round 36: a floor as well as a ceiling — a crafted
+    // archive with iterations=1 would make the passphrase
+    // cheap to brute-force offline. Backups this code
+    // writes use DEFAULT_ITERATIONS (20,000).
+    if iterations < 10_000 || iterations > 2_000_000 {
         return Err("backup KDF iterations implausible".to_string());
     }
     let plain_len = u64::from_le_bytes(data[28..36].try_into().unwrap());
-    if plain_len > BACKUP_MAX_TOTAL + 1024 * 1024 {
+    if plain_len < 4 || plain_len > BACKUP_MAX_TOTAL + 1024 * 1024 {
         return Err("backup plaintext length implausible".to_string());
+    }
+    // Exact container length, checked before the KDF runs:
+    // header + verifier + chunks(plain + tag each). A
+    // truncated or padded file refuses here, not after
+    // PBKDF2 has burned the time (round 36).
+    {
+        let chunks = plain_len.div_ceil(BACKUP_CHUNK as u64).max(1);
+        let expected = (header_len + BACKUP_VERIFIER.len() + 16) as u64
+            + plain_len
+            + chunks * 16;
+        if data.len() as u64 != expected {
+            return Err("backup length does not match header (truncated or padded)".to_string());
+        }
     }
     let key = super::vault::pbkdf2_sha256(passphrase.as_bytes(), &salt, iterations);
     let header_hash = crate::crypto::sha256::hash(&data[..header_len]);
@@ -1180,7 +1828,7 @@ pub fn backup_open(passphrase: &str, data: &[u8]) -> Result<Vec<(String, Vec<u8>
     let mut plain = Vec::with_capacity(plain_len as usize);
     for i in 0..chunks {
         let want = ((plain_len as usize) - i * BACKUP_CHUNK).min(BACKUP_CHUNK);
-        if pos + want + 16 > data.len() {
+        if pos.saturating_add(want).saturating_add(16) > data.len() {
             return Err("backup truncated".to_string());
         }
         let mut chunk = data[pos..pos + want].to_vec();
@@ -1193,7 +1841,7 @@ pub fn backup_open(passphrase: &str, data: &[u8]) -> Result<Vec<(String, Vec<u8>
             return Err(format!("backup chunk {} authentication failed (tampered?)", i));
         }
         plain.extend_from_slice(&chunk);
-        pos += want + 16;
+        pos = pos.saturating_add(want).saturating_add(16);
     }
     if pos != data.len() {
         return Err("backup has trailing bytes".to_string());
@@ -1209,7 +1857,7 @@ pub fn backup_open(passphrase: &str, data: &[u8]) -> Result<Vec<(String, Vec<u8>
     let mut p = 4usize;
     let mut files = Vec::with_capacity(count);
     for _ in 0..count {
-        if p + 2 > plain.len() {
+        if p.saturating_add(2) > plain.len() {
             return Err("backup archive truncated (path)".to_string());
         }
         let path_len = u16::from_le_bytes(plain[p..p + 2].try_into().unwrap()) as usize;
@@ -1217,9 +1865,20 @@ pub fn backup_open(passphrase: &str, data: &[u8]) -> Result<Vec<(String, Vec<u8>
         if p + path_len + 8 + 32 > plain.len() {
             return Err("backup archive truncated (entry)".to_string());
         }
-        let path = String::from_utf8_lossy(&plain[p..p + path_len]).into_owned();
+        // Round 36: strict UTF-8 (lossy replacement could
+        // make two distinct archive paths collide onto one
+        // restore target) and a size checked in u64 before
+        // any usize cast truncates it on a 32-bit target.
+        let path = match core::str::from_utf8(&plain[p..p + path_len]) {
+            Ok(s) => s.to_string(),
+            Err(_) => return Err("backup archive path not UTF-8".to_string()),
+        };
         p += path_len;
-        let size = u64::from_le_bytes(plain[p..p + 8].try_into().unwrap()) as usize;
+        let size_u64 = u64::from_le_bytes(plain[p..p + 8].try_into().unwrap());
+        if size_u64 > (plain.len() - p) as u64 {
+            return Err("backup archive truncated (data)".to_string());
+        }
+        let size = size_u64 as usize;
         p += 8;
         let sha: [u8; 32] = plain[p..p + 32].try_into().unwrap();
         p += 32;
@@ -1284,7 +1943,7 @@ pub fn parse_uvc_descriptors(config: &[u8]) -> UvcFormats {
     let mut in_vs = false;
     let mut cur_format: Option<u8> = None; // MJPEG format index
     let mut offset = 0usize;
-    while offset + 2 <= config.len() {
+    while offset.saturating_add(2) <= config.len() {
         let len = config[offset] as usize;
         let dtype = config[offset + 1];
         if len < 2 || offset + len > config.len() {
@@ -1311,7 +1970,16 @@ pub fn parse_uvc_descriptors(config: &[u8]) -> UvcFormats {
                     // dwMaxVideoFrameBufferSize[17..21],
                     // dwDefaultFrameInterval[21..25].
                     0x07 if len >= 26 => {
+                        // Round 36: a 0x0 frame descriptor is
+                        // not a usable mode; skip it rather
+                        // than offer it to probe/commit.
+                        let w = u16::from_le_bytes([d[5], d[6]]);
+                        let h = u16::from_le_bytes([d[7], d[8]]);
                         if let Some(fmt) = cur_format {
+                            if w == 0 || h == 0 {
+                                offset = offset.saturating_add(len);
+                                continue;
+                            }
                             out.mjpeg.push(UvcFrameDesc {
                                 format_index: fmt,
                                 frame_index: d[3],
@@ -1327,14 +1995,14 @@ pub fn parse_uvc_descriptors(config: &[u8]) -> UvcFormats {
                     // not decodable here.
                     0x04 | 0x10 | 0x12 | 0x0C | 0x0A => {
                         cur_format = None;
-                        out.other_formats += 1;
+                        out.other_formats = out.other_formats.saturating_add(1);
                     }
                     _ => {}
                 }
             }
             _ => {}
         }
-        offset += len;
+        offset = offset.saturating_add(len);
     }
     out
 }
@@ -1391,6 +2059,11 @@ pub struct UvcAssembler {
     cur: Vec<u8>,
     cur_fid: Option<bool>,
     poisoned: bool,
+    /// Completed frames waiting to be handed up. Round 36:
+    /// one feed can complete two frames (FID toggle ends
+    /// the previous frame, EOF ends this one); previously
+    /// the second was counted done and discarded.
+    ready: Vec<Vec<u8>>,
     pub frames_done: u64,
     pub frames_dropped: u64,
     max_frame_bytes: usize,
@@ -1402,17 +2075,18 @@ impl UvcAssembler {
             cur: Vec::new(),
             cur_fid: None,
             poisoned: false,
+            ready: Vec::new(),
             frames_done: 0,
             frames_dropped: 0,
             max_frame_bytes: max_frame_bytes.clamp(1024, 8 * 1024 * 1024),
         }
     }
 
-    fn finish(&mut self) -> Option<Vec<u8>> {
+    fn finish(&mut self) {
         let frame = core::mem::take(&mut self.cur);
         let poisoned = core::mem::replace(&mut self.poisoned, false);
-        if frame.is_empty() {
-            return None;
+        if frame.is_empty() && !poisoned {
+            return;
         }
         let jpeg_ok = frame.len() >= 4
             && frame[0] == 0xFF
@@ -1420,32 +2094,58 @@ impl UvcAssembler {
             && frame[frame.len() - 2] == 0xFF
             && frame[frame.len() - 1] == 0xD9;
         if poisoned || !jpeg_ok {
-            self.frames_dropped += 1;
-            return None;
+            self.frames_dropped = self.frames_dropped.saturating_add(1);
+            return;
         }
-        self.frames_done += 1;
-        Some(frame)
+        self.frames_done = self.frames_done.saturating_add(1);
+        // Bounded queue: a pathological stream completing
+        // two frames per feed while the caller takes one
+        // drops the oldest, counted, never grows unbounded.
+        if self.ready.len() >= 4 {
+            self.ready.remove(0);
+            self.frames_dropped = self.frames_dropped.saturating_add(1);
+        }
+        self.ready.push(frame);
     }
 
-    /// Feed one payload packet; returns a completed frame.
+    /// Take a completed frame queued by an earlier feed
+    /// (see `ready`), if any.
+    pub fn take_ready(&mut self) -> Option<Vec<u8>> {
+        if self.ready.is_empty() {
+            None
+        } else {
+            Some(self.ready.remove(0))
+        }
+    }
+
+    /// Feed one payload packet; returns a completed frame
+    /// (the oldest queued, so a frame completed by the
+    /// previous feed is handed up before newer ones).
+    /// Feeding an empty packet just drains the queue.
     pub fn feed(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
         if packet.len() < 2 {
-            return None;
+            return self.take_ready();
         }
         let header_len = packet[0] as usize;
-        if header_len < 2 || header_len > packet.len() {
-            self.poisoned = true;
-            return None;
-        }
         let info = packet[1];
+        // Round 36: the header must actually contain the
+        // PTS (4 bytes) / SCR (6 bytes) its flags claim;
+        // otherwise payload bytes are header bytes and the
+        // frame is garbage either way — poison it.
+        let want_header = 2
+            + if info & 0x04 != 0 { 4 } else { 0 }
+            + if info & 0x08 != 0 { 6 } else { 0 };
+        if header_len < want_header || header_len > packet.len() {
+            self.poisoned = true;
+            return self.take_ready();
+        }
         let fid = info & 0x01 != 0;
         let eof = info & 0x02 != 0;
         let err = info & 0x40 != 0;
-        let mut done = None;
         if let Some(cur_fid) = self.cur_fid {
-            if fid != cur_fid && !self.cur.is_empty() {
+            if fid != cur_fid && (!self.cur.is_empty() || self.poisoned) {
                 // FID toggled: previous frame ended without EOF.
-                done = self.finish();
+                self.finish();
             }
         }
         self.cur_fid = Some(fid);
@@ -1453,19 +2153,25 @@ impl UvcAssembler {
             self.poisoned = true;
         }
         let payload = &packet[header_len..];
-        if self.cur.len() + payload.len() > self.max_frame_bytes {
-            self.poisoned = true;
-            self.cur.clear();
-        } else {
-            self.cur.extend_from_slice(payload);
-        }
-        if eof {
-            let f = self.finish();
-            if done.is_none() {
-                done = f;
+        // Round 36: once poisoned (error flag, bad header,
+        // oversize), later payloads of the same frame are
+        // discarded, not appended — previously an oversize
+        // payload cleared the buffer and the rest of the
+        // frame kept appending to the poisoned frame, which
+        // could then finish as a truncated "frame" whose
+        // only fault was the poison flag.
+        if !self.poisoned {
+            if self.cur.len() + payload.len() > self.max_frame_bytes {
+                self.poisoned = true;
+                self.cur.clear();
+            } else {
+                self.cur.extend_from_slice(payload);
             }
         }
-        done
+        if eof {
+            self.finish();
+        }
+        self.take_ready()
     }
 }
 
@@ -1519,6 +2225,27 @@ pub fn power_advice(temp_milli_c: Option<i32>, throttled: u32) -> PowerAdvice {
             reason: "thermal throttling active now (Pi throttled bit2)",
         };
     }
+    // Round 36: soft-temp-limit (bit3) and freq-capped
+    // (bit1) on their own used to read as Normal. The
+    // firmware is already limiting the SoC in both cases;
+    // advice must not add load on top. These bits are
+    // measured facts, so they apply even with no sensor.
+    if throttled & 0x8 != 0 {
+        return PowerAdvice {
+            state: ThermalState::Hot,
+            max_inference_jobs: 0,
+            defer_background: true,
+            reason: "soft temperature limit active now (Pi throttled bit3)",
+        };
+    }
+    if throttled & 0x2 != 0 {
+        return PowerAdvice {
+            state: ThermalState::Warm,
+            max_inference_jobs: 1,
+            defer_background: false,
+            reason: "frequency capped now (Pi throttled bit1): one inference job at a time",
+        };
+    }
     let Some(t) = temp_milli_c else {
         return PowerAdvice {
             state: ThermalState::Unknown,
@@ -1527,7 +2254,12 @@ pub fn power_advice(temp_milli_c: Option<i32>, throttled: u32) -> PowerAdvice {
             reason: "no temperature sensor exposed on this platform",
         };
     };
-    if t >= 85_000 {
+    // Round 36: an implausible reading (below -40C or
+    // above 150C) is a broken/absent sensor, not "normal"
+    // and not a fabricated emergency either: Unknown.
+    if !(-40_000..=150_000).contains(&t) {
+        PowerAdvice { state: ThermalState::Unknown, max_inference_jobs: 1, defer_background: false, reason: "temperature reading implausible (sensor fault?)" }
+    } else if t >= 85_000 {
         PowerAdvice { state: ThermalState::Critical, max_inference_jobs: 0, defer_background: true, reason: ">=85C: stop heavy work" }
     } else if t >= 80_000 {
         PowerAdvice { state: ThermalState::Hot, max_inference_jobs: 0, defer_background: true, reason: ">=80C (Pi soft limit): defer background inference" }
@@ -1541,13 +2273,21 @@ pub fn power_advice(temp_milli_c: Option<i32>, throttled: u32) -> PowerAdvice {
 /// Decode Pi get_throttled bits into words (current +
 /// latched), for `power` output.
 pub fn throttled_report(bits: u32) -> String {
-    let names = ["under-voltage", "freq-capped", "throttled", "soft-temp-limit"];
+    // Counted loop (round 36 attempt 2): i < 4 by
+    // construction, so both shifts are in range; the
+    // enumerate() form left i abstractly unbounded.
     let mut parts = Vec::new();
-    for (i, name) in names.iter().enumerate() {
-        if bits & (1 << i) != 0 {
+    for i in 0..4usize {
+        let name = match i {
+            0 => "under-voltage",
+            1 => "freq-capped",
+            2 => "throttled",
+            _ => "soft-temp-limit",
+        };
+        if bits & (1u32 << i) != 0 {
             parts.push(format!("{} NOW", name));
         }
-        if bits & (1 << (16 + i)) != 0 {
+        if bits & (1u32 << (16 + i)) != 0 {
             parts.push(format!("{} occurred", name));
         }
     }
@@ -1590,17 +2330,39 @@ pub fn note_thermal_sample(temp_milli_c: Option<i32>, throttled: u32) -> PowerAd
 // =====================================================================
 
 fn host_is_local(host: &str) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
+    // Round 36: strict dotted-quad only. The old
+    // filter_map(parse) counted '127.0.0.1.evil' as local
+    // (four numeric parts among five), so Basic auth over
+    // plain HTTP would have been sent to that hostname;
+    // leading-zero octets are refused too (some resolvers
+    // read them as octal, so 0177.0.0.1 is not safely
+    // loopback-by-spelling). ::1 is loopback; other IPv6
+    // forms are not claimed local here.
+    if host.eq_ignore_ascii_case("localhost") || host == "::1" {
         return true;
     }
-    let parts: Vec<u8> = host.split('.').filter_map(|p| p.parse().ok()).collect();
-    if parts.len() != 4 {
+    let mut parts = [0u16; 4];
+    let mut n = 0usize;
+    for part in host.split('.') {
+        if n >= 4
+            || part.is_empty()
+            || part.len() > 3
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
+            return false;
+        }
+        match part.parse::<u16>() {
+            Ok(v) if v <= 255 => parts[n] = v,
+            _ => return false,
+        }
+        n += 1;
+    }
+    if n != 4 {
         return false;
     }
-    parts[0] == 127
-        || parts[0] == 10
-        || (parts[0] == 192 && parts[1] == 168)
-        || (parts[0] == 172 && (16..=31).contains(&parts[1]))
+    let [a, b, _, _] = parts;
+    a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b))
 }
 
 /// One CalDAV sync: REPORT calendar-query against the
@@ -1655,25 +2417,63 @@ pub fn caldav_sync(url: &str, user: &str, pass: &str, start: &str, end: &str) ->
     ))
 }
 
+/// Is there a complete tagged line for `tag` in `text`,
+/// scanning line by line and skipping {n} literals?
+/// Round 36: substring search let a header literal
+/// containing "\r\nA003 OK ..." end the read early (and
+/// the OK check then passed on literal content). A tagged
+/// line only counts at a line start outside any literal.
+fn imap_tagged_line(text: &str, tag: &str) -> Option<bool> {
+    // Returns Some(is_ok) for the tagged line, None if the
+    // tagged completion has not fully arrived yet.
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let line_end = match text.get(pos..).unwrap_or("").find("\r\n") {
+            Some(p) => pos + p,
+            None => return None,
+        };
+        let line = text.get(pos..line_end).unwrap_or("");
+        if let Some(rest) = line.strip_prefix(tag) {
+            if let Some(status) = rest.strip_prefix(' ') {
+                return Some(status == "OK" || status.starts_with("OK "));
+            }
+        }
+        // Literal at end of line: {n} then n raw bytes,
+        // which may contain CRLFs and fake tagged lines.
+        let mut next = line_end + 2;
+        if line.ends_with('}') {
+            if let Some(open) = line.rfind('{') {
+                let digits = line.get(open.saturating_add(1)..line.len().saturating_sub(1)).unwrap_or("");
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(n) = digits.parse::<usize>() {
+                        next = next.saturating_add(n);
+                        if next > bytes.len() {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        pos = next;
+    }
+    None
+}
+
 fn imap_read_until(stream: &mut crate::tls::TlsStream, tag: &str, acc: &mut Vec<u8>) -> Result<String, String> {
     // Read until the tagged completion line for `tag`.
-    let marker = format!("\r\n{} ", tag);
     let mut buf = [0u8; 4096];
     loop {
         let text = String::from_utf8_lossy(acc).into_owned();
-        if text.starts_with(&format!("{} ", tag)) || text.contains(&marker) {
-            // Completion line must be complete (ends CRLF).
-            let pos = text.find(&marker).map(|p| p + 2).unwrap_or(0);
-            if text[pos..].contains("\r\n") {
-                return Ok(text);
-            }
+        if imap_tagged_line(&text, tag).is_some() {
+            return Ok(text);
         }
         if acc.len() > SYNC_MAX_BYTES {
             return Err("IMAP response over size cap".to_string());
         }
         match stream.read(&mut buf) {
             Ok(0) => return Err("IMAP connection closed early".to_string()),
-            Ok(n) => acc.extend_from_slice(&buf[..n]),
+            Ok(n) => acc.extend_from_slice(&buf[..n.min(buf.len())]),
             Err(e) => return Err(format!("IMAP read failed: {:?}", e)),
         }
     }
@@ -1692,10 +2492,21 @@ pub fn imap_sync(host: &str, port: u16, user: &str, pass: &str, mailbox: &str, c
     // Greeting is untagged; read one chunk-worth via a dummy
     // tag that will not match, bounded by first CRLF.
     {
+        // Round 36: the greeting may arrive split across
+        // reads; keep reading until its CRLF (bounded),
+        // instead of judging a single chunk.
         let mut buf = [0u8; 1024];
-        match stream.read(&mut buf) {
-            Ok(n) if n > 0 => acc.extend_from_slice(&buf[..n]),
-            _ => return Err("no IMAP greeting".to_string()),
+        loop {
+            if String::from_utf8_lossy(&acc).contains("\r\n") {
+                break;
+            }
+            if acc.len() > 8192 {
+                return Err("IMAP greeting over size cap".to_string());
+            }
+            match stream.read(&mut buf) {
+                Ok(n) if n > 0 => acc.extend_from_slice(&buf[..n.min(buf.len())]),
+                _ => return Err("no IMAP greeting".to_string()),
+            }
         }
         if !String::from_utf8_lossy(&acc).starts_with("* OK") {
             return Err("IMAP greeting is not * OK".to_string());
@@ -1707,7 +2518,7 @@ pub fn imap_sync(host: &str, port: u16, user: &str, pass: &str, mailbox: &str, c
             .map_err(|e| format!("IMAP write failed: {:?}", e))?;
         let mut acc = Vec::new();
         let text = imap_read_until(stream, tag, &mut acc)?;
-        if text.contains(&format!("\r\n{} OK", tag)) || text.starts_with(&format!("{} OK", tag)) {
+        if imap_tagged_line(&text, tag) == Some(true) {
             Ok(text)
         } else {
             Err(format!("IMAP {} refused: {}", tag, text.lines().last().unwrap_or("")))
@@ -1731,21 +2542,40 @@ pub fn imap_sync(host: &str, port: u16, user: &str, pass: &str, mailbox: &str, c
             .unwrap_or(0)
     };
     let uidvalidity = grab("UIDVALIDITY ");
-    let uidnext = grab("UIDNEXT ");
-    if uidvalidity == 0 || uidnext == 0 {
+    if uidvalidity == 0 {
         let _ = cmd(&mut stream, "A003", "LOGOUT");
-        return Err("IMAP SELECT gave no UIDVALIDITY/UIDNEXT".to_string());
+        return Err("IMAP SELECT gave no UIDVALIDITY".to_string());
+    }
+    // Round 36: fetch the most recent `count` messages by
+    // sequence number from the SELECT EXISTS count. The
+    // old UID range (UIDNEXT-count .. *) fetched fewer
+    // than count whenever UIDs were sparse (expunged
+    // gaps), silently syncing a short mailbox.
+    let mut exists = 0u32;
+    for line in select.lines() {
+        let mut it = line.split_whitespace();
+        if it.next() == Some("*") {
+            if let Some(n) = it.next().and_then(|s| s.parse::<u32>().ok()) {
+                if it.next() == Some("EXISTS") {
+                    exists = n;
+                }
+            }
+        }
     }
     let count = count.clamp(1, SYNC_MAX_ITEMS as u32);
-    let first_uid = uidnext.saturating_sub(count).max(1);
-    let fetch = cmd(
-        &mut stream,
-        "A003",
-        &format!(
-            "UID FETCH {}:* (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])",
-            first_uid
-        ),
-    )?;
+    let fetch = if exists == 0 {
+        String::new()
+    } else {
+        let first_seq = exists.saturating_sub(count).saturating_add(1).max(1);
+        cmd(
+            &mut stream,
+            "A003",
+            &format!(
+                "FETCH {}:{} (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])",
+                first_seq, exists
+            ),
+        )?
+    };
     let _ = cmd(&mut stream, "A004", "LOGOUT");
     stream.close();
     let fetched = parse_imap_fetch(fetch.as_bytes());
@@ -1813,12 +2643,30 @@ pub fn handle_sync_command(rest: &str) {
         }
         Some("imap") if parts.len() >= 5 => {
             // sync imap <host>[:port] <user> <pass> [mailbox] [count]
+            // Round 36: a mistyped port/count is a usage
+            // error, not a silent fall back to 993/50
+            // (which would sync the wrong endpoint).
             let (host, port) = match parts[1].rsplit_once(':') {
-                Some((h, p)) => (h, p.parse().unwrap_or(993)),
+                Some((h, p)) => match p.parse::<u16>() {
+                    Ok(port) if port != 0 && !h.is_empty() => (h, port),
+                    _ => {
+                        println!("Usage: sync imap <host>[:993] <user> <pass> [mailbox] [count]");
+                        return;
+                    }
+                },
                 None => (parts[1], 993),
             };
             let mailbox = parts.get(4).copied().unwrap_or("INBOX");
-            let count: u32 = parts.get(5).and_then(|s| s.parse().ok()).unwrap_or(50);
+            let count: u32 = match parts.get(5) {
+                Some(s) => match s.parse::<u32>() {
+                    Ok(c) if c > 0 => c,
+                    _ => {
+                        println!("Usage: sync imap <host>[:993] <user> <pass> [mailbox] [count]");
+                        return;
+                    }
+                },
+                None => 50,
+            };
             match imap_sync(host, port, parts[2], parts[3], mailbox, count) {
                 Ok(m) => println!("[sync] {}", m),
                 Err(e) => println!("[sync] {}", e),
@@ -1864,6 +2712,7 @@ pub fn handle_maps_command(rest: &str) {
                 println!("Usage: maps tile <lat> <lon> <zoom>");
                 return;
             };
+            let z = z.min(19);
             let (x, y) = tile_for(lat, lon, z);
             let (nw_lat, nw_lon) = tile_nw_corner(x, y, z);
             println!("[maps] lat {} lon {} z{} -> tile {}/{} (NW corner {:.5},{:.5})", lat, lon, z, x, y, nw_lat, nw_lon);
@@ -1954,7 +2803,7 @@ pub fn handle_backup_command(rest: &str) {
                 Some(data) => match backup_open(parts[1], &data) {
                     Ok(files) => {
                         // Everything verified above; only now write.
-                        let mut written = 0;
+                        let mut written = 0usize;
                         for (p, d) in &files {
                             if let Some(parent) = p.rsplit_once('/').map(|(a, _)| a) {
                                 if !parent.is_empty() {
@@ -1962,7 +2811,7 @@ pub fn handle_backup_command(rest: &str) {
                                 }
                             }
                             if crate::fs::boot_disk::write_file(p, d) {
-                                written += 1;
+                                written = written.saturating_add(1);
                                 println!("[backup] restored {} ({} bytes)", p, d.len());
                             } else {
                                 println!("[backup] FAILED writing {} ({} of {} restored)", p, written, files.len());
@@ -1994,10 +2843,10 @@ pub fn selftest() -> (u32, u32) {
     let mut fail = 0u32;
     let mut check = |name: &str, ok: bool| {
         if ok {
-            pass += 1;
+            pass = pass.saturating_add(1);
             println!("[bundle1test] PASS {}", name);
         } else {
-            fail += 1;
+            fail = fail.saturating_add(1);
             println!("[bundle1test] FAIL {}", name);
         }
     };
@@ -2070,14 +2919,25 @@ pub fn selftest() -> (u32, u32) {
     check("caldav merge add", (a, u, r) == (2, 0, 0) && local.len() == 2);
     let (a, u, r) = merge_cal_events(&mut local, fetched);
     check("caldav merge idempotent", (a, u, r) == (0, 0, 0));
-    let mut newer = local[0].clone();
-    newer.sequence += 1;
-    newer.summary = "Moved".to_string();
-    let (_, u, _) = merge_cal_events(&mut local, alloc::vec![newer]);
+    // first()/get() instead of [0] indexing (attempt 2:
+    // the tactic cannot see the lengths established by
+    // the checks above).
+    let mut u = 0usize;
+    if let Some(first) = local.first() {
+        let mut newer = first.clone();
+        newer.sequence = newer.sequence.saturating_add(1);
+        newer.summary = "Moved".to_string();
+        let (_, uu, _) = merge_cal_events(&mut local, alloc::vec![newer]);
+        u = uu;
+    }
     check("caldav merge sequence wins", u == 1 && local.iter().any(|e| e.summary == "Moved"));
-    let mut cancelled = local[0].clone();
-    cancelled.deleted = true;
-    let (_, _, r) = merge_cal_events(&mut local, alloc::vec![cancelled]);
+    let mut r = 0usize;
+    if let Some(first) = local.first() {
+        let mut cancelled = first.clone();
+        cancelled.deleted = true;
+        let (_, _, rr) = merge_cal_events(&mut local, alloc::vec![cancelled]);
+        r = rr;
+    }
     check("caldav merge cancellation", r == 1 && local.len() == 1);
     let round = cal_index_parse(&cal_index_serialise(&local));
     check("caldav index round-trip", round == local);
@@ -2094,7 +2954,7 @@ pub fn selftest() -> (u32, u32) {
         header
     );
     let mail = parse_imap_fetch(fetch.as_bytes());
-    check("imap fetch parsed", mail.len() == 1 && mail[0].uid == 103 && mail[0].size == 2048);
+    check("imap fetch parsed", mail.len() == 1 && mail.first().map_or(false, |m| m.uid == 103 && m.size == 2048));
     check(
         "imap header fields",
         mail.first().map_or(false, |m| m.subject == "Walk | Sunday" && m.flags.contains("\\Seen")),
@@ -2103,10 +2963,14 @@ pub fn selftest() -> (u32, u32) {
     check("imap quote refuses CRLF", imap_quote("a\r\nA999 LOGOUT").is_none());
     let mut mlocal = Vec::new();
     let (a, _) = merge_mail_headers(&mut mlocal, mail.clone());
-    let mut flagged = mail[0].clone();
-    flagged.flags = "\\Seen".to_string();
-    let (_, u) = merge_mail_headers(&mut mlocal, alloc::vec![flagged]);
-    check("imap merge add+flags", a == 1 && u == 1 && mlocal[0].flags == "\\Seen");
+    let mut u = 0usize;
+    if let Some(first) = mail.first() {
+        let mut flagged = first.clone();
+        flagged.flags = "\\Seen".to_string();
+        let (_, uu) = merge_mail_headers(&mut mlocal, alloc::vec![flagged]);
+        u = uu;
+    }
+    check("imap merge add+flags", a == 1 && u == 1 && mlocal.first().map_or(false, |m| m.flags == "\\Seen"));
     let (validity, mround) = mail_index_parse(&mail_index_serialise(4242, &mlocal));
     check("imap index round-trip", validity == 4242 && mround.len() == 1 && mround[0].uid == 103);
 
@@ -2152,19 +3016,25 @@ pub fn selftest() -> (u32, u32) {
             parsed.as_ref().map_or(false, |p| {
                 p.tile_count() == 1
                     && p.tile(12, x, y).map_or(false, |t| png_dimensions(t) == Some((256, 256)))
-                    && p.tile(12, x + 1, y).is_none()
+                    && p.tile(12, x.saturating_add(1), y).is_none()
             }),
         );
         let mut tampered = pack.clone();
-        let last = tampered.len() - 1;
-        tampered[last] ^= 0xFF;
+        let last = tampered.len().saturating_sub(1);
+        if let Some(slot) = tampered.get_mut(last) {
+            *slot ^= 0xFF;
+        }
         check(
             "maps pack tampered tile refused",
             map_pack_parse(tampered).map_or(false, |p| p.tile(12, x, y).is_none()),
         );
         let mut no_attr = pack;
-        no_attr[8] = 0;
-        no_attr[9] = 0;
+        if let Some(slot) = no_attr.get_mut(8) {
+            *slot = 0;
+        }
+        if let Some(slot) = no_attr.get_mut(9) {
+            *slot = 0;
+        }
         check("maps pack no attribution refused", map_pack_parse(no_attr).is_err());
     }
 
@@ -2175,7 +3045,7 @@ pub fn selftest() -> (u32, u32) {
             ("/SYNC/CAL.TXT".to_string(), alloc::vec![7u8; 70_000]),
         ];
         let blob = backup_create("correct horse battery", &files).unwrap_or_default();
-        check("backup created", blob.len() > 70_000 && &blob[..8] == b"LENABAK1");
+        check("backup created", blob.len() > 70_000 && blob.get(..8) == Some(&b"LENABAK1"[..]));
         check(
             "backup round-trip",
             backup_open("correct horse battery", &blob).map_or(false, |f| f == files),
@@ -2183,7 +3053,9 @@ pub fn selftest() -> (u32, u32) {
         check("backup wrong passphrase refused", backup_open("wrong passphrase!", &blob).is_err());
         let mut tampered = blob.clone();
         let mid = tampered.len() / 2;
-        tampered[mid] ^= 1;
+        if let Some(slot) = tampered.get_mut(mid) {
+            *slot ^= 1;
+        }
         check("backup tamper refused", backup_open("correct horse battery", &tampered).is_err());
         check("backup short passphrase refused", backup_create("short", &files).is_err());
         check(
@@ -2217,9 +3089,9 @@ pub fn selftest() -> (u32, u32) {
         check(
             "uvc mjpeg frame parsed",
             formats.mjpeg.len() == 1
-                && formats.mjpeg[0].width == 640
-                && formats.mjpeg[0].height == 480
-                && formats.mjpeg[0].max_frame_bytes == 200_000,
+                && formats.mjpeg.first().map_or(false, |f| {
+                    f.width == 640 && f.height == 480 && f.max_frame_bytes == 200_000
+                }),
         );
         check("uvc uncompressed counted not claimed", formats.other_formats == 1);
         let pc = UvcProbeCommit {

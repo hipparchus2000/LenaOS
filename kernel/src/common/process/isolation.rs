@@ -41,6 +41,11 @@ pub mod cap {
     pub const NOTIFY: u32 = 1 << 5;
     pub const DEVICE: u32 = 1 << 6;
     pub const SETTINGS: u32 = 1 << 7;
+    /// Every defined capability bit. Unknown bits are never
+    /// granted: a future cap must not be pre-granted by a mask
+    /// written before it existed.
+    pub const ALL: u32 = NETWORK | FILES_OWN | FILES_GRANTED
+        | CAMERA | MICROPHONE | NOTIFY | DEVICE | SETTINGS;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,22 +126,37 @@ impl Supervisor {
     /// Returns the domain id, or -1 when the table is full or the
     /// parent does not exist.
     pub fn spawn(&mut self, kind: DomainKind, parent: i32, caps: u32, now: u64) -> i32 {
+        // Parent is -1 (shell root) or a live running domain.
+        // Any other negative id is not a root: treating -2 as
+        // root would grant unclamped caps. A stopped/quarantined
+        // parent cannot spawn children either.
         let granted = if parent >= 0 {
             match self.domains.get(parent as usize) {
-                Some(p) if p.state != DomainState::Empty => caps & p.caps,
+                Some(p) if p.state == DomainState::Running => caps & p.caps,
                 _ => return -1,
             }
-        } else {
+        } else if parent == -1 {
             caps
-        };
-        for (i, d) in self.domains.iter_mut().enumerate() {
+        } else {
+            return -1;
+        } & cap::ALL;
+        // Counted loop (round 36 attempt 3): i < MAX_DOMAINS
+        // in the body, so the i32 return cast below is in
+        // range by construction, not by iterator spec.
+        for i in 0..MAX_DOMAINS {
+            let Some(d) = self.domains.get_mut(i) else { break };
             if d.state == DomainState::Empty || d.state == DomainState::Stopped {
+                // Generation is monotonic per slot: reusing a
+                // stopped slot at generation 1 would let stale
+                // IPC from the previous occupant (same slot,
+                // same generation) reach the new domain.
+                let generation = d.generation.saturating_add(1).max(1);
                 *d = Domain {
                     kind,
                     state: DomainState::Running,
                     parent,
                     caps: granted,
-                    generation: 1,
+                    generation,
                     restarts_in_window: 0,
                     window_start: now,
                     last_heartbeat: now,
@@ -149,18 +169,28 @@ impl Supervisor {
     }
 
     pub fn state(&self, id: i32) -> Option<DomainState> {
+        // Guard before the cast: a negative id cast to usize
+        // wraps, and the proof obligation for the cast is
+        // false without the guard (attempt-2 log).
+        if id < 0 { return None; }
         self.domains.get(id as usize).map(|d| d.state)
     }
 
     pub fn caps(&self, id: i32) -> u32 {
+        if id < 0 { return 0; }
         self.domains.get(id as usize).map(|d| d.caps).unwrap_or(0)
     }
 
     pub fn generation(&self, id: i32) -> u32 {
+        if id < 0 { return 0; }
         self.domains.get(id as usize).map(|d| d.generation).unwrap_or(0)
     }
 
     pub fn may(&self, id: i32, capability: u32) -> bool {
+        if capability == 0 || capability & !cap::ALL != 0 {
+            return false;
+        }
+        if id < 0 { return false; }
         match self.domains.get(id as usize) {
             Some(d) => d.state == DomainState::Running && (d.caps & capability) == capability,
             None => false,
@@ -168,8 +198,11 @@ impl Supervisor {
     }
 
     pub fn heartbeat(&mut self, id: i32, now: u64) {
+        if id < 0 { return; }
         if let Some(d) = self.domains.get_mut(id as usize) {
-            if d.state == DomainState::Running {
+            if d.state == DomainState::Running && now > d.last_heartbeat {
+                // Monotonic: a stale/out-of-order heartbeat must
+                // not move the watchdog deadline backwards.
                 d.last_heartbeat = now;
             }
         }
@@ -178,6 +211,7 @@ impl Supervisor {
     /// The containment decision. Only this domain changes state;
     /// siblings, parent and shell are untouched by construction.
     pub fn on_crash(&mut self, id: i32, cause: CrashCause, now: u64) -> Action {
+        if id < 0 { return Action::None; }
         let d = match self.domains.get_mut(id as usize) {
             Some(d) if d.state == DomainState::Running => d,
             _ => return Action::None,
@@ -207,6 +241,7 @@ impl Supervisor {
 
     /// Mechanism calls this when a RestartAt tick arrives.
     pub fn restart(&mut self, id: i32, now: u64) -> bool {
+        if id < 0 { return false; }
         match self.domains.get_mut(id as usize) {
             Some(d) if d.state == DomainState::RestartWait => {
                 d.state = DomainState::Running;
@@ -220,6 +255,7 @@ impl Supervisor {
 
     /// User/supervisor reset of a quarantined domain.
     pub fn reset_quarantine(&mut self, id: i32, now: u64) -> bool {
+        if id < 0 { return false; }
         match self.domains.get_mut(id as usize) {
             Some(d) if d.state == DomainState::Quarantined => {
                 d.state = DomainState::Running;
@@ -234,6 +270,7 @@ impl Supervisor {
     }
 
     pub fn stop(&mut self, id: i32) {
+        if id < 0 { return; }
         if let Some(d) = self.domains.get_mut(id as usize) {
             if d.state != DomainState::Empty {
                 d.state = DomainState::Stopped;
@@ -245,21 +282,32 @@ impl Supervisor {
     /// are crashed with WatchdogHang. Returns how many were hit;
     /// each hit goes through the same containment decision.
     pub fn watchdog_sweep(&mut self, now: u64, timeout: u64) -> u32 {
-        let mut hit = 0;
+        let mut hit = 0u32;
         for i in 0..MAX_DOMAINS {
             let d = &self.domains[i];
             if d.state == DomainState::Running
                 && now.saturating_sub(d.last_heartbeat) > timeout
             {
                 self.on_crash(i as i32, CrashCause::WatchdogHang, now);
-                hit += 1;
+                hit = hit.saturating_add(1);
             }
         }
         hit
     }
 
     pub fn running_count(&self) -> u32 {
-        self.domains.iter().filter(|d| d.state == DomainState::Running).count() as u32
+        // Counted loop with the n <= 64 invariant in
+        // proofs/Invariants.antt: filter/count/as-u32 left
+        // both the cast and the ensures bound unprovable.
+        let mut n = 0u32;
+        for i in 0..MAX_DOMAINS {
+            if let Some(d) = self.domains.get(i) {
+                if d.state == DomainState::Running && n < 64 {
+                    n += 1;
+                }
+            }
+        }
+        n
     }
 }
 
@@ -292,6 +340,7 @@ pub struct CrashPage {
 struct Binding {
     used: bool,
     object: u32,
+    parent_object: u32,
     domain: i32,
     kind: DomainKind,
     crash_page: bool,
@@ -302,7 +351,8 @@ struct Binding {
 
 impl Binding {
     const EMPTY: Self = Self {
-        used: false, object: 0, domain: -1, kind: DomainKind::App,
+        used: false, object: 0, parent_object: 0, domain: -1,
+        kind: DomainKind::App,
         crash_page: false, restart_at: None, quarantined: false,
         last_cause: None,
     };
@@ -338,7 +388,8 @@ impl ShellIsolation {
         if domain < 0 { return false; }
         for b in self.bindings.iter_mut() {
             if !b.used {
-                *b = Binding { used: true, object, domain, kind,
+                *b = Binding { used: true, object, parent_object,
+                    domain, kind,
                     crash_page: false, restart_at: None,
                     quarantined: false, last_cause: None };
                 return true;
@@ -386,7 +437,17 @@ impl ShellIsolation {
                 }
                 ShellEvent::Quarantined { object }
             }
-            Action::None => ShellEvent::None,
+            Action::None => {
+                if cause == CrashCause::CleanExit {
+                    if let Some(b) = self.binding_mut(object) {
+                        b.crash_page = false;
+                        b.restart_at = None;
+                        b.quarantined = false;
+                        b.last_cause = Some(cause);
+                    }
+                }
+                ShellEvent::None
+            }
         }
     }
 
@@ -400,13 +461,29 @@ impl ShellIsolation {
     /// User pressed Reload on a crash page: fresh domain generation
     /// for the same tab object, crash page cleared.
     pub fn reload_tab(&mut self, object: u32, now: u64) -> bool {
-        let (kind, caps) = match self.binding(object) {
-            Some(b) if b.crash_page => (b.kind, self.supervisor.caps(b.domain)),
+        let (kind, caps, parent_object) = match self.binding(object) {
+            Some(b) if b.crash_page => {
+                (b.kind, self.supervisor.caps(b.domain), b.parent_object)
+            }
             _ => return false,
         };
         let old = self.domain_of(object);
         self.supervisor.stop(old);
-        let domain = self.supervisor.spawn(kind, -1, caps, now);
+        // Reload under the same parent when it is still running,
+        // so the subset-of-parent rule keeps applying; caps are
+        // the old domain's either way, never widened.
+        let parent = if parent_object == 0 {
+            -1
+        } else {
+            self.domain_of(parent_object)
+        };
+        let domain = if parent >= 0
+            && self.supervisor.state(parent) == Some(DomainState::Running)
+        {
+            self.supervisor.spawn(kind, parent, caps, now)
+        } else {
+            self.supervisor.spawn(kind, -1, caps, now)
+        };
         if domain < 0 { return false; }
         if let Some(b) = self.binding_mut(object) {
             b.domain = domain; b.crash_page = false; b.last_cause = None;
@@ -417,9 +494,40 @@ impl ShellIsolation {
     pub fn reset_quarantined(&mut self, object: u32, now: u64) -> bool {
         let d = self.domain_of(object);
         if d >= 0 && self.supervisor.reset_quarantine(d, now) {
-            if let Some(b) = self.binding_mut(object) { b.quarantined = false; }
+            if let Some(b) = self.binding_mut(object) {
+                b.quarantined = false;
+                b.restart_at = None;
+                b.crash_page = false;
+            }
             true
         } else { false }
+    }
+
+    /// Restart a crashed driver domain once its recovery steps
+    /// are done (mask interrupts, quiesce DMA, reset device)
+    /// and the backoff tick has arrived. tick() never restarts
+    /// drivers itself: a driver may never restart with live DMA
+    /// from its old generation.
+    pub fn restart_driver(&mut self, object: u32, done_steps: u32,
+                          now: u64) -> bool {
+        if !driver_may_restart(done_steps) { return false; }
+        let (domain, kind, at) = match self.binding(object) {
+            Some(b) => (b.domain, b.kind, b.restart_at),
+            None => return false,
+        };
+        if kind != DomainKind::Driver { return false; }
+        match at {
+            Some(at) if now >= at => {}
+            _ => return false,
+        }
+        if self.supervisor.restart(domain, now) {
+            if let Some(b) = self.binding_mut(object) {
+                b.restart_at = None;
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Restart timer + watchdog, called by shell each tick/frame.
@@ -430,7 +538,10 @@ impl ShellIsolation {
         let mut hung_n = 0;
         for b in self.bindings.iter() {
             if b.used && self.supervisor.state(b.domain) == Some(DomainState::Running) {
-                hung[hung_n] = b.object; hung_n += 1;
+                if let Some(slot) = hung.get_mut(hung_n) {
+                    *slot = b.object;
+                    hung_n = hung_n.saturating_add(1);
+                }
             }
         }
         let before: [Option<DomainState>; MAX_DOMAINS] =
@@ -438,12 +549,13 @@ impl ShellIsolation {
         self.supervisor.watchdog_sweep(now, watchdog_timeout);
         for &object in hung.iter().take(hung_n) {
             let d = self.domain_of(object);
-            if d >= 0 && before[d as usize] == Some(DomainState::Running)
+            if d >= 0 && before.get(d as usize).copied().flatten() == Some(DomainState::Running)
                 && self.supervisor.state(d) != Some(DomainState::Running) {
                 // Re-derive shell event from new state.
                 match self.supervisor.state(d) {
                     Some(DomainState::Stopped) => {
                         if let Some(b) = self.binding_mut(object) {
+                            b.restart_at = None;
                             if b.kind == DomainKind::BrowserTab {
                                 b.crash_page = true;
                                 b.last_cause = Some(CrashCause::WatchdogHang);
@@ -451,16 +563,28 @@ impl ShellIsolation {
                         }
                     }
                     Some(DomainState::RestartWait) => {
+                        // Same escalating backoff on_crash would
+                        // have returned: restarts_in_window was
+                        // already incremented for this crash, so
+                        // the exponent is one less. A flat base
+                        // backoff here would defeat escalation
+                        // for watchdog crashes.
+                        let restarts = self.supervisor.domains
+                            .get(d as usize)
+                            .map(|dom| dom.restarts_in_window)
+                            .unwrap_or(0);
+                        let backoff = BACKOFF_BASE_TICKS
+                            << restarts.saturating_sub(1).min(10);
                         if let Some(b) = self.binding_mut(object) {
-                            if b.restart_at.is_none() {
-                                b.restart_at = Some(now + BACKOFF_BASE_TICKS);
-                            }
+                            b.restart_at =
+                                Some(now.saturating_add(backoff));
                             b.last_cause = Some(CrashCause::WatchdogHang);
                         }
                     }
                     Some(DomainState::Quarantined) => {
                         if let Some(b) = self.binding_mut(object) {
                             b.quarantined = true;
+                            b.restart_at = None;
                             b.last_cause = Some(CrashCause::WatchdogHang);
                         }
                     }
@@ -469,19 +593,24 @@ impl ShellIsolation {
             }
         }
         let mut restarted = [0u32; MAX_DOMAINS];
-        let mut n = 0;
+        let mut n = 0u32;
         for i in 0..MAX_DOMAINS {
             let b = self.bindings[i];
-            if b.used {
+            // Drivers are restarted only via restart_driver,
+            // after DMA quiesce; never by the timer alone.
+            if b.used && b.kind != DomainKind::Driver {
                 if let Some(at) = b.restart_at {
                     if now >= at && self.supervisor.restart(b.domain, now) {
                         self.bindings[i].restart_at = None;
-                        restarted[n] = b.object; n += 1;
+                        if let Some(slot) = restarted.get_mut(n as usize) {
+                            *slot = b.object;
+                            n = n.saturating_add(1);
+                        }
                     }
                 }
             }
         }
-        (n as u32, restarted)
+        (n, restarted)
     }
 }
 
@@ -578,7 +707,17 @@ impl AddressSpace {
 
     pub fn map(&mut self, base: u64, pages: u64, perms: u32) -> Result<(), MapError> {
         if base % PAGE != 0 { return Err(MapError::Unaligned); }
+        if base == 0 { return Err(MapError::Unaligned); }
         if pages == 0 { return Err(MapError::ZeroPages); }
+        // No zero/unknown perms, and GUARD stands alone: a
+        // READ|GUARD region is ambiguous (guard never grants,
+        // but the READ bit invites a caller to think it does).
+        if perms == 0
+            || perms & !(perm::READ | perm::WRITE | perm::EXEC | perm::GUARD) != 0
+            || (perms & perm::GUARD != 0 && perms != perm::GUARD)
+        {
+            return Err(MapError::WriteExec);
+        }
         if perms & perm::WRITE != 0 && perms & perm::EXEC != 0 {
             return Err(MapError::WriteExec);
         }
@@ -600,11 +739,21 @@ impl AddressSpace {
     }
 
     pub fn unmap(&mut self, base: u64) -> bool {
-        for i in 0..self.count {
+        // Clamp like the live_len() tables: count is private
+        // and reachable values are <= MAX_REGIONS, so this
+        // is identity there and total on corrupt state.
+        let live = self.count.min(MAX_REGIONS);
+        for i in 0..live {
             if self.regions[i].base == base {
-                self.count -= 1;
-                self.regions[i] = self.regions[self.count];
-                self.regions[self.count] = Region::EMPTY;
+                let last = self.regions.get(live - 1).copied()
+                    .unwrap_or(Region::EMPTY);
+                self.count = live - 1;
+                if let Some(slot) = self.regions.get_mut(i) {
+                    *slot = last;
+                }
+                if let Some(slot) = self.regions.get_mut(live - 1) {
+                    *slot = Region::EMPTY;
+                }
                 return true;
             }
         }
@@ -614,7 +763,11 @@ impl AddressSpace {
     /// Access check the fault handler uses: true only inside a
     /// region granting every requested perm; guard never grants.
     pub fn may_access(&self, addr: u64, want: u32) -> bool {
-        if want & perm::GUARD != 0 { return false; }
+        if want == 0
+            || want & !(perm::READ | perm::WRITE | perm::EXEC) != 0
+        {
+            return false;
+        }
         self.regions.iter().take(self.count).any(|r| {
             r.perms & perm::GUARD == 0 && addr >= r.base && addr < r.end()
                 && (r.perms & want) == want
@@ -669,17 +822,26 @@ impl IpcRing {
     /// never grows.
     pub fn push(&mut self, msg: IpcMsg) -> bool {
         if msg.generation != self.generation || self.is_full() { return false; }
-        self.slots[self.tail] = msg;
-        self.tail = (self.tail + 1) % RING_SLOTS;
-        self.len += 1;
+        match self.slots.get_mut(self.tail) {
+            Some(slot) => *slot = msg,
+            None => return false,
+        }
+        self.tail = self.tail.saturating_add(1) % RING_SLOTS;
+        self.len = self.len.saturating_add(1);
         true
     }
 
     pub fn pop(&mut self) -> Option<IpcMsg> {
-        while self.len > 0 {
-            let msg = self.slots[self.head];
-            self.head = (self.head + 1) % RING_SLOTS;
-            self.len -= 1;
+        // Counted loop (invariant in proofs/Invariants.antt):
+        // at most RING_SLOTS queued messages can be examined.
+        for _step_pop in 0..RING_SLOTS {
+            if self.len == 0 { break; }
+            let msg = match self.slots.get(self.head) {
+                Some(m) => *m,
+                None => break,
+            };
+            self.head = self.head.saturating_add(1) % RING_SLOTS;
+            self.len = self.len.saturating_sub(1);
             if msg.generation != self.generation {
                 self.dropped_stale = self.dropped_stale.saturating_add(1);
                 continue;
@@ -698,9 +860,17 @@ impl IpcRing {
     /// Drain up to `max` messages into `out` (batching); returns count.
     pub fn drain(&mut self, out: &mut [IpcMsg], max: usize) -> usize {
         let mut n = 0;
-        while n < max && n < out.len() {
+        // Counted loop: never more messages than ring slots.
+        let bound = max.min(out.len()).min(RING_SLOTS);
+        for _step_drain in 0..bound {
             match self.pop() {
-                Some(m) => { out[n] = m; n += 1; }
+                Some(m) => match out.get_mut(n) {
+                    Some(slot) => {
+                        *slot = m;
+                        n = n.saturating_add(1);
+                    }
+                    None => break,
+                },
                 None => break,
             }
         }
@@ -845,11 +1015,13 @@ impl CrashDumpRing {
             self.overwritten = self.overwritten.saturating_add(1);
         }
         let seq = self.total;
-        self.dumps[self.next] = CrashDump {
-            seq, domain, object, kind, cause, generation, tick,
-            restarts_in_window, action,
-        };
-        self.next = (self.next + 1) % MAX_DUMPS;
+        if let Some(slot) = self.dumps.get_mut(self.next) {
+            *slot = CrashDump {
+                seq, domain, object, kind, cause, generation, tick,
+                restarts_in_window, action,
+            };
+        }
+        self.next = self.next.saturating_add(1) % MAX_DUMPS;
         seq
     }
 
@@ -861,8 +1033,13 @@ impl CrashDumpRing {
     }
 
     pub fn count_for_object(&self, object: u32) -> u32 {
-        self.dumps.iter().take(self.stored())
-            .filter(|d| d.object == object && d.seq > 0).count() as u32
+        let mut n = 0u32;
+        for d in self.dumps.iter().take(self.stored()) {
+            if d.object == object && d.seq > 0 {
+                n = n.saturating_add(1);
+            }
+        }
+        n
     }
 
     /// Supervisor hook: route a shell crash and dump it in one step,
@@ -871,8 +1048,10 @@ impl CrashDumpRing {
                           object: u32, cause: CrashCause, now: u64) -> ShellEvent {
         let domain = shell.domain_of(object);
         let (kind, generation, restarts) = if domain >= 0 {
-            let d = shell.supervisor.domains[domain as usize];
-            (d.kind, d.generation, d.restarts_in_window)
+            match shell.supervisor.domains.get(domain as usize) {
+                Some(d) => (d.kind, d.generation, d.restarts_in_window),
+                None => (DomainKind::App, 0, 0),
+            }
         } else {
             (DomainKind::App, 0, 0)
         };
@@ -913,7 +1092,10 @@ pub fn pte_flags(perms: u32, user: bool) -> Option<u64> {
     if perms & !(perm::READ | perm::WRITE | perm::EXEC | perm::GUARD) != 0 {
         return None;
     }
-    if perms & perm::GUARD != 0 { return Some(0); }
+    if perms & perm::GUARD != 0 {
+        // Guard stands alone; GUARD|WRITE|EXEC is not a guard.
+        return if perms == perm::GUARD { Some(0) } else { None };
+    }
     if perms & perm::WRITE != 0 && perms & perm::EXEC != 0 { return None; }
     if perms & perm::READ == 0 && perms & perm::EXEC == 0 { return None; }
     let mut f = pte::PRESENT;
@@ -957,14 +1139,23 @@ impl ArchPageTables {
     }
     pub fn register(&mut self, domain: i32, root_phys: u64, generation: u32) -> bool {
         if domain < 0 || domain as usize >= MAX_DOMAINS { return false; }
-        if root_phys == 0 || root_phys % PAGE != 0 { return false; }
+        if root_phys == 0 || root_phys & !CR3_ADDR_MASK != 0 { return false; }
+        if root_phys & !CR3_ADDR_MASK != 0 { return false; }
+        // One live root frame per domain, and one domain per
+        // root frame: sharing a root shares an address space.
+        // A live slot must be torn down (returning its frame)
+        // before reuse, never silently overwritten.
+        if self.roots.iter().any(|r| r.used && r.root_phys == root_phys) {
+            return false;
+        }
         let slot = &mut self.roots[domain as usize];
-        if slot.used && slot.generation == generation { return false; }
+        if slot.used { return false; }
         *slot = DomainRoot { used: true, domain, root_phys,
                              asid: domain as u32 + 1, generation };
         true
     }
     pub fn root_of(&self, domain: i32) -> Option<(u64, u32, u32)> {
+        if domain < 0 { return None; }
         self.roots.get(domain as usize).filter(|r| r.used)
             .map(|r| (r.root_phys, r.asid, r.generation))
     }
@@ -983,6 +1174,7 @@ impl ArchPageTables {
     /// Teardown on crash/stop: returns root frame for arch to free
     /// after TLB shootdown; domain can no longer be switched to.
     pub fn teardown(&mut self, domain: i32) -> Option<u64> {
+        if domain < 0 { return None; }
         let slot = self.roots.get_mut(domain as usize)?;
         if !slot.used { return None; }
         let root = slot.root_phys;
@@ -990,7 +1182,11 @@ impl ArchPageTables {
         Some(root)
     }
     pub fn live_roots(&self) -> u32 {
-        self.roots.iter().filter(|r| r.used).count() as u32
+        let mut n = 0u32;
+        for r in self.roots.iter() {
+            if r.used { n = n.saturating_add(1); }
+        }
+        n
     }
 }
 
@@ -1044,6 +1240,13 @@ impl BrowserTabChannel {
     pub fn send_intent(&mut self, broker: &mut CapabilityBroker,
                        sup: &Supervisor, intent: Intent, arg: u64,
                        confirmed: bool) -> BrokerDecision {
+        // A channel from a previous generation must not speak
+        // for the restarted domain that reused its slot.
+        if sup.generation(self.domain) != self.generation
+            || self.generation == 0
+        {
+            return BrokerDecision::DenyNotRunning;
+        }
         let d = broker.decide(sup, self.domain, intent, confirmed);
         if d == BrokerDecision::Allow {
             let ok = self.to_shell.push(IpcMsg {
@@ -1054,18 +1257,30 @@ impl BrowserTabChannel {
         d
     }
     pub fn poll_intent(&mut self) -> Option<(Intent, u64)> {
-        loop {
+        // Counted loop: at most RING_SLOTS queued messages.
+        // Raw ring words are untrusted: an intent code above
+        // the defined range (or WidenCaps, which the broker
+        // would deny) is dropped, never truncated into a
+        // valid intent (2^32+1 must not become SettingsGet).
+        for _step_poll in 0..RING_SLOTS {
             let m = self.to_shell.pop()?;
             if m.kind == msg_kind::INTENT {
-                return intent_from_code(m.words[0] as u32).map(|i| (i, m.words[1]));
+                if m.words[0] > 9 { continue; }
+                return intent_from_code(m.words[0] as u32)
+                    .map(|i| (i, m.words[1]));
             }
-            if m.kind == msg_kind::FRAME {
+            if m.kind == msg_kind::FRAME
+                && m.words[0] <= u32::MAX as u64
+                && m.words[1] <= u32::MAX as u64
+            {
                 self.last_frame = Some((m.words[0] as u32, m.words[1] as u32, m.words[2]));
                 self.frame_seq = self.frame_seq.saturating_add(1);
             }
         }
+        None
     }
     pub fn send_frame(&mut self, width: u32, height: u32, addr: u64) -> bool {
+        if width == 0 || height == 0 || addr == 0 { return false; }
         self.to_shell.push(IpcMsg { kind: msg_kind::FRAME,
             generation: self.generation,
             words: [width as u64, height as u64, addr, 0] })
@@ -1113,9 +1328,15 @@ impl Iommu {
         if domain < 0 || pages == 0 || iova % PAGE != 0 || phys % PAGE != 0 {
             return false;
         }
-        let end = match iova.checked_add(pages.saturating_mul(PAGE)) {
+        let size = match pages.checked_mul(PAGE) {
+            Some(s) => s, None => return false,
+        };
+        let end = match iova.checked_add(size) {
             Some(e) => e, None => return false,
         };
+        // Physical end too: translate() adds the in-window
+        // offset to phys, which must not wrap.
+        if phys.checked_add(size).is_none() { return false; }
         for w in self.windows.iter().filter(|w| w.used && w.device == device) {
             let w_end = w.iova.saturating_add(w.pages.saturating_mul(PAGE));
             if iova < w_end && w.iova < end { return false; }
@@ -1130,11 +1351,14 @@ impl Iommu {
         false
     }
     pub fn translate(&mut self, device: u32, iova: u64, write: bool) -> Option<u64> {
-        for w in self.windows.iter().filter(|w| w.used && w.device == device) {
+        for w in self.windows.iter() {
+            if !(w.used && w.device == device) { continue; }
             let end = w.iova.saturating_add(w.pages.saturating_mul(PAGE));
             if iova >= w.iova && iova < end {
                 if write && !w.write { break; }
-                return Some(w.phys + (iova - w.iova));
+                // map_dma checked phys + size, so saturating
+                // is identity on every reachable window.
+                return Some(w.phys.saturating_add(iova - w.iova));
             }
         }
         self.faults = self.faults.saturating_add(1);
@@ -1143,17 +1367,24 @@ impl Iommu {
     /// Quiesce: revoke every window of a domain (all generations).
     /// Returns windows revoked; driver restart is gated on this.
     pub fn revoke_domain(&mut self, domain: i32) -> u32 {
-        let mut n = 0;
+        let mut n = 0u32;
         for w in self.windows.iter_mut() {
             if w.used && w.domain == domain {
-                *w = DmaWindow::EMPTY; n += 1;
+                *w = DmaWindow::EMPTY;
+                n = n.saturating_add(1);
             }
         }
         self.revocations = self.revocations.saturating_add(n as u64);
         n
     }
     pub fn windows_for(&self, domain: i32) -> u32 {
-        self.windows.iter().filter(|w| w.used && w.domain == domain).count() as u32
+        let mut n = 0u32;
+        for w in self.windows.iter() {
+            if w.used && w.domain == domain {
+                n = n.saturating_add(1);
+            }
+        }
+        n
     }
 }
 
@@ -1268,16 +1499,16 @@ pub fn fuzz_intent_frames(seed: u64, iterations: u32) -> FuzzReport {
         let mutations = (next() % 4) + 1;
         for _ in 0..mutations {
             let idx = (next() % INTENT_FRAME_LEN as u64) as usize;
-            mutated[idx] = next() as u8;
+            mutated[idx] = (next() & 0xFF) as u8;
         }
         match decode_intent_frame(&mutated) {
             Some((intent, arg, confirmed)) => {
                 let mut re = [0u8; INTENT_FRAME_LEN];
                 encode_intent_frame(intent, arg, confirmed, &mut re);
-                if re == mutated { report.accepted += 1; }
-                else { report.rejected += 1; }
+                if re == mutated { report.accepted = report.accepted.saturating_add(1); }
+                else { report.rejected = report.rejected.saturating_add(1); }
             }
-            None => report.rejected += 1,
+            None => report.rejected = report.rejected.saturating_add(1),
         }
     }
     report
@@ -1417,25 +1648,46 @@ pub fn parse_dmar(bytes: &[u8]) -> Option<DmarInfo> {
     let len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
     if len < 48 || len > bytes.len() { return None; }
     let mut info = DmarInfo {
-        host_address_width: bytes[36], flags: bytes[37],
+        // ACPI stores host address width minus one.
+        host_address_width: bytes[36].saturating_add(1),
+        flags: bytes[37],
         ..Default::default()
     };
     let mut off = 48usize;
-    while off + 4 <= len {
+    // Counted loop: each entry is at least 4 bytes, so the
+    // break below fires within len/4 + 1 iterations; the
+    // exclusive bound is the invariant's shape (an inclusive
+    // range has no counter field in the proof record).
+    for _step_dmar in 0usize..len.saturating_add(1) {
+        // Subtraction form: the loop invariant does not
+        // carry off <= len, so off + 4 is not provably
+        // overflow-free; len - off under the off <= len
+        // branch is, and gives off + 4 <= len in the body.
+        if off > len || len - off < 4 { break; }
         let ty = u16::from_le_bytes(bytes[off..off + 2].try_into().ok()?);
         let elen = u16::from_le_bytes(bytes[off + 2..off + 4].try_into().ok()?) as usize;
-        if elen < 4 || off + elen > len { return None; }
-        if ty == 0 && elen >= 16 {
-            info.drhd_count += 1;
+        if elen < 4 || elen > len - off { return None; }
+        if ty == 0 {
+            // DRHD is at least 16 bytes; a shorter one is
+            // malformed, not skippable.
+            if elen < 16 { return None; }
+            info.drhd_count = info.drhd_count.saturating_add(1);
+            // INCLUDE_PCI_ALL on any unit counts: missing it
+            // on a later DRHD would certify translation while
+            // unassigned devices fault.
+            if bytes[off + 4] & 1 != 0 { info.include_all = true; }
+            let base =
+                u64::from_le_bytes(bytes[off + 8..off + 16].try_into().ok()?);
+            if base == 0 || base & 0xFFF != 0 { return None; }
             if info.register_base == 0 {
-                info.include_all = bytes[off + 4] & 1 != 0;
                 info.segment = u16::from_le_bytes(bytes[off + 6..off + 8].try_into().ok()?);
-                info.register_base =
-                    u64::from_le_bytes(bytes[off + 8..off + 16].try_into().ok()?);
+                info.register_base = base;
             }
         }
-        off += elen;
+        off = off.saturating_add(elen);
     }
+    // No trailing partial entry.
+    if off != len { return None; }
     if info.drhd_count == 0 || info.register_base == 0 { None } else { Some(info) }
 }
 
@@ -1540,11 +1792,11 @@ impl UpdateRollback {
         match self.pending {
             None => BootDecision::BootGood,
             Some(_) => {
-                self.attempts += 1;
+                self.attempts = self.attempts.saturating_add(1);
                 if self.attempts > MAX_BOOT_ATTEMPTS {
                     self.pending = None;
                     self.attempts = 0;
-                    self.rollbacks += 1;
+                    self.rollbacks = self.rollbacks.saturating_add(1);
                     BootDecision::Rollback
                 } else {
                     BootDecision::BootPending { attempt: self.attempts }
@@ -1558,7 +1810,7 @@ impl UpdateRollback {
             Some(slot) => {
                 self.active = slot;
                 self.attempts = 0;
-                self.updates_good += 1;
+                self.updates_good = self.updates_good.saturating_add(1);
                 true
             }
             None => false,
@@ -1567,7 +1819,7 @@ impl UpdateRollback {
     pub fn manual_rollback(&mut self) -> bool {
         if self.pending.take().is_some() {
             self.attempts = 0;
-            self.rollbacks += 1;
+            self.rollbacks = self.rollbacks.saturating_add(1);
             true
         } else { false }
     }
@@ -1598,38 +1850,51 @@ impl GrantSet {
     }
     pub fn grant(&mut self, principal: u32, caps: u32, expires_tick: u64,
                  user_confirmed: bool) -> bool {
-        if caps == 0 || (cap_is_dangerous(caps) && !user_confirmed) {
-            self.denied += 1;
+        if caps == 0 || caps & !cap::ALL != 0
+            || (cap_is_dangerous(caps) && !user_confirmed)
+        {
+            self.denied = self.denied.saturating_add(1);
             return false;
         }
+        // Merge only into an entry with the same expiry.
+        // Merging across expiries would either expire a
+        // permanent grant early or, worse, extend a dangerous
+        // expiring grant forever when a later permanent grant
+        // for the same principal overwrote the expiry.
         for g in self.grants.iter_mut() {
-            if g.used && g.principal == principal {
+            if g.used && g.principal == principal
+                && g.expires_tick == expires_tick
+            {
                 g.caps |= caps;
-                g.expires_tick = expires_tick;
-                self.granted += 1;
+                self.granted = self.granted.saturating_add(1);
                 return true;
             }
         }
         for g in self.grants.iter_mut() {
             if !g.used {
                 *g = Grant { used: true, principal, caps, expires_tick };
-                self.granted += 1;
+                self.granted = self.granted.saturating_add(1);
                 return true;
             }
         }
-        self.denied += 1;
+        self.denied = self.denied.saturating_add(1);
         false
     }
     pub fn revoke(&mut self, principal: u32, caps: u32) -> bool {
+        // Every entry for the principal (grants are split by
+        // expiry); only count a revoke that removed something.
+        let mut changed = false;
         for g in self.grants.iter_mut() {
-            if g.used && g.principal == principal {
+            if g.used && g.principal == principal && g.caps & caps != 0 {
                 g.caps &= !caps;
                 if g.caps == 0 { g.used = false; }
-                self.revoked += 1;
-                return true;
+                changed = true;
             }
         }
-        false
+        if changed {
+            self.revoked = self.revoked.saturating_add(1);
+        }
+        changed
     }
     pub fn caps_for(&self, principal: u32, now: u64) -> u32 {
         let mut out = 0u32;
@@ -1675,7 +1940,12 @@ pub struct RestorePlan {
 pub fn backup_manifest_checksum(entries: &[BackupEntry]) -> u64 {
     let mut acc = 0xCBF2_9CE4_8422_2325u64;
     for e in entries {
-        acc ^= e.path_hash.wrapping_add(e.size).rotate_left(13) ^ e.hash64;
+        // Secret/category are part of the manifest: flipping
+        // secret to false must not keep the same checksum, or
+        // a tampered manifest could restore secrets unasked.
+        let flags = (e.category as u64) << 1 | e.secret as u64;
+        acc ^= e.path_hash.wrapping_add(e.size).rotate_left(13)
+            ^ e.hash64 ^ flags.rotate_left(29);
         acc = acc.wrapping_mul(0x0000_0100_0000_01B3);
     }
     acc
@@ -1692,14 +1962,16 @@ pub fn plan_restore(entries: &[BackupEntry], checksum: u64,
                                  dry_run, needs_rollback_snapshot: !dry_run };
     for (i, e) in entries.iter().enumerate() {
         if e.path_hash == 0 { return Err(RestoreError::BadManifest); }
-        if entries[..i].iter().any(|p| p.path_hash == e.path_hash) {
-            return Err(RestoreError::DuplicatePath);
+        for j in 0..i {
+            if entries.get(j).map(|p| p.path_hash) == Some(e.path_hash) {
+                return Err(RestoreError::DuplicatePath);
+            }
         }
         if e.secret && !include_secrets {
-            plan.skipped_secrets += 1;
+            plan.skipped_secrets = plan.skipped_secrets.saturating_add(1);
             continue;
         }
-        plan.files += 1;
+        plan.files = plan.files.saturating_add(1);
         plan.bytes = plan.bytes.saturating_add(e.size);
     }
     Ok(plan)
@@ -1714,15 +1986,26 @@ pub struct StatusLine { pub buf: [u8; STATUS_LINE_LEN], pub len: usize }
 impl StatusLine {
     pub const EMPTY: Self = Self { buf: [0; STATUS_LINE_LEN], len: 0 };
     pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+        let len = self.len.min(STATUS_LINE_LEN);
+        core::str::from_utf8(&self.buf[..len]).unwrap_or("")
     }
 }
 impl core::fmt::Write for StatusLine {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        for b in s.bytes() {
-            if self.len >= STATUS_LINE_LEN { break; }
-            self.buf[self.len] = b;
-            self.len += 1;
+        if self.len > STATUS_LINE_LEN { self.len = STATUS_LINE_LEN; }
+        // Truncate on a char boundary: splitting a multi-byte
+        // char would make as_str() fail for the whole line.
+        for ch in s.chars() {
+            let mut enc = [0u8; 4];
+            let bytes = ch.encode_utf8(&mut enc).as_bytes();
+            if self.len.saturating_add(bytes.len()) > STATUS_LINE_LEN { break; }
+            for &b in bytes {
+                match self.buf.get_mut(self.len) {
+                    Some(slot) => *slot = b,
+                    None => break,
+                }
+                self.len = self.len.saturating_add(1);
+            }
         }
         Ok(())
     }
@@ -1732,25 +2015,49 @@ pub fn render_isolation_status(
     out: &mut [StatusLine; MAX_STATUS_LINES],
 ) -> usize {
     use core::fmt::Write as _;
-    for l in out.iter_mut() { *l = StatusLine::EMPTY; }
+    // Counted clear loop: loop-idx_clear invariant, no
+    // iterator loop record to state.
+    for idx_clear in 0..MAX_STATUS_LINES {
+        if let Some(l) = out.get_mut(idx_clear) {
+            *l = StatusLine::EMPTY;
+        }
+    }
     let mut n = 0usize;
-    let _ = write!(out[n], "isolation: {} domain(s) running, broker allow={} deny={}",
-                   shell.supervisor.running_count(), broker.allowed, broker.denied);
-    n += 1;
-    let _ = write!(out[n], "crash dumps: {} total, {} overwritten, {} stored",
-                   dumps.total(), dumps.overwritten, dumps.stored());
-    n += 1;
-    // Rows: one per object that has a latest dump, object ids are
-    // shell ids; scan a bounded id space the shell actually uses.
-    for object in 0..64u32 {
+    if let Some(line) = out.get_mut(n) {
+        let _ = write!(line, "isolation: {} domain(s) running, broker allow={} deny={}",
+                       shell.supervisor.running_count(), broker.allowed, broker.denied);
+    }
+    n = n.saturating_add(1);
+    if let Some(line) = out.get_mut(n) {
+        let _ = write!(line, "crash dumps: {} total, {} overwritten, {} stored",
+                       dumps.total(), dumps.overwritten, dumps.stored());
+    }
+    n = n.saturating_add(1);
+    // Rows: one per object that has a latest dump, whatever
+    // its shell id (ids above 63 used to be invisible here).
+    // Counted loop over the bounded dump ring; a row is
+    // emitted only for the newest dump of its object.
+    for idx_status in 0..MAX_DUMPS {
         if n >= MAX_STATUS_LINES { break; }
-        if let Some(d) = dumps.latest_for_object(object) {
+        let dump = match dumps.dumps.get(idx_status) {
+            Some(d) => *d,
+            None => continue,
+        };
+        if dump.seq == 0 { continue; }
+        if dumps.latest_for_object(dump.object)
+            .map(|d| d.seq) != Some(dump.seq)
+        {
+            continue;
+        }
+        if let Some(d) = dumps.latest_for_object(dump.object) {
             let row = crash_ui_row(&d);
-            let _ = write!(out[n],
-                "  #{} object={} kind={:?} cause={:?} gen={} reload={} restart={} quarantined={}",
-                row.seq, row.object, row.kind, row.cause, row.generation,
-                row.can_reload, row.can_restart, row.quarantined);
-            n += 1;
+            if let Some(line) = out.get_mut(n) {
+                let _ = write!(line,
+                    "  #{} object={} kind={:?} cause={:?} gen={} reload={} restart={} quarantined={}",
+                    row.seq, row.object, row.kind, row.cause, row.generation,
+                    row.can_reload, row.can_restart, row.quarantined);
+            }
+            n = n.saturating_add(1);
         }
     }
     n
@@ -1869,7 +2176,11 @@ fn check_pml4_entry(entry: u64, kernel_half: bool) -> Result<bool, RootError> {
         return Ok(false);
     }
     let addr = entry & CR3_ADDR_MASK;
-    if addr == 0 || entry & !(CR3_ADDR_MASK | 0xFFF | pte::NO_EXECUTE) != 0 {
+    // Bits 6-7 are reserved in a PML4 entry (PS must be 0);
+    // 0xFFF would wave them through to a #GP on CR3 load.
+    if addr == 0
+        || entry & !(CR3_ADDR_MASK | 0x3F | 0x700 | pte::NO_EXECUTE) != 0
+    {
         return Err(RootError::BadEntryAddress);
     }
     if kernel_half && entry & pte::USER != 0 {
@@ -1891,16 +2202,20 @@ pub fn build_domain_root(
 ) -> Result<[u64; PML4_ENTRIES], RootError> {
     let mut kernel_present = 0u32;
     for &e in &kernel_root[KERNEL_HALF_START..] {
-        if check_pml4_entry(e, true)? { kernel_present += 1; }
+        if check_pml4_entry(e, true)? { kernel_present = kernel_present.saturating_add(1); }
     }
     if kernel_present == 0 { return Err(RootError::KernelHalfEmpty); }
     // Kernel root's own user half is not inherited: domains never
     // see the shell's user mappings.
     let mut out = [0u64; PML4_ENTRIES];
     out[KERNEL_HALF_START..].copy_from_slice(&kernel_root[KERNEL_HALF_START..]);
-    for (i, &e) in user_half.iter().enumerate() {
+    for i in 0..KERNEL_HALF_START {
+        let e = match user_half.get(i) {
+            Some(v) => *v,
+            None => break,
+        };
         check_pml4_entry(e, false)?;
-        out[i] = e;
+        if let Some(slot) = out.get_mut(i) { *slot = e; }
     }
     Ok(out)
 }
@@ -1917,12 +2232,12 @@ pub fn validate_domain_root(
     }
     let mut kernel_present = 0u32;
     for &e in &root[KERNEL_HALF_START..] {
-        if check_pml4_entry(e, true)? { kernel_present += 1; }
+        if check_pml4_entry(e, true)? { kernel_present = kernel_present.saturating_add(1); }
     }
     if kernel_present == 0 { return Err(RootError::KernelHalfEmpty); }
     let mut user_present = 0u32;
     for &e in &root[..KERNEL_HALF_START] {
-        if check_pml4_entry(e, false)? { user_present += 1; }
+        if check_pml4_entry(e, false)? { user_present = user_present.saturating_add(1); }
     }
     if user_present == 0 { return Err(RootError::UserHalfEmpty); }
     Ok(user_present)
@@ -1944,11 +2259,15 @@ pub fn install_user_pml4(
     if pdpt_phys == 0 || pdpt_phys & !CR3_ADDR_MASK != 0 {
         return Err(RootError::BadEntryAddress);
     }
-    if root[idx] != 0 { return Err(RootError::EntryOccupied); }
+    match root.get(idx) {
+        Some(&cur) if cur != 0 => return Err(RootError::EntryOccupied),
+        Some(_) => {}
+        None => return Err(RootError::UserIndexOutOfRange),
+    }
     let mut e = pdpt_phys | pte::PRESENT | pte::USER;
     if writable { e |= pte::WRITABLE; }
     if !executable { e |= pte::NO_EXECUTE; }
-    root[idx] = e;
+    if let Some(slot) = root.get_mut(idx) { *slot = e; }
     Ok(idx)
 }
 
@@ -1957,12 +2276,23 @@ pub fn install_user_pml4(
 /// whose kernel half differs can never reach CR3 through here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltDomainRoot {
-    pub domain: i32,
-    pub kind: DomainKind,
-    pub generation: u32,
-    pub root_phys: u64,
-    pub asid: u32,
-    pub user_entries: u32,
+    // Private fields: this is a capability token. With pub
+    // fields any caller could forge one for an uncertified
+    // root and live_switch_plan would accept it.
+    domain: i32,
+    kind: DomainKind,
+    generation: u32,
+    root_phys: u64,
+    asid: u32,
+    user_entries: u32,
+}
+impl BuiltDomainRoot {
+    pub fn domain(&self) -> i32 { self.domain }
+    pub fn kind(&self) -> DomainKind { self.kind }
+    pub fn generation(&self) -> u32 { self.generation }
+    pub fn root_phys(&self) -> u64 { self.root_phys }
+    pub fn asid(&self) -> u32 { self.asid }
+    pub fn user_entries(&self) -> u32 { self.user_entries }
 }
 
 pub fn certify_domain_root(
@@ -2217,8 +2547,15 @@ impl VtdRootTable {
         Ok(())
     }
     pub fn present_buses(&self) -> u32 {
-        (0..VTD_ROOT_ENTRIES).filter(|&b| self.entries[b * 2] & 1 != 0)
-            .count() as u32
+        let mut n = 0u32;
+        for b in 0..VTD_ROOT_ENTRIES {
+            if self.entries.get(b.saturating_mul(2))
+                .map(|e| e & 1 != 0).unwrap_or(false)
+            {
+                n = n.saturating_add(1);
+            }
+        }
+        n
     }
     pub fn validate(&self) -> Result<u32, VtdTableError> {
         let mut present = 0u32;
@@ -2236,7 +2573,7 @@ impl VtdRootTable {
             if lo & CR3_ADDR_MASK == 0 {
                 return Err(VtdTableError::BadAddress);
             }
-            present += 1;
+            present = present.saturating_add(1);
         }
         if present == 0 { return Err(VtdTableError::EmptyRootTable); }
         Ok(present)
@@ -2263,14 +2600,34 @@ impl VtdContextTable {
         Ok(())
     }
     pub fn present_count(&self) -> u32 {
-        (0..VTD_CONTEXT_ENTRIES).filter(|&d| self.entries[d * 2] & 1 != 0)
-            .count() as u32
+        let mut n = 0u32;
+        for d in 0..VTD_CONTEXT_ENTRIES {
+            if self.entries.get(d.saturating_mul(2))
+                .map(|e| e & 1 != 0).unwrap_or(false)
+            {
+                n = n.saturating_add(1);
+            }
+        }
+        n
+    }
+    /// Domain id installed for one devfn, if present.
+    pub fn did_at(&self, devfn: u8) -> Option<u16> {
+        let d = devfn as usize;
+        if self.entries[d * 2] & 1 == 0 { return None; }
+        Some(((self.entries[d * 2 + 1] >> 8) & 0xFFFF) as u16)
     }
     pub fn has_domain(&self, domain_id: u16) -> bool {
-        (0..VTD_CONTEXT_ENTRIES).any(|d| {
-            self.entries[d * 2] & 1 != 0
-                && ((self.entries[d * 2 + 1] >> 8) & 0xFFFF) as u16 == domain_id
-        })
+        for d in 0..VTD_CONTEXT_ENTRIES {
+            let lo = self.entries.get(d.saturating_mul(2)).copied()
+                .unwrap_or(0);
+            let hi = self.entries
+                .get(d.saturating_mul(2).saturating_add(1)).copied()
+                .unwrap_or(0);
+            if lo & 1 != 0 && ((hi >> 8) & 0xFFFF) as u16 == domain_id {
+                return true;
+            }
+        }
+        false
     }
     pub fn validate(&self) -> Result<u32, VtdTableError> {
         let mut present = 0u32;
@@ -2284,7 +2641,11 @@ impl VtdContextTable {
             }
             // TT must be 0 (multi-level); pass-through (TT=1) would
             // give the device the whole physical address space.
-            if (lo >> 2) & 0b11 != 0 || lo & !(CR3_ADDR_MASK | 0b1111) != 0 {
+            // FPD (bit 1) must also be 0: fault processing
+            // disabled would silently drop DMA faults, which
+            // set_device deliberately never does — a hand-built
+            // table must not reintroduce it at certify time.
+            if lo & 0b1110 != 0 || lo & !(CR3_ADDR_MASK | 0b1111) != 0 {
                 return Err(VtdTableError::ReservedBitsSet);
             }
             if lo & CR3_ADDR_MASK == 0 {
@@ -2295,7 +2656,7 @@ impl VtdContextTable {
             if aw > 3 || did == 0 || hi & !(0b111 | (0xFFFF << 8)) != 0 {
                 return Err(VtdTableError::ReservedBitsSet);
             }
-            present += 1;
+            present = present.saturating_add(1);
         }
         if present == 0 { return Err(VtdTableError::EmptyContextTable); }
         Ok(present)
@@ -2320,8 +2681,12 @@ pub fn install_sl_entry(
     } else {
         vtd_sl_pte(phys, true, true)
     }.ok_or(VtdTableError::BadAddress)?;
-    if table[idx] != 0 { return Err(VtdTableError::EntryOccupied); }
-    table[idx] = entry;
+    match table.get(idx) {
+        Some(&cur) if cur != 0 => return Err(VtdTableError::EntryOccupied),
+        Some(_) => {}
+        None => return Err(VtdTableError::BadAddress),
+    }
+    if let Some(slot) = table.get_mut(idx) { *slot = entry; }
     Ok(idx)
 }
 
@@ -2384,16 +2749,23 @@ impl DriverDomainAssignments {
             .map(|d| d.domain_id)
     }
     pub fn device_count(&self) -> u32 {
-        self.devices.iter().filter(|d| d.used).count() as u32
+        let mut n = 0u32;
+        for d in self.devices.iter() {
+            if d.used { n = n.saturating_add(1); }
+        }
+        n
     }
     pub fn mappings_for_domain(&self, domain: i32) -> u32 {
         self.devices.iter().filter(|d| d.used && d.domain == domain)
-            .map(|d| d.mappings).sum()
+            .fold(0u32, |a, d| a.saturating_add(d.mappings))
     }
     pub fn revoke_domain(&mut self, domain: i32) -> u32 {
-        let mut n = 0;
+        let mut n = 0u32;
         for d in self.devices.iter_mut() {
-            if d.used && d.domain == domain { *d = DriverDevice::EMPTY; n += 1; }
+            if d.used && d.domain == domain {
+                *d = DriverDevice::EMPTY;
+                n = n.saturating_add(1);
+            }
         }
         n
     }
@@ -2403,11 +2775,20 @@ impl DriverDomainAssignments {
 /// vtd_enable_translation_proven accepts nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VtdTablesProof {
-    pub root_phys: u64,
-    pub buses_with_context: u32,
-    pub context_entries: u32,
-    pub driver_devices: u32,
-    pub sl_mappings: u32,
+    // Private fields, same token discipline as
+    // BuiltDomainRoot: only certify_vtd_tables mints one.
+    root_phys: u64,
+    buses_with_context: u32,
+    context_entries: u32,
+    driver_devices: u32,
+    sl_mappings: u32,
+}
+impl VtdTablesProof {
+    pub fn root_phys(&self) -> u64 { self.root_phys }
+    pub fn buses_with_context(&self) -> u32 { self.buses_with_context }
+    pub fn context_entries(&self) -> u32 { self.context_entries }
+    pub fn driver_devices(&self) -> u32 { self.driver_devices }
+    pub fn sl_mappings(&self) -> u32 { self.sl_mappings }
 }
 
 /// Certify root + context tables for enable. Every assigned driver
@@ -2429,7 +2810,7 @@ pub fn certify_vtd_tables(
         return Err(VtdTableError::BadAddress);
     }
     let buses = root.validate()?;
-    if contexts.len() as u32 != buses {
+    if contexts.len() != buses as usize {
         return Err(VtdTableError::ContextTableCountMismatch);
     }
     if assignments.device_count() == 0 {
@@ -2439,16 +2820,46 @@ pub fn certify_vtd_tables(
         return Err(VtdTableError::UnassignedDevicesNotIsolated);
     }
     let mut context_entries = 0u32;
-    for c in contexts { context_entries += c.validate()?; }
+    for c in contexts {
+        context_entries = context_entries.saturating_add(c.validate()?);
+    }
+    // No extra context entries: an entry for an unassigned
+    // device would give it DMA the assignments never granted,
+    // defeating fault-isolation of unassigned devices.
+    if context_entries != assignments.device_count() {
+        return Err(VtdTableError::DomainWithoutContext);
+    }
     let mut sl_mappings = 0u32;
     for d in assignments.devices.iter().filter(|d| d.used) {
-        if !contexts.iter().any(|c| c.has_domain(d.domain_id)) {
+        // The device's bus must be present in the root table,
+        // and contexts are supplied in present-bus order, so
+        // the context table for this bus is known exactly.
+        // (Previously any context table containing the DID
+        // anywhere certified a device on a bus with no root
+        // entry at all.)
+        if root.entries.get((d.bus as usize).saturating_mul(2))
+            .map(|e| e & 1 == 0).unwrap_or(true)
+        {
             return Err(VtdTableError::DomainWithoutContext);
         }
-        if assignments.mappings_for_domain(d.domain) == 0 {
+        let mut ordinal = 0usize;
+        for b in 0..d.bus as usize {
+            if root.entries.get(b.saturating_mul(2))
+                .map(|e| e & 1 != 0).unwrap_or(false)
+            {
+                ordinal = ordinal.saturating_add(1);
+            }
+        }
+        match contexts.get(ordinal) {
+            Some(c) if c.did_at(d.devfn) == Some(d.domain_id) => {}
+            _ => return Err(VtdTableError::DomainWithoutContext),
+        }
+        // Per device, not just per domain: a second device in
+        // the domain with no mapping would fault on first DMA.
+        if d.mappings == 0 {
             return Err(VtdTableError::DomainWithoutMapping);
         }
-        sl_mappings += d.mappings;
+        sl_mappings = sl_mappings.saturating_add(d.mappings);
     }
     Ok(VtdTablesProof {
         root_phys, buses_with_context: buses, context_entries,
@@ -2632,13 +3043,16 @@ pub struct TabSwitch { pub from_tab: u32, pub to_tab: u32, pub root_phys: u64, p
 struct RuntimeTab { tab: u32, root_phys: u64, generation: u32, live: bool }
 pub struct TabRuntime {
     tabs: [RuntimeTab; MAX_RUNTIME_TABS], pub active_tab: u32,
+    pub active_generation: u32,
     pub switches: u32, pub refused_stale: u32, pub kernel_returns: u32,
 }
 impl TabRuntime {
-    pub const fn new() -> Self { Self { tabs: [RuntimeTab{tab:0,root_phys:0,generation:0,live:false}; MAX_RUNTIME_TABS], active_tab: 0, switches: 0, refused_stale: 0, kernel_returns: 0 } }
+    pub const fn new() -> Self { Self { tabs: [RuntimeTab{tab:0,root_phys:0,generation:0,live:false}; MAX_RUNTIME_TABS], active_tab: 0, active_generation: 0, switches: 0, refused_stale: 0, kernel_returns: 0 } }
     pub fn register(&mut self, tab: u32, root_phys: u64, generation: u32) -> bool {
-        if tab == 0 || root_phys == 0 || root_phys & 0xFFF != 0 || generation == 0 { return false; }
+        if tab == 0 || root_phys == 0 || root_phys & !CR3_ADDR_MASK != 0 || generation == 0 { return false; }
         if self.tabs.iter().any(|t| t.live && t.tab == tab) { return false; }
+        // Two live tabs must never share a root frame.
+        if self.tabs.iter().any(|t| t.live && t.root_phys == root_phys) { return false; }
         match self.tabs.iter_mut().find(|t| !t.live) {
             Some(slot) => { *slot = RuntimeTab{tab, root_phys, generation, live:true}; true }
             None => false,
@@ -2646,15 +3060,32 @@ impl TabRuntime {
     }
     pub fn focus(&mut self, tab: u32, generation: u32) -> Option<TabSwitch> {
         let entry = self.tabs.iter().find(|t| t.live && t.tab == tab).copied()?;
-        if entry.generation != generation { self.refused_stale += 1; return None; }
+        if entry.generation != generation {
+            self.refused_stale = self.refused_stale.saturating_add(1);
+            return None;
+        }
         let from = self.active_tab;
-        self.active_tab = tab; self.switches += 1;
-        Some(TabSwitch{from_tab:from, to_tab:tab, root_phys:entry.root_phys, generation, flush_tlb: from != tab})
+        // Same tab, new generation (reloaded while active) is
+        // a real root change and needs a flush too.
+        let flush = from != tab || self.active_generation != generation;
+        self.active_tab = tab;
+        self.active_generation = generation;
+        self.switches = self.switches.saturating_add(1);
+        Some(TabSwitch{from_tab:from, to_tab:tab, root_phys:entry.root_phys, generation, flush_tlb: flush})
     }
     pub fn reload(&mut self, tab: u32, root_phys: u64) -> Option<u32> {
+        if root_phys == 0 || root_phys & !CR3_ADDR_MASK != 0 { return None; }
+        if self.tabs.iter().any(|t| t.live && t.tab != tab
+            && t.root_phys == root_phys)
+        {
+            return None;
+        }
         let slot = self.tabs.iter_mut().find(|t| t.live && t.tab == tab)?;
-        if root_phys == 0 || root_phys & 0xFFF != 0 { return None; }
-        slot.root_phys = root_phys; slot.generation = slot.generation.wrapping_add(1).max(1);
+        // Generation exhaustion: refuse rather than wrap to a
+        // generation a stale focus event might still carry.
+        let generation = slot.generation.checked_add(1)?;
+        slot.root_phys = root_phys;
+        slot.generation = generation;
         Some(slot.generation)
     }
     /// Close/crash: if it was active the caller must load kernel CR3.
@@ -2663,10 +3094,20 @@ impl TabRuntime {
         for slot in self.tabs.iter_mut() {
             if slot.live && slot.tab == tab { slot.live = false; was_active = self.active_tab == tab; }
         }
-        if was_active { self.active_tab = 0; self.kernel_returns += 1; }
+        if was_active {
+            self.active_tab = 0;
+            self.active_generation = 0;
+            self.kernel_returns = self.kernel_returns.saturating_add(1);
+        }
         was_active
     }
-    pub fn live_tabs(&self) -> u32 { self.tabs.iter().filter(|t| t.live).count() as u32 }
+    pub fn live_tabs(&self) -> u32 {
+        let mut n = 0u32;
+        for t in self.tabs.iter() {
+            if t.live { n = n.saturating_add(1); }
+        }
+        n
+    }
 }
 
 // Permanent VT-d enable gate: translation may stay on past driver
@@ -2688,11 +3129,12 @@ impl DmaFaultLog {
     pub const fn new() -> Self { Self{total:0,isolated:0,quarantined:0,last_source:0,last_reason:0} }
     pub fn on_fault(&mut self, present: bool, source_id: u16, reason: u8, assigned_domain: Option<u32>, fault_limit: u32) -> DmaFaultAction {
         if !present { return DmaFaultAction::Ignore; }
-        self.total += 1; self.last_source = source_id; self.last_reason = reason;
+        self.total = self.total.saturating_add(1);
+        self.last_source = source_id; self.last_reason = reason;
         if fault_limit > 0 && self.total >= fault_limit { return DmaFaultAction::DisableTranslation; }
         match assigned_domain {
-            Some(_) => { self.quarantined += 1; DmaFaultAction::ClearAndQuarantineDomain }
-            None => { self.isolated += 1; DmaFaultAction::ClearAndIsolate }
+            Some(_) => { self.quarantined = self.quarantined.saturating_add(1); DmaFaultAction::ClearAndQuarantineDomain }
+            None => { self.isolated = self.isolated.saturating_add(1); DmaFaultAction::ClearAndIsolate }
         }
     }
 }
@@ -2708,6 +3150,9 @@ pub const MAX_DMA_DEVICES: usize = 32;
 pub struct DmaDevice { pub bus: u8, pub devfn: u8, pub class: u8,
     pub subclass: u8, pub bus_master: bool }
 pub fn pci_is_dma_capable(class: u8, subclass: u8, command: u16) -> bool {
+    // Host bridges and bridges are not DMA masters themselves,
+    // whatever their COMMAND bus-master bit says.
+    if class == 0x00 || class == 0x06 { return false; }
     if command & 0x4 != 0 { return true; }
     match class {
         0x01 | 0x02 | 0x03 | 0x04 | 0x0C => true,
@@ -2722,27 +3167,38 @@ impl DmaInventory {
     pub const fn new() -> Self { Self { devices: [DmaDevice{bus:0,devfn:0,
         class:0,subclass:0,bus_master:false}; MAX_DMA_DEVICES],
         count: 0, overflow: 0 } }
+    /// count is a pub field; never let a corrupt value slice
+    /// past the fixed table (that would panic, not fault).
+    fn live_len(&self) -> usize {
+        (self.count as usize).min(MAX_DMA_DEVICES)
+    }
     pub fn add(&mut self, bus: u8, devfn: u8, class: u8, subclass: u8,
                command: u16) -> bool {
         if !pci_is_dma_capable(class, subclass, command) { return false; }
-        if self.devices[..self.count as usize].iter()
+        let i = self.live_len();
+        if self.devices[..i].iter()
             .any(|d| d.bus == bus && d.devfn == devfn) { return false; }
-        if self.count as usize >= MAX_DMA_DEVICES {
-            self.overflow += 1; return false;
+        if i >= MAX_DMA_DEVICES {
+            self.overflow = self.overflow.saturating_add(1);
+            return false;
         }
-        let i = self.count as usize;
         self.devices[i] = DmaDevice { bus, devfn, class, subclass,
             bus_master: command & 0x4 != 0 };
-        self.count += 1; true
+        // i < MAX here, so count == i (live_len clamp) and
+        // this is exactly i + 1 with no cast.
+        self.count = self.count.saturating_add(1); true
     }
     pub fn get(&self, i: u32) -> Option<DmaDevice> {
         self.devices.get(i as usize).copied()
-            .filter(|_| i < self.count)
+            .filter(|_| (i as usize) < self.live_len())
     }
     pub fn buses_present(&self) -> u32 {
-        let mut seen = [false; 256]; let mut n = 0;
-        for d in &self.devices[..self.count as usize] {
-            if !seen[d.bus as usize] { seen[d.bus as usize] = true; n += 1; }
+        let mut seen = [false; 256]; let mut n = 0u32;
+        for d in &self.devices[..self.live_len()] {
+            if !seen[d.bus as usize] {
+                seen[d.bus as usize] = true;
+                n = n.saturating_add(1);
+            }
         } n
     }
     /// Assign every inventoried device to one kernel driver domain
@@ -2752,12 +3208,18 @@ impl DmaInventory {
     pub fn assign_all(&self, domain: i32, generation: u32,
                       mappings_each: u32,
                       out: &mut DriverDomainAssignments) -> (u32, u32) {
-        let mut assigned = 0; let mut mappings = 0;
-        for d in &self.devices[..self.count as usize] {
+        let mut assigned = 0u32; let mut mappings = 0u32;
+        for d in &self.devices[..self.live_len()] {
             if out.assign(d.bus, d.devfn, domain, generation).is_some() {
-                assigned += 1;
-                for _ in 0..mappings_each {
-                    if out.note_mapping(d.bus, d.devfn) { mappings += 1; }
+                assigned = assigned.saturating_add(1);
+                // Bulk-note in O(1): mappings_each is caller
+                // input and must not become a loop bound.
+                for dev in out.devices.iter_mut() {
+                    if dev.used && dev.bus == d.bus && dev.devfn == d.devfn {
+                        dev.mappings =
+                            dev.mappings.saturating_add(mappings_each);
+                        mappings = mappings.saturating_add(mappings_each);
+                    }
                 }
             }
         } (assigned, mappings)
@@ -2773,6 +3235,7 @@ pub fn vtd_sl_pte_2m(phys: u64, read: bool, write: bool) -> Option<u64> {
 }
 /// Identity-window plan: GiB covered by 2 MiB leaves from IOVA 0.
 pub fn identity_window_gib(ram_bytes: u64) -> u32 {
+    if ram_bytes == 0 { return 0; }
     let gib = ram_bytes.div_ceil(1 << 30);
     gib.clamp(1, 64) as u32
 }
@@ -2795,13 +3258,20 @@ impl RestoreExecutor {
                    rolled_back: false }, RestoreStep::TakeSnapshot))
     }
     pub fn snapshot_done(&mut self) -> RestoreStep {
+        if self.rolled_back { return RestoreStep::Rollback; }
+        // Idempotent: a second call reports the current step,
+        // it does not rewind the executor to Apply(0).
         self.snapshot_taken = true;
-        if self.plan.files == 0 { RestoreStep::Commit }
-        else { RestoreStep::Apply(0) }
+        if self.applied >= self.plan.files { RestoreStep::Commit }
+        else { RestoreStep::Apply(self.applied) }
     }
     /// Report one applied file; hash_ok=false rolls everything back.
     pub fn applied_file(&mut self, hash_ok: bool) -> RestoreStep {
         if !self.snapshot_taken { return RestoreStep::Refused; }
+        if self.rolled_back { return RestoreStep::Rollback; }
+        if self.applied >= self.plan.files {
+            return RestoreStep::Refused;
+        }
         if !hash_ok { self.rolled_back = true; return RestoreStep::Rollback; }
         self.applied += 1;
         if self.applied >= self.plan.files { RestoreStep::Commit }
@@ -2823,7 +3293,9 @@ pub enum FocusOutcome { Switched(u32), AlreadyActive, StaleRefused,
     UnknownTab }
 pub fn desktop_tab_focus(rt: &mut TabRuntime, tab: u32,
                          generation: u32) -> FocusOutcome {
-    if rt.active_tab == tab { return FocusOutcome::AlreadyActive; }
+    if rt.active_tab == tab && rt.active_generation == generation {
+        return FocusOutcome::AlreadyActive;
+    }
     let before = rt.refused_stale;
     match rt.focus(tab, generation) {
         Some(sw) => FocusOutcome::Switched(sw.to_tab),
@@ -2857,11 +3329,18 @@ impl DmaWindowTable {
         match class { 0x01 | 0x02 => 256 << 20,
                       0x03 | 0x04 => 64 << 20, _ => 16 << 20 }
     }
+    fn live_len(&self) -> usize {
+        (self.count as usize).min(MAX_DMA_DEVICES)
+    }
     pub fn allocate(&mut self, d: DmaDevice, did: u16,
                     generation: u32) -> Option<PerDriverWindow> {
-        if self.count as usize >= MAX_DMA_DEVICES { return None; }
-        if self.windows[..self.count as usize].iter()
-            .any(|w| w.live && w.bus == d.bus && w.devfn == d.devfn) {
+        // DID 0 is reserved, and a DID names one live window:
+        // a duplicate would shadow the second window in
+        // translate/revoke (first match wins).
+        if did == 0 { return None; }
+        if self.windows[..self.live_len()].iter()
+            .any(|w| w.live && ((w.bus == d.bus && w.devfn == d.devfn)
+                || w.did == did)) {
             return None;
         }
         let size = Self::window_size(d.class);
@@ -2869,48 +3348,107 @@ impl DmaWindowTable {
         if base.checked_add(size).map_or(true, |e| e > self.pool_end) {
             return None;
         }
-        self.next_iova += size;
+        // Reuse a revoked slot; only the IOVA pool is monotonic.
+        let idx = match self.windows[..self.live_len()].iter()
+            .position(|w| !w.live)
+        {
+            Some(i) => i,
+            None if self.live_len() < MAX_DMA_DEVICES => self.live_len(),
+            None => return None,
+        };
         let w = PerDriverWindow { did, bus: d.bus, devfn: d.devfn,
             iova_base: base, size, read: true, write: true,
             generation, live: true };
-        self.windows[self.count as usize] = w; self.count += 1;
+        match self.windows.get_mut(idx) {
+            Some(slot) => *slot = w,
+            None => return None,
+        }
+        self.next_iova = self.next_iova.saturating_add(size);
+        if idx >= self.live_len() {
+            self.count = self.count.saturating_add(1).min(32);
+        }
         Some(w)
     }
     pub fn get(&self, i: u32) -> Option<PerDriverWindow> {
-        self.windows.get(i as usize).copied().filter(|_| i < self.count)
+        self.windows.get(i as usize).copied()
+            .filter(|_| (i as usize) < self.live_len())
     }
     /// Translate an IOVA inside a live window; None outside it,
     /// after revoke, or for a write to a read-only window.
     pub fn translate(&self, did: u16, iova: u64, write: bool)
                      -> Option<u64> {
-        let w = self.windows[..self.count as usize].iter()
+        let w = self.windows[..self.live_len()].iter()
             .find(|w| w.live && w.did == did)?;
         if write && !w.write { return None; }
-        if iova < w.iova_base || iova >= w.iova_base + w.size {
+        if iova < w.iova_base
+            || iova >= w.iova_base.saturating_add(w.size) {
             return None;
         }
         Some(iova - w.iova_base)
     }
     pub fn revoke(&mut self, did: u16) -> bool {
-        for w in &mut self.windows[..self.count as usize] {
+        let len = self.live_len();
+        for w in &mut self.windows[..len] {
             if w.live && w.did == did { w.live = false; return true; }
         } false
     }
     pub fn live_count(&self) -> u32 {
-        self.windows[..self.count as usize].iter()
-            .filter(|w| w.live).count() as u32
+        let mut n = 0u32;
+        for w in self.windows[..self.live_len()].iter() {
+            if w.live { n = n.saturating_add(1); }
+        }
+        n
     }
     /// Allocate a window + unique DID (first_did + index) for
     /// every inventoried device. Returns windows allocated.
     pub fn allocate_all(&mut self, inv: &DmaInventory,
                         first_did: u16, generation: u32) -> u32 {
-        let mut n = 0;
-        for i in 0..inv.count {
-            if let Some(d) = inv.get(i) {
-                if self.allocate(d, first_did + i as u16, generation)
-                    .is_some() { n += 1; }
+        // All-or-nothing: a partial set of windows leaves some
+        // devices windowless while callers may still install
+        // context entries for them. Preflight pool, slots and
+        // DID range (no wrap into 0 or a duplicate) first.
+        let count = inv.live_len();
+        if count == 0 { return 0; }
+        if first_did == 0
+            || first_did.checked_add(count as u16 - 1).is_none()
+        {
+            return 0;
+        }
+        if self.live_count() as usize + count > MAX_DMA_DEVICES {
+            return 0;
+        }
+        let mut total = 0u64;
+        for i in 0..count as u32 {
+            let Some(d) = inv.get(i) else { return 0 };
+            if self.windows[..self.live_len()].iter().any(|w| w.live
+                && ((w.bus == d.bus && w.devfn == d.devfn)
+                    || w.did == first_did.saturating_add(i.min(31) as u16)))
+            {
+                return 0;
             }
-        } n
+            total = match total.checked_add(Self::window_size(d.class)) {
+                Some(t) => t,
+                None => return 0,
+            };
+        }
+        if self.next_iova.checked_add(total)
+            .map_or(true, |e| e > self.pool_end)
+        {
+            return 0;
+        }
+        let mut n = 0u32;
+        for i in 0..count as u32 {
+            if let Some(d) = inv.get(i) {
+                if self.allocate(
+                    d,
+                    first_did.saturating_add(i.min(31) as u16),
+                    generation,
+                ).is_some() {
+                    n = n.saturating_add(1);
+                }
+            }
+        }
+        n
     }
 }
 
@@ -2928,40 +3466,59 @@ impl DmaMappingTable {
     pub fn new() -> Self { Self { maps: [DmaMapping{did:0,iova:0,
         phys:0,pages:0,write:false,live:false}; MAX_DMA_MAPPINGS],
         count: 0 } }
+    fn live_len(&self) -> usize {
+        (self.count as usize).min(MAX_DMA_MAPPINGS)
+    }
     /// Map `pages` at `phys` into driver `did`'s window.
     /// Returns the IOVA for hardware, None if window dead,
     /// phys unaligned, or no room without overlap.
     pub fn map(&mut self, wt: &DmaWindowTable, did: u16,
                phys: u64, pages: u64, write: bool) -> Option<u64> {
-        if pages == 0 || phys % 4096 != 0 { return None; }
-        let w = (0..wt.count).filter_map(|i| wt.get(i))
+        if pages == 0 || phys == 0 || phys % 4096 != 0 { return None; }
+        let w = (0..wt.live_len() as u32).filter_map(|i| wt.get(i))
             .find(|w| w.live && w.did == did)?;
         if write && !w.write { return None; }
         let size = pages.checked_mul(4096)?;
         if size > w.size { return None; }
+        // Physical end must not wrap (translate adds offsets).
+        if phys.checked_add(size).is_none() { return None; }
         // First-fit inside the window, skipping live mappings.
+        // Counted loop: each clash jumps past one live mapping,
+        // so at most MAX_DMA_MAPPINGS jumps plus the fit.
         let mut base = w.iova_base;
-        loop {
-            if base + size > w.iova_base + w.size { return None; }
-            let clash = self.maps[..self.count as usize].iter()
+        let mut found = false;
+        for _step_map in 0usize..MAX_DMA_MAPPINGS.saturating_add(1) {
+            if base.saturating_add(size)
+                > w.iova_base.saturating_add(w.size) { return None; }
+            let clash = self.maps[..self.live_len()].iter()
                 .find(|m| m.live && m.did == did
-                    && base < m.iova + m.pages * 4096
-                    && m.iova < base + size);
-            match clash { None => break,
-                Some(m) => base = m.iova + m.pages * 4096 }
+                    && base < m.iova.saturating_add(
+                        m.pages.saturating_mul(4096))
+                    && m.iova < base.saturating_add(size));
+            match clash { None => { found = true; break; }
+                Some(m) => base = m.iova.saturating_add(
+                    m.pages.saturating_mul(4096)) }
         }
-        let slot = self.maps[..self.count as usize].iter()
+        if !found { return None; }
+        let slot = self.maps[..self.live_len()].iter()
             .position(|m| !m.live);
         let idx = match slot { Some(i) => i,
-            None if (self.count as usize) < MAX_DMA_MAPPINGS => {
-                let i = self.count as usize; self.count += 1; i }
+            None if self.live_len() < MAX_DMA_MAPPINGS => {
+                let i = self.live_len();
+                self.count = self.count.saturating_add(1); i }
             None => return None };
+        // Unreachable (position is within live_len() <= 64
+        // and the append branch checked live_len() < 64),
+        // but the proof record drops that connection, so
+        // state the bound where the index is used.
+        if idx >= MAX_DMA_MAPPINGS { return None; }
         self.maps[idx] = DmaMapping { did, iova: base, phys,
             pages, write, live: true };
         Some(base)
     }
     pub fn unmap(&mut self, did: u16, iova: u64) -> bool {
-        for m in &mut self.maps[..self.count as usize] {
+        let len = self.live_len();
+        for m in &mut self.maps[..len] {
             if m.live && m.did == did && m.iova == iova {
                 m.live = false; return true; }
         } false
@@ -2970,21 +3527,33 @@ impl DmaMappingTable {
     /// driver; write needs a writable mapping.
     pub fn translate(&self, did: u16, iova: u64, write: bool)
                      -> Option<u64> {
-        let m = self.maps[..self.count as usize].iter()
-            .find(|m| m.live && m.did == did && iova >= m.iova
-                && iova < m.iova + m.pages * 4096)?;
-        if write && !m.write { return None; }
-        Some(m.phys + (iova - m.iova))
+        for m in self.maps[..self.live_len()].iter() {
+            let end = m.iova.saturating_add(m.pages.saturating_mul(4096));
+            if m.live && m.did == did && iova >= m.iova && iova < end {
+                if write && !m.write { return None; }
+                // map() checked phys + size: saturating is
+                // identity on every reachable mapping.
+                return Some(m.phys.saturating_add(iova - m.iova));
+            }
+        }
+        None
     }
     pub fn revoke_driver(&mut self, did: u16) -> u32 {
-        let mut n = 0;
-        for m in &mut self.maps[..self.count as usize] {
-            if m.live && m.did == did { m.live = false; n += 1; }
+        let mut n = 0u32;
+        let len = self.live_len();
+        for m in &mut self.maps[..len] {
+            if m.live && m.did == did {
+                m.live = false;
+                n = n.saturating_add(1);
+            }
         } n
     }
     pub fn live_count(&self) -> u32 {
-        self.maps[..self.count as usize].iter()
-            .filter(|m| m.live).count() as u32
+        let mut n = 0u32;
+        for m in self.maps[..self.live_len()].iter() {
+            if m.live { n = n.saturating_add(1); }
+        }
+        n
     }
 }
 
@@ -3370,7 +3939,9 @@ mod tests {
         assert!(g.grant(7, cap::CAMERA, 1000, true));
         assert_eq!(g.caps_for(7, 500), cap::NETWORK | cap::FILES_OWN | cap::CAMERA);
         // Expiry is per-grant-entry: merged entry expires at 1000.
-        assert_eq!(g.caps_for(7, 1000), 0);
+        // Round 36: camera expiry no longer expires the
+        // permanent network grant merged before it.
+        assert_eq!(g.caps_for(7, 1000), cap::NETWORK | cap::FILES_OWN);
         assert!(g.grant(8, cap::NETWORK, 0, false));
         assert_eq!(g.spawn_caps(8, cap::NETWORK | cap::DEVICE, 0), cap::NETWORK);
         assert!(g.revoke(8, cap::NETWORK));
@@ -3581,9 +4152,9 @@ mod tests {
                    Err(VtdTableError::UnassignedDevicesNotIsolated));
         let proof = certify_vtd_tables(0x3F_0000, &root, &[ctx], &a, true, true)
             .unwrap();
-        assert_eq!(proof.root_phys, 0x3F_0000);
-        assert_eq!((proof.buses_with_context, proof.context_entries,
-                    proof.driver_devices, proof.sl_mappings), (1, 1, 1, 1));
+        assert_eq!(proof.root_phys(), 0x3F_0000);
+        assert_eq!((proof.buses_with_context(), proof.context_entries(),
+                    proof.driver_devices(), proof.sl_mappings()), (1, 1, 1, 1));
         // Host stub never enables, even with a valid proof.
         assert!(!unsafe { vtd_enable_translation_proven(0xFED9_0000, &proof, 100) });
         assert_eq!(VTD_ENABLE_SEQUENCE[0], VtdEnableStep::WriteRtaddr);
@@ -3630,7 +4201,9 @@ mod tests {
     #[test]
     fn slice10_dma_inventory_assignment_backup_executor() {
         assert!(pci_is_dma_capable(0x01,0x06,0));
-        assert!(pci_is_dma_capable(0x06,0x01,0x4));
+        // Round 36: bridges are not DMA masters even with
+        // the COMMAND bus-master bit set.
+        assert!(!pci_is_dma_capable(0x06,0x01,0x4));
         assert!(!pci_is_dma_capable(0x06,0x01,0));
         let mut inv = DmaInventory::new();
         assert!(inv.add(0,0xF8,0x01,0x06,0x4)); // SATA 00:1f.2
@@ -3647,7 +4220,8 @@ mod tests {
                    Some(0x20_0000|(1<<7)|0b11));
         assert_eq!(vtd_sl_pte_2m(0x10_0000,true,true),None);
         assert_eq!(identity_window_gib(3<<30),3);
-        assert_eq!(identity_window_gib(0),1);
+        // Round 36: no RAM, no identity window.
+        assert_eq!(identity_window_gib(0),0);
         let entries = [BackupEntry{path_hash:11,size:10,hash64:1,
             secret:false,category:0},
             BackupEntry{path_hash:12,size:20,hash64:2,secret:true,
