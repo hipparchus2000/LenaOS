@@ -38,6 +38,12 @@ pub const CONFIG: &str = "/FACEPIN.TXT";
 const TEMPLATE_DIM: usize = 32; // 32x32 normalised grayscale
 const MATCH_THRESHOLD: f32 = 0.72;
 const PBKDF2_ITERS: u32 = 60_000;
+// Round 27 (Rattle proof) bounds: dimension/frame caps
+// keep the arithmetic below overflow-free; ordinary
+// camera frames and enrolment sets are far inside them.
+const MAX_DIM: u32 = 16384;
+const MAX_FRAMES: usize = 64;
+const TEMPLATE_LEN: usize = TEMPLATE_DIM * TEMPLATE_DIM;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Challenge {
@@ -70,7 +76,13 @@ pub struct FrameFeatures {
 /// assumed roughly centred (guide-oval framing); the centre square
 /// is cropped. No face detector is claimed.
 pub fn features_from_pixels(pixels: &[u32], w: u32, h: u32) -> Option<FrameFeatures> {
-    if w < 16 || h < 16 || pixels.len() < (w * h) as usize {
+    // u64 area check + dimension cap: w * h overflowed
+    // u32 at 65536x65536 (panic with overflow checks,
+    // wrap past the length check without them).
+    if w < 16 || h < 16 || w > MAX_DIM || h > MAX_DIM {
+        return None;
+    }
+    if (pixels.len() as u64) < (w as u64) * (h as u64) {
         return None;
     }
     let side = w.min(h);
@@ -90,7 +102,12 @@ pub fn features_from_pixels(pixels: &[u32], w: u32, h: u32) -> Option<FrameFeatu
             sum += luma(x, y);
         }
     }
-    let samples = ((side / 4) * (side / 4)).max(1) as f32;
+    // step_by(4) over 0..side takes ceil(side/4)
+    // samples per axis; the old (side/4)^2 divisor
+    // inflated the mean whenever side % 4 != 0
+    // (125.0 instead of 80.0 at side 17).
+    let axis = (side + 3) / 4;
+    let samples = (axis * axis).max(1) as f32;
     let mean = sum / samples;
     let (mut cx, mut cy, mut cw) = (0f32, 0f32, 0f32);
     for y in (0..side).step_by(4) {
@@ -155,6 +172,22 @@ pub fn similarity(a: &[f32], b: &[f32]) -> f32 {
 pub fn liveness(frames: &[FrameFeatures], challenge: Challenge) -> (bool, String) {
     if frames.len() < 3 {
         return (false, String::from("need at least 3 frames"));
+    }
+    if frames.len() > MAX_FRAMES {
+        return (false, String::from("too many frames"));
+    }
+    // Every template must be exactly TEMPLATE_LEN and
+    // centroids finite/in range: empty templates made
+    // the change below NaN, both band comparisons were
+    // false, and liveness passed on centroid travel
+    // alone.
+    for f in frames {
+        if f.template.len() != TEMPLATE_LEN
+            || !(f.centroid_x >= -2.0 && f.centroid_x <= 2.0)
+            || !(f.centroid_y >= -2.0 && f.centroid_y <= 2.0)
+        {
+            return (false, String::from("bad frame features"));
+        }
     }
     let first = &frames[0];
     let last = &frames[frames.len() - 1];
@@ -275,8 +308,32 @@ pub fn enrol(user: &str, pin: &str, frames: &[FrameFeatures]) -> Result<(), Stri
     if pin.len() < 4 || pin.len() > 12 || !pin.bytes().all(|b| b.is_ascii_digit()) {
         return Err(String::from("PIN must be 4-12 digits"));
     }
+    // The user name is a kv value and the AEAD AAD;
+    // '=' or a newline would corrupt the enrolment
+    // file (it then reads back as not enrolled).
+    if user.is_empty()
+        || user.len() > 64
+        || user.bytes().any(|b| b == b'=' || b == b'\n' || b == b'\r')
+    {
+        return Err(String::from("user must be 1-64 chars, no '=' or newline"));
+    }
     if frames.is_empty() {
         return Err(String::from("no enrolment frames"));
+    }
+    if frames.len() > MAX_FRAMES {
+        return Err(String::from("too many enrolment frames"));
+    }
+    // Exact template length and finite elements: short
+    // templates were silently zip-truncated in the
+    // average, and a NaN template enrolled Ok because
+    // NaN is not < the norm threshold below.
+    for f in frames {
+        if f.template.len() != TEMPLATE_LEN {
+            return Err(String::from("enrolment template must be 1024 values"));
+        }
+        if f.template.iter().any(|v| !(*v >= -2.0 && *v <= 2.0)) {
+            return Err(String::from("enrolment template not finite/unit-norm"));
+        }
     }
     // Average the enrolment templates, renormalise.
     let mut avg = alloc::vec![0f32; TEMPLATE_DIM * TEMPLATE_DIM];
@@ -387,10 +444,16 @@ pub fn handle_command(rest: &str) {
                 println!("[facepin] challenge prompt would be shown by the login screen; named here for file-frame testing");
                 return;
             }
+            // Unknown challenge words are rejected, not
+            // silently treated as Centre.
             let challenge = match args[2] {
                 "left" => Challenge::MoveLeft,
                 "right" => Challenge::MoveRight,
-                _ => Challenge::Centre,
+                "centre" => Challenge::Centre,
+                _ => {
+                    println!("[facepin] DENY: unknown challenge '{}' (want left|right|centre)", args[2]);
+                    return;
+                }
             };
             let Some(enr) = load_enrolment() else {
                 println!("[facepin] DENY: not enrolled");

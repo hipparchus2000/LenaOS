@@ -289,11 +289,13 @@ pub fn match_score(query: &str, value: &str) -> u32 {
     let qt: Vec<&str> = q.split(' ').collect();
     let vt: Vec<&str> = v.split(' ').collect();
     let hits = qt.iter().filter(|t| vt.contains(t)).count();
-    let token_score = if qt.is_empty() { 0 } else { hits * 700 / qt.len() };
+    let token_score = if qt.is_empty() { 0 } else { hits.saturating_mul(700) / qt.len() };
     let dist = edit_distance(&q, &v);
     let max_len = q.len().max(v.len()).max(1);
-    let edit_score = 700usize.saturating_sub(dist * 700 / max_len);
-    token_score.max(edit_score) as u32
+    // dist is usize::MAX/2 over 64 chars: saturating_mul
+    // (was overflow panic/wrap), edit_score still 0.
+    let edit_score = 700usize.saturating_sub(dist.saturating_mul(700) / max_len);
+    token_score.max(edit_score).min(1000) as u32
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

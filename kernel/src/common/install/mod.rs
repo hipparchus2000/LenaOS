@@ -84,13 +84,13 @@ impl BlockDevice for IndexedDisk {
         if start.checked_add(count as u64).map_or(true, |e| e > self.sector_count) {
             return Err(StorageError::InvalidArgument);
         }
-        crate::storage::read(self.idx, self.start_lba + start, count, buf)
+        crate::storage::read(self.idx, self.start_lba.saturating_add(start), count, buf)
     }
     fn write_blocks(&self, start: u64, count: usize, buf: &[u8]) -> Result<(), StorageError> {
         if start.checked_add(count as u64).map_or(true, |e| e > self.sector_count) {
             return Err(StorageError::InvalidArgument);
         }
-        crate::storage::write(self.idx, self.start_lba + start, count, buf)
+        crate::storage::write(self.idx, self.start_lba.saturating_add(start), count, buf)
     }
     fn flush(&self) -> Result<(), StorageError> {
         crate::storage::flush(self.idx)
@@ -174,7 +174,8 @@ fn write_gpt(
     entries[32..40].copy_from_slice(&esp_first.to_le_bytes());
     entries[40..48].copy_from_slice(&esp_last.to_le_bytes());
     // attributes 48..56 = 0; name 56..128 UTF-16LE "LENAOS"
-    for (i, c) in "LENAOS".encode_utf16().enumerate() {
+    for i in 0..6usize {
+        let c = b"LENAOS"[i] as u16;
         entries[56 + i * 2..58 + i * 2].copy_from_slice(&c.to_le_bytes());
     }
     if let Some((data_first, data_sectors)) = data {
@@ -182,8 +183,11 @@ fn write_gpt(
         entries[e..e + 16].copy_from_slice(&BASIC_DATA_TYPE_GUID);
         entries[e + 16..e + 32].copy_from_slice(&DATA_PART_GUID);
         entries[e + 32..e + 40].copy_from_slice(&data_first.to_le_bytes());
-        entries[e + 40..e + 48].copy_from_slice(&(data_first + data_sectors - 1).to_le_bytes());
-        for (i, c) in "LENAOS-DATA".encode_utf16().enumerate() {
+        entries[e + 40..e + 48].copy_from_slice(
+            &data_first.saturating_add(data_sectors).saturating_sub(1).to_le_bytes(),
+        );
+        for i in 0..11usize {
+            let c = b"LENAOS-DATA"[i] as u16;
             entries[e + 56 + i * 2..e + 58 + i * 2].copy_from_slice(&c.to_le_bytes());
         }
     }
@@ -198,7 +202,7 @@ fn write_gpt(
         h[24..32].copy_from_slice(&my_lba.to_le_bytes());
         h[32..40].copy_from_slice(&alt_lba.to_le_bytes());
         h[40..48].copy_from_slice(&34u64.to_le_bytes()); // first usable
-        h[48..56].copy_from_slice(&(total_sectors - 34).to_le_bytes()); // last usable
+        h[48..56].copy_from_slice(&total_sectors.saturating_sub(34).to_le_bytes()); // last usable
         h[56..72].copy_from_slice(&DISK_GUID);
         h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
         h[80..84].copy_from_slice(&128u32.to_le_bytes()); // num entries
@@ -245,17 +249,27 @@ fn format_fat32(idx: usize, start_lba: u64, total_sectors: u64) -> Result<(), St
     if total_sectors > 0xFFFF_FFFF {
         return Err(String::from("partition over FAT32's 2 TiB ceiling; exFAT formatting not implemented"));
     }
+    if total_sectors < 32_768 {
+        return Err(String::from("FAT32 partition too small (need at least 16 MiB)"));
+    }
     let total = total_sectors as u32;
     let mut spc: u32 = 1;
-    while total / spc > 250_000 && spc < 128 {
-        spc *= 2;
+    for _step in 0..8u32 {
+        if total / spc > 250_000 && spc < 128 {
+            spc = spc.saturating_mul(2).min(128);
+        } else {
+            break;
+        }
     }
     let reserved: u32 = 32;
     let num_fats: u32 = 2;
-    let data_approx = total - reserved;
-    let fat_approx = ((data_approx / spc) * 4).div_ceil(512);
-    let clusters = (total - reserved - num_fats * fat_approx) / spc;
-    let sectors_per_fat = ((clusters + 2) * 4).div_ceil(512);
+    let data_approx = total.saturating_sub(reserved);
+    let fat_approx = (data_approx / spc).saturating_mul(4).div_ceil(512);
+    let clusters = total
+        .saturating_sub(reserved)
+        .saturating_sub(num_fats.saturating_mul(fat_approx))
+        / spc;
+    let sectors_per_fat = clusters.saturating_add(2).saturating_mul(4).div_ceil(512);
     println!(
         "[install] FAT32: {} sectors, {} sectors/cluster, {} sectors/FAT, {} clusters",
         total, spc, sectors_per_fat, clusters
@@ -265,14 +279,14 @@ fn format_fat32(idx: usize, start_lba: u64, total_sectors: u64) -> Result<(), St
     bs[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
     bs[3..11].copy_from_slice(b"MSDOS5.0");
     bs[11..13].copy_from_slice(&512u16.to_le_bytes());
-    bs[13] = spc as u8;
+    bs[13] = (spc & 0xFF) as u8;
     bs[14..16].copy_from_slice(&(reserved as u16).to_le_bytes());
     bs[16] = num_fats as u8;
     bs[21] = 0xF8;
     bs[24..26].copy_from_slice(&0x3Fu16.to_le_bytes());
     bs[26..28].copy_from_slice(&0xFFu16.to_le_bytes());
     // hidden sectors = partition offset (informational)
-    bs[28..32].copy_from_slice(&(start_lba as u32).to_le_bytes());
+    bs[28..32].copy_from_slice(&((start_lba & 0xFFFF_FFFF) as u32).to_le_bytes());
     bs[32..36].copy_from_slice(&total.to_le_bytes());
     bs[36..40].copy_from_slice(&sectors_per_fat.to_le_bytes());
     bs[44..48].copy_from_slice(&2u32.to_le_bytes()); // root cluster
@@ -294,7 +308,7 @@ fn format_fat32(idx: usize, start_lba: u64, total_sectors: u64) -> Result<(), St
     fsinfo[508..512].copy_from_slice(&[0, 0, 0x55, 0xAA]);
 
     let write = |rel_lba: u64, data: &[u8]| -> Result<(), String> {
-        crate::storage::write(idx, start_lba + rel_lba, data.len() / 512, data)
+        crate::storage::write(idx, start_lba.saturating_add(rel_lba), data.len() / 512, data)
             .map_err(|e| format!("format write at +{} failed: {:?}", rel_lba, e))
     };
     write(0, &bs)?;
@@ -304,28 +318,29 @@ fn format_fat32(idx: usize, start_lba: u64, total_sectors: u64) -> Result<(), St
 
     // FATs: entry 0 media, entry 1 reserved, entry 2 root = EOF,
     // everything else free. Written in 128 KiB chunks.
-    let fat_bytes = sectors_per_fat as usize * 512;
+    let fat_bytes = (sectors_per_fat as usize).saturating_mul(512);
     let mut chunk = alloc::vec![0u8; 128 * 1024];
     for fat in 0..num_fats {
-        let fat_start = reserved as u64 + fat as u64 * sectors_per_fat as u64;
+        let fat_start = (reserved as u64).saturating_add((fat as u64).saturating_mul(sectors_per_fat as u64));
         let mut done = 0usize;
         while done < fat_bytes {
             let n = (fat_bytes - done).min(chunk.len());
             for b in chunk[..n].iter_mut() {
                 *b = 0;
             }
-            if done == 0 {
+            if done == 0 && n >= 12 {
                 chunk[0..4].copy_from_slice(&0x0FFF_FFF8u32.to_le_bytes());
                 chunk[4..8].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
                 chunk[8..12].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
             }
-            write(fat_start + (done / 512) as u64, &chunk[..n])?;
-            done += n;
+            write(fat_start.saturating_add((done / 512) as u64), &chunk[..n])?;
+            done = done.saturating_add(n);
         }
     }
     // Zero the root directory cluster.
-    let root_sector = reserved as u64 + num_fats as u64 * sectors_per_fat as u64;
-    let zero_cluster = alloc::vec![0u8; spc as usize * 512];
+    let root_sector = (reserved as u64)
+        .saturating_add((num_fats as u64).saturating_mul(sectors_per_fat as u64));
+    let zero_cluster = alloc::vec![0u8; (spc as usize).saturating_mul(512)];
     write(root_sector, &zero_cluster)?;
     Ok(())
 }
@@ -338,34 +353,46 @@ fn format_fat32(idx: usize, start_lba: u64, total_sectors: u64) -> Result<(), St
 /// limit; the mandatory first-128 mappings match the spec.
 fn build_upcase_table() -> Vec<u8> {
     let mut table = [0u16; 65536];
-    for (i, slot) in table.iter_mut().enumerate() {
-        *slot = i as u16;
+    for i in 0..65536usize {
+        table[i] = (i & 0xFFFF) as u16;
     }
-    for c in 0x61u16..=0x7A {
+    for k in 0..26u16 {
+        let c = 0x61 + k;
         table[c as usize] = c - 32;
     }
-    for c in 0xE0u16..=0xFE {
+    for k in 0..31u16 {
+        let c = 0xE0 + k;
         if c != 0xF7 {
             table[c as usize] = c - 32;
         }
     }
     let mut out = Vec::new();
     let mut i = 0usize;
-    while i < 65536 {
-        if table[i] == i as u16 {
+    for _step in 0..65536usize {
+        if i >= 65536 {
+            break;
+        }
+        if table[i] == (i & 0xFFFF) as u16 {
             let mut run = 0usize;
-            while i + run < 65536 && table[i + run] == (i + run) as u16 && run < 0xFFFF {
-                run += 1;
+            for _run_step in 0..65536usize {
+                if i.saturating_add(run) < 65536
+                    && table[i.saturating_add(run)] == ((i.saturating_add(run)) & 0xFFFF) as u16
+                    && run < 0xFFFF
+                {
+                    run = run.saturating_add(1);
+                } else {
+                    break;
+                }
             }
             if run >= 2 {
                 out.extend_from_slice(&0xFFFFu16.to_le_bytes());
-                out.extend_from_slice(&(run as u16).to_le_bytes());
-                i += run;
+                out.extend_from_slice(&((run & 0xFFFF) as u16).to_le_bytes());
+                i = i.saturating_add(run);
                 continue;
             }
         }
         out.extend_from_slice(&table[i].to_le_bytes());
-        i += 1;
+        i = i.saturating_add(1);
     }
     out
 }
@@ -397,28 +424,53 @@ fn format_exfat(idx: usize, start_lba: u64, total_sectors: u64, label: &str) -> 
         return Err(String::from("exFAT partition too small (need at least 16 MiB)"));
     }
     let mut spc_shift: u8 = 0;
-    while total_sectors >> spc_shift > 2_000_000 && spc_shift < 16 {
-        spc_shift += 1;
+    for _step in 0..17u8 {
+        if total_sectors >> spc_shift > 2_000_000 && spc_shift < 16 {
+            spc_shift = spc_shift.saturating_add(1);
+        } else {
+            break;
+        }
     }
-    let spc: u64 = 1 << spc_shift;
-    let cluster_bytes = spc * 512;
+    let spc: u64 = 1u64 << spc_shift;
+    let cluster_bytes = spc.saturating_mul(512);
+    if !(512..=33_554_432).contains(&cluster_bytes) {
+        return Err(String::from("exFAT cluster size out of range"));
+    }
     let fat_offset: u64 = 24; // main + backup boot regions
     // Geometry fixed point: FAT length depends on cluster count,
     // which depends on heap offset, which depends on FAT length.
+    // Counted: fat_length jumps to the need at the current heap,
+    // the next need is no larger, so this converges in 2 steps;
+    // 8 is a generous bound and non-convergence is an error.
     let mut fat_length: u64 = 1;
-    let (heap_offset, cluster_count) = loop {
-        let heap = (fat_offset + fat_length).div_ceil(spc) * spc;
-        let clusters = (total_sectors - heap) / spc;
-        let need = ((clusters + 2) * 4).div_ceil(512);
+    let mut heap_offset: u64 = 0;
+    let mut cluster_count: u64 = 0;
+    let mut converged = false;
+    for _geo in 0..8u32 {
+        let heap = fat_offset
+            .saturating_add(fat_length)
+            .div_ceil(spc)
+            .saturating_mul(spc);
+        let clusters = total_sectors.saturating_sub(heap) / spc;
+        let need = clusters.saturating_add(2).saturating_mul(4).div_ceil(512);
+        heap_offset = heap;
+        cluster_count = clusters;
         if need <= fat_length {
-            break (heap, clusters);
+            converged = true;
+            break;
         }
         fat_length = need;
-    };
+    }
+    if !converged {
+        return Err(String::from("exFAT geometry did not converge"));
+    }
     if cluster_count < 16 || cluster_count > 0xFFFF_FFF5 {
         return Err(format!("exFAT geometry out of range: {} clusters", cluster_count));
     }
-    let cluster_count32 = cluster_count as u32;
+    if fat_length > 0xFFFF_FFFF || heap_offset > 0xFFFF_FFFF {
+        return Err(String::from("exFAT FAT/heap offset over 32-bit field range"));
+    }
+    let cluster_count32 = (cluster_count & 0xFFFF_FFFF) as u32;
 
     let upcase = build_upcase_table();
     let upcase_checksum = {
@@ -431,20 +483,34 @@ fn format_exfat(idx: usize, start_lba: u64, total_sectors: u64, label: &str) -> 
     let bitmap_len = cluster_count.div_ceil(8);
     let bitmap_clusters = bitmap_len.div_ceil(cluster_bytes);
     let upcase_clusters = (upcase.len() as u64).div_ceil(cluster_bytes);
+    let used_clusters = bitmap_clusters
+        .saturating_add(upcase_clusters)
+        .saturating_add(1);
+    if used_clusters > cluster_count
+        || bitmap_clusters > 2_000_000
+        || upcase_clusters > 2_000_000
+    {
+        return Err(String::from("exFAT system clusters exceed cluster count"));
+    }
     let bitmap_first: u32 = 2;
-    let upcase_first: u32 = bitmap_first + bitmap_clusters as u32;
-    let root_cluster: u32 = upcase_first + upcase_clusters as u32;
-    let used_clusters = bitmap_clusters + upcase_clusters + 1;
+    let upcase_first: u32 = bitmap_first
+        .saturating_add((bitmap_clusters & 0xFFFF_FFFF) as u32);
+    let root_cluster: u32 = upcase_first
+        .saturating_add((upcase_clusters & 0xFFFF_FFFF) as u32);
     println!(
         "[install] exFAT: {} sectors, {} sectors/cluster, {} clusters, FAT {} sectors at {}, heap at {}, root cluster {}",
         total_sectors, spc, cluster_count, fat_length, fat_offset, heap_offset, root_cluster
     );
 
     let write = |rel_lba: u64, data: &[u8]| -> Result<(), String> {
-        crate::storage::write(idx, start_lba + rel_lba, data.len() / 512, data)
+        crate::storage::write(idx, start_lba.saturating_add(rel_lba), data.len() / 512, data)
             .map_err(|e| format!("exFAT format write at +{} failed: {:?}", rel_lba, e))
     };
-    let cluster_lba = |cluster: u32| heap_offset + (cluster as u64 - 2) * spc;
+    let cluster_lba = |cluster: u32| {
+        heap_offset.saturating_add(
+            (cluster as u64).saturating_sub(2).saturating_mul(spc),
+        )
+    };
 
     // Boot region (12 sectors), written twice (main + backup).
     let mut region = alloc::vec![0u8; 12 * 512];
@@ -454,8 +520,8 @@ fn format_exfat(idx: usize, start_lba: u64, total_sectors: u64, label: &str) -> 
     region[64..72].copy_from_slice(&start_lba.to_le_bytes()); // PartitionOffset
     region[72..80].copy_from_slice(&total_sectors.to_le_bytes()); // VolumeLength
     region[80..84].copy_from_slice(&(fat_offset as u32).to_le_bytes());
-    region[84..88].copy_from_slice(&(fat_length as u32).to_le_bytes());
-    region[88..92].copy_from_slice(&(heap_offset as u32).to_le_bytes());
+    region[84..88].copy_from_slice(&((fat_length & 0xFFFF_FFFF) as u32).to_le_bytes());
+    region[88..92].copy_from_slice(&((heap_offset & 0xFFFF_FFFF) as u32).to_le_bytes());
     region[92..96].copy_from_slice(&cluster_count32.to_le_bytes());
     region[96..100].copy_from_slice(&root_cluster.to_le_bytes());
     region[100..104].copy_from_slice(&0x4C45_4E41u32.to_le_bytes()); // "LENA" serial
@@ -470,7 +536,8 @@ fn format_exfat(idx: usize, start_lba: u64, total_sectors: u64, label: &str) -> 
     region[511] = 0xAA;
     // Extended boot sectors 1..=8 carry the 0x55AA signature;
     // sector 9 OEM parameters and 10 reserved stay zero.
-    for sec in 1..=8usize {
+    for k in 0..8usize {
+        let sec = k + 1;
         region[sec * 512 + 510] = 0x55;
         region[sec * 512 + 511] = 0xAA;
     }
@@ -484,7 +551,7 @@ fn format_exfat(idx: usize, start_lba: u64, total_sectors: u64, label: &str) -> 
     // FAT: reserved entries + chains for bitmap/up-case/root,
     // everything else free (zero). Chunked; entries live in the
     // first chunk(s) only.
-    let fat_bytes = fat_length as usize * 512;
+    let fat_bytes = (fat_length as usize).saturating_mul(512);
     let mut chunk = alloc::vec![0u8; 128 * 1024];
     let mut done = 0usize;
     while done < fat_bytes {
@@ -497,44 +564,56 @@ fn format_exfat(idx: usize, start_lba: u64, total_sectors: u64, label: &str) -> 
         let entries_here = n / 4;
         for k in 0..entries_here {
             let entry = first_entry + k;
+            let used_end = 2usize.saturating_add(used_clusters as usize);
+            let bitmap_last = bitmap_first
+                .saturating_add((bitmap_clusters & 0xFFFF_FFFF) as u32)
+                .saturating_sub(1);
+            let upcase_last = upcase_first
+                .saturating_add((upcase_clusters & 0xFFFF_FFFF) as u32)
+                .saturating_sub(1);
             let value: u32 = match entry {
                 0 => 0xFFFF_FFF8,
                 1 => 0xFFFF_FFFF,
-                e if (2..2 + used_clusters as usize).contains(&e) => {
+                e if (2..used_end).contains(&e) => {
                     // Chain links within each system file; EOF at
                     // each file's last cluster.
-                    let e32 = e as u32;
-                    if e32 == bitmap_first + bitmap_clusters as u32 - 1
-                        || e32 == upcase_first + upcase_clusters as u32 - 1
-                        || e32 == root_cluster
-                    {
+                    let e32 = (e & 0xFFFF_FFFF) as u32;
+                    if e32 == bitmap_last || e32 == upcase_last || e32 == root_cluster {
                         0xFFFF_FFFF
                     } else {
-                        e32 + 1
+                        e32.saturating_add(1)
                     }
                 }
                 _ => 0,
             };
-            if value != 0 {
+            if value != 0 && k.saturating_mul(4).saturating_add(4) <= chunk.len() {
                 chunk[k * 4..k * 4 + 4].copy_from_slice(&value.to_le_bytes());
             }
         }
-        write(fat_offset + (done / 512) as u64, &chunk[..n])?;
-        done += n;
+        write(fat_offset.saturating_add((done / 512) as u64), &chunk[..n])?;
+        done = done.saturating_add(n);
     }
 
     // Allocation bitmap: system clusters used, padding bits set.
-    let mut bitmap = alloc::vec![0u8; (bitmap_clusters * cluster_bytes) as usize];
+    let mut bitmap =
+        alloc::vec![0u8; bitmap_clusters.saturating_mul(cluster_bytes) as usize];
     for bit in 0..used_clusters {
-        bitmap[(bit / 8) as usize] |= 1 << (bit % 8);
+        let byte = (bit / 8) as usize;
+        if byte < bitmap.len() {
+            bitmap[byte] |= 1u8 << ((bit & 7) as u32);
+        }
     }
-    for bit in cluster_count..bitmap_len * 8 {
-        bitmap[(bit / 8) as usize] |= 1 << (bit % 8);
+    for bit in cluster_count..bitmap_len.saturating_mul(8) {
+        let byte = (bit / 8) as usize;
+        if byte < bitmap.len() {
+            bitmap[byte] |= 1u8 << ((bit & 7) as u32);
+        }
     }
     write(cluster_lba(bitmap_first), &bitmap)?;
 
     // Up-case table, zero-padded to whole clusters.
-    let mut upcase_padded = alloc::vec![0u8; (upcase_clusters * cluster_bytes) as usize];
+    let mut upcase_padded =
+        alloc::vec![0u8; upcase_clusters.saturating_mul(cluster_bytes) as usize];
     upcase_padded[..upcase.len()].copy_from_slice(&upcase);
     write(cluster_lba(upcase_first), &upcase_padded)?;
 
@@ -543,9 +622,11 @@ fn format_exfat(idx: usize, start_lba: u64, total_sectors: u64, label: &str) -> 
     let mut root = alloc::vec![0u8; cluster_bytes as usize];
     root[0] = 0x83; // Volume Label
     let label_units: Vec<u16> = label.encode_utf16().take(11).collect();
-    root[1] = label_units.len() as u8;
-    for (i, u) in label_units.iter().enumerate() {
-        root[2 + i * 2..4 + i * 2].copy_from_slice(&u.to_le_bytes());
+    root[1] = (label_units.len() & 0xFF) as u8;
+    for i in 0..11usize {
+        if let Some(u) = label_units.get(i) {
+            root[2 + i * 2..4 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
     }
     root[32] = 0x81; // Allocation Bitmap, flags 0 (first FAT)
     root[32 + 20..32 + 24].copy_from_slice(&bitmap_first.to_le_bytes());
@@ -744,3 +825,4 @@ pub fn handle_command(rest: &str) {
         }
     }
 }
+

@@ -175,7 +175,11 @@ impl UserManager {
         is_admin: bool,
     ) -> UserId {
         let id = self.next_user_id;
-        self.next_user_id += 1;
+        // Saturating: a loaded id near u32::MAX made
+        // the next create panic on overflow (Rattle
+        // round 27, reproduced). At MAX the id repeats
+        // rather than wrapping/panicking.
+        self.next_user_id = self.next_user_id.saturating_add(1);
         
         let password_hash = hash_password(password);
         
@@ -305,7 +309,9 @@ impl UserManager {
                 is_active: parts[4] == "1",
             });
             if id >= next_id {
-                next_id = id + 1;
+                // Saturating: id == u32::MAX in
+                // /users.txt panicked init (round 27).
+                next_id = id.saturating_add(1);
             }
         }
         if loaded.is_empty() {
@@ -336,7 +342,7 @@ impl UserManager {
     pub fn login(&mut self, username: &str, password: &str) -> Option<u64> {
         if let Some(user_id) = self.authenticate(username, password) {
             let session_id = self.next_session_id;
-            self.next_session_id += 1;
+            self.next_session_id = self.next_session_id.saturating_add(1);
             
             let session = Session {
                 session_id,

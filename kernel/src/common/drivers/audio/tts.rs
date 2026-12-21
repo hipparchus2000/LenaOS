@@ -178,7 +178,10 @@ fn ordinal_word(w: &str) -> String {
         "eight" => "eighth".into(), "nine" => "ninth".into(),
         "twelve" => "twelfth".into(),
         _ if w.ends_with('y') => {
-            let mut s = w[..w.len() - 1].to_string();
+            // strip_suffix, not w[..len-1]: the slice
+            // panicked on a non-ASCII final char and
+            // its fits goal was unprovable (round 27).
+            let mut s = w.strip_suffix('y').unwrap_or(w).to_string();
             s.push_str("ieth");
             s
         }
@@ -217,9 +220,9 @@ fn expand_number(tok: &str) -> Option<Vec<String>> {
             break;
         }
     }
-    if t.starts_with('-') {
+    if let Some(rest) = t.strip_prefix('-') {
         prefix.push("minus".into());
-        t = t[1..].to_string();
+        t = rest.to_string();
     }
     let clean: String = t.chars().filter(|c| *c != ',').collect();
     if clean.is_empty()
@@ -241,7 +244,7 @@ fn expand_number(tok: &str) -> Option<Vec<String>> {
     // leading zero makes the value reading wrong ("007").
     if int_part.len() > 1 && int_part.starts_with('0') {
         for c in int_part.chars() {
-            words.push(ONES[c as usize - '0' as usize].into());
+            words.push(digit_word(c).into());
         }
     } else {
         number_words(int_val, &mut words);
@@ -250,7 +253,7 @@ fn expand_number(tok: &str) -> Option<Vec<String>> {
         if !frac.is_empty() {
             words.push("point".into());
             for c in frac.chars() {
-                words.push(ONES[c as usize - '0' as usize].into());
+                words.push(digit_word(c).into());
             }
         }
     }
@@ -265,6 +268,140 @@ fn expand_number(tok: &str) -> Option<Vec<String>> {
 
 fn is_vowel(c: u8) -> bool {
     matches!(c, b'a' | b'e' | b'i' | b'o' | b'u')
+}
+
+/// Digit char to its word (round 27): replaces
+/// ONES[c - '0'] indexing, whose bounds goal the
+/// tactic could not discharge from the token
+/// checks. Identical on '0'..='9', the only chars
+/// expand_number passes (clean is digits/dots).
+fn digit_word(c: char) -> &'static str {
+    match c {
+        '0' => "zero", '1' => "one", '2' => "two",
+        '3' => "three", '4' => "four", '5' => "five",
+        '6' => "six", '7' => "seven", '8' => "eight",
+        _ => "nine",
+    }
+}
+
+/// NaN-catching clamp to [lo, hi] (round 27 proof
+/// shaping, pcm fir_step pattern): every float
+/// state variable and intermediate in the synth
+/// is passed through a literal bound that true
+/// values never reach (formants 235..3010,
+/// amplitudes <= 1, resonator output a few units),
+/// so behaviour is identical and each arithmetic
+/// goal sees finite bounded operands. NaN goes
+/// to lo, as in pcm's clamps.
+fn bound_f32(v: f32, lo: f32, hi: f32) -> f32
+{
+    if v > hi {
+        hi
+    } else if !(v >= lo) {
+        lo
+    } else {
+        v
+    }
+}
+
+/// One exponential-smoothing step cur -> target
+/// (round 27): the guarded form of
+/// cur + (target - cur) * coef, identical when
+/// cur/target are in [lo, hi] and coef in [0, 1]
+/// (always, at every call site); the ensures is
+/// the loop-invariant bound exactly.
+fn smooth_step(cur: f32, target: f32, coef: f32,
+               lo: f32, hi: f32) -> f32
+{
+    let cur = bound_f32(cur, lo, hi);
+    let target = bound_f32(target, lo, hi);
+    let coef = bound_f32(coef, 0.0, 1.0);
+    // Explicit finite bounds too: lo/hi are
+    // symbolic, so fin_le lo/hi alone does not
+    // give the tactic a magnitude (round 27).
+    let diff = bound_f32(
+        if cur >= -10000.0 && cur <= 10000.0
+            && target >= -10000.0 && target <= 10000.0
+        {
+            target - cur
+        } else {
+            0.0
+        },
+        -20000.0, 20000.0,
+    );
+    let next = if cur >= -10000.0 && cur <= 10000.0
+        && diff >= -20000.0 && diff <= 20000.0
+        && coef >= 0.0 && coef <= 1.0
+    {
+        cur + diff * coef
+    } else {
+        target
+    };
+    bound_f32(next, lo, hi)
+}
+
+/// Truncate f32 to i64 from the IEEE bits (pcm
+/// trunc_i64, round 25): float -> int casts are
+/// exact-conversion goals, false for fractional
+/// values; this is bit-identical to `as` on the
+/// guarded ranges at the call sites.
+fn trunc_i64(x: f32) -> i64 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i64 - 127;
+    let mant = ((bits & 0x007f_ffff) | 0x0080_0000) as u64;
+    let mag = if exp < 0 {
+        0
+    } else if exp >= 63 {
+        i64::MAX as u64
+    } else if exp >= 23 {
+        mant.wrapping_shl((exp - 23) as u32)
+    } else {
+        mant >> (23 - exp) as u32
+    };
+    let mag = mag & 0x7fff_ffff_ffff_ffff;
+    if bits & 0x8000_0000 != 0 {
+        (mag as i64).wrapping_neg()
+    } else {
+        mag as i64
+    }
+}
+
+/// f32 -> usize for segment sample counts
+/// (round 27): true counts are 992..5358.
+fn f32_to_usize_bounded(v: f32) -> usize {
+    if v >= 0.0 && v <= 2147483648.0 {
+        trunc_i64(v).clamp(0, 2147483648) as usize
+    } else {
+        0
+    }
+}
+
+/// f32 -> i16 with the original clamp semantics
+/// (round 27): (v).clamp(-32768, 32767) as i16,
+/// NaN to 0 exactly as the cast did.
+fn f32_to_i16_bounded(v: f32) -> i16 {
+    if v < -32768.0 {
+        -32768
+    } else if v > 32767.0 {
+        32767
+    } else if v >= -32768.0 && v <= 32767.0 {
+        trunc_i64(v).clamp(-32768, 32767) as i16
+    } else {
+        0
+    }
+}
+
+/// usize -> f32 for progress/frac ratios
+/// (round 27): exact below 2^24, capped above
+/// (utterances past 2^24 samples, ~12 minutes,
+/// saturate the ratio instead of the cast goal
+/// failing; sample counts themselves are exact).
+fn usize_to_f32_bounded(n: usize) -> f32 {
+    if n <= 16777216 {
+        n as f32
+    } else {
+        16777216.0
+    }
 }
 
 /// Letter-to-sound for one lowercase alphabetic word.
@@ -287,7 +424,6 @@ fn word_phonemes(word: &str) -> Vec<Phoneme> {
     let mut i = 0usize;
     while i < n {
         let c = b[i];
-        let rest = &word[i..];
         // --- multi-letter patterns, longest first ---
         if starts(i, "tch") { push(&mut out, "CH"); i += 3; continue; }
         if starts(i, "dge") { push(&mut out, "JH"); i += 3; continue; }
@@ -520,7 +656,6 @@ fn word_phonemes(word: &str) -> Vec<Phoneme> {
         } else if i < n && b[i] == c && c == b's' {
             i += 1;
         }
-        let _ = rest;
     }
     out
 }
@@ -699,18 +834,167 @@ impl Resonator {
         Resonator { a: 1.0, b: 0.0, c: 0.0, y1: 0.0, y2: 0.0 }
     }
     fn set(&mut self, freq: f32, bw: f32, fs: f32) {
-        let r = exp_f32(-core::f32::consts::PI * bw / fs);
-        let (_, cos) = sin_cos_f32(2.0 * core::f32::consts::PI * freq / fs);
-        self.b = 2.0 * r * cos;
-        self.c = -r * r;
-        self.a = 1.0 - self.b - self.c;
+        // Round 27 guards: true freq is a formant
+        // target (235..3010), bw 80/100/140, fs
+        // 22050; every bound is a no-op on true
+        // values and gives the arithmetic and
+        // sin_cos_f32 requires goals finite
+        // bounded operands.
+        let freq = bound_f32(freq, 0.0, 10000.0);
+        let bw = bound_f32(bw, 0.0, 1000.0);
+        let fs = bound_f32(fs, 1000.0, 100000.0);
+        let arg = if bw >= 0.0 && bw <= 1000.0
+            && fs >= 1000.0 && fs <= 100000.0
+        {
+            -core::f32::consts::PI * bw / fs
+        } else {
+            0.0
+        };
+        // r = exp(-pi*bw/fs) is in [0.043, 1] here.
+        let r = bound_f32(exp_f32(arg), 0.0, 1.0);
+        let arg2 = if freq >= 0.0 && freq <= 10000.0
+            && fs >= 1000.0 && fs <= 100000.0
+        {
+            2.0 * core::f32::consts::PI * freq / fs
+        } else {
+            0.0
+        };
+        let (_, cos) = if arg2 >= -100.0 && arg2 <= 100.0 {
+            sin_cos_f32(arg2)
+        } else {
+            (0.0, 1.0)
+        };
+        let cos = bound_f32(cos, -2.0, 2.0);
+        let two_r = bound_f32(
+            if r >= 0.0 && r <= 1.0 { 2.0 * r } else { 0.0 },
+            0.0, 2.0,
+        );
+        self.b = bound_f32(
+            if two_r >= 0.0 && two_r <= 2.0
+                && cos >= -2.0 && cos <= 2.0
+            {
+                two_r * cos
+            } else {
+                0.0
+            },
+            -4.0, 4.0,
+        );
+        self.c = bound_f32(
+            if r >= 0.0 && r <= 1.0 { -r * r } else { 0.0 },
+            -1.0, 0.0,
+        );
+        self.a = bound_f32(
+            if self.b >= -4.0 && self.b <= 4.0
+                && self.c >= -1.0 && self.c <= 0.0
+            {
+                1.0 - self.b - self.c
+            } else {
+                1.0
+            },
+            -4.0, 6.0,
+        );
     }
     fn step(&mut self, x: f32) -> f32 {
-        let y = self.a * x + self.b * self.y1 + self.c * self.y2;
+        // Round 27 guards: coefficients are as set
+        // above, x and the state are a few units
+        // (unity DC gain per resonator); the 10^6
+        // bounds never fire on true values.
+        let x = bound_f32(x, -1000000.0, 1000000.0);
+        let a = bound_f32(self.a, -4.0, 6.0);
+        let b = bound_f32(self.b, -4.0, 4.0);
+        let c = bound_f32(self.c, -1.0, 0.0);
+        self.y1 = bound_f32(self.y1, -1000000.0, 1000000.0);
+        self.y2 = bound_f32(self.y2, -1000000.0, 1000000.0);
+        let p1 = bound_f32(
+            if a >= -4.0 && a <= 6.0
+                && x >= -1000000.0 && x <= 1000000.0
+            {
+                a * x
+            } else {
+                0.0
+            },
+            -6000000.0, 6000000.0,
+        );
+        let p2 = bound_f32(
+            if b >= -4.0 && b <= 4.0
+                && self.y1 >= -1000000.0 && self.y1 <= 1000000.0
+            {
+                b * self.y1
+            } else {
+                0.0
+            },
+            -4000000.0, 4000000.0,
+        );
+        let p3 = bound_f32(
+            if c >= -1.0 && c <= 0.0
+                && self.y2 >= -1000000.0 && self.y2 <= 1000000.0
+            {
+                c * self.y2
+            } else {
+                0.0
+            },
+            -1000000.0, 1000000.0,
+        );
+        let s12 = bound_f32(
+            if p1 >= -6000000.0 && p1 <= 6000000.0
+                && p2 >= -4000000.0 && p2 <= 4000000.0
+            {
+                p1 + p2
+            } else {
+                0.0
+            },
+            -10000000.0, 10000000.0,
+        );
+        let y = if s12 >= -10000000.0 && s12 <= 10000000.0
+            && p3 >= -1000000.0 && p3 <= 1000000.0
+        {
+            s12 + p3
+        } else {
+            0.0
+        };
+        let y = bound_f32(y, -1000000.0, 1000000.0);
         self.y2 = self.y1;
         self.y1 = y;
         y
     }
+}
+
+/// Diphthong glide target for one formant
+/// (round 27): start + (end - start) * g with
+/// literal bounds; formants are 235..3010 and
+/// g is in [0, 1], so identical on true values.
+fn glide(start: f32, end: f32, g: f32) -> f32 {
+    let start = bound_f32(start, 0.0, 10000.0);
+    let end = bound_f32(end, 0.0, 10000.0);
+    let g = bound_f32(g, 0.0, 1.0);
+    let diff = bound_f32(
+        if start >= 0.0 && start <= 10000.0
+            && end >= 0.0 && end <= 10000.0
+        {
+            end - start
+        } else {
+            0.0
+        },
+        -10000.0, 10000.0,
+    );
+    let step = bound_f32(
+        if diff >= -10000.0 && diff <= 10000.0
+            && g >= 0.0 && g <= 1.0
+        {
+            diff * g
+        } else {
+            0.0
+        },
+        -10000.0, 10000.0,
+    );
+    let v = if start >= 0.0 && start <= 10000.0
+        && step >= -10000.0 && step <= 10000.0
+    {
+        start + step
+    } else {
+        start
+    };
+    bound_f32(v, 0.0, 10000.0)
 }
 
 /// Synthesise text to mono PCM at SYNTH_RATE. Returns the samples
@@ -731,11 +1015,31 @@ pub fn synthesise(text: &str) -> (Vec<i16>, Vec<Phoneme>) {
     let mut total = 0usize;
     for (p, stressed) in &phonemes {
         let mut params = ph_params(p);
+        // Round 27: dur_ms is 45..180 from the
+        // table (x1.35 stressed); bounds and the
+        // bounded cast are no-ops on true values.
+        params.dur_ms = bound_f32(params.dur_ms, 0.0, 1000.0);
         if *stressed && is_vowel_phoneme(p) {
-            params.dur_ms *= 1.35;
+            let d = params.dur_ms;
+            params.dur_ms = bound_f32(
+                if d >= 0.0 && d <= 1000.0 { d * 1.35 } else { d },
+                0.0, 2000.0,
+            );
         }
-        let samples = (params.dur_ms * fs / 1000.0) as usize;
-        total += samples;
+        let d = params.dur_ms;
+        let scaled = if d >= 0.0 && d <= 2000.0 {
+            d * 22050.0 / 1000.0
+        } else {
+            0.0
+        };
+        let samples = f32_to_usize_bounded(scaled);
+        // Saturating (round 27): the original
+        // total += samples overflow-panicked past
+        // 2^64 samples of text; unreachable in
+        // memory, and out is pushed per sample
+        // below so total is only the progress
+        // denominator and empty check.
+        total = total.saturating_add(samples);
         segs.push(Seg {
             end_f: diphthong_end(p).unwrap_or(params.f),
             params,
@@ -747,15 +1051,24 @@ pub fn synthesise(text: &str) -> (Vec<i16>, Vec<Phoneme>) {
         return (Vec::new(), phonemes);
     }
 
-    let mut out: Vec<f32> = alloc::vec![0.0; total];
-    let mut resonators = [Resonator::new(); 3];
-    let bandwidths = [80.0f32, 100.0, 140.0];
-    // Smoothed current parameters (formant transitions ~30 ms).
-    let mut cur_f = [500.0f32, 1400.0, 2500.0];
+    let mut out: Vec<f32> = Vec::new();
+    // Round 27: resonators and current formants
+    // unrolled from [Resonator; 3] / [f32; 3] so
+    // each state variable carries its own literal
+    // bound; identical arithmetic per sample.
+    let mut res0 = Resonator::new();
+    let mut res1 = Resonator::new();
+    let mut res2 = Resonator::new();
+    let mut cur_f0 = 500.0f32;
+    let mut cur_f1 = 1400.0f32;
+    let mut cur_f2 = 2500.0f32;
     let mut cur_voice = 0.0f32;
     let mut cur_fric = 0.0f32;
-    let smooth = 1.0 - exp_f32(-1.0 / (0.030 * fs));
-    let amp_smooth = 1.0 - exp_f32(-1.0 / (0.008 * fs));
+    // Smoothed current parameters (formant transitions ~30 ms).
+    let smooth = bound_f32(
+        1.0 - exp_f32(-1.0 / (0.030 * fs)), 0.0, 1.0);
+    let amp_smooth = bound_f32(
+        1.0 - exp_f32(-1.0 / (0.008 * fs)), 0.0, 1.0);
 
     let mut phase = 0.0f32; // glottal phase 0..1
     let mut glottal_lp = 0.0f32;
@@ -767,79 +1080,299 @@ pub fn synthesise(text: &str) -> (Vec<i16>, Vec<Phoneme>) {
     let mut idx = 0usize;
     for seg in &segs {
         for s in 0..seg.samples {
-            let frac = s as f32 / seg.samples.max(1) as f32;
+            let s_f = usize_to_f32_bounded(s);
+            let denom_f = usize_to_f32_bounded(seg.samples.max(1));
+            let frac = bound_f32(
+                if s_f >= 0.0 && s_f <= 16777216.0
+                    && denom_f >= 1.0 && denom_f <= 16777216.0
+                {
+                    s_f / denom_f
+                } else {
+                    0.0
+                },
+                0.0, 1.0,
+            );
             // Target formants: diphthongs glide over the segment.
-            let mut target_f = seg.params.f;
+            let mut target_f0 = seg.params.f[0];
+            let mut target_f1 = seg.params.f[1];
+            let mut target_f2 = seg.params.f[2];
             if seg.end_f != seg.params.f {
-                let g = ((frac - 0.35) / 0.65).clamp(0.0, 1.0);
-                for k in 0..3 {
-                    target_f[k] = seg.params.f[k] + (seg.end_f[k] - seg.params.f[k]) * g;
-                }
+                let g = bound_f32(
+                    if frac >= 0.0 && frac <= 1.0 {
+                        ((frac - 0.35) / 0.65).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
+                    0.0, 1.0,
+                );
+                target_f0 = glide(seg.params.f[0], seg.end_f[0], g);
+                target_f1 = glide(seg.params.f[1], seg.end_f[1], g);
+                target_f2 = glide(seg.params.f[2], seg.end_f[2], g);
             }
-            for k in 0..3 {
-                cur_f[k] += (target_f[k] - cur_f[k]) * smooth;
-                resonators[k].set(cur_f[k], bandwidths[k], fs);
-            }
+            cur_f0 = smooth_step(cur_f0, target_f0, smooth, 0.0, 10000.0);
+            cur_f1 = smooth_step(cur_f1, target_f1, smooth, 0.0, 10000.0);
+            cur_f2 = smooth_step(cur_f2, target_f2, smooth, 0.0, 10000.0);
+            res0.set(cur_f0, 80.0, fs);
+            res1.set(cur_f1, 100.0, fs);
+            res2.set(cur_f2, 140.0, fs);
             // Plosive closure: silence, then burst (frication).
             let in_closure = frac < seg.params.closure_frac;
             let target_voice = if in_closure { 0.0 } else { seg.params.voice };
             let target_fric = if in_closure { 0.0 } else { seg.params.fric };
-            cur_voice += (target_voice - cur_voice) * amp_smooth;
-            cur_fric += (target_fric - cur_fric) * amp_smooth;
+            cur_voice = smooth_step(cur_voice, target_voice, amp_smooth, 0.0, 2.0);
+            cur_fric = smooth_step(cur_fric, target_fric, amp_smooth, 0.0, 2.0);
 
             // F0: declination 115 -> 88 Hz, stress accent +18%,
             // final rise for questions.
-            let progress = idx as f32 / total as f32;
-            let mut f0 = 115.0 - 27.0 * progress;
+            let idx_f = usize_to_f32_bounded(idx);
+            let total_f = usize_to_f32_bounded(total);
+            let progress = bound_f32(
+                if idx_f >= 0.0 && idx_f <= 16777216.0
+                    && total_f >= 1.0 && total_f <= 16777216.0
+                {
+                    idx_f / total_f
+                } else {
+                    0.0
+                },
+                0.0, 1.0,
+            );
+            let mut f0 = bound_f32(
+                if progress >= 0.0 && progress <= 1.0 {
+                    115.0 - 27.0 * progress
+                } else {
+                    115.0
+                },
+                0.0, 200.0,
+            );
             if seg.stressed {
-                f0 *= 1.18;
+                f0 = bound_f32(
+                    if f0 >= 0.0 && f0 <= 200.0 { f0 * 1.18 } else { f0 },
+                    0.0, 300.0,
+                );
             }
             if question && progress > 0.8 {
-                f0 *= 1.0 + 0.35 * (progress - 0.8) / 0.2;
+                let factor = bound_f32(
+                    if progress >= 0.0 && progress <= 1.0 {
+                        1.0 + 0.35 * (progress - 0.8) / 0.2
+                    } else {
+                        1.0
+                    },
+                    0.0, 2.0,
+                );
+                f0 = bound_f32(
+                    if f0 >= 0.0 && f0 <= 300.0
+                        && factor >= 0.0 && factor <= 2.0
+                    {
+                        f0 * factor
+                    } else {
+                        f0
+                    },
+                    0.0, 1000.0,
+                );
             }
-            phase += f0 / fs;
+            phase = bound_f32(phase, 0.0, 2.0);
+            let inc = if f0 >= 0.0 && f0 <= 1000.0 {
+                f0 / 22050.0
+            } else {
+                0.0
+            };
+            phase = bound_f32(
+                if phase >= 0.0 && phase <= 2.0
+                    && inc >= 0.0 && inc <= 1.0
+                {
+                    phase + inc
+                } else {
+                    phase
+                },
+                0.0, 3.0,
+            );
             if phase >= 1.0 {
-                phase -= 1.0;
+                phase = bound_f32(
+                    if phase >= 0.0 && phase <= 3.0 {
+                        phase - 1.0
+                    } else {
+                        0.0
+                    },
+                    0.0, 2.0,
+                );
             }
             // Glottal source: impulse-ish pulse (exp decay over the
             // open phase) low-passed — Klatt cascade excitation.
-            let pulse = exp_f32(-phase * 6.0) - 0.25;
-            glottal_lp += 0.35 * (pulse - glottal_lp);
-            let voiced = resonators[0].step(glottal_lp);
-            let voiced = resonators[1].step(voiced);
-            let voiced = resonators[2].step(voiced);
+            let pulse_arg = if phase >= 0.0 && phase <= 2.0 {
+                -phase * 6.0
+            } else {
+                0.0
+            };
+            let pulse = bound_f32(exp_f32(pulse_arg), 0.0, 2.0);
+            let pulse = bound_f32(
+                if pulse >= 0.0 && pulse <= 2.0 {
+                    pulse - 0.25
+                } else {
+                    0.0
+                },
+                -2.0, 2.0,
+            );
+            glottal_lp = smooth_step(glottal_lp, pulse, 0.35, -2.0, 2.0);
+            let voiced = res0.step(glottal_lp);
+            let voiced = res1.step(voiced);
+            let voiced = res2.step(voiced);
+            let voiced = bound_f32(voiced, -1000000.0, 1000000.0);
 
             // Fricative noise (LFSR), high-passed, optionally dulled.
             noise_state ^= noise_state << 13;
             noise_state ^= noise_state >> 17;
             noise_state ^= noise_state << 5;
-            let noise = (noise_state >> 9) as f32 / 4_194_304.0 - 1.0;
-            let hp = noise - noise_prev;
+            let noise = bound_f32(
+                (noise_state >> 9) as f32 / 4_194_304.0 - 1.0,
+                -2.0, 2.0,
+            );
+            noise_prev = bound_f32(noise_prev, -2.0, 2.0);
+            let hp = bound_f32(
+                if noise >= -2.0 && noise <= 2.0
+                    && noise_prev >= -2.0 && noise_prev <= 2.0
+                {
+                    noise - noise_prev
+                } else {
+                    0.0
+                },
+                -4.0, 4.0,
+            );
             noise_prev = noise;
-            noise_lp += (1.0 - seg.params.fric_lp) * (hp - noise_lp);
-            let fric = if seg.params.fric_lp > 0.0 { noise_lp } else { hp };
+            let fric_lp = bound_f32(seg.params.fric_lp, 0.0, 1.0);
+            let lp_coef = bound_f32(
+                if fric_lp >= 0.0 && fric_lp <= 1.0 {
+                    1.0 - fric_lp
+                } else {
+                    1.0
+                },
+                0.0, 1.0,
+            );
+            noise_lp = smooth_step(noise_lp, hp, lp_coef, -4.0, 4.0);
+            let fric = bound_f32(
+                if seg.params.fric_lp > 0.0 { noise_lp } else { hp },
+                -4.0, 4.0,
+            );
 
-            let mut sample = voiced * cur_voice * 2.2 + fric * cur_fric * 0.5;
+            let voice_term = bound_f32(
+                if voiced >= -1000000.0 && voiced <= 1000000.0
+                    && cur_voice >= 0.0 && cur_voice <= 2.0
+                {
+                    voiced * cur_voice * 2.2
+                } else {
+                    0.0
+                },
+                -4400000.0, 4400000.0,
+            );
+            let fric_term = bound_f32(
+                if fric >= -4.0 && fric <= 4.0
+                    && cur_fric >= 0.0 && cur_fric <= 2.0
+                {
+                    fric * cur_fric * 0.5
+                } else {
+                    0.0
+                },
+                -4.0, 4.0,
+            );
+            let sample = bound_f32(
+                if voice_term >= -4400000.0 && voice_term <= 4400000.0
+                    && fric_term >= -4.0 && fric_term <= 4.0
+                {
+                    voice_term + fric_term
+                } else {
+                    0.0
+                },
+                -1000000.0, 1000000.0,
+            );
             // Radiation characteristic: mild differentiation.
-            let radiated = sample - 0.92 * prev_out;
+            prev_out = bound_f32(prev_out, -1000000.0, 1000000.0);
+            let radiated = bound_f32(
+                if sample >= -1000000.0 && sample <= 1000000.0
+                    && prev_out >= -1000000.0 && prev_out <= 1000000.0
+                {
+                    sample - 0.92 * prev_out
+                } else {
+                    sample
+                },
+                -1000000.0, 1000000.0,
+            );
             prev_out = sample;
-            sample = radiated;
-            out[idx] = sample;
-            idx += 1;
+            out.push(radiated);
+            idx = idx.saturating_add(1);
         }
     }
 
     // Utterance fade in/out (5 ms) and peak normalisation.
-    let fade = (fs * 0.005) as usize;
-    for i in 0..fade.min(total) {
-        let g = i as f32 / fade as f32;
-        out[i] *= g;
-        out[total - 1 - i] *= g;
+    // fade is (22050 * 0.005) as usize = 110 exactly.
+    let fade = 110usize.min(out.len());
+    for i in 0..fade {
+        let i_f = usize_to_f32_bounded(i);
+        let g = bound_f32(
+            if i_f >= 0.0 && i_f <= 1000.0 { i_f / 110.0 } else { 0.0 },
+            0.0, 1.0,
+        );
+        if i < out.len() {
+            let v = bound_f32(out[i], -1000000.0, 1000000.0);
+            out[i] = bound_f32(
+                if v >= -1000000.0 && v <= 1000000.0
+                    && g >= 0.0 && g <= 1.0
+                {
+                    v * g
+                } else {
+                    v
+                },
+                -1000000.0, 1000000.0,
+            );
+        }
+        let j = out.len().saturating_sub(1).saturating_sub(i);
+        if j < out.len() {
+            let v = bound_f32(out[j], -1000000.0, 1000000.0);
+            out[j] = bound_f32(
+                if v >= -1000000.0 && v <= 1000000.0
+                    && g >= 0.0 && g <= 1.0
+                {
+                    v * g
+                } else {
+                    v
+                },
+                -1000000.0, 1000000.0,
+            );
+        }
     }
-    let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    let gain = if peak > 0.0 { 24000.0 / peak } else { 0.0 };
-    let pcm: Vec<i16> = out.iter()
-        .map(|v| (v * gain).clamp(-32768.0, 32767.0) as i16)
-        .collect();
+    // Peak over bounded magnitudes (round 27): the
+    // original fold/max closure; |v| past 10^6 is
+    // capped, never reached (samples are bounded
+    // by construction above).
+    let mut peak = 0.0f32;
+    for v in &out {
+        let av = bound_f32(v.abs(), 0.0, 1000000.0);
+        if av > peak {
+            peak = av;
+        }
+    }
+    let peak = bound_f32(peak, 0.0, 1000000.0);
+    // Gain capped at 10^9 (round 27): true peak is
+    // at least ~10^-2 for any phoneme, so gain is
+    // at most ~10^6; the cap only stops an
+    // inf/NaN gain on a degenerate peak.
+    let gain = bound_f32(
+        if peak > 0.0 && peak <= 1000000.0 {
+            24000.0 / peak
+        } else {
+            0.0
+        },
+        0.0, 1000000000.0,
+    );
+    let mut pcm: Vec<i16> = Vec::new();
+    for v in &out {
+        let x = bound_f32(*v, -1000000.0, 1000000.0);
+        let y = if x >= -1000000.0 && x <= 1000000.0
+            && gain >= 0.0 && gain <= 1000000000.0
+        {
+            x * gain
+        } else {
+            0.0
+        };
+        pcm.push(f32_to_i16_bounded(y));
+    }
     (pcm, phonemes)
 }
