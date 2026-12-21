@@ -10,6 +10,19 @@ use alloc::vec::Vec;
 use crate::browser::BrowserError;
 use crate::println;
 
+/// Round 35: hard cap on open-element stack depth. Excess
+/// start tags are flattened (the element is dropped, its
+/// children/text flow into the deepest kept ancestor, and
+/// its end tag is swallowed) rather than nesting without
+/// bound, so recursive Clone/Drop and every tree walk stay
+/// within a conservative stack budget. 512 is far above
+/// real-world nesting and well below a stack-overflow depth.
+const MAX_DOM_DEPTH: usize = 512;
+/// Cap on `:not/:is/:has` selector nesting and on compounds
+/// per complex selector, bounding matching recursion.
+const MAX_SELECTOR_DEPTH: usize = 64;
+const MAX_SELECTOR_PARTS: usize = 256;
+
 /// HTML Document
 pub struct Document {
     /// Document type
@@ -105,12 +118,17 @@ impl Element {
         None
     }
 
-    /// Count all descendant elements
+    /// Count all descendant elements (iterative: a crafted
+    /// or deeply nested tree must not overflow the stack).
     pub fn count_descendants(&self) -> usize {
-        let mut count = 1; // Self
-        for child in &self.children {
-            if let Node::Element(ref elem) = child {
-                count += elem.count_descendants();
+        let mut count = 0usize;
+        let mut stack: Vec<&Element> = alloc::vec![self];
+        while let Some(elem) = stack.pop() {
+            count += 1;
+            for child in &elem.children {
+                if let Node::Element(child_elem) = child {
+                    stack.push(child_elem);
+                }
             }
         }
         count
@@ -214,7 +232,21 @@ impl<'a> Tokenizer<'a> {
                 if ch == b'<' {
                     // Parse tag
                     self.next(); // consume '<'
-                    
+                    // Stray '<': only '!', '?', '/' or an ASCII
+                    // letter can open markup. Anything else
+                    // (space, digit, EOF, ...) is literal text,
+                    // as in browsers: "a < b>" and "<3>" keep
+                    // their text instead of swallowing it into
+                    // a bogus element.
+                    match self.peek() {
+                        Some(b'!') | Some(b'?') | Some(b'/') => {}
+                        Some(c) if c.is_ascii_alphabetic() => {}
+                        _ => {
+                            tokens.push(Token::Text(String::from("<")));
+                            continue;
+                        }
+                    }
+
                     if self.peek() == Some(b'!') {
                         // Doctype or comment
                         self.next(); // consume '!'
@@ -290,7 +322,8 @@ impl<'a> Tokenizer<'a> {
                                 self.pos = self.input.len();
                             }
                             let text = String::from_utf8_lossy(
-                                &self.input[start..end]).into_owned();
+                                &self.input[start..end])
+                                .replace('\0', "\u{fffd}");
                             if !text.is_empty() {
                                 tokens.push(Token::Text(text));
                             }
@@ -359,8 +392,16 @@ impl<'a> Tokenizer<'a> {
                         self.next(); // consume '>'
                         tokens.push(Token::EndTag(tag));
                     } else {
-                        // Start tag
-                        let (tag, attrs, self_closing) = self.parse_start_tag();
+                        // Start tag. EOF inside a tag discards
+                        // the token (WHATWG "EOF in tag"): an
+                        // unterminated "<div", "<div a=" or
+                        // "<div a=\"x" creates no element and,
+                        // crucially, returns instead of looping.
+                        let Some((tag, attrs, self_closing)) =
+                            self.parse_start_tag()
+                        else {
+                            continue;
+                        };
                         let is_raw = (tag == "script" || tag == "style"
                             || tag == "textarea" || tag == "title") && !self_closing;
                         tokens.push(Token::StartTag(tag.clone(), attrs, self_closing));
@@ -422,6 +463,7 @@ impl<'a> Tokenizer<'a> {
                             } else {
                                 text
                             };
+                            let text = text.replace('\0', "\u{fffd}");
                             if !text.is_empty() {
                                 tokens.push(Token::Text(text));
                             }
@@ -429,7 +471,8 @@ impl<'a> Tokenizer<'a> {
                     }
                 } else {
                     // Text content
-                    let text = decode_entities(&self.consume_until(b'<'));
+                    let text = decode_entities(&self.consume_until(b'<'))
+                        .replace('\0', "\u{fffd}");
                     if !text.is_empty() {
                         tokens.push(Token::Text(text));
                     }
@@ -444,7 +487,9 @@ impl<'a> Tokenizer<'a> {
     }
 
     /// Consume raw text until `end` (case-insensitive, e.g.
-    /// `"</script"`), without consuming `end` itself.
+    /// `"</script"`), without consuming `end` itself. The
+    /// name must be followed by whitespace, '/', '>' or EOF:
+    /// "</scriptx>" is script text, not an end tag.
     fn consume_raw_until(&mut self, end: &str) -> String {
         let end_bytes = end.as_bytes();
         let start = self.pos;
@@ -461,7 +506,17 @@ impl<'a> Tokenizer<'a> {
                     }
                 }
                 if matches {
-                    break;
+                    match self.input.get(self.pos + end_bytes.len()) {
+                        None => break,
+                        Some(&c)
+                            if c.is_ascii_whitespace()
+                                || c == b'/'
+                                || c == b'>' =>
+                        {
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
             }
             self.pos += 1;
@@ -474,7 +529,9 @@ impl<'a> Tokenizer<'a> {
         let mut name = String::new();
         
         while let Some(ch) = self.peek() {
-            if ch.is_ascii_alphanumeric() || ch == b'-' {
+            if ch.is_ascii_alphanumeric()
+                || matches!(ch, b'-' | b'_' | b':' | b'.')
+            {
                 name.push(ch.to_ascii_lowercase() as char);
                 self.next();
             } else {
@@ -485,35 +542,64 @@ impl<'a> Tokenizer<'a> {
         name
     }
 
-    fn parse_start_tag(&mut self) -> (String, Vec<(String, String)>, bool) {
+    /// Parse a start tag after '<'. Returns None on EOF
+    /// anywhere inside the tag (the token is discarded);
+    /// every loop path either consumes input or returns, so
+    /// no malformed tag can spin.
+    fn parse_start_tag(
+        &mut self,
+    ) -> Option<(String, Vec<(String, String)>, bool)> {
         let tag = self.parse_tag_name();
-        let mut attrs = Vec::new();
+        let mut attrs: Vec<(String, String)> = Vec::new();
 
         // Parse attributes
         loop {
             self.consume_whitespace();
-            
-            if self.peek() == Some(b'>') || self.peek() == Some(b'/') {
-                break;
+            match self.peek() {
+                None => return None, // EOF in tag
+                Some(b'>') => break,
+                // '/' is the self-closing marker only when
+                // immediately before '>'; a stray '/' (e.g.
+                // "<div / >" or "<div /x>") is a separator.
+                Some(b'/')
+                    if self.input.get(self.pos + 1) == Some(&b'>') =>
+                {
+                    break;
+                }
+                Some(b'/') => {
+                    self.next();
+                    continue;
+                }
+                _ => {}
             }
 
             let name = self.parse_attr_name();
-            // Progress guard: a char that is not a name char, `=`,
-            // `>` or `/` (e.g. `+` in a malformed tag) would
-            // otherwise loop forever pushing empty attributes and
-            // grow the attrs Vec until the heap is exhausted.
-            if name.is_empty() && !matches!(self.peek(), Some(b'=')) {
-                self.next();
+            if name.is_empty() {
+                // Nameless attribute ("=x"): consume and drop
+                // it, value included. Any other stray char is
+                // consumed one at a time (progress guard).
+                if self.peek() == Some(b'=') {
+                    self.next(); // consume '='
+                    let _ = self.parse_attr_value();
+                } else {
+                    self.next();
+                }
                 continue;
             }
+            // Whitespace may surround '=': class = "x".
+            self.consume_whitespace();
             let value = if self.peek() == Some(b'=') {
                 self.next(); // consume '='
                 self.parse_attr_value()
             } else {
                 String::new()
             };
-
-            attrs.push((name, value));
+            // Duplicate attributes: the first wins and later
+            // ones are dropped (WHATWG), so get_attr, the
+            // attribute list and serialization all agree.
+            if !attrs.iter().any(|(k, _)| k == &name) {
+                attrs.push((name, value));
+            }
         }
 
         // Consume self-closing marker if present
@@ -526,16 +612,20 @@ impl<'a> Tokenizer<'a> {
         // Consume '>'
         if self.peek() == Some(b'>') {
             self.next();
+        } else {
+            return None;
         }
 
-        (tag, attrs, self_closing)
+        Some((tag, attrs, self_closing))
     }
 
     fn parse_attr_name(&mut self) -> String {
         let mut name = String::new();
         
         while let Some(ch) = self.peek() {
-            if ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_' || ch == b':' {
+            if ch.is_ascii_alphanumeric()
+                || matches!(ch, b'-' | b'_' | b':' | b'.' | b'@')
+            {
                 name.push(ch.to_ascii_lowercase() as char);
                 self.next();
             } else {
@@ -553,7 +643,7 @@ impl<'a> Tokenizer<'a> {
             self.next(); // consume quote
             let value = self.consume_until(quote.unwrap());
             self.next(); // consume closing quote
-            decode_entities(&value)
+            decode_entities(&value).replace('\0', "\u{fffd}")
         } else {
             let start = self.pos;
             while let Some(ch) = self.peek() {
@@ -567,7 +657,11 @@ impl<'a> Tokenizer<'a> {
                 }
                 self.next();
             }
-            decode_entities(&String::from_utf8_lossy(&self.input[start..self.pos]).into_owned())
+            decode_entities(
+                &String::from_utf8_lossy(&self.input[start..self.pos])
+                    .into_owned(),
+            )
+            .replace('\0', "\u{fffd}")
         }
     }
 }
@@ -575,6 +669,9 @@ impl<'a> Tokenizer<'a> {
 /// Decode the common HTML entities in text / attribute values
 /// (`&amp; &lt; &gt; &quot; &apos; &nbsp;` and numeric `&#..;` /
 /// `&#x..;`). Unknown or malformed entities are left as written.
+/// A numeric reference to NUL, a surrogate or a value above
+/// U+10FFFF decodes to U+FFFD (WHATWG), however many digits
+/// or leading zeroes it is written with.
 pub fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
         return String::from(s);
@@ -584,7 +681,7 @@ pub fn decode_entities(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
-        let semi = tail.find(';').filter(|&j| j <= 12);
+        let semi = tail.find(';').filter(|&j| j <= 32);
         let decoded: Option<(char, usize)> = semi.and_then(|j| {
             let body = &tail[1..j];
             let ch = match body {
@@ -625,13 +722,64 @@ pub fn decode_entities(s: &str) -> String {
                 "cross" => Some('\u{2717}'),
                 "star" => Some('\u{2605}'),
                 _ => {
-                    if let Some(hex) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
-                        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
-                    } else if let Some(dec) = body.strip_prefix('#') {
-                        dec.parse::<u32>().ok().and_then(char::from_u32)
-                    } else {
-                        None
-                    }
+                    // Numeric reference: saturate above the
+                    // Unicode range instead of failing to parse,
+                    // then map NUL / surrogates / out-of-range
+                    // to U+FFFD.
+                    let numeric: Option<u32> =
+                        if let Some(hex) = body
+                            .strip_prefix("#x")
+                            .or_else(|| body.strip_prefix("#X"))
+                        {
+                            if hex.is_empty()
+                                || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+                            {
+                                None
+                            } else {
+                                let mut v: u32 = 0;
+                                for b in hex.bytes() {
+                                    v = v
+                                        .saturating_mul(16)
+                                        .saturating_add(
+                                            (b as char)
+                                                .to_digit(16)
+                                                .unwrap_or(0),
+                                        );
+                                    if v > 0x10FFFF {
+                                        v = 0x110000;
+                                        break;
+                                    }
+                                }
+                                Some(v)
+                            }
+                        } else if let Some(dec) = body.strip_prefix('#') {
+                            if dec.is_empty()
+                                || !dec.bytes().all(|b| b.is_ascii_digit())
+                            {
+                                None
+                            } else {
+                                let mut v: u32 = 0;
+                                for b in dec.bytes() {
+                                    v = v
+                                        .saturating_mul(10)
+                                        .saturating_add((b - b'0') as u32);
+                                    if v > 0x10FFFF {
+                                        v = 0x110000;
+                                        break;
+                                    }
+                                }
+                                Some(v)
+                            }
+                        } else {
+                            None
+                        };
+                    numeric.map(|v| {
+                        if v == 0 {
+                            '\u{fffd}'
+                        } else {
+                            char::from_u32(v).unwrap_or('\u{fffd}')
+                        }
+                    })
                 }
             };
             ch.map(|c| (c, j + 1))
@@ -665,6 +813,11 @@ struct DomBuilder {
     /// stack: pushing it back there made close_to(</html>) loop
     /// forever (pop, re-attach, pop, ...).
     root: Option<Element>,
+    /// Start tags flattened by the MAX_DOM_DEPTH cap, in
+    /// order. Their children flow into the deepest kept
+    /// ancestor; a matching end tag pops from here instead
+    /// of closing a kept ancestor of the same name.
+    suppressed: Vec<String>,
 }
 
 impl DomBuilder {
@@ -675,6 +828,7 @@ impl DomBuilder {
             stylesheets: Vec::new(),
             orphans: Vec::new(),
             root: None,
+            suppressed: Vec::new(),
         }
     }
 
@@ -696,13 +850,35 @@ impl DomBuilder {
     /// than popping the wrong element — the old builder popped
     /// one element per end tag whatever its name).
     fn close_to(&mut self, tag: &str) -> bool {
-        let Some(pos) = self.stack.iter().rposition(|e| e.tag == tag) else {
+        // A flattened (depth-capped) element is innermost:
+        // its end tag folds it and anything flattened above
+        // it, without touching kept ancestors. Tag compare
+        // is case-insensitive so </foreignObject> closes the
+        // case-adjusted element.
+        if let Some(pos) = self
+            .suppressed
+            .iter()
+            .rposition(|t| t.eq_ignore_ascii_case(tag))
+        {
+            self.suppressed.truncate(pos);
+            return true;
+        }
+        let Some(pos) = self
+            .stack
+            .iter()
+            .rposition(|e| e.tag.eq_ignore_ascii_case(tag))
+        else {
             return false;
         };
+        // Closing a kept element also folds every flattened
+        // descendant still open above it.
+        self.suppressed.clear();
         while self.stack.len() > pos {
             let elem = self.stack.pop().unwrap();
-            let is_target = self.stack.len() == pos;
-            if is_target && (elem.tag == "script" || elem.tag == "style") {
+            // Capture script/style text however the element
+            // is closed -- by its own end tag, an ancestor's,
+            // or an implied close -- not only as the target.
+            if elem.tag == "script" || elem.tag == "style" {
                 self.capture_raw(&elem);
             }
             self.attach(elem);
@@ -819,25 +995,53 @@ impl DomBuilder {
                 }
                 Token::StartTag(tag, attrs, self_closing) => {
                     self.implied_close(tag);
-                    let mut elem = Element::new(tag);
-                    elem.attributes = attrs.clone();
                     // Foreign content: <svg>/<math> subtrees are
                     // in the SVG/MathML namespace; HTML
                     // integration points (foreignObject &c.)
-                    // switch their children back to HTML.
+                    // switch their children back to HTML. In
+                    // foreign content the tokenizer's lowercased
+                    // names get their spec case back
+                    // (foreignObject, viewBox, ...), which is
+                    // also what makes the integration-point
+                    // check below reachable at all.
+                    let parent_namespace = self
+                        .stack
+                        .last()
+                        .and_then(|p| p.namespace.clone());
+                    let parent_integration = self
+                        .stack
+                        .last()
+                        .map(|p| {
+                            matches!(
+                                p.tag.as_str(),
+                                "foreignObject" | "desc" | "title"
+                                    | "annotation-xml"
+                            )
+                        })
+                        .unwrap_or(false);
+                    let foreign = tag == "svg"
+                        || tag == "math"
+                        || (parent_namespace.is_some()
+                            && !parent_integration);
+                    let elem_tag = if foreign {
+                        adjust_foreign_tag(tag)
+                    } else {
+                        tag.clone()
+                    };
+                    let mut elem = Element::new(&elem_tag);
+                    elem.attributes = attrs.clone();
+                    if foreign {
+                        for (name, _) in elem.attributes.iter_mut() {
+                            *name = adjust_foreign_attr(name);
+                        }
+                    }
                     elem.namespace = match tag.as_str() {
                         "svg" => Some(String::from(
                             "http://www.w3.org/2000/svg")),
                         "math" => Some(String::from(
                             "http://www.w3.org/1998/Math/MathML")),
-                        _ => match self.stack.last() {
-                            Some(parent)
-                                if matches!(parent.tag.as_str(),
-                                    "foreignObject" | "desc" | "title"
-                                    | "annotation-xml") => None,
-                            Some(parent) => parent.namespace.clone(),
-                            None => None,
-                        },
+                        _ if parent_integration => None,
+                        _ => parent_namespace,
                     };
 
                     match tag.as_str() {
@@ -845,7 +1049,15 @@ impl DomBuilder {
                             let src = elem.get_attr("src").map(String::from);
                             let async_ = elem.get_attr("async").is_some();
                             let defer = elem.get_attr("defer").is_some();
-                            let is_module = elem.get_attr("type") == Some("module");
+                            // type is an ASCII case-insensitive
+                            // keyword, whitespace-trimmed.
+                            let is_module = elem
+                                .get_attr("type")
+                                .map(|t| {
+                                    t.trim()
+                                        .eq_ignore_ascii_case("module")
+                                })
+                                .unwrap_or(false);
                             self.scripts.push(Script {
                                 src,
                                 content: Vec::new(),
@@ -855,7 +1067,25 @@ impl DomBuilder {
                             });
                         }
                         "link" => {
-                            if elem.get_attr("rel") == Some("stylesheet") {
+                            // rel is a case-insensitive token
+                            // list; "alternate stylesheet" is an
+                            // alternate sheet, not the primary.
+                            let rel = elem.get_attr("rel").unwrap_or("");
+                            let mut is_stylesheet = false;
+                            let mut is_alternate = false;
+                            for token in rel.split_whitespace() {
+                                if token
+                                    .eq_ignore_ascii_case("stylesheet")
+                                {
+                                    is_stylesheet = true;
+                                }
+                                if token
+                                    .eq_ignore_ascii_case("alternate")
+                                {
+                                    is_alternate = true;
+                                }
+                            }
+                            if is_stylesheet && !is_alternate {
                                 let href = elem.get_attr("href").map(String::from);
                                 self.stylesheets.push(StylesheetRef {
                                     href,
@@ -881,6 +1111,19 @@ impl DomBuilder {
                         } else {
                             self.orphans.push(Node::Element(elem));
                         }
+                    } else if self.stack.len() >= MAX_DOM_DEPTH
+                        && tag != "script"
+                        && tag != "style"
+                    {
+                        // Depth cap: flatten the excess element
+                        // (drop it, keep its children/text in
+                        // the deepest kept ancestor, swallow
+                        // its end tag via `suppressed`).
+                        // script/style are exempt by one level:
+                        // their content is a single raw-text
+                        // node, and flattening them would lose
+                        // capture; they cannot nest elements.
+                        self.suppressed.push(elem_tag);
                     } else {
                         self.stack.push(elem);
                     }
@@ -929,30 +1172,23 @@ impl DomBuilder {
             }
         }
 
-        // Fold unclosed elements into their parents; a bare
-        // fragment leaves the stack empty.
-        while self.stack.len() > 1 {
-            let elem = self.stack.pop().unwrap();
+        // Fold every unclosed element into its parent (or
+        // the orphan list / root slot at the top level),
+        // capturing script/style text on the way -- including
+        // a sole unclosed top-level <script>/<style>, whose
+        // content used to be lost from the script/stylesheet
+        // lists, and a leftover element after </html>, which
+        // used to be dropped entirely.
+        while let Some(elem) = self.stack.pop() {
             if elem.tag == "script" || elem.tag == "style" {
                 self.capture_raw(&elem);
             }
-            if let Some(parent) = self.stack.last_mut() {
-                parent.children.push(Node::Element(elem));
-            }
+            self.attach(elem);
         }
-        let mut root = if let Some(root) = self.root.take() {
-            root
-        } else if self.stack.len() == 1 {
-            let elem = self.stack.pop().unwrap();
-            if elem.tag == "html" {
-                elem
-            } else {
-                self.orphans.push(Node::Element(elem));
-                Element::new("html")
-            }
-        } else {
-            Element::new("html")
-        };
+        let mut root = self
+            .root
+            .take()
+            .unwrap_or_else(|| Element::new("html"));
 
         // Normalise to html > head + body (HTML tree
         // construction): head-content elements (title/meta/
@@ -974,6 +1210,125 @@ impl DomBuilder {
     }
 }
 
+
+/// SVG/MathML tag-name case adjustments (WHATWG foreign
+/// content): the tokenizer lowercases, so known camelCase
+/// names are restored when the element is in foreign
+/// content. Unknown names stay lowercased.
+fn adjust_foreign_tag(tag: &str) -> String {
+    let adjusted = match tag {
+        "altglyph" => "altGlyph",
+        "altglyphdef" => "altGlyphDef",
+        "altglyphitem" => "altGlyphItem",
+        "animatecolor" => "animateColor",
+        "animatemotion" => "animateMotion",
+        "animatetransform" => "animateTransform",
+        "clippath" => "clipPath",
+        "feblend" => "feBlend",
+        "fecolormatrix" => "feColorMatrix",
+        "fecomponenttransfer" => "feComponentTransfer",
+        "fecomposite" => "feComposite",
+        "feconvolvematrix" => "feConvolveMatrix",
+        "fediffuselighting" => "feDiffuseLighting",
+        "fedisplacementmap" => "feDisplacementMap",
+        "fedistantlight" => "feDistantLight",
+        "fedropshadow" => "feDropShadow",
+        "feflood" => "feFlood",
+        "fefunca" => "feFuncA",
+        "fefuncb" => "feFuncB",
+        "fefuncg" => "feFuncG",
+        "fefuncr" => "feFuncR",
+        "fegaussianblur" => "feGaussianBlur",
+        "feimage" => "feImage",
+        "femerge" => "feMerge",
+        "femergenode" => "feMergeNode",
+        "femorphology" => "feMorphology",
+        "feoffset" => "feOffset",
+        "fepointlight" => "fePointLight",
+        "fespecularlighting" => "feSpecularLighting",
+        "fespotlight" => "feSpotLight",
+        "fetile" => "feTile",
+        "feturbulence" => "feTurbulence",
+        "foreignobject" => "foreignObject",
+        "glyphref" => "glyphRef",
+        "lineargradient" => "linearGradient",
+        "radialgradient" => "radialGradient",
+        "textpath" => "textPath",
+        "definitionurl" => "definitionURL",
+        _ => tag,
+    };
+    String::from(adjusted)
+}
+
+/// SVG/MathML attribute-name case adjustments (viewBox &c.).
+fn adjust_foreign_attr(name: &str) -> String {
+    let adjusted = match name {
+        "attributename" => "attributeName",
+        "attributetype" => "attributeType",
+        "basefrequency" => "baseFrequency",
+        "baseprofile" => "baseProfile",
+        "calcmode" => "calcMode",
+        "clippathunits" => "clipPathUnits",
+        "contentscripttype" => "contentScriptType",
+        "contentstyletype" => "contentStyleType",
+        "diffuseconstant" => "diffuseConstant",
+        "edgemode" => "edgeMode",
+        "externalresourcesrequired" => "externalResourcesRequired",
+        "filterunits" => "filterUnits",
+        "glyphref" => "glyphRef",
+        "gradienttransform" => "gradientTransform",
+        "gradientunits" => "gradientUnits",
+        "kernelmatrix" => "kernelMatrix",
+        "kernelunitlength" => "kernelUnitLength",
+        "keypoints" => "keyPoints",
+        "keysplines" => "keySplines",
+        "keytimes" => "keyTimes",
+        "lengthadjust" => "lengthAdjust",
+        "limitingconeangle" => "limitingConeAngle",
+        "markerheight" => "markerHeight",
+        "markerunits" => "markerUnits",
+        "markerwidth" => "markerWidth",
+        "maskcontentunits" => "maskContentUnits",
+        "maskunits" => "maskUnits",
+        "numoctaves" => "numOctaves",
+        "pathlength" => "pathLength",
+        "patterncontentunits" => "patternContentUnits",
+        "patterntransform" => "patternTransform",
+        "patternunits" => "patternUnits",
+        "pointsatx" => "pointsAtX",
+        "pointsaty" => "pointsAtY",
+        "pointsatz" => "pointsAtZ",
+        "preservealpha" => "preserveAlpha",
+        "preserveaspectratio" => "preserveAspectRatio",
+        "primitiveunits" => "primitiveUnits",
+        "refx" => "refX",
+        "refy" => "refY",
+        "repeatcount" => "repeatCount",
+        "repeatdur" => "repeatDur",
+        "requiredextensions" => "requiredExtensions",
+        "requiredfeatures" => "requiredFeatures",
+        "specularconstant" => "specularConstant",
+        "specularexponent" => "specularExponent",
+        "spreadmethod" => "spreadMethod",
+        "startoffset" => "startOffset",
+        "stddeviation" => "stdDeviation",
+        "stitchtiles" => "stitchTiles",
+        "surfacescale" => "surfaceScale",
+        "systemlanguage" => "systemLanguage",
+        "tablevalues" => "tableValues",
+        "targetx" => "targetX",
+        "targety" => "targetY",
+        "textlength" => "textLength",
+        "viewbox" => "viewBox",
+        "viewtarget" => "viewTarget",
+        "xchannelselector" => "xChannelSelector",
+        "ychannelselector" => "yChannelSelector",
+        "zoomandpan" => "zoomAndPan",
+        "definitionurl" => "definitionURL",
+        _ => name,
+    };
+    String::from(adjusted)
+}
 
 /// Move stray children of <html> and orphaned top-level nodes
 /// into an implicit <head>/<body> pair, in document order.
@@ -1187,14 +1542,22 @@ pub fn set_attr(elem: &mut Element, name: &str, value: &str) {
 
 /// All text under an element, recursively.
 pub fn text_content(elem: &Element) -> String {
+    // Iterative pre-order walk: depth is parser-capped, but
+    // a crafted tree must not overflow the stack either.
     let mut out = String::new();
-    for child in &elem.children {
-        match child {
+    let mut stack: Vec<&Node> = Vec::new();
+    for child in elem.children.iter().rev() {
+        stack.push(child);
+    }
+    while let Some(node) = stack.pop() {
+        match node {
             Node::Text(t) => out.push_str(t),
             // #-tagged pseudo-elements (PI, doctype, comment
             // holders) do not contribute to textContent.
             Node::Element(e) if !e.tag.starts_with('#') => {
-                out.push_str(&text_content(e))
+                for child in e.children.iter().rev() {
+                    stack.push(child);
+                }
             }
             Node::Comment(_) => {}
             Node::Element(_) => {}
@@ -1212,66 +1575,178 @@ pub fn set_text_content(elem: &mut Element, text: &str) {
     };
 }
 
-/// Serialize an element (with its children) to HTML.
-pub fn serialize_element(elem: &Element) -> String {
-    if elem.tag == "#pi" {
-        let target = elem.get_attr("target").unwrap_or("");
-        let data = text_content(elem);
-        return if data.is_empty() {
-            alloc::format!("<?{}?>", target)
+/// A tag name safe to emit: parsed names already are, but a
+/// crafted Element (JS createElement / direct construction)
+/// must not be able to inject markup through its name, e.g.
+/// tag "p><script>..." serializes as one inert element name.
+fn sanitize_tag_name(tag: &str) -> String {
+    let mut out = String::new();
+    for c in tag.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.') {
+            out.push(c);
         } else {
-            alloc::format!("<?{} {}?>", target, data)
-        };
+            out.push('-');
+        }
     }
-    if elem.tag == "#comment" {
-        return alloc::format!("<!--{}-->", text_content(elem));
+    if out.is_empty() {
+        return String::from("div");
     }
-    if elem.tag == "#text" {
-        return escape_text(&text_content(elem));
-    }
-    let mut out = String::from("<");
-    out.push_str(&elem.tag);
-    for (k, v) in &elem.attributes {
-        out.push(' ');
-        out.push_str(k);
-        out.push_str("=\"");
-        out.push_str(&escape_attr(v));
-        out.push('"');
-    }
-    out.push('>');
-    out.push_str(&serialize_children(elem));
-    const VOID: &[&str] = &[
-        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr",
-    ];
-    if !VOID.contains(&elem.tag.as_str()) {
-        out.push_str("</");
-        out.push_str(&elem.tag);
-        out.push('>');
+    if !out
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_alphabetic())
+        .unwrap_or(false)
+    {
+        return alloc::format!("x-{}", out);
     }
     out
 }
 
-/// Serialize an element's children to HTML.
-pub fn serialize_children(elem: &Element) -> String {
+/// An attribute name safe to emit, or None to drop the
+/// attribute (empty name). Quotes, spaces, '=' and angle
+/// brackets in a crafted name become '-', so it cannot break
+/// out of the tag or forge further attributes.
+fn sanitize_attr_name(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
     let mut out = String::new();
-    for child in &elem.children {
-        match child {
-            Node::Element(e) => out.push_str(&serialize_element(e)),
-            Node::Text(t) => out.push_str(&escape_text(t)),
-            Node::Comment(c) => {
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric()
+            || matches!(c, '-' | '_' | ':' | '.' | '@')
+        {
+            out.push(c);
+        } else {
+            out.push('-');
+        }
+    }
+    Some(out)
+}
+
+/// Comment data safe to emit: no "--" (which would close or
+/// corrupt the comment), no leading '>' / "->", no trailing
+/// '-', NUL becomes U+FFFD.
+fn sanitize_comment(data: &str) -> String {
+    let mut out = data.replace('\0', "\u{fffd}");
+    while out.contains("--") {
+        out = out.replace("--", "- -");
+    }
+    if out.starts_with('>') || out.starts_with("->") {
+        out = alloc::format!(" {}", out);
+    }
+    if out.ends_with('-') {
+        out.push(' ');
+    }
+    out
+}
+
+enum SerializeStep<'a> {
+    Element(&'a Element),
+    Node(&'a Node),
+    Close(String),
+}
+
+fn serialize_steps(mut stack: Vec<SerializeStep>) -> String {
+    const VOID: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input",
+        "link", "meta", "source", "track", "wbr",
+    ];
+    let mut out = String::new();
+    while let Some(step) = stack.pop() {
+        match step {
+            SerializeStep::Close(tag) => {
+                out.push_str("</");
+                out.push_str(&tag);
+                out.push('>');
+            }
+            SerializeStep::Node(Node::Text(t)) => {
+                out.push_str(&escape_text(t));
+            }
+            SerializeStep::Node(Node::Comment(c)) => {
                 out.push_str("<!--");
-                out.push_str(c);
+                out.push_str(&sanitize_comment(c));
                 out.push_str("-->");
+            }
+            SerializeStep::Node(Node::Element(e)) => {
+                stack.push(SerializeStep::Element(e));
+            }
+            SerializeStep::Element(elem) => {
+                if elem.tag == "#pi" {
+                    let raw_target = elem.get_attr("target").unwrap_or("");
+                    let target = sanitize_tag_name(
+                        if raw_target.is_empty() { "pi" } else { raw_target },
+                    );
+                    let mut data =
+                        text_content(elem).replace('\0', "\u{fffd}");
+                    while data.contains("?>") {
+                        data = data.replace("?>", "? >");
+                    }
+                    if data.is_empty() {
+                        out.push_str(&alloc::format!("<?{}?>", target));
+                    } else {
+                        out.push_str(&alloc::format!("<?{} {}?>", target, data));
+                    }
+                    continue;
+                }
+                if elem.tag == "#comment" {
+                    out.push_str("<!--");
+                    out.push_str(&sanitize_comment(&text_content(elem)));
+                    out.push_str("-->");
+                    continue;
+                }
+                if elem.tag == "#text" {
+                    out.push_str(&escape_text(&text_content(elem)));
+                    continue;
+                }
+                let tag = sanitize_tag_name(&elem.tag);
+                out.push('<');
+                out.push_str(&tag);
+                for (k, v) in &elem.attributes {
+                    if let Some(name) = sanitize_attr_name(k) {
+                        out.push(' ');
+                        out.push_str(&name);
+                        out.push_str("=\"");
+                        out.push_str(&escape_attr(v));
+                        out.push('"');
+                    }
+                }
+                out.push('>');
+                let is_void = VOID
+                    .iter()
+                    .any(|v| v.eq_ignore_ascii_case(&elem.tag));
+                if !is_void {
+                    stack.push(SerializeStep::Close(tag));
+                }
+                for child in elem.children.iter().rev() {
+                    stack.push(SerializeStep::Node(child));
+                }
             }
         }
     }
     out
 }
 
+/// Serialize an element (with its children) to HTML.
+/// Iterative, and crafted tag/attribute/comment/PI names or
+/// data are sanitised so serialization cannot inject markup.
+pub fn serialize_element(elem: &Element) -> String {
+    serialize_steps(alloc::vec![SerializeStep::Element(elem)])
+}
+
+/// Serialize an element's children to HTML.
+pub fn serialize_children(elem: &Element) -> String {
+    let mut stack: Vec<SerializeStep> = Vec::new();
+    for child in elem.children.iter().rev() {
+        stack.push(SerializeStep::Node(child));
+    }
+    serialize_steps(stack)
+}
+
 fn escape_text(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
         match c {
+            '\0' => out.push_str("\u{fffd}"),
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
@@ -1285,6 +1760,7 @@ fn escape_attr(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
         match c {
+            '\0' => out.push_str("\u{fffd}"),
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
@@ -1373,17 +1849,38 @@ enum Pseudo {
     Empty,
     Not(Vec<Complex>),
     Is(Vec<Complex>),
-    Has(Vec<Complex>, bool), // child_only
+    // (mode, complex) per relative selector: 0 descendant,
+    // 1 child, 2 adjacent sibling, 3 general sibling.
+    Has(Vec<(u8, Complex)>),
     Never,
 }
 
 #[derive(Clone)]
 struct Compound {
     tag: Option<String>,
-    id: Option<String>,
+    ids: Vec<String>,
     classes: Vec<String>,
     attrs: Vec<AttrSel>,
     pseudos: Vec<Pseudo>,
+    /// Syntactically invalid compound (empty #/./:, bad
+    /// attribute selector, stray characters, invalid nested
+    /// selector, ...). Invalid selectors match nothing --
+    /// including inside :not(), where a merely never-matching
+    /// inner selector would invert to matching everything.
+    invalid: bool,
+}
+
+impl Compound {
+    fn invalid() -> Self {
+        Compound {
+            tag: None,
+            ids: Vec::new(),
+            classes: Vec::new(),
+            attrs: Vec::new(),
+            pseudos: alloc::vec![Pseudo::Never],
+            invalid: true,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1391,6 +1888,18 @@ struct Complex {
     /// (combinator linking this compound to the previous one,
     /// compound); the first entry's combinator is ignored.
     parts: Vec<(Combinator, Compound)>,
+    /// Leading/trailing/doubled combinator, empty selector,
+    /// unbalanced brackets/quotes, too many parts, or an
+    /// invalid compound. Matches nothing.
+    invalid: bool,
+}
+
+impl Complex {
+    fn is_valid(&self) -> bool {
+        !self.invalid
+            && !self.parts.is_empty()
+            && self.parts.iter().all(|(_, c)| !c.invalid)
+    }
 }
 
 /// Split on `sep` at bracket/paren depth 0, respecting quotes.
@@ -1406,7 +1915,9 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
             escaped = false;
             continue;
         }
-        if c == '\\' && quote.is_none() {
+        if c == '\\' {
+            // Escape inside or outside quotes: the next char
+            // (e.g. an escaped quote) is data, not syntax.
             cur.push(c);
             escaped = true;
             continue;
@@ -1424,11 +1935,11 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
                     cur.push(c);
                 }
                 '[' | '(' => {
-                    depth += 1;
+                    depth = depth.saturating_add(1);
                     cur.push(c);
                 }
                 ']' | ')' => {
-                    depth -= 1;
+                    depth = depth.saturating_sub(1);
                     cur.push(c);
                 }
                 c if c == sep && depth == 0 => {
@@ -1439,18 +1950,53 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
             },
         }
     }
-    let last = cur.trim().to_string();
-    if !last.is_empty() || !out.is_empty() {
-        out.push(last);
-    }
-    out.into_iter().filter(|p| !p.is_empty()).collect()
+    // Empty pieces are kept: "", "p," and "p,,div" are
+    // invalid selector lists, not shorter valid ones.
+    out.push(cur.trim().to_string());
+    out
 }
 
-fn parse_nth(arg: &str) -> (i64, i64) {
-    let a = arg.trim().to_ascii_lowercase().replace(' ', "");
+/// Parse a signed decimal integer, saturating at the i64
+/// ends instead of failing: ":nth-child(99999999999999999999n)"
+/// is a huge coefficient, not 0. None if not a plain integer.
+fn parse_i64_saturating(s: &str) -> Option<i64> {
+    let (sign, digits) = match s.strip_prefix('-') {
+        Some(rest) => (-1i128, rest),
+        None => (1i128, s.strip_prefix('+').unwrap_or(s)),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut v: i128 = 0;
+    for b in digits.bytes() {
+        v = v * 10 + (b - b'0') as i128;
+        if v > (i64::MAX as i128) + 1 {
+            v = (i64::MAX as i128) + 1;
+            break;
+        }
+    }
+    let v = sign * v;
+    if v > i64::MAX as i128 {
+        Some(i64::MAX)
+    } else if v < i64::MIN as i128 {
+        Some(i64::MIN)
+    } else {
+        Some(v as i64)
+    }
+}
+
+/// Parse an :nth-*() argument. None (invalid selector) for
+/// anything that is not odd/even, an integer, or an+b --
+/// garbage used to degrade to (0, 0) / b=0 and match.
+fn parse_nth(arg: &str) -> Option<(i64, i64)> {
+    let a = arg
+        .trim()
+        .to_ascii_lowercase()
+        .replace(' ', "")
+        .replace('\t', "");
     match a.as_str() {
-        "odd" => return (2, 1),
-        "even" => return (2, 0),
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
         _ => {}
     }
     if let Some(npos) = a.find('n') {
@@ -1458,25 +2004,29 @@ fn parse_nth(arg: &str) -> (i64, i64) {
         let coef = match coef {
             "" | "+" => 1,
             "-" => -1,
-            c => c.parse::<i64>().unwrap_or(0),
+            c => parse_i64_saturating(c)?,
         };
         let b = if rest.len() > 1 {
-            rest[1..].parse::<i64>().unwrap_or(0)
+            // rest is "n+3" / "n-3"; a bare sign is invalid.
+            parse_i64_saturating(&rest[1..])?
         } else {
             0
         };
-        (coef, b)
+        Some((coef, b))
     } else {
-        (0, a.parse::<i64>().unwrap_or(0))
+        Some((0, parse_i64_saturating(&a)?))
     }
 }
 
 fn nth_matches(a: i64, b: i64, pos1: i64) -> bool {
     // pos1 is 1-based; exists n >= 0 with a*n + b == pos1.
+    // i128 arithmetic: b at the i64 ends (saturated parse)
+    // must not overflow pos1 - b.
     if a == 0 {
         return pos1 == b;
     }
-    let d = pos1 - b;
+    let d = pos1 as i128 - b as i128;
+    let a = a as i128;
     d % a == 0 && d / a >= 0
 }
 
@@ -1578,21 +2128,61 @@ fn parse_attr_sel(inner: &str) -> Option<AttrSel> {
     };
     let after = after.trim();
     let (value, insensitive) = if after.starts_with('"') || after.starts_with('\'') {
-        let q = after.chars().next().unwrap();
-        let end = after[1..].find(q).map(|j| j + 1).unwrap_or(after.len());
+        let q = after.as_bytes()[0];
+        // Find the closing quote, honouring backslash escapes.
+        // No closing quote is an invalid selector (None) --
+        // it used to slice past the end and panic.
+        let bytes = after.as_bytes();
+        let mut end: Option<usize> = None;
+        let mut j = 1usize;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == q {
+                end = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        let end = end?;
         let v = String::from(&after[1..end]);
+        // Only an i/s modifier may follow the value.
         let tail = after[end + 1..].trim().to_ascii_lowercase();
-        (v, tail == "i")
+        let ins = match tail.as_str() {
+            "" | "s" => false,
+            "i" => true,
+            _ => return None,
+        };
+        (v, ins)
     } else {
         let mut parts = after.split_whitespace();
-        let v = String::from(parts.next().unwrap_or(""));
-        let ins = parts.next().map(|t| t.eq_ignore_ascii_case("i")).unwrap_or(false);
-        (v, ins)
+        let v = parts.next().unwrap_or("");
+        if v.is_empty()
+            || v.chars()
+                .any(|c| matches!(c, '"' | '\'' | '[' | ']' | '(' | ')'))
+        {
+            return None;
+        }
+        let ins = match parts.next() {
+            None => false,
+            Some(t) if t.eq_ignore_ascii_case("i") => true,
+            Some(t) if t.eq_ignore_ascii_case("s") => false,
+            Some(_) => return None,
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        (String::from(v), ins)
     };
     Some(AttrSel { name, op: Some(String::from(op)), value: unescape_css(&value), insensitive })
 }
 
-fn parse_compound(s: &str) -> Compound {
+fn parse_compound(s: &str, depth: usize) -> Compound {
+    if depth > MAX_SELECTOR_DEPTH {
+        return Compound::invalid();
+    }
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0usize;
     let mut tag = String::new();
@@ -1612,12 +2202,15 @@ fn parse_compound(s: &str) -> Compound {
         }
     }
     let mut comp = Compound {
+        // "*p" and friends are invalid, not a tag name.
+        invalid: tag.contains('*') && tag != "*",
         tag: if tag.is_empty() { None } else { Some(tag.to_ascii_lowercase()) },
-        id: None,
+        ids: Vec::new(),
         classes: Vec::new(),
         attrs: Vec::new(),
         pseudos: Vec::new(),
     };
+    let mut saw_any = comp.tag.is_some();
     let read_name = |chars: &Vec<char>, i: &mut usize| -> String {
         let mut name = String::new();
         while *i < chars.len() {
@@ -1649,20 +2242,32 @@ fn parse_compound(s: &str) -> Compound {
         match chars[i] {
             '#' => {
                 i += 1;
-                comp.id = Some(read_name(&chars, &mut i));
+                let name = read_name(&chars, &mut i);
+                if name.is_empty() {
+                    comp.invalid = true;
+                }
+                comp.ids.push(name);
+                saw_any = true;
             }
             '.' => {
                 i += 1;
-                comp.classes.push(read_name(&chars, &mut i));
+                let name = read_name(&chars, &mut i);
+                if name.is_empty() {
+                    comp.invalid = true;
+                }
+                comp.classes.push(name);
+                saw_any = true;
             }
             '[' => {
-                // Find matching ']' respecting quotes.
+                // Find matching ']' respecting quotes/escapes.
                 let mut j = i + 1;
                 let mut quote: Option<char> = None;
                 while j < chars.len() {
                     match quote {
                         Some(q) => {
-                            if chars[j] == q {
+                            if chars[j] == '\\' {
+                                j += 1; // skip escaped char below
+                            } else if chars[j] == q {
                                 quote = None;
                             }
                         }
@@ -1674,12 +2279,17 @@ fn parse_compound(s: &str) -> Compound {
                     }
                     j += 1;
                 }
+                if j >= chars.len() {
+                    comp.invalid = true; // unterminated '['
+                }
                 let inner: String = chars[i + 1..j.min(chars.len())].iter().collect();
                 if let Some(a) = parse_attr_sel(&inner) {
                     comp.attrs.push(a);
                 } else {
+                    comp.invalid = true;
                     comp.pseudos.push(Pseudo::Never);
                 }
+                saw_any = true;
                 i = if j < chars.len() { j + 1 } else { j };
             }
             ':' => {
@@ -1693,29 +2303,83 @@ fn parse_compound(s: &str) -> Compound {
                 let name = read_name(&chars, &mut i).to_ascii_lowercase();
                 let mut arg: Option<String> = None;
                 if i < chars.len() && chars[i] == '(' {
-                    let mut depth = 0i32;
+                    let mut depth_paren = 0i32;
                     let start = i + 1;
                     let mut j = i;
+                    let mut quote: Option<char> = None;
                     while j < chars.len() {
-                        match chars[j] {
-                            '(' => depth += 1,
-                            ')' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    break;
+                        match quote {
+                            Some(q) => {
+                                if chars[j] == '\\' {
+                                    j += 1;
+                                } else if chars[j] == q {
+                                    quote = None;
                                 }
                             }
-                            _ => {}
+                            None => match chars[j] {
+                                '"' | '\'' => quote = Some(chars[j]),
+                                '(' => depth_paren += 1,
+                                ')' => {
+                                    depth_paren -= 1;
+                                    if depth_paren == 0 {
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            },
                         }
                         j += 1;
+                    }
+                    if j >= chars.len() {
+                        comp.invalid = true; // unterminated '('
                     }
                     arg = Some(chars[start..j.min(chars.len())].iter().collect());
                     i = if j < chars.len() { j + 1 } else { j };
                 }
+                saw_any = true;
+                if name.is_empty() {
+                    comp.invalid = true;
+                    comp.pseudos.push(Pseudo::Never);
+                    continue;
+                }
                 if pseudo_element {
-                    continue; // ::before etc. match the element
+                    if arg.is_some() {
+                        comp.invalid = true;
+                        comp.pseudos.push(Pseudo::Never);
+                    }
+                    // ::before etc. match the element itself.
+                    continue;
+                }
+                let functional = matches!(
+                    name.as_str(),
+                    "nth-child" | "nth-last-child" | "nth-of-type"
+                        | "nth-last-of-type" | "not" | "is" | "matches"
+                        | "where" | "has"
+                );
+                if functional && arg.is_none() {
+                    comp.invalid = true;
+                    comp.pseudos.push(Pseudo::Never);
+                    continue;
+                }
+                if !functional && arg.is_some() {
+                    comp.invalid = true;
+                    comp.pseudos.push(Pseudo::Never);
+                    continue;
                 }
                 let arg = arg.unwrap_or_default();
+                // A nested selector list is usable only if
+                // every complex in it is valid; otherwise the
+                // whole compound is invalid (so :not() of a
+                // bad selector matches nothing, not all).
+                let nested = |list: Vec<Complex>| -> Option<Vec<Complex>> {
+                    if !list.is_empty()
+                        && list.iter().all(|cx| cx.is_valid())
+                    {
+                        Some(list)
+                    } else {
+                        None
+                    }
+                };
                 let pseudo = match name.as_str() {
                     "scope" => Pseudo::Scope,
                     "root" => Pseudo::Root,
@@ -1729,72 +2393,151 @@ fn parse_compound(s: &str) -> Compound {
                     "last-of-type" => Pseudo::LastOfType,
                     "only-of-type" => Pseudo::OnlyOfType,
                     "empty" => Pseudo::Empty,
-                    "nth-child" => {
-                        let (a, b) = parse_nth(&arg);
-                        Pseudo::NthChild(a, b, false)
-                    }
-                    "nth-last-child" => {
-                        let (a, b) = parse_nth(&arg);
-                        Pseudo::NthChild(a, b, true)
-                    }
-                    "nth-of-type" => {
-                        let (a, b) = parse_nth(&arg);
-                        Pseudo::NthOfType(a, b, false)
-                    }
-                    "nth-last-of-type" => {
-                        let (a, b) = parse_nth(&arg);
-                        Pseudo::NthOfType(a, b, true)
-                    }
-                    "not" => Pseudo::Not(parse_selector_list(&arg)),
-                    "is" | "matches" | "where" => Pseudo::Is(parse_selector_list(&arg)),
-                    "has" => {
-                        let t = arg.trim();
-                        if let Some(rest) = t.strip_prefix('>') {
-                            Pseudo::Has(parse_selector_list(rest), true)
-                        } else {
-                            Pseudo::Has(parse_selector_list(t), false)
+                    "nth-child" | "nth-last-child" | "nth-of-type"
+                    | "nth-last-of-type" => {
+                        match parse_nth(&arg) {
+                            Some((a, b)) => {
+                                let from_end = name.contains("last");
+                                if name.contains("of-type") {
+                                    Pseudo::NthOfType(a, b, from_end)
+                                } else {
+                                    Pseudo::NthChild(a, b, from_end)
+                                }
+                            }
+                            None => {
+                                comp.invalid = true;
+                                Pseudo::Never
+                            }
                         }
                     }
-                    "link" | "visited" | "any-link" => Pseudo::Is(parse_selector_list("a[href]")),
-                    // Interactive-state pseudos cannot be true in a
-                    // static match here; :hover/:focus etc. match
-                    // nothing rather than everything.
-                    _ => Pseudo::Never,
+                    "not" => {
+                        match nested(parse_selector_list(&arg, depth + 1)) {
+                            Some(list) => Pseudo::Not(list),
+                            None => {
+                                comp.invalid = true;
+                                Pseudo::Never
+                            }
+                        }
+                    }
+                    "is" | "matches" | "where" => {
+                        match nested(parse_selector_list(&arg, depth + 1)) {
+                            Some(list) => Pseudo::Is(list),
+                            None => {
+                                comp.invalid = true;
+                                Pseudo::Never
+                            }
+                        }
+                    }
+                    "has" => {
+                        match parse_has_list(&arg, depth + 1) {
+                            Some(list) => Pseudo::Has(list),
+                            None => {
+                                comp.invalid = true;
+                                Pseudo::Never
+                            }
+                        }
+                    }
+                    "link" | "visited" | "any-link" => {
+                        Pseudo::Is(parse_selector_list("a[href]", depth))
+                    }
+                    // Unknown / interactive-state pseudos are
+                    // invalid here and match nothing (rather
+                    // than everything).
+                    _ => {
+                        comp.invalid = true;
+                        Pseudo::Never
+                    }
                 };
                 comp.pseudos.push(pseudo);
             }
             _ => {
+                // Stray characters ("p!", "p|div", a type
+                // selector after a pseudo, ...) invalidate
+                // the compound instead of being skipped.
+                comp.invalid = true;
                 i += 1;
             }
         }
     }
+    if !saw_any {
+        comp.invalid = true;
+    }
     comp
 }
 
-fn parse_complex(s: &str) -> Complex {
-    // Tokenize into compounds and combinators at depth 0.
+/// Parse a :has() argument: a list of relative selectors,
+/// each optionally led by >, + or ~. None if any piece is
+/// empty or invalid.
+fn parse_has_list(arg: &str, depth: usize) -> Option<Vec<(u8, Complex)>> {
+    if depth > MAX_SELECTOR_DEPTH {
+        return None;
+    }
+    let mut out: Vec<(u8, Complex)> = Vec::new();
+    for piece in split_top_level(arg, ',') {
+        let piece = piece.trim();
+        let (mode, rest) = if let Some(r) = piece.strip_prefix('>') {
+            (1u8, r)
+        } else if let Some(r) = piece.strip_prefix('+') {
+            (2u8, r)
+        } else if let Some(r) = piece.strip_prefix('~') {
+            (3u8, r)
+        } else {
+            (0u8, piece)
+        };
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return None;
+        }
+        let cx = parse_complex(rest, depth);
+        if !cx.is_valid() {
+            return None;
+        }
+        out.push((mode, cx));
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn parse_complex(s: &str, depth: usize) -> Complex {
+    // Tokenize into compounds and combinators at depth 0,
+    // validating the shape: a leading, trailing or doubled
+    // combinator (">p", "p>", "p>>div", "+p"), an empty
+    // selector, or unbalanced brackets/quotes is invalid
+    // and matches nothing. State: 0 start, 1 in compound,
+    // 2 after whitespace (descendant pending, an explicit
+    // combinator may still follow), 3 after an explicit
+    // combinator (a compound must follow).
     let chars: Vec<char> = s.chars().collect();
     let mut parts: Vec<(Combinator, Compound)> = Vec::new();
     let mut cur = String::new();
     let mut pending = Combinator::Descendant;
-    let mut depth = 0i32;
+    let mut bracket_depth = 0i32;
     let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut state = 0u8;
+    let mut invalid = depth > MAX_SELECTOR_DEPTH;
     let mut i = 0usize;
-    let flush = |cur: &mut String, pending: Combinator, parts: &mut Vec<(Combinator, Compound)>| {
-        let t = cur.trim_matches(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{000C}')).to_string();
-        if !t.is_empty() {
-            parts.push((pending, parse_compound(&t)));
-        }
-        cur.clear();
-    };
     while i < chars.len() {
         let c = chars[i];
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            state = 1;
+            i += 1;
+            continue;
+        }
         match quote {
             Some(q) => {
                 cur.push(c);
-                if c == q {
+                if c == '\\' {
+                    escaped = true;
+                } else if c == q {
                     quote = None;
                 }
+                state = 1;
             }
             None => match c {
                 '\\' => {
@@ -1825,52 +2568,130 @@ fn parse_complex(s: &str) -> Complex {
                         cur.push(chars[i]);
                         i += 1;
                     }
+                    state = 1;
                     continue;
                 }
                 '"' | '\'' => {
                     quote = Some(c);
                     cur.push(c);
+                    state = 1;
                 }
                 '[' | '(' => {
-                    depth += 1;
+                    bracket_depth = bracket_depth.saturating_add(1);
                     cur.push(c);
+                    state = 1;
                 }
                 ']' | ')' => {
-                    depth -= 1;
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    if bracket_depth < 0 {
+                        invalid = true;
+                    }
                     cur.push(c);
+                    state = 1;
                 }
-                '>' | '+' | '~' if depth == 0 => {
-                    flush(&mut cur, pending, &mut parts);
+                '>' | '+' | '~' if bracket_depth == 0 => {
+                    if state == 0 || state == 3 {
+                        invalid = true;
+                    }
+                    let t = cur
+                        .trim_matches(|ch| {
+                            matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{000C}')
+                        })
+                        .to_string();
+                    if !t.is_empty() {
+                        parts.push((pending, parse_compound(&t, depth)));
+                    }
+                    cur.clear();
                     pending = match c {
                         '>' => Combinator::Child,
                         '+' => Combinator::Adjacent,
                         _ => Combinator::Sibling,
                     };
+                    state = 3;
                 }
                 c if matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{000C}')
-                    && depth == 0 =>
+                    && bracket_depth == 0 =>
                 {
-                    if !cur.trim_matches(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{000C}')).is_empty() {
-                        flush(&mut cur, pending, &mut parts);
+                    if state == 1 {
+                        let t = cur
+                            .trim_matches(|ch| {
+                                matches!(
+                                    ch,
+                                    ' ' | '\t' | '\n' | '\r' | '\u{000C}'
+                                )
+                            })
+                            .to_string();
+                        if !t.is_empty() {
+                            parts.push((
+                                pending,
+                                parse_compound(&t, depth),
+                            ));
+                        }
+                        cur.clear();
                         pending = Combinator::Descendant;
+                        state = 2;
                     }
                 }
-                _ => cur.push(c),
+                _ => {
+                    cur.push(c);
+                    state = 1;
+                }
             },
+        }
+        if parts.len() > MAX_SELECTOR_PARTS {
+            invalid = true;
+            break;
         }
         i += 1;
     }
-    flush(&mut cur, pending, &mut parts);
-    Complex { parts }
+    if state == 0 || state == 3 {
+        invalid = true;
+    }
+    if bracket_depth != 0 || quote.is_some() {
+        invalid = true;
+    }
+    let t = cur
+        .trim_matches(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{000C}'))
+        .to_string();
+    if !t.is_empty() {
+        parts.push((pending, parse_compound(&t, depth)));
+    }
+    if parts.is_empty() || parts.len() > MAX_SELECTOR_PARTS {
+        invalid = true;
+    }
+    if parts.iter().any(|(_, c)| c.invalid) {
+        invalid = true;
+    }
+    Complex { parts, invalid }
 }
 
-fn parse_selector_list(s: &str) -> Vec<Complex> {
-    split_top_level(s, ',').iter().map(|p| parse_complex(p)).collect()
+fn parse_selector_list(s: &str, depth: usize) -> Vec<Complex> {
+    if depth > MAX_SELECTOR_DEPTH {
+        return alloc::vec![Complex {
+            parts: Vec::new(),
+            invalid: true,
+        }];
+    }
+    let mut list: Vec<Complex> = split_top_level(s, ',')
+        .iter()
+        .map(|p| parse_complex(p, depth))
+        .collect();
+    // One invalid member invalidates the whole list, as
+    // querySelector throws for "span, >p" rather than
+    // returning the spans. This engine has no error channel,
+    // so the list matches nothing.
+    if list.iter().any(|cx| !cx.is_valid()) {
+        for cx in list.iter_mut() {
+            cx.invalid = true;
+        }
+    }
+    list
 }
 
 /// One element in a matching chain: the element, its parent
 /// (None at the scope/root), and its index within the parent's
 /// children (node index, for sibling combinators).
+#[derive(Clone, Copy)]
 struct Frame<'a> {
     elem: &'a Element,
     parent: Option<&'a Element>,
@@ -1893,13 +2714,19 @@ fn element_siblings<'a>(frame: &Frame<'a>) -> Vec<&'a Element> {
 }
 
 fn matches_compound(frame: &Frame, ancestors: &[Frame], c: &Compound) -> bool {
+    if c.invalid {
+        return false;
+    }
     let elem = frame.elem;
     if let Some(t) = &c.tag {
-        if t != "*" && elem.tag != *t {
+        // Tag compare is case-insensitive so a selector for
+        // foreignObject (lowercased by the compound parser)
+        // still matches the case-adjusted element.
+        if t != "*" && !elem.tag.eq_ignore_ascii_case(t) {
             return false;
         }
     }
-    if let Some(id) = &c.id {
+    for id in &c.ids {
         if elem.get_attr("id") != Some(id.as_str()) {
             return false;
         }
@@ -1913,7 +2740,14 @@ fn matches_compound(frame: &Frame, ancestors: &[Frame], c: &Compound) -> bool {
         }
     }
     for a in &c.attrs {
-        let Some(raw) = elem.get_attr(&a.name) else {
+        // Attribute-name compare is case-insensitive so
+        // [viewbox] matches the adjusted viewBox attribute.
+        let raw = elem
+            .attributes
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
+            .map(|(_, v)| v.as_str());
+        let Some(raw) = raw else {
             return false;
         };
         if let Some(op) = &a.op {
@@ -2031,8 +2865,14 @@ fn matches_pseudo(frame: &Frame, ancestors: &[Frame], p: &Pseudo) -> bool {
         Pseudo::FirstChild | Pseudo::LastChild | Pseudo::OnlyChild
         | Pseudo::NthChild(..) => {
             let sibs = element_siblings(frame);
-            let pos = sibs.iter().position(|e| core::ptr::eq(*e, elem)).unwrap_or(0) as i64 + 1;
-            let total = sibs.len() as i64;
+            let pos = (sibs
+                .iter()
+                .position(|e| core::ptr::eq(*e, elem))
+                .unwrap_or(0)
+                .min((i64::MAX - 1) as usize)
+                as i64)
+                + 1;
+            let total = sibs.len().min(i64::MAX as usize) as i64;
             match p {
                 Pseudo::FirstChild => pos == 1,
                 Pseudo::LastChild => pos == total,
@@ -2049,8 +2889,14 @@ fn matches_pseudo(frame: &Frame, ancestors: &[Frame], p: &Pseudo) -> bool {
                 .into_iter()
                 .filter(|e| e.tag == elem.tag)
                 .collect();
-            let pos = sibs.iter().position(|e| core::ptr::eq(*e, elem)).unwrap_or(0) as i64 + 1;
-            let total = sibs.len() as i64;
+            let pos = (sibs
+                .iter()
+                .position(|e| core::ptr::eq(*e, elem))
+                .unwrap_or(0)
+                .min((i64::MAX - 1) as usize)
+                as i64)
+                + 1;
+            let total = sibs.len().min(i64::MAX as usize) as i64;
             match p {
                 Pseudo::FirstOfType => pos == 1,
                 Pseudo::LastOfType => pos == total,
@@ -2063,30 +2909,90 @@ fn matches_pseudo(frame: &Frame, ancestors: &[Frame], p: &Pseudo) -> bool {
         }
         Pseudo::Not(list) => !list.iter().any(|cx| matches_complex(frame, ancestors, cx)),
         Pseudo::Is(list) => list.iter().any(|cx| matches_complex(frame, ancestors, cx)),
-        Pseudo::Has(list, child_only) => {
-            // Any descendant (or direct child) matching the list,
-            // with this element as its scope/ancestor.
-            fn search(
-                elem: &Element,
-                list: &[Complex],
-                child_only: bool,
-                depth: usize,
-            ) -> bool {
-                for (i, child) in elem.children.iter().enumerate() {
-                    if let Node::Element(e) = child {
-                        let frame = Frame { elem: e, parent: Some(elem), index: i, is_scope: false };
-                        if list.iter().any(|cx| matches_complex(&frame, &[], cx)) {
-                            return true;
+        Pseudo::Has(list) => list.iter().any(|(mode, cx)| {
+            match mode {
+                // Adjacent / general sibling relative selectors.
+                2 | 3 => {
+                    let Some(parent) = frame.parent else {
+                        return false;
+                    };
+                    let mut seen_self = false;
+                    for (i, child) in parent.children.iter().enumerate() {
+                        if i == frame.index {
+                            seen_self = true;
+                            continue;
                         }
-                        if !child_only && depth < 64 && search(e, list, child_only, depth + 1) {
-                            return true;
+                        if !seen_self {
+                            continue;
+                        }
+                        if let Node::Element(e) = child {
+                            let sib = Frame {
+                                elem: e,
+                                parent: Some(parent),
+                                index: i,
+                                is_scope: false,
+                            };
+                            if matches_complex(&sib, ancestors, cx) {
+                                return true;
+                            }
+                            if *mode == 2 {
+                                return false;
+                            }
                         }
                     }
+                    false
                 }
-                false
+                // Descendant (0) or child (1): search below
+                // this element, with it as :scope ancestor so
+                // multi-compound selectors can anchor on it.
+                _ => {
+                    fn search<'a>(
+                        elem: &'a Element,
+                        cx: &Complex,
+                        child_only: bool,
+                        depth: usize,
+                        ancestors: &mut Vec<Frame<'a>>,
+                    ) -> bool {
+                        for (i, child) in elem.children.iter().enumerate() {
+                            if let Node::Element(e) = child {
+                                let frame = Frame {
+                                    elem: e,
+                                    parent: Some(elem),
+                                    index: i,
+                                    is_scope: false,
+                                };
+                                if matches_complex(&frame, ancestors, cx) {
+                                    return true;
+                                }
+                                if !child_only && depth < 64 {
+                                    ancestors.push(frame);
+                                    let found = search(
+                                        e,
+                                        cx,
+                                        child_only,
+                                        depth + 1,
+                                        ancestors,
+                                    );
+                                    ancestors.pop();
+                                    if found {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                        false
+                    }
+                    let scope = Frame {
+                        elem,
+                        parent: frame.parent,
+                        index: frame.index,
+                        is_scope: true,
+                    };
+                    let mut chain: Vec<Frame> = alloc::vec![scope];
+                    search(elem, cx, *mode == 1, 0, &mut chain)
+                }
             }
-            search(elem, list, *child_only, 0)
-        }
+        }),
     }
 }
 
@@ -2096,7 +3002,7 @@ fn matches_pseudo(frame: &Frame, ancestors: &[Frame], p: &Pseudo) -> bool {
 /// their own ancestors are the same chain (an approximation that
 /// is exact for the common cases).
 fn matches_complex(frame: &Frame, ancestors: &[Frame], cx: &Complex) -> bool {
-    if cx.parts.is_empty() {
+    if cx.invalid || cx.parts.is_empty() {
         return false;
     }
     match_part(frame, ancestors, cx, cx.parts.len() - 1)
@@ -2155,20 +3061,54 @@ fn matches_any(frame: &Frame, ancestors: &[Frame], list: &[Complex]) -> bool {
 /// Walk descendants of `elem`, visiting (element, path, frame,
 /// ancestors). The scope element itself is ancestors[0] for its
 /// children (so `:scope > .x` works) but is not visited.
+enum WalkStep<'a> {
+    Enter(&'a Element, String, Frame<'a>),
+    Exit,
+}
+
 fn walk_descendants<'a>(
     elem: &'a Element,
     base: &str,
     ancestors: &mut Vec<Frame<'a>>,
     visit: &mut dyn FnMut(&'a Element, String, &Frame<'a>, &[Frame<'a>]),
 ) {
-    for (i, child) in elem.children.iter().enumerate() {
+    // Iterative pre-order walk (explicit stack with exit
+    // markers maintaining `ancestors`): tree depth, parser-
+    // capped or crafted, must not overflow the call stack.
+    let mut stack: Vec<WalkStep> = Vec::new();
+    for (i, child) in elem.children.iter().enumerate().rev() {
         if let Node::Element(e) = child {
             let p = child_path_str(base, i);
             let frame = Frame { elem: e, parent: Some(elem), index: i, is_scope: false };
-            visit(e, p.clone(), &frame, ancestors);
-            ancestors.push(Frame { elem: e, parent: Some(elem), index: i, is_scope: false });
-            walk_descendants(e, &p, ancestors, visit);
-            ancestors.pop();
+            stack.push(WalkStep::Enter(e, p, frame));
+        }
+    }
+    while let Some(step) = stack.pop() {
+        match step {
+            WalkStep::Exit => {
+                ancestors.pop();
+            }
+            WalkStep::Enter(e, p, frame) => {
+                visit(e, p.clone(), &frame, ancestors);
+                ancestors.push(frame);
+                stack.push(WalkStep::Exit);
+                for (i, child) in e.children.iter().enumerate().rev() {
+                    if let Node::Element(child_elem) = child {
+                        let child_path = child_path_str(&p, i);
+                        let child_frame = Frame {
+                            elem: child_elem,
+                            parent: Some(e),
+                            index: i,
+                            is_scope: false,
+                        };
+                        stack.push(WalkStep::Enter(
+                            child_elem,
+                            child_path,
+                            child_frame,
+                        ));
+                    }
+                }
+            }
         }
     }
 }
@@ -2179,7 +3119,7 @@ fn walk_descendants<'a>(
 /// ancestors above the scope (a real browser evaluates against
 /// the whole document, then filters — noted approximation).
 pub fn query_all_from(elem: &Element, base: &str, selector: &str) -> Vec<String> {
-    let list = parse_selector_list(selector);
+    let list = parse_selector_list(selector, 0);
     let mut out = Vec::new();
     let mut ancestors: Vec<Frame> = vec![Frame {
         elem,
@@ -2199,7 +3139,7 @@ pub fn query_all_from(elem: &Element, base: &str, selector: &str) -> Vec<String>
 /// (`element.matches(...)`)? Ancestors are the real chain from
 /// the root, so descendant/child combinators work.
 pub fn matches_path(doc: &Document, path: &str, selector: &str) -> bool {
-    let list = parse_selector_list(selector);
+    let list = parse_selector_list(selector, 0);
     // Build the frame chain root -> ... -> target.
     let mut frames: Vec<Frame> = Vec::new();
     let mut cur = &doc.root;
@@ -2246,7 +3186,7 @@ pub fn get_by_tag_from(elem: &Element, base: &str, tag: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut ancestors: Vec<Frame> = Vec::new();
     walk_descendants(elem, base, &mut ancestors, &mut |e, p, _f, _a| {
-        if tag == "*" || e.tag == tag {
+        if tag == "*" || e.tag.eq_ignore_ascii_case(&tag) {
             out.push(p);
         }
     });
@@ -2268,40 +3208,47 @@ pub fn get_by_class_from(elem: &Element, base: &str, class: &str) -> Vec<String>
 
 /// First descendant of `elem` with the given id.
 pub fn find_by_id_from(elem: &Element, base: &str, id: &str) -> Option<String> {
-    fn search(elem: &Element, base: &str, id: &str) -> Option<String> {
-        for (i, child) in elem.children.iter().enumerate() {
-            if let Node::Element(e) = child {
-                let p = child_path_str(base, i);
-                if e.get_attr("id") == Some(id) {
-                    return Some(p.clone());
-                }
-                if let Some(found) = search(e, &p, id) {
-                    return Some(found);
-                }
+    // Iterative pre-order search.
+    let mut stack: Vec<(&Element, String)> = Vec::new();
+    for (i, child) in elem.children.iter().enumerate().rev() {
+        if let Node::Element(e) = child {
+            stack.push((e, child_path_str(base, i)));
+        }
+    }
+    while let Some((e, p)) = stack.pop() {
+        if e.get_attr("id") == Some(id) {
+            return Some(p);
+        }
+        for (i, child) in e.children.iter().enumerate().rev() {
+            if let Node::Element(child_elem) = child {
+                stack.push((child_elem, child_path_str(&p, i)));
             }
         }
-        None
     }
-    search(elem, base, id)
+    None
 }
 
-/// First descendant of `elem` with the given tag.
+/// First descendant of `elem` with the given tag
+/// (case-insensitive, like get_by_tag: "DIV" and
+/// "foreignObject" both find their element).
 pub fn find_first_tag_from(elem: &Element, base: &str, tag: &str) -> Option<String> {
-    fn search(elem: &Element, base: &str, tag: &str) -> Option<String> {
-        for (i, child) in elem.children.iter().enumerate() {
-            if let Node::Element(e) = child {
-                let p = child_path_str(base, i);
-                if e.tag == tag {
-                    return Some(p.clone());
-                }
-                if let Some(found) = search(e, &p, tag) {
-                    return Some(found);
-                }
+    let mut stack: Vec<(&Element, String)> = Vec::new();
+    for (i, child) in elem.children.iter().enumerate().rev() {
+        if let Node::Element(e) = child {
+            stack.push((e, child_path_str(base, i)));
+        }
+    }
+    while let Some((e, p)) = stack.pop() {
+        if e.tag.eq_ignore_ascii_case(tag) {
+            return Some(p);
+        }
+        for (i, child) in e.children.iter().enumerate().rev() {
+            if let Node::Element(child_elem) = child {
+                stack.push((child_elem, child_path_str(&p, i)));
             }
         }
-        None
     }
-    search(elem, base, tag)
+    None
 }
 
 /// Document-wide versions (base path `""`, i.e. the root). The
@@ -2319,7 +3266,7 @@ pub fn query_all(doc: &Document, selector: &str) -> Vec<String> {
 
 pub fn get_by_tag(doc: &Document, tag: &str) -> Vec<String> {
     let mut out = Vec::new();
-    if tag == "*" || doc.root.tag == tag.to_ascii_lowercase() {
+    if tag == "*" || doc.root.tag.eq_ignore_ascii_case(tag) {
         out.push(String::new());
     }
     out.extend(get_by_tag_from(&doc.root, "", tag));
@@ -2344,36 +3291,74 @@ pub fn find_by_id(doc: &Document, id: &str) -> Option<String> {
 }
 
 pub fn find_first_tag(doc: &Document, tag: &str) -> Option<String> {
-    if doc.root.tag == tag {
+    if doc.root.tag.eq_ignore_ascii_case(tag) {
         return Some(String::new());
     }
     find_first_tag_from(&doc.root, "", tag)
 }
 
 /// Deep/shallow clone of an element (`cloneNode`). A shallow
-/// clone drops children; computed styles and the decoded image
-/// are not carried over (the clone re-styles/re-loads).
+/// clone drops children (CharacterData clones keep their
+/// data); computed styles and the decoded image are carried
+/// over, fetched iframe content is not. Deep cloning is
+/// iterative (post-order with an explicit stack) so a deep
+/// tree cannot overflow the call stack.
 pub fn clone_element(elem: &Element, deep: bool) -> Element {
-    Element {
-        tag: elem.tag.clone(),
-        attributes: elem.attributes.clone(),
-        // CharacterData clones keep their data even when shallow.
-        children: if deep
-            || matches!(elem.tag.as_str(), "#text" | "#comment" | "#pi")
-        {
-            elem.children.clone()
-        } else {
-            Vec::new()
-        },
-        // Inline styles set via el.style and the decoded image
-        // are part of the node state a clone carries.
-        computed_styles: elem.computed_styles.clone(),
-        image: elem.image.clone(),
-        image_src: elem.image_src.clone(),
-        namespace: elem.namespace.clone(),
-        namespace_null: elem.namespace_null,
-        prefix: elem.prefix.clone(),
-        attr_namespaces: elem.attr_namespaces.clone(),
-        iframe_content: None,
+    fn shallow(elem: &Element, children: Vec<Node>) -> Element {
+        Element {
+            tag: elem.tag.clone(),
+            attributes: elem.attributes.clone(),
+            children,
+            computed_styles: elem.computed_styles.clone(),
+            image: elem.image.clone(),
+            image_src: elem.image_src.clone(),
+            namespace: elem.namespace.clone(),
+            namespace_null: elem.namespace_null,
+            prefix: elem.prefix.clone(),
+            attr_namespaces: elem.attr_namespaces.clone(),
+            iframe_content: None,
+        }
     }
+    if !deep && !matches!(elem.tag.as_str(), "#text" | "#comment" | "#pi") {
+        return shallow(elem, Vec::new());
+    }
+    // Post-order: (element, children_done). Finished clones
+    // accumulate in `results` in document order.
+    let mut stack: Vec<(&Element, bool)> = alloc::vec![(elem, false)];
+    let mut results: Vec<Element> = Vec::new();
+    while let Some((e, done)) = stack.pop() {
+        if !done {
+            stack.push((e, true));
+            for child in e.children.iter().rev() {
+                if let Node::Element(child_elem) = child {
+                    stack.push((child_elem, false));
+                }
+            }
+            continue;
+        }
+        let element_children = e
+            .children
+            .iter()
+            .filter(|c| matches!(c, Node::Element(_)))
+            .count();
+        let split = results.len().saturating_sub(element_children);
+        let cloned_children: Vec<Element> = results.drain(split..).collect();
+        let mut cloned_iter = cloned_children.into_iter();
+        let mut children: Vec<Node> = Vec::new();
+        for child in &e.children {
+            match child {
+                Node::Element(_) => {
+                    if let Some(cloned) = cloned_iter.next() {
+                        children.push(Node::Element(cloned));
+                    }
+                }
+                Node::Text(t) => children.push(Node::Text(t.clone())),
+                Node::Comment(c) => {
+                    children.push(Node::Comment(c.clone()))
+                }
+            }
+        }
+        results.push(shallow(e, children));
+    }
+    results.pop().unwrap_or_else(|| shallow(elem, Vec::new()))
 }

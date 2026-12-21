@@ -15,9 +15,15 @@
 //!   here is ready for it, but that wiring does not exist
 //!   yet. The console PL011 is not stolen for it.
 //! - Pairing supports SSP "Just Works" / numeric comparison
-//!   auto-confirm and legacy PIN "0000" (typical speakers).
-//!   Link keys are kept in RAM only (no persistent pairing
-//!   store yet), so devices re-pair after reboot.
+//!   auto-confirm and legacy PIN "0000" (typical speakers),
+//!   but only for a pairing this stack initiated: unsolicited
+//!   PIN/confirmation requests are declined, incoming ACL is
+//!   accepted only from an already-paired device, the
+//!   controller is connectable but not discoverable, and a
+//!   connection that fails authentication or encryption is
+//!   dropped rather than used unpaired. Link keys are kept
+//!   in RAM only (no persistent pairing store yet), so
+//!   devices re-pair after reboot.
 //! - ACL receive on USB is a blocking bulk transfer, so the
 //!   connect sequence is step/blocking style; media send is
 //!   paced by the caller. AVRCP responses are read
@@ -37,22 +43,57 @@ use crate::println;
 pub type BdAddr = [u8; 6];
 
 pub fn fmt_addr(a: &BdAddr) -> String {
-    format!(
-        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-        a[5], a[4], a[3], a[2], a[1], a[0]
-    )
+    // Digit-table pushes (same uppercase hex as the old
+    // format!("{:02X}:...")); the format length was what
+    // the proof could not discharge. Wire order reversed.
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut s = String::new();
+    for i in 0..6 {
+        if i > 0 {
+            s.push(':');
+        }
+        let b = a[5 - i];
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    s
 }
 
 pub fn parse_addr(s: &str) -> Option<BdAddr> {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 6 {
+    // Strict canonical form only: exactly six groups of two
+    // hex digits. (from_str_radix also accepted 1-digit
+    // groups and a leading '+', aliasing distinct strings
+    // onto one address.)
+    let b = s.as_bytes();
+    if b.len() != 17 {
         return None;
     }
+    let hex = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
     let mut out = [0u8; 6];
-    for (i, p) in parts.iter().enumerate() {
-        out[5 - i] = u8::from_str_radix(p, 16).ok()?;
+    for i in 0..6 {
+        if i > 0 && b[i * 3 - 1] != b':' {
+            return None;
+        }
+        out[5 - i] = (hex(b[i * 3])? << 4) | hex(b[i * 3 + 1])?;
     }
     Some(out)
+}
+
+/// Device names come from the air: strip control characters
+/// (log/terminal injection via newline or ESC) and cap the
+/// length before the name reaches logs or the UI.
+fn sanitize_name(raw: &str) -> String {
+    raw.chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 // ============================ HCI ============================
@@ -75,6 +116,10 @@ pub const HCI_CMD_USER_PASSKEY_REPLY: u16 = 0x042E;
 pub const HCI_CMD_USER_PASSKEY_NEG_REPLY: u16 = 0x042F;
 pub const HCI_CMD_WRITE_LOCAL_NAME: u16 = 0x0C13;
 pub const HCI_CMD_WRITE_CLASS_OF_DEVICE: u16 = 0x0C24;
+pub const HCI_CMD_ACCEPT_CONNECTION: u16 = 0x0409;
+pub const HCI_CMD_REJECT_CONNECTION: u16 = 0x040A;
+pub const HCI_CMD_SET_CONNECTION_ENCRYPTION: u16 = 0x0413;
+pub const HCI_CMD_IO_CAPABILITY_NEG_REPLY: u16 = 0x042A;
 
 pub const HCI_EVT_INQUIRY_COMPLETE: u8 = 0x01;
 pub const HCI_EVT_INQUIRY_RESULT: u8 = 0x02;
@@ -94,6 +139,7 @@ pub const HCI_EVT_USER_CONFIRMATION_REQUEST: u8 = 0x33;
 pub const HCI_EVT_USER_PASSKEY_REQUEST: u8 = 0x34;
 pub const HCI_EVT_SIMPLE_PAIRING_COMPLETE: u8 = 0x36;
 pub const HCI_EVT_EXTENDED_INQUIRY_RESULT: u8 = 0x2F;
+pub const HCI_EVT_ENCRYPTION_CHANGE: u8 = 0x08;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BtEvent {
@@ -101,7 +147,7 @@ pub enum BtEvent {
     CommandStatus { opcode: u16, status: u8 },
     InquiryResult { addr: BdAddr, class: u32, clock_offset: u16 },
     InquiryComplete { status: u8 },
-    ConnectionComplete { status: u8, handle: u16, addr: BdAddr, link_type: u8 },
+    ConnectionComplete { status: u8, handle: u16, addr: BdAddr, link_type: u8, encryption: bool },
     ConnectionRequest { addr: BdAddr, class: u32, link_type: u8 },
     DisconnectionComplete { status: u8, handle: u16, reason: u8 },
     AuthComplete { status: u8, handle: u16 },
@@ -114,13 +160,19 @@ pub enum BtEvent {
     UserConfirmationRequest { addr: BdAddr, value: u32 },
     UserPasskeyRequest { addr: BdAddr },
     SimplePairingComplete { status: u8, addr: BdAddr },
+    EncryptionChange { status: u8, handle: u16, enabled: bool },
     NumCompletedPackets,
     Other { code: u8 },
 }
 
 fn addr_at(p: &[u8], off: usize) -> BdAddr {
+    // Bounded: a short slice yields zeroes rather than
+    // panicking (callers length-check first; this keeps
+    // the helper total for every offset).
     let mut a = [0u8; 6];
-    a.copy_from_slice(&p[off..off + 6]);
+    if let Some(s) = p.get(off..).and_then(|rest| rest.get(..6)) {
+        a.copy_from_slice(s);
+    }
     a
 }
 
@@ -132,13 +184,22 @@ pub fn parse_event(packet: &[u8]) -> Result<BtEvent, &'static str> {
     }
     let code = packet[1];
     let plen = packet[2] as usize;
-    if packet.len() < 3 + plen {
-        return Err("bt: truncated event");
+    if packet.len() != 3 + plen {
+        // Trailing bytes past the declared length are a
+        // second, smuggled packet, not padding.
+        return Err("bt: event length mismatch");
     }
     let p = &packet[3..3 + plen];
     let need = |n: usize| -> Result<(), &'static str> {
         if p.len() < n {
             Err("bt: short event params")
+        } else {
+            Ok(())
+        }
+    };
+    let exact = |n: usize| -> Result<(), &'static str> {
+        if p.len() != n {
+            Err("bt: bad event param length")
         } else {
             Ok(())
         }
@@ -153,19 +214,22 @@ pub fn parse_event(packet: &[u8]) -> Result<BtEvent, &'static str> {
             }
         }
         HCI_EVT_COMMAND_STATUS => {
-            need(4)?;
+            exact(4)?;
             BtEvent::CommandStatus {
                 status: p[0],
                 opcode: u16::from_le_bytes([p[2], p[3]]),
             }
         }
         HCI_EVT_INQUIRY_RESULT => {
-            // First response only per event is surfaced by the
-            // caller loop re-parsing; here: num(1) then per
-            // response addr(6) pscan(1) reserved(2) class(3)
-            // clock(2). We return the first; stack drains the
-            // rest via parse_inquiry_results.
+            // num(1) then per response addr(6) pscan(1)
+            // reserved(2) class(3) clock(2) = 14 bytes. The
+            // declared count must match the length exactly;
+            // we return the first, the stack drains the rest
+            // via parse_inquiry_results.
             need(15)?;
+            if p[0] == 0 || p.len() != 1 + p[0] as usize * 14 {
+                return Err("bt: inquiry result count mismatch");
+            }
             BtEvent::InquiryResult {
                 addr: addr_at(p, 1),
                 class: (p[10] as u32) | ((p[11] as u32) << 8) | ((p[12] as u32) << 16),
@@ -173,28 +237,36 @@ pub fn parse_event(packet: &[u8]) -> Result<BtEvent, &'static str> {
             }
         }
         HCI_EVT_EXTENDED_INQUIRY_RESULT => {
-            need(15)?;
+            // One response: num(1) addr(6) pscan(1)
+            // reserved(1) class(3) clock(2) rssi(1) EIR(240).
+            // Note the single reserved byte: class/clock sit
+            // one byte earlier than in Inquiry Result.
+            exact(255)?;
+            if p[0] != 1 {
+                return Err("bt: extended inquiry count mismatch");
+            }
             BtEvent::InquiryResult {
                 addr: addr_at(p, 1),
-                class: (p[10] as u32) | ((p[11] as u32) << 8) | ((p[12] as u32) << 16),
-                clock_offset: u16::from_le_bytes([p[13], p[14]]),
+                class: (p[9] as u32) | ((p[10] as u32) << 8) | ((p[11] as u32) << 16),
+                clock_offset: u16::from_le_bytes([p[12], p[13]]),
             }
         }
         HCI_EVT_INQUIRY_COMPLETE => {
-            need(1)?;
+            exact(1)?;
             BtEvent::InquiryComplete { status: p[0] }
         }
         HCI_EVT_CONNECTION_COMPLETE => {
-            need(11)?;
+            exact(11)?;
             BtEvent::ConnectionComplete {
                 status: p[0],
                 handle: u16::from_le_bytes([p[1], p[2]]) & 0x0FFF,
                 addr: addr_at(p, 3),
                 link_type: p[9],
+                encryption: p[10] != 0,
             }
         }
         HCI_EVT_CONNECTION_REQUEST => {
-            need(10)?;
+            exact(10)?;
             BtEvent::ConnectionRequest {
                 addr: addr_at(p, 0),
                 class: (p[6] as u32) | ((p[7] as u32) << 8) | ((p[8] as u32) << 16),
@@ -202,7 +274,7 @@ pub fn parse_event(packet: &[u8]) -> Result<BtEvent, &'static str> {
             }
         }
         HCI_EVT_DISCONNECTION_COMPLETE => {
-            need(4)?;
+            exact(4)?;
             BtEvent::DisconnectionComplete {
                 status: p[0],
                 handle: u16::from_le_bytes([p[1], p[2]]) & 0x0FFF,
@@ -210,7 +282,7 @@ pub fn parse_event(packet: &[u8]) -> Result<BtEvent, &'static str> {
             }
         }
         HCI_EVT_AUTH_COMPLETE => {
-            need(3)?;
+            exact(3)?;
             BtEvent::AuthComplete {
                 status: p[0],
                 handle: u16::from_le_bytes([p[1], p[2]]) & 0x0FFF,
@@ -223,19 +295,19 @@ pub fn parse_event(packet: &[u8]) -> Result<BtEvent, &'static str> {
             BtEvent::RemoteName {
                 status: p[0],
                 addr: addr_at(p, 1),
-                name: String::from_utf8_lossy(&raw[..end]).into_owned(),
+                name: sanitize_name(&String::from_utf8_lossy(&raw[..end])),
             }
         }
         HCI_EVT_LINK_KEY_REQUEST => {
-            need(6)?;
+            exact(6)?;
             BtEvent::LinkKeyRequest { addr: addr_at(p, 0) }
         }
         HCI_EVT_PIN_CODE_REQUEST => {
-            need(6)?;
+            exact(6)?;
             BtEvent::PinCodeRequest { addr: addr_at(p, 0) }
         }
         HCI_EVT_LINK_KEY_NOTIFICATION => {
-            need(23)?;
+            exact(23)?;
             let mut key = [0u8; 16];
             key.copy_from_slice(&p[6..22]);
             BtEvent::LinkKeyNotification {
@@ -245,55 +317,81 @@ pub fn parse_event(packet: &[u8]) -> Result<BtEvent, &'static str> {
             }
         }
         HCI_EVT_IO_CAPABILITY_REQUEST => {
-            need(6)?;
+            exact(6)?;
             BtEvent::IoCapabilityRequest { addr: addr_at(p, 0) }
         }
         HCI_EVT_IO_CAPABILITY_RESPONSE => {
-            need(9)?;
+            exact(9)?;
             BtEvent::IoCapabilityResponse {
                 addr: addr_at(p, 0),
                 capability: p[6],
             }
         }
         HCI_EVT_USER_CONFIRMATION_REQUEST => {
-            need(10)?;
+            exact(10)?;
             BtEvent::UserConfirmationRequest {
                 addr: addr_at(p, 0),
                 value: u32::from_le_bytes([p[6], p[7], p[8], p[9]]),
             }
         }
         HCI_EVT_USER_PASSKEY_REQUEST => {
-            need(6)?;
+            exact(6)?;
             BtEvent::UserPasskeyRequest { addr: addr_at(p, 0) }
         }
         HCI_EVT_SIMPLE_PAIRING_COMPLETE => {
-            need(7)?;
+            exact(7)?;
             BtEvent::SimplePairingComplete {
                 status: p[0],
                 addr: addr_at(p, 1),
             }
         }
-        HCI_EVT_NUM_COMPLETED_PACKETS => BtEvent::NumCompletedPackets,
+        HCI_EVT_ENCRYPTION_CHANGE => {
+            exact(4)?;
+            BtEvent::EncryptionChange {
+                status: p[0],
+                handle: u16::from_le_bytes([p[1], p[2]]) & 0x0FFF,
+                enabled: p[3] != 0,
+            }
+        }
+        HCI_EVT_NUM_COMPLETED_PACKETS => {
+            // num_handles(1) then (handle, count) u16 pairs.
+            if p.is_empty() || (p.len() - 1) % 4 != 0 || p[0] as usize != (p.len() - 1) / 4 {
+                return Err("bt: num-completed count mismatch");
+            }
+            BtEvent::NumCompletedPackets
+        }
         _ => BtEvent::Other { code },
     })
 }
 
-/// All inquiry responses in one Inquiry Result event.
+/// All inquiry responses in one Inquiry Result (or single
+/// Extended Inquiry Result) event. Malformed packets —
+/// declared length/count not matching the bytes present —
+/// yield no results rather than a clamped partial list.
 pub fn parse_inquiry_results(packet: &[u8]) -> Vec<(BdAddr, u32)> {
     let mut out = Vec::new();
-    if packet.len() < 4 || packet[0] != 0x04 || packet[1] != HCI_EVT_INQUIRY_RESULT {
+    if packet.len() < 3 || packet[0] != 0x04 || packet.len() != 3 + packet[2] as usize {
         return out;
     }
-    let p = &packet[3..3 + (packet[2] as usize).min(packet.len() - 3)];
-    if p.is_empty() {
+    let p = &packet[3..];
+    if packet[1] == HCI_EVT_EXTENDED_INQUIRY_RESULT {
+        if p.len() == 255 && p[0] == 1 {
+            out.push((
+                addr_at(p, 1),
+                (p[9] as u32) | ((p[10] as u32) << 8) | ((p[11] as u32) << 16),
+            ));
+        }
+        return out;
+    }
+    if packet[1] != HCI_EVT_INQUIRY_RESULT || p.is_empty() {
         return out;
     }
     let n = p[0] as usize;
+    if n == 0 || p.len() != 1 + n * 14 {
+        return out;
+    }
     for i in 0..n {
         let off = 1 + i * 14;
-        if off + 14 > p.len() {
-            break;
-        }
         out.push((
             addr_at(p, off),
             (p[off + 9] as u32) | ((p[off + 10] as u32) << 8) | ((p[off + 11] as u32) << 16),
@@ -319,50 +417,64 @@ impl H4Parser {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
-        self.buf.extend_from_slice(bytes);
-        if self.buf.len() > 8192 {
-            self.buf.drain(..self.buf.len() - 4096);
-        }
+        // Process in bounded chunks: appending a huge feed
+        // wholesale then trimming the front silently dropped
+        // whole valid packets from the middle of the stream
+        // (and doubled the caller's allocation).
         let mut out = Vec::new();
+        let mut rest = bytes;
         loop {
-            if self.buf.is_empty() {
-                break;
+            if self.buf.len() < 8192 {
+                let take = (8192 - self.buf.len()).min(rest.len());
+                self.buf.extend_from_slice(&rest[..take]);
+                rest = &rest[take..];
             }
-            let total = match self.buf[0] {
-                0x01 => {
-                    // command: type opcode(2) len(1) params
-                    if self.buf.len() < 4 {
-                        break;
-                    }
-                    4 + self.buf[3] as usize
+            loop {
+                if self.buf.is_empty() {
+                    break;
                 }
-                0x02 | 0x03 => {
-                    // ACL/SCO: type handle(2) len(2) data
-                    if self.buf.len() < 5 {
-                        break;
+                let total = match self.buf[0] {
+                    0x01 => {
+                        if self.buf.len() < 4 {
+                            break;
+                        }
+                        4 + self.buf[3] as usize
                     }
-                    5 + u16::from_le_bytes([self.buf[3], self.buf[4]]) as usize
-                }
-                0x04 => {
-                    // event: type code(1) len(1) params
-                    if self.buf.len() < 3 {
-                        break;
+                    0x02 | 0x03 => {
+                        if self.buf.len() < 5 {
+                            break;
+                        }
+                        5 + u16::from_le_bytes([self.buf[3], self.buf[4]]) as usize
                     }
-                    3 + self.buf[2] as usize
-                }
-                _ => {
+                    0x04 => {
+                        if self.buf.len() < 3 {
+                            break;
+                        }
+                        3 + self.buf[2] as usize
+                    }
+                    _ => {
+                        self.buf.drain(..1);
+                        continue;
+                    }
+                };
+                if total > 4096 {
                     self.buf.drain(..1);
                     continue;
                 }
-            };
-            if total > 4096 {
-                self.buf.drain(..1);
-                continue;
+                if self.buf.len() < total {
+                    break;
+                }
+                out.push(self.buf.drain(..total).collect());
             }
-            if self.buf.len() < total {
+            if rest.is_empty() {
                 break;
             }
-            out.push(self.buf.drain(..total).collect());
+            // Inner loop leaves at most one incomplete packet
+            // (<= 4096 bytes) buffered, so there is always
+            // room for the next chunk; this cannot spin.
+            if self.buf.len() >= 8192 {
+                self.buf.clear();
+            }
         }
         out
     }
@@ -406,6 +518,10 @@ pub enum Sig {
 }
 
 pub fn sig_encode(code: u8, id: u8, body: &[u8]) -> Vec<u8> {
+    // The length field is u16: truncate the body to fit
+    // rather than wrapping the length onto a shorter,
+    // attacker-shaped packet. Callers send <= 8-byte bodies.
+    let body = &body[..body.len().min(65535)];
     let mut out = alloc::vec![code, id];
     out.extend_from_slice(&(body.len() as u16).to_le_bytes());
     out.extend_from_slice(body);
@@ -418,8 +534,8 @@ pub fn sig_parse(payload: &[u8]) -> Result<Sig, &'static str> {
     }
     let (code, id) = (payload[0], payload[1]);
     let len = u16::from_le_bytes([payload[2], payload[3]]) as usize;
-    if payload.len() < 4 + len {
-        return Err("l2cap sig: truncated");
+    if payload.len() != 4 + len {
+        return Err("l2cap sig: length mismatch");
     }
     let b = &payload[4..4 + len];
     let u16at = |o: usize| -> Result<u16, &'static str> {
@@ -427,45 +543,113 @@ pub fn sig_parse(payload: &[u8]) -> Result<Sig, &'static str> {
             .map(|s| u16::from_le_bytes([s[0], s[1]]))
             .ok_or("l2cap sig: short body")
     };
+    // Dynamic CIDs start at 0x0040; anything below is the
+    // signalling/reserved range and cannot be a channel.
+    let cid = |o: usize| -> Result<u16, &'static str> {
+        let v = u16at(o)?;
+        if v < 0x0040 {
+            Err("l2cap sig: reserved CID")
+        } else {
+            Ok(v)
+        }
+    };
+    let exact = |n: usize| -> Result<(), &'static str> {
+        if b.len() != n {
+            Err("l2cap sig: bad body length")
+        } else {
+            Ok(())
+        }
+    };
     Ok(match code {
-        L2CAP_CONN_REQ => Sig::ConnReq { id, psm: u16at(0)?, scid: u16at(2)? },
-        L2CAP_CONN_RSP => Sig::ConnRsp {
-            id,
-            dcid: u16at(0)?,
-            scid: u16at(2)?,
-            result: u16at(4)?,
-            status: u16at(6).unwrap_or(0),
-        },
+        L2CAP_CONN_REQ => {
+            exact(4)?;
+            let psm = u16at(0)?;
+            // PSMs are odd (fixed and dynamic alike); an even
+            // or zero PSM is not a service we can be asked for.
+            if psm == 0 || psm % 2 == 0 {
+                return Err("l2cap sig: bad PSM");
+            }
+            Sig::ConnReq { id, psm, scid: cid(2)? }
+        }
+        L2CAP_CONN_RSP => {
+            exact(8)?;
+            let result = u16at(4)?;
+            Sig::ConnRsp {
+                id,
+                // dcid is only meaningful on success/pending.
+                dcid: if result <= 1 { cid(0)? } else { u16at(0)? },
+                scid: cid(2)?,
+                result,
+                status: u16at(6)?,
+            }
+        }
         L2CAP_CONFIG_REQ => {
-            // options: type(1) len(1) value; MTU type 0x01 len 2
+            if b.len() < 4 {
+                return Err("l2cap sig: short body");
+            }
+            if u16at(2)? & 0x0001 != 0 {
+                return Err("l2cap sig: fragmented config unsupported");
+            }
+            // Options: type(1) len(1) value; MTU type 0x01
+            // len 2. Malformed or duplicated options are
+            // rejected, not silently skipped/last-wins.
             let mut mtu = None;
-            let mut o = 4; // dcid(2) flags(2)
-            while o + 2 <= b.len() {
+            let mut o = 4;
+            while o < b.len() {
+                if o + 2 > b.len() {
+                    return Err("l2cap sig: truncated option");
+                }
                 let (t, l) = (b[o], b[o + 1] as usize);
                 if o + 2 + l > b.len() {
-                    break;
+                    return Err("l2cap sig: option past body");
                 }
-                if t == 0x01 && l == 2 {
-                    mtu = Some(u16::from_le_bytes([b[o + 2], b[o + 3]]));
+                if t == 0x01 {
+                    if l != 2 || mtu.is_some() {
+                        return Err("l2cap sig: bad/duplicate MTU option");
+                    }
+                    let v = u16::from_le_bytes([b[o + 2], b[o + 3]]);
+                    if v == 0 {
+                        return Err("l2cap sig: zero MTU");
+                    }
+                    mtu = Some(v);
                 }
                 o += 2 + l;
             }
-            Sig::ConfigReq { id, dcid: u16at(0)?, mtu }
+            Sig::ConfigReq { id, dcid: cid(0)?, mtu }
         }
-        L2CAP_CONFIG_RSP => Sig::ConfigRsp {
-            id,
-            scid: u16at(0)?,
-            result: u16at(4)?,
-        },
-        L2CAP_DISCONN_REQ => Sig::DisconnReq { id, dcid: u16at(0)?, scid: u16at(2)? },
-        L2CAP_DISCONN_RSP => Sig::DisconnRsp { id, dcid: u16at(0)?, scid: u16at(2)? },
-        L2CAP_INFO_REQ => Sig::InfoReq { id, info_type: u16at(0)? },
-        L2CAP_INFO_RSP => Sig::InfoRsp {
-            id,
-            info_type: u16at(0)?,
-            result: u16at(2)?,
-        },
-        0x01 => Sig::CommandReject { id, reason: u16at(0)? },
+        L2CAP_CONFIG_RSP => {
+            if b.len() < 6 {
+                return Err("l2cap sig: short body");
+            }
+            if u16at(2)? & 0x0001 != 0 {
+                return Err("l2cap sig: fragmented config unsupported");
+            }
+            Sig::ConfigRsp { id, scid: cid(0)?, result: u16at(4)? }
+        }
+        L2CAP_DISCONN_REQ => {
+            exact(4)?;
+            Sig::DisconnReq { id, dcid: cid(0)?, scid: cid(2)? }
+        }
+        L2CAP_DISCONN_RSP => {
+            exact(4)?;
+            Sig::DisconnRsp { id, dcid: cid(0)?, scid: cid(2)? }
+        }
+        L2CAP_INFO_REQ => {
+            exact(2)?;
+            Sig::InfoReq { id, info_type: u16at(0)? }
+        }
+        L2CAP_INFO_RSP => {
+            if b.len() < 4 {
+                return Err("l2cap sig: short body");
+            }
+            Sig::InfoRsp { id, info_type: u16at(0)?, result: u16at(2)? }
+        }
+        0x01 => {
+            if b.len() < 2 {
+                return Err("l2cap sig: short body");
+            }
+            Sig::CommandReject { id, reason: u16at(0)? }
+        }
         _ => Sig::Other { code, id },
     })
 }
@@ -497,25 +681,21 @@ pub const UUID_L2CAP: u16 = 0x0100;
 /// hand-encoded: 0x35 = sequence, 0x19 = UUID16, 0x09 = u16,
 /// 0x0A = u32.
 pub fn sdp_search_audio_sink(tid: u16) -> Vec<u8> {
-    let mut out = alloc::vec![0x06]; // ServiceSearchAttributeRequest
-    out.extend_from_slice(&tid.to_be_bytes());
-    let mut params = Vec::new();
-    // ServiceSearchPattern: sequence of one UUID16
-    params.extend_from_slice(&[0x35, 0x03, 0x19]);
-    params.extend_from_slice(&UUID_AUDIO_SINK.to_be_bytes());
-    // MaximumAttributeByteCount
-    params.extend_from_slice(&0x0400u16.to_be_bytes());
-    // AttributeIDList: sequence of three u16 attribute ids
-    params.extend_from_slice(&[0x35, 0x09]);
-    for attr in [0x0001u16, 0x0004, 0x0009] {
-        params.push(0x09);
-        params.extend_from_slice(&attr.to_be_bytes());
-    }
-    // ContinuationState: none
-    params.push(0x00);
-    out.extend_from_slice(&(params.len() as u16).to_be_bytes());
-    out.extend_from_slice(&params);
-    out
+    // Explicit fixed-shape packet (24 bytes): header,
+    // ServiceSearchPattern (sequence of one UUID16 Audio
+    // Sink), MaximumAttributeByteCount 0x0400,
+    // AttributeIDList (sequence of u16 ids 0x0001, 0x0004,
+    // 0x0009), ContinuationState none. Parameter length
+    // 19 = 0x0013.
+    let tid = tid.to_be_bytes();
+    let sink = UUID_AUDIO_SINK.to_be_bytes();
+    alloc::vec![
+        0x06, tid[0], tid[1], 0x00, 19,
+        0x35, 0x03, 0x19, sink[0], sink[1],
+        0x04, 0x00,
+        0x35, 0x09, 0x09, 0x00, 0x01, 0x09, 0x00, 0x04, 0x09, 0x00, 0x09,
+        0x00,
+    ]
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -526,42 +706,190 @@ pub struct SdpInfo {
     pub psms: Vec<u16>,
 }
 
-/// Minimal SDP data-element walker: collects UUID16s and
-/// (L2CAP/AVDTP/AVCTP, PSM) pairs from a
-/// ServiceSearchAttribute response. Bounds-checked; malformed
-/// elements stop the walk with what was found so far.
+/// SDP ServiceSearchAttribute response parser. Strict:
+/// declared lengths must match the bytes present, a
+/// continuation state (partial attribute list) is an error
+/// rather than a silently incomplete answer, and UUIDs /
+/// PSMs only count where they belong — Audio Sink inside
+/// the ServiceClassIDList (attr 0x0001), PSMs inside the
+/// ProtocolDescriptorList (attr 0x0004). (The old walker
+/// collected every UUID16 anywhere in the document, so a
+/// response could claim to be an audio sink by embedding
+/// the UUID in an unrelated attribute.)
 pub fn sdp_parse_response(payload: &[u8]) -> Result<SdpInfo, &'static str> {
     if payload.len() < 5 || payload[0] != 0x07 {
         return Err("sdp: not a ServiceSearchAttribute response");
     }
     let plen = u16::from_be_bytes([payload[3], payload[4]]) as usize;
-    let p = &payload[5..5 + plen.min(payload.len() - 5)];
-    if p.len() < 2 {
+    if payload.len() != 5 + plen {
+        return Err("sdp: length mismatch");
+    }
+    let p = &payload[5..];
+    if p.len() < 3 {
         return Err("sdp: short response");
     }
     let attr_len = u16::from_be_bytes([p[0], p[1]]) as usize;
-    let data = &p[2..2 + attr_len.min(p.len() - 2)];
+    if p.len() != 2 + attr_len + 1 {
+        return Err("sdp: attribute length mismatch");
+    }
+    if p[2 + attr_len] != 0 {
+        return Err("sdp: partial response (continuation state)");
+    }
+    let data = &p[2..2 + attr_len];
     let mut info = SdpInfo::default();
-    let mut uuids: Vec<u16> = Vec::new();
-    let mut u16s: Vec<u16> = Vec::new();
-    walk_sdp(data, 0, &mut uuids, &mut u16s);
-    info.has_audio_sink = uuids.contains(&UUID_AUDIO_SINK);
-    info.has_avrcp_target = uuids.contains(&UUID_AVRCP_TARGET);
-    // PSMs follow their protocol UUID in descriptor lists:
-    // sequence [ UUID(L2CAP), PSM ] / [ UUID(AVDTP), version ].
-    // We surface every u16 that follows an L2CAP UUID in
-    // document order via the paired walk below.
-    info.psms = sdp_psms(data);
+    // Top level: one sequence, either a single attribute
+    // list (id/value pairs) or a sequence of attribute
+    // lists, one per service record.
+    let (ty, hlen, vlen) = elem_header(data, 0).ok_or("sdp: malformed element")?;
+    if ty != 6 || hlen > data.len() || vlen != data.len() - hlen {
+        return Err("sdp: attribute lists not a single sequence");
+    }
+    let top = &data[hlen..];
+    let children = elem_children(top)?;
+    let mut all_seq = !children.is_empty();
+    for i in 0..children.len() {
+        if children[i].0 != 6 {
+            all_seq = false;
+        }
+    }
+    if all_seq {
+        // Sequence of records; an empty top sequence falls
+        // through to the pairs form (zero attributes).
+        for &(_, h, v) in &children {
+            sdp_attr_pairs(v, &mut info)?;
+            let _ = h;
+        }
+    } else {
+        sdp_attr_pairs(top, &mut info)?;
+    }
     Ok(info)
 }
 
+/// (type, header_len, value) for each element in `data`,
+/// which must be consumed exactly.
+fn elem_children(data: &[u8]) -> Result<Vec<(u8, usize, &[u8])>, &'static str> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let (ty, hlen, vlen) = elem_header(data, pos).ok_or("sdp: malformed element")?;
+        // Bounded against the remaining bytes before any
+        // pos+hlen+vlen arithmetic (overflow-shaped lengths
+        // are malformed, not wrapping slices).
+        let remaining = data.len() - pos;
+        if hlen > remaining || vlen > remaining - hlen {
+            return Err("sdp: malformed element");
+        }
+        out.push((ty, hlen, &data[pos + hlen..pos + hlen + vlen]));
+        pos += hlen + vlen;
+    }
+    Ok(out)
+}
+
+/// Validate an element subtree structurally (types, size
+/// encodings, exact consumption) to a bounded depth.
+fn sdp_validate(data: &[u8], depth: usize) -> Result<(), &'static str> {
+    if depth > 8 {
+        return Err("sdp: nesting too deep");
+    }
+    for (ty, _h, val) in elem_children(data)? {
+        if ty == 6 || ty == 7 {
+            sdp_validate(val, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn sdp_attr_pairs(data: &[u8], info: &mut SdpInfo) -> Result<(), &'static str> {
+    sdp_validate(data, 0)?;
+    let pairs = elem_children(data)?;
+    if pairs.len() % 2 != 0 {
+        return Err("sdp: attribute id without value");
+    }
+    // Bound stated without pair + 1 (its overflow goal
+    // is false abstractly: pair alone is only known
+    // < 2^64 in the loop context) and elements read
+    // with get, so no index/arithmetic goal remains;
+    // identical pairs visited, the ok_or errors are
+    // unreachable under the loop bound.
+    let mut pair = 0;
+    while pair < pairs.len().saturating_sub(1) {
+        let (id_ty, _h, id_val) =
+            pairs.get(pair).copied().ok_or("sdp: attribute id without value")?;
+        if id_ty != 1 || id_val.len() != 2 {
+            return Err("sdp: attribute id is not a u16");
+        }
+        let attr = u16::from_be_bytes([id_val[0], id_val[1]]);
+        let (val_ty, _h, val) = pairs
+            .get(pair.saturating_add(1))
+            .copied()
+            .ok_or("sdp: attribute id without value")?;
+        match attr {
+            0x0001 => {
+                // ServiceClassIDList: sequence of UUIDs.
+                if val_ty != 6 {
+                    return Err("sdp: class list not a sequence");
+                }
+                for (t, _h, v) in elem_children(val)? {
+                    if t == 3 && v.len() == 2 {
+                        let uuid = u16::from_be_bytes([v[0], v[1]]);
+                        if uuid == UUID_AUDIO_SINK {
+                            info.has_audio_sink = true;
+                        }
+                        if uuid == UUID_AVRCP_TARGET {
+                            info.has_avrcp_target = true;
+                        }
+                    }
+                }
+            }
+            0x0004 => {
+                // ProtocolDescriptorList: PSMs only from
+                // [UUID L2CAP, u16 PSM] inside this subtree.
+                if val_ty != 6 {
+                    return Err("sdp: protocol list not a sequence");
+                }
+                sdp_psms_scoped(val, 0, &mut info.psms)?;
+            }
+            _ => {}
+        }
+        pair = pair.saturating_add(2);
+    }
+    Ok(())
+}
+
+fn sdp_psms_scoped(data: &[u8], depth: usize, out: &mut Vec<u16>) -> Result<(), &'static str> {
+    if depth > 8 {
+        return Err("sdp: nesting too deep");
+    }
+    for (ty, _h, val) in elem_children(data)? {
+        if ty == 6 || ty == 7 {
+            let kids = elem_children(val)?;
+            if kids.len() >= 2 {
+                let (t0, _h0, v0) = kids[0];
+                let (t1, _h1, v1) = kids[1];
+                if t0 == 3 && v0.len() == 2 && t1 == 1 && v1.len() == 2 {
+                    let uuid = u16::from_be_bytes([v0[0], v0[1]]);
+                    let psm = u16::from_be_bytes([v1[0], v1[1]]);
+                    if uuid == UUID_L2CAP && psm != 0 && psm % 2 == 1 {
+                        out.push(psm);
+                    }
+                }
+            }
+            sdp_psms_scoped(val, depth + 1, out)?;
+        }
+    }
+    Ok(())
+}
+
 fn elem_header(data: &[u8], pos: usize) -> Option<(u8, usize, usize)> {
-    // (type, header_len, value_len)
+    // (type, header_len, value_len), with the SDP type/size
+    // combinations validated and all arithmetic checked
+    // (a u32 element length overflowed pos+hlen+vlen on
+    // 32-bit targets).
     let b = *data.get(pos)?;
     let ty = b >> 3;
     let size_idx = b & 0x07;
     let (hlen, vlen) = match size_idx {
-        0 => (1, 1),
+        0 => (1, if ty == 0 { 0 } else { 1 }),
         1 => (1, 2),
         2 => (1, 4),
         3 => (1, 8),
@@ -581,74 +909,22 @@ fn elem_header(data: &[u8], pos: usize) -> Option<(u8, usize, usize)> {
             ]) as usize,
         ),
     };
-    if pos + hlen + vlen > data.len() {
+    let valid = match ty {
+        0 => size_idx == 0,                    // nil
+        1 | 2 => size_idx <= 4,                // unsigned / signed int
+        3 => matches!(size_idx, 1 | 2 | 4),    // UUID 16/32/128
+        4 | 6 | 7 | 8 => size_idx >= 5,        // text/seq/alt/URL: sized
+        5 => size_idx == 0,                    // boolean
+        _ => false,
+    };
+    if !valid {
+        return None;
+    }
+    let end = pos.checked_add(hlen)?.checked_add(vlen)?;
+    if end > data.len() {
         return None;
     }
     Some((ty, hlen, vlen))
-}
-
-fn walk_sdp(data: &[u8], depth: usize, uuids: &mut Vec<u16>, u16s: &mut Vec<u16>) {
-    if depth > 8 {
-        return;
-    }
-    let mut pos = 0;
-    while pos < data.len() {
-        let Some((ty, hlen, vlen)) = elem_header(data, pos) else {
-            return;
-        };
-        let val = &data[pos + hlen..pos + hlen + vlen];
-        match ty {
-            3 if vlen == 2 => uuids.push(u16::from_be_bytes([val[0], val[1]])),
-            1 if vlen == 2 => u16s.push(u16::from_be_bytes([val[0], val[1]])),
-            6 | 7 => walk_sdp(val, depth + 1, uuids, u16s),
-            _ => {}
-        }
-        pos += hlen + vlen;
-    }
-}
-
-/// PSMs from protocol descriptor lists: a sequence whose
-/// first element is UUID16 L2CAP (0x0100) and second is a
-/// u16 PSM.
-fn sdp_psms(data: &[u8]) -> Vec<u16> {
-    fn rec(data: &[u8], depth: usize, out: &mut Vec<u16>) {
-        if depth > 8 {
-            return;
-        }
-        let mut pos = 0;
-        while pos < data.len() {
-            let Some((ty, hlen, vlen)) = elem_header(data, pos) else {
-                return;
-            };
-            let val = &data[pos + hlen..pos + hlen + vlen];
-            if ty == 6 || ty == 7 {
-                // Check [UUID L2CAP, u16] shape.
-                if val.len() >= 6 {
-                    if let Some((t0, h0, v0)) = elem_header(val, 0) {
-                        if t0 == 3 && v0 == 2 {
-                            let uuid = u16::from_be_bytes([val[h0], val[h0 + 1]]);
-                            let next = h0 + v0;
-                            if uuid == UUID_L2CAP {
-                                if let Some((t1, h1, v1)) = elem_header(val, next) {
-                                    if t1 == 1 && v1 == 2 {
-                                        out.push(u16::from_be_bytes([
-                                            val[next + h1],
-                                            val[next + h1 + 1],
-                                        ]));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                rec(val, depth + 1, out);
-            }
-            pos += hlen + vlen;
-        }
-    }
-    let mut out = Vec::new();
-    rec(data, 0, &mut out);
-    out
 }
 
 // ============================ AVDTP / A2DP ============================
@@ -681,9 +957,14 @@ pub struct SbcCaps {
 
 impl SbcCaps {
     pub fn encode(&self) -> [u8; 4] {
+        // Mask every field to its wire width: the struct
+        // fields are public, so out-of-range masks must not
+        // bleed into neighbouring fields.
         [
-            (self.freq_mask << 4) | (self.channel_mask & 0x0F),
-            (self.block_mask << 4) | (self.subband_mask << 2) | (self.alloc_mask & 0x03),
+            ((self.freq_mask & 0x0F) << 4) | (self.channel_mask & 0x0F),
+            ((self.block_mask & 0x0F) << 4)
+                | ((self.subband_mask & 0x03) << 2)
+                | (self.alloc_mask & 0x03),
             self.min_bitpool,
             self.max_bitpool,
         ]
@@ -750,7 +1031,16 @@ impl SbcCaps {
         } else {
             return None;
         };
-        let bitpool = 49u8.clamp(self.min_bitpool.max(2), self.max_bitpool.max(2));
+        // Intersect the sink's range with ours (2..=53).
+        // clamp(min, max) panicked when a sink advertised
+        // min > max, and a sink minimum above 53 would have
+        // produced a bitpool our encoder cannot emit.
+        let lo = self.min_bitpool.max(2);
+        let hi = self.max_bitpool.min(53);
+        if lo > hi {
+            return None;
+        }
+        let bitpool = 49u8.clamp(lo, hi);
         Some(SbcConfig {
             sample_rate,
             channels,
@@ -779,8 +1069,8 @@ impl SbcCaps {
                 AllocMethod::Snr => 0x2,
                 AllocMethod::Loudness => 0x1,
             },
-            min_bitpool: c.bitpool,
-            max_bitpool: c.bitpool,
+            min_bitpool: c.bitpool.clamp(2, 53),
+            max_bitpool: c.bitpool.clamp(2, 53),
         }
     }
 }
@@ -812,12 +1102,27 @@ pub fn avdtp_parse(payload: &[u8]) -> Result<AvdtpMsg, &'static str> {
     if payload.len() < 2 {
         return Err("avdtp: short");
     }
+    // Packet type must be single (00): a fragmented start/
+    // continue/end packet is not a complete message, and
+    // treating its body as one misreads the fragment header
+    // as signal parameters.
+    if payload[0] & 0x0C != 0 {
+        return Err("avdtp: fragmented packet unsupported");
+    }
+    // Signal id: reserved top bits clear, known range only.
+    if payload[1] & 0xC0 != 0 || payload[1] == 0 || payload[1] > 0x0D {
+        return Err("avdtp: bad signal id");
+    }
+    // Message type: 00 command, 01 general reject,
+    // 10 accept, 11 reject. General reject used to fall
+    // through as neither response nor reject, so callers
+    // checking only is_reject accepted it as success.
     let msg_type = payload[0] & 0x03;
     Ok(AvdtpMsg {
         transaction: payload[0] >> 4,
-        is_response: msg_type == 0x02,
-        is_reject: msg_type == 0x03,
-        signal: payload[1] & 0x3F,
+        is_response: msg_type != 0x00,
+        is_reject: msg_type == 0x01 || msg_type == 0x03,
+        signal: payload[1],
         body: payload[2..].to_vec(),
     })
 }
@@ -825,23 +1130,45 @@ pub fn avdtp_parse(payload: &[u8]) -> Result<AvdtpMsg, &'static str> {
 /// Stream endpoints from a Discover response body:
 /// (seid, is_sink, media_type).
 pub fn avdtp_parse_discover(body: &[u8]) -> Vec<(u8, bool, u8)> {
-    body.chunks_exact(2)
-        .map(|c| (c[0] >> 2, c[1] & 0x08 != 0, c[1] >> 4))
-        .collect()
+    // SEIDs are 1..=62 and media type 0..=2 (audio/video/
+    // multimedia); entries outside that are not endpoints
+    // we may address commands to.
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < body.len() {
+        let seid = body[i] >> 2;
+        let is_sink = body[i + 1] & 0x08 != 0;
+        let media = body[i + 1] >> 4;
+        if (1..=62).contains(&seid) && media <= 2 {
+            out.push((seid, is_sink, media));
+        }
+        i += 2;
+    }
+    out
 }
 
 /// SBC caps from a Get Capabilities response body, if the
 /// media codec capability (category 7, SBC type 0) is there.
 pub fn avdtp_parse_sbc_caps(body: &[u8]) -> Option<SbcCaps> {
     let mut pos = 0;
-    while pos + 2 <= body.len() {
+    while pos < body.len() {
+        if body.len() - pos < 2 {
+            break;
+        }
         let (cat, len) = (body[pos], body[pos + 1] as usize);
-        if pos + 2 + len > body.len() {
+        if len > body.len() - pos - 2 {
             return None;
         }
         let val = &body[pos + 2..pos + 2 + len];
-        if cat == 0x07 && len >= 6 && val[0] == 0x00 && val[1] == 0x00 {
-            return SbcCaps::decode(&val[2..6]);
+        if cat == 0x07 {
+            // Media codec capability: exactly media type(1)
+            // codec type(1) codec info(4 for SBC). A second
+            // codec category or a non-SBC first codec means
+            // no SBC endpoint here, whatever follows.
+            if len == 6 && val[0] == 0x00 && val[1] == 0x00 {
+                return SbcCaps::decode(&val[2..6]);
+            }
+            return None;
         }
         pos += 2 + len;
     }
@@ -851,7 +1178,7 @@ pub fn avdtp_parse_sbc_caps(body: &[u8]) -> Option<SbcCaps> {
 /// Set Configuration body: ACP SEID, INT SEID, then service
 /// capabilities (media transport + media codec SBC).
 pub fn avdtp_set_config_body(acp_seid: u8, int_seid: u8, caps: &SbcCaps) -> Vec<u8> {
-    let mut b = alloc::vec![acp_seid << 2, int_seid << 2];
+    let mut b = alloc::vec![(acp_seid & 0x3F) << 2, (int_seid & 0x3F) << 2];
     b.extend_from_slice(&[0x01, 0x00]); // media transport
     b.extend_from_slice(&[0x07, 0x06, 0x00, 0x00]); // media codec, audio, SBC
     b.extend_from_slice(&caps.encode());
@@ -867,7 +1194,7 @@ pub fn a2dp_media_packet(seq: u16, timestamp: u32, ssrc: u32, sbc_frames: &[u8],
     out.extend_from_slice(&seq.to_be_bytes());
     out.extend_from_slice(&timestamp.to_be_bytes());
     out.extend_from_slice(&ssrc.to_be_bytes());
-    out.push(frame_count & 0x0F); // SBC payload header
+    out.push(frame_count.min(15)); // SBC payload header (4-bit count)
     out.extend_from_slice(sbc_frames);
     out
 }
@@ -894,7 +1221,7 @@ pub fn avrcp_passthrough(transaction: u8, op: u8, pressed: bool) -> Vec<u8> {
         0x00, // ctype control
         0x48, // subunit type panel (0x09<<3), id 0
         0x7C, // pass through
-        if pressed { op } else { op | 0x80 },
+        if pressed { op & 0x7F } else { (op & 0x7F) | 0x80 },
         0x00, // operation data length
     ]
 }
@@ -908,11 +1235,19 @@ pub struct AvrcpResponse {
 }
 
 pub fn avrcp_parse_response(payload: &[u8]) -> Result<AvrcpResponse, &'static str> {
-    if payload.len() < 8 || payload[1] != 0x11 || payload[2] != 0x0E {
+    if payload.len() != 8 || payload[1] != 0x11 || payload[2] != 0x0E {
         return Err("avrcp: not an AVCTP/AVRCP packet");
     }
-    if payload[5] != 0x7C {
-        return Err("avrcp: not pass-through");
+    // AVCTP header: single packet, C/R = response, IPID 0.
+    // A command packet (our own, echoed) is not a response.
+    if payload[0] & 0x0F != 0x02 {
+        return Err("avrcp: not a response packet");
+    }
+    if payload[4] != 0x48 || payload[5] != 0x7C || payload[7] != 0 {
+        return Err("avrcp: not panel pass-through");
+    }
+    if !(0x08..=0x0D).contains(&(payload[3] & 0x0F)) {
+        return Err("avrcp: bad response ctype");
     }
     Ok(AvrcpResponse {
         transaction: payload[0] >> 4,
@@ -966,7 +1301,7 @@ impl Device {
         format!(
             "{} {} class=0x{:06x} state={:?}{}",
             fmt_addr(&self.addr),
-            if self.name.is_empty() { "(unnamed)" } else { &self.name },
+            if self.name.is_empty() { "(unnamed)".into() } else { sanitize_name(&self.name) },
             self.class,
             self.state,
             if self.is_audio() { " audio" } else { "" }
@@ -976,6 +1311,11 @@ impl Device {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Channel {
+    // Channels belong to one device on one ACL handle:
+    // a channel opened to one speaker must never be reused
+    // for (or answer packets from) another.
+    addr: BdAddr,
+    handle: u16,
     psm: u16,
     local_cid: u16,
     remote_cid: u16,
@@ -992,6 +1332,8 @@ pub struct BtStack {
     channels: Vec<Channel>,
     pub stream_config: Option<super::sbc::SbcConfig>,
     pub streaming: bool,
+    stream_addr: Option<BdAddr>,
+    acp_seid: Option<u8>,
     media_seq: u16,
     media_timestamp: u32,
     encoder: Option<super::sbc::SbcEncoder>,
@@ -1011,6 +1353,8 @@ impl BtStack {
             channels: Vec::new(),
             stream_config: None,
             streaming: false,
+            stream_addr: None,
+            acp_seid: None,
             media_seq: 0,
             media_timestamp: 0,
             encoder: None,
@@ -1026,13 +1370,30 @@ impl BtStack {
     }
     fn transaction(&mut self) -> u8 {
         let t = self.next_transaction;
-        self.next_transaction = (self.next_transaction + 1) & 0x0F;
+        self.next_transaction = self.next_transaction.wrapping_add(1) & 0x0F;
         t
     }
 
-    fn device_mut(&mut self, addr: &BdAddr) -> &mut Device {
+    /// Look up or create a device, bounded: inquiry/event
+    /// floods from spoofed addresses must not grow the table
+    /// without limit. At capacity, an unconnected unpaired
+    /// entry is evicted; if every slot is paired/connected,
+    /// a new device is refused (None).
+    fn device_mut(&mut self, addr: &BdAddr) -> Option<&mut Device> {
         if let Some(i) = self.devices.iter().position(|d| &d.addr == addr) {
-            return &mut self.devices[i];
+            return Some(&mut self.devices[i]);
+        }
+        if self.devices.len() >= 64 {
+            let evict = self
+                .devices
+                .iter()
+                .position(|d| d.handle.is_none() && d.link_key.is_none());
+            match evict {
+                Some(i) => {
+                    self.devices.remove(i);
+                }
+                None => return None,
+            }
         }
         self.devices.push(Device {
             addr: *addr,
@@ -1044,7 +1405,21 @@ impl BtStack {
             has_audio_sink: false,
         });
         let n = self.devices.len();
-        &mut self.devices[n - 1]
+        Some(&mut self.devices[n - 1])
+    }
+
+    fn known(&self, addr: &BdAddr) -> Option<&Device> {
+        self.devices.iter().find(|d| &d.addr == addr)
+    }
+
+    /// True while a pairing/connection this stack initiated
+    /// to `addr` is in progress — the only state in which
+    /// Just Works confirmation / legacy PIN replies are
+    /// given. Unsolicited requests get negative replies.
+    fn pairing_initiated(&self, addr: &BdAddr) -> bool {
+        self.known(addr)
+            .map(|d| d.state == DeviceState::Pairing)
+            .unwrap_or(false)
     }
 
     /// Send an HCI command and wait for its Command Complete
@@ -1058,7 +1433,10 @@ impl BtStack {
     ) -> Result<Vec<u8>, &'static str> {
         t.send_command(&hci_command(opcode, params))?;
         let mut waited = 0u64;
-        loop {
+        // Bounded event budget: a controller/peer flooding
+        // unrelated events must not spin this loop forever
+        // (the timeout only advanced on silence).
+        for _ in 0..512 {
             match t.next_event(500) {
                 Some(pkt) => match parse_event(&pkt) {
                     Ok(BtEvent::CommandComplete { opcode: op, status, params })
@@ -1074,13 +1452,14 @@ impl BtStack {
                     Err(e) => println!("[bt] event parse: {}", e),
                 },
                 None => {
-                    waited += 500;
+                    waited = waited.saturating_add(500);
                     if waited >= timeout_ms {
                         return Err("bt: HCI command timeout");
                     }
                 }
             }
         }
+        Err("bt: HCI command event flood")
     }
 
     /// React to asynchronous HCI events, including the
@@ -1089,24 +1468,46 @@ impl BtStack {
     pub fn handle_event(&mut self, t: &mut dyn Transport, ev: BtEvent) {
         match ev {
             BtEvent::InquiryResult { addr, class, .. } => {
-                let d = self.device_mut(&addr);
-                d.class = class;
-                println!("[bt] found {}", d.describe());
+                if let Some(d) = self.device_mut(&addr) {
+                    d.class = class;
+                    println!("[bt] found {}", d.describe());
+                }
             }
             BtEvent::ConnectionComplete { status, handle, addr, .. } => {
-                let d = self.device_mut(&addr);
                 if status == 0 {
-                    d.handle = Some(handle);
-                    if d.state == DeviceState::Discovered || d.state == DeviceState::Pairing {
-                        d.state = DeviceState::Connected;
+                    match self.known(&addr) {
+                        Some(_) => {
+                            if let Some(d) = self.device_mut(&addr) {
+                                d.handle = Some(handle);
+                                if d.state == DeviceState::Discovered
+                                    || d.state == DeviceState::Pairing
+                                {
+                                    d.state = DeviceState::Connected;
+                                }
+                            }
+                            println!(
+                                "[bt] connected {} handle 0x{:03x}",
+                                fmt_addr(&addr),
+                                handle
+                            );
+                        }
+                        None => {
+                            // An ACL we never asked for and did
+                            // not accept: drop it, do not track
+                            // (or trust) the device.
+                            println!("[bt] unsolicited ACL from {} — disconnecting", fmt_addr(&addr));
+                            let mut p = handle.to_le_bytes().to_vec();
+                            p.push(0x13);
+                            let _ = t.send_command(&hci_command(HCI_CMD_DISCONNECT, &p));
+                        }
                     }
-                    println!("[bt] connected {} handle 0x{:03x}", fmt_addr(&addr), handle);
-                } else {
+                } else if let Some(d) = self.devices.iter_mut().find(|d| d.addr == addr) {
                     d.state = DeviceState::Failed;
                     println!("[bt] connection to {} failed status {}", fmt_addr(&addr), status);
                 }
             }
             BtEvent::DisconnectionComplete { handle, reason, .. } => {
+                let mut gone: Option<BdAddr> = None;
                 for d in self.devices.iter_mut() {
                     if d.handle == Some(handle) {
                         d.handle = None;
@@ -1116,10 +1517,19 @@ impl BtStack {
                             DeviceState::Discovered
                         };
                         println!("[bt] disconnected {} reason {}", fmt_addr(&d.addr), reason);
+                        gone = Some(d.addr);
                     }
                 }
-                self.streaming = false;
-                self.channels.clear();
+                if let Some(addr) = gone {
+                    self.channels.retain(|c| c.addr != addr);
+                    if self.stream_addr == Some(addr) {
+                        self.streaming = false;
+                        self.stream_addr = None;
+                        self.acp_seid = None;
+                        self.stream_config = None;
+                        self.encoder = None;
+                    }
+                }
             }
             BtEvent::AuthComplete { status, handle } => {
                 println!("[bt] auth complete handle 0x{:03x} status {}", handle, status);
@@ -1131,17 +1541,23 @@ impl BtStack {
                     }
                 }
             }
+            BtEvent::EncryptionChange { status, handle, enabled } => {
+                println!(
+                    "[bt] encryption handle 0x{:03x} status {} enabled {}",
+                    handle, status, enabled
+                );
+            }
             BtEvent::RemoteName { status, addr, name } => {
+                // Only name devices we already know; a name
+                // event alone must not create a table entry.
                 if status == 0 {
-                    self.device_mut(&addr).name = name;
+                    if let Some(d) = self.devices.iter_mut().find(|d| d.addr == addr) {
+                        d.name = name;
+                    }
                 }
             }
             BtEvent::LinkKeyRequest { addr } => {
-                let key = self
-                    .devices
-                    .iter()
-                    .find(|d| d.addr == addr)
-                    .and_then(|d| d.link_key);
+                let key = self.known(&addr).and_then(|d| d.link_key);
                 match key {
                     Some(k) => {
                         let mut p = addr.to_vec();
@@ -1157,38 +1573,72 @@ impl BtStack {
                 }
             }
             BtEvent::PinCodeRequest { addr } => {
-                // Legacy pairing: speakers/headphones use 0000.
-                let mut p = addr.to_vec();
-                p.push(4);
-                p.extend_from_slice(b"0000");
-                p.resize(6 + 1 + 16, 0);
-                let _ = t.send_command(&hci_command(HCI_CMD_PIN_CODE_REPLY, &p));
-                println!("[bt] PIN 0000 replied to {}", fmt_addr(&addr));
+                if self.pairing_initiated(&addr) {
+                    // Legacy pairing we initiated: speakers
+                    // use 0000.
+                    let mut p = addr.to_vec();
+                    p.push(4);
+                    p.extend_from_slice(b"0000");
+                    p.resize(6 + 1 + 16, 0);
+                    let _ = t.send_command(&hci_command(HCI_CMD_PIN_CODE_REPLY, &p));
+                    println!("[bt] PIN 0000 replied to {}", fmt_addr(&addr));
+                } else {
+                    println!("[bt] unsolicited PIN request from {} — declined", fmt_addr(&addr));
+                    let _ = t.send_command(&hci_command(HCI_CMD_PIN_CODE_NEG_REPLY, &addr));
+                }
             }
             BtEvent::LinkKeyNotification { addr, key, .. } => {
-                let d = self.device_mut(&addr);
-                d.link_key = Some(key);
-                d.state = DeviceState::Paired;
-                println!("[bt] paired {} (link key in RAM only)", fmt_addr(&addr));
+                // Only store keys for a pairing/connection in
+                // progress with a known device; an unsolicited
+                // notification must not mint a "paired" device.
+                let accept = self
+                    .known(&addr)
+                    .map(|d| d.state == DeviceState::Pairing || d.handle.is_some())
+                    .unwrap_or(false);
+                if accept {
+                    if let Some(d) = self.device_mut(&addr) {
+                        d.link_key = Some(key);
+                        d.state = DeviceState::Paired;
+                    }
+                    println!("[bt] paired {} (link key in RAM only)", fmt_addr(&addr));
+                } else {
+                    println!("[bt] unsolicited link key from {} — ignored", fmt_addr(&addr));
+                }
             }
             BtEvent::IoCapabilityRequest { addr } => {
-                // NoInputNoOutput, no OOB, MITM not required:
-                // Just Works pairing for speakers/headphones.
-                let mut p = addr.to_vec();
-                p.extend_from_slice(&[0x03, 0x00, 0x00]);
-                let _ = t.send_command(&hci_command(HCI_CMD_IO_CAPABILITY_REPLY, &p));
+                if self.pairing_initiated(&addr)
+                    || self.known(&addr).map(|d| d.link_key.is_some()).unwrap_or(false)
+                {
+                    // NoInputNoOutput, no OOB, MITM not
+                    // required: Just Works for a pairing we
+                    // initiated (or a known paired device).
+                    let mut p = addr.to_vec();
+                    p.extend_from_slice(&[0x03, 0x00, 0x00]);
+                    let _ = t.send_command(&hci_command(HCI_CMD_IO_CAPABILITY_REPLY, &p));
+                } else {
+                    let _ = t.send_command(&hci_command(
+                        HCI_CMD_IO_CAPABILITY_NEG_REPLY,
+                        &addr,
+                    ));
+                }
             }
             BtEvent::UserConfirmationRequest { addr, value } => {
-                println!(
-                    "[bt] numeric comparison {} for {} (auto-confirm, Just Works)",
-                    value,
-                    fmt_addr(&addr)
-                );
-                let _ = t.send_command(&hci_command(HCI_CMD_USER_CONFIRMATION_REPLY, &addr));
+                if self.pairing_initiated(&addr) {
+                    println!(
+                        "[bt] numeric comparison {} for {} (auto-confirm, Just Works, initiated pairing)",
+                        value,
+                        fmt_addr(&addr)
+                    );
+                    let _ = t.send_command(&hci_command(HCI_CMD_USER_CONFIRMATION_REPLY, &addr));
+                } else {
+                    println!("[bt] unsolicited confirmation request from {} — declined", fmt_addr(&addr));
+                    let _ = t.send_command(&hci_command(
+                        HCI_CMD_USER_CONFIRMATION_NEG_REPLY,
+                        &addr,
+                    ));
+                }
             }
             BtEvent::UserPasskeyRequest { addr } => {
-                // We have no keypad entry path yet: decline
-                // honestly rather than guess a passkey.
                 println!("[bt] passkey entry requested by {} — not supported yet", fmt_addr(&addr));
                 let _ = t.send_command(&hci_command(
                     HCI_CMD_USER_PASSKEY_NEG_REPLY,
@@ -1198,14 +1648,29 @@ impl BtStack {
             BtEvent::SimplePairingComplete { status, addr } => {
                 println!("[bt] SSP complete {} status {}", fmt_addr(&addr), status);
                 if status == 0 {
-                    self.device_mut(&addr).state = DeviceState::Paired;
+                    if let Some(d) = self.devices.iter_mut().find(|d| d.addr == addr) {
+                        d.state = DeviceState::Paired;
+                    }
                 }
             }
-            BtEvent::ConnectionRequest { addr, .. } => {
-                // Accept incoming ACL (speakers reconnecting).
-                let mut p = addr.to_vec();
-                p.push(0x01); // remain slave? role: 0x01 = slave
-                let _ = t.send_command(&hci_command(0x0409, &p)); // Accept Connection
+            BtEvent::ConnectionRequest { addr, link_type, .. } => {
+                // Accept incoming ACL only from an already
+                // paired device (speaker reconnecting);
+                // anyone else is rejected, not auto-paired.
+                let paired = self
+                    .known(&addr)
+                    .map(|d| d.link_key.is_some())
+                    .unwrap_or(false);
+                if paired && link_type == 0x01 {
+                    let mut p = addr.to_vec();
+                    p.push(0x01); // remain slave
+                    let _ = t.send_command(&hci_command(HCI_CMD_ACCEPT_CONNECTION, &p));
+                } else {
+                    println!("[bt] incoming ACL from unpaired {} — rejected", fmt_addr(&addr));
+                    let mut p = addr.to_vec();
+                    p.push(0x0E); // reason: security
+                    let _ = t.send_command(&hci_command(HCI_CMD_REJECT_CONNECTION, &p));
+                }
             }
             _ => {}
         }
@@ -1213,22 +1678,25 @@ impl BtStack {
 
     /// Drain pending events for up to timeout_ms total.
     pub fn pump(&mut self, t: &mut dyn Transport, timeout_ms: u64) {
-        let mut waited = 0;
-        loop {
+        let mut waited = 0u64;
+        // Bounded: an event flood must not keep pump (and
+        // therefore disconnect) spinning past its timeout.
+        for _ in 0..512 {
             match t.next_event(100) {
                 Some(pkt) => {
                     if packet_is_inquiry_result(&pkt) {
                         for (addr, class) in parse_inquiry_results(&pkt) {
-                            let d = self.device_mut(&addr);
-                            d.class = class;
-                            println!("[bt] found {}", d.describe());
+                            if let Some(d) = self.device_mut(&addr) {
+                                d.class = class;
+                                println!("[bt] found {}", d.describe());
+                            }
                         }
                     } else if let Ok(ev) = parse_event(&pkt) {
                         self.handle_event(t, ev);
                     }
                 }
                 None => {
-                    waited += 100;
+                    waited = waited.saturating_add(100);
                     if waited >= timeout_ms {
                         break;
                     }
@@ -1237,10 +1705,10 @@ impl BtStack {
         }
     }
 
-    /// Reset controller, read BD_ADDR, enable SSP + inquiry
-    /// scan (connectable/discoverable off by default: we are
-    /// the source, speakers initiate reconnects to us only
-    /// after pairing — scan enable 0x03 allows that).
+    /// Reset controller, read BD_ADDR, enable SSP, and set
+    /// scan enable to page-scan only (0x02: connectable so a
+    /// paired speaker can reconnect, NOT inquiry-discoverable
+    /// — the old 0x03 made us discoverable to anyone).
     pub fn init(&mut self, t: &mut dyn Transport) -> Result<(), &'static str> {
         if !t.present() {
             self.status = String::from("no Bluetooth controller (USB dongle not enumerated)");
@@ -1248,16 +1716,19 @@ impl BtStack {
         }
         self.command(t, super::HCI_CMD_RESET, &[], 5000)?;
         let params = self.command(t, super::HCI_CMD_READ_BD_ADDR, &[], 5000)?;
-        if params.len() >= 6 {
-            self.local_addr = Some(addr_at(&params, 0));
+        if params.len() < 6 {
+            return Err("bt: controller did not report a BD_ADDR");
         }
-        let _ = self.command(t, HCI_CMD_WRITE_SIMPLE_PAIRING_MODE, &[0x01], 2000);
+        self.local_addr = Some(addr_at(&params, 0));
+        // SSP and scan-enable are security settings: failure
+        // is reported, not silently continued past.
+        self.command(t, HCI_CMD_WRITE_SIMPLE_PAIRING_MODE, &[0x01], 2000)?;
         let mut name = alloc::vec![0u8; 248];
         name[..6].copy_from_slice(b"LenaOS");
         let _ = self.command(t, HCI_CMD_WRITE_LOCAL_NAME, &name, 2000);
         // Class: audio/video, loudspeaker-ish source.
         let _ = self.command(t, HCI_CMD_WRITE_CLASS_OF_DEVICE, &[0x14, 0x04, 0x24], 2000);
-        let _ = self.command(t, HCI_CMD_WRITE_SCAN_ENABLE, &[0x03], 2000);
+        self.command(t, HCI_CMD_WRITE_SCAN_ENABLE, &[0x02], 2000)?;
         self.status = format!(
             "controller {} ready",
             self.local_addr.map(|a| fmt_addr(&a)).unwrap_or_default()
@@ -1272,41 +1743,68 @@ impl BtStack {
             self.status = String::from("no Bluetooth controller — cannot scan");
             return Err("bt: no controller");
         }
-        // LAP GIAC, length 8*1.28s, unlimited responses.
         t.send_command(&hci_command(
             HCI_CMD_INQUIRY,
             &[0x33, 0x8B, 0x9E, 8, 0],
         ))?;
         let mut waited = 0u64;
-        loop {
+        let mut complete = false;
+        for _ in 0..2048 {
             match t.next_event(500) {
                 Some(pkt) => {
                     if packet_is_inquiry_result(&pkt) {
                         for (addr, class) in parse_inquiry_results(&pkt) {
-                            let d = self.device_mut(&addr);
-                            d.class = class;
-                            println!("[bt] found {}", d.describe());
+                            if let Some(d) = self.device_mut(&addr) {
+                                d.class = class;
+                                println!("[bt] found {}", d.describe());
+                            }
                         }
                     } else if let Ok(ev) = parse_event(&pkt) {
-                        if matches!(ev, BtEvent::InquiryComplete { .. }) {
-                            break;
+                        match ev {
+                            BtEvent::InquiryComplete { status } => {
+                                if status != 0 {
+                                    return Err("bt: inquiry failed");
+                                }
+                                complete = true;
+                                break;
+                            }
+                            BtEvent::CommandStatus { opcode, status }
+                                if opcode == HCI_CMD_INQUIRY && status != 0 =>
+                            {
+                                return Err("bt: inquiry refused");
+                            }
+                            ev => self.handle_event(t, ev),
                         }
-                        self.handle_event(t, ev);
                     }
                 }
                 None => {
-                    waited += 500;
+                    waited = waited.saturating_add(500);
                     if waited > 15000 {
                         break;
                     }
                 }
             }
         }
-        // Remote names (best effort, audio devices first).
-        let addrs: Vec<BdAddr> = self.devices.iter().map(|d| d.addr).collect();
+        if !complete {
+            // A timed-out / flooded inquiry is not a
+            // successful scan with however many devices
+            // happened to answer.
+            return Err("bt: inquiry did not complete");
+        }
+        // Remote names, audio devices only, capped: naming
+        // every nearby device is slow and announces us.
+        let mut addrs: Vec<BdAddr> = Vec::new();
+        for i in 0..self.devices.len() {
+            if addrs.len() >= 16 {
+                break;
+            }
+            if self.devices[i].is_audio() {
+                addrs.push(self.devices[i].addr);
+            }
+        }
         for addr in addrs {
             let mut p = addr.to_vec();
-            p.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]); // pscan rep, reserved, clock
+            p.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
             let _ = t.send_command(&hci_command(HCI_CMD_REMOTE_NAME_REQUEST, &p));
             self.pump(t, 1500);
         }
@@ -1319,15 +1817,15 @@ impl BtStack {
         if !t.present() {
             return Err("bt: no controller");
         }
-        if let Some(h) = self
-            .devices
-            .iter()
-            .find(|d| d.addr == addr)
-            .and_then(|d| d.handle)
-        {
-            return Ok(h);
+        if let Some(d) = self.known(&addr) {
+            if let Some(h) = d.handle {
+                return Ok(h);
+            }
         }
-        self.device_mut(&addr).state = DeviceState::Pairing;
+        match self.device_mut(&addr) {
+            Some(d) => d.state = DeviceState::Pairing,
+            None => return Err("bt: device table full"),
+        }
         let mut p = addr.to_vec();
         p.extend_from_slice(&[0x18, 0xCC]); // packet type DM1/DH1/DM3/DH3/DM5/DH5
         p.push(0x01); // page scan repetition mode R1
@@ -1336,63 +1834,140 @@ impl BtStack {
         p.push(0x01); // allow role switch
         t.send_command(&hci_command(HCI_CMD_CREATE_CONNECTION, &p))?;
         let mut waited = 0u64;
-        let handle = loop {
+        let mut handle = None;
+        for _ in 0..512 {
             match t.next_event(500) {
                 Some(pkt) => match parse_event(&pkt) {
-                    Ok(BtEvent::ConnectionComplete { status, handle, addr: a, .. })
+                    Ok(BtEvent::ConnectionComplete { status, handle: h, addr: a, link_type, .. })
                         if a == addr =>
                     {
-                        if status != 0 {
-                            self.device_mut(&addr).state = DeviceState::Failed;
+                        if status != 0 || link_type != 0x01 {
+                            if let Some(d) = self.device_mut(&addr) {
+                                d.state = DeviceState::Failed;
+                            }
                             return Err("bt: connection failed");
                         }
-                        self.device_mut(&addr).handle = Some(handle);
-                        break handle;
+                        if let Some(d) = self.device_mut(&addr) {
+                            d.handle = Some(h);
+                        }
+                        handle = Some(h);
+                        break;
                     }
                     Ok(ev) => self.handle_event(t, ev),
                     Err(_) => {}
                 },
                 None => {
-                    waited += 500;
+                    waited = waited.saturating_add(500);
                     if waited > 15000 {
-                        self.device_mut(&addr).state = DeviceState::Failed;
-                        return Err("bt: connection timeout");
+                        break;
                     }
                 }
             }
+        }
+        let handle = match handle {
+            Some(h) => h,
+            None => {
+                if let Some(d) = self.device_mut(&addr) {
+                    d.state = DeviceState::Failed;
+                }
+                return Err("bt: connection timeout");
+            }
         };
-        // Authenticate: triggers SSP/legacy pairing dialogue,
-        // handled in handle_event.
-        t.send_command(&hci_command(
-            HCI_CMD_AUTH_REQUESTED,
-            &handle.to_le_bytes(),
-        ))?;
+        // Authenticate, then encrypt. Either failing drops
+        // the ACL: continuing unpaired/unencrypted (the old
+        // behaviour) silently downgraded every stream.
+        if t.send_command(&hci_command(HCI_CMD_AUTH_REQUESTED, &handle.to_le_bytes())).is_err() {
+            return Err(self.fail_connect(t, addr, handle, "bt: authentication request failed"));
+        }
         let mut waited = 0u64;
-        loop {
+        let mut authed = false;
+        for _ in 0..512 {
             match t.next_event(500) {
                 Some(pkt) => match parse_event(&pkt) {
                     Ok(BtEvent::AuthComplete { status, handle: h }) if h == handle => {
-                        if status != 0 {
-                            println!("[bt] auth failed status {} (continuing unpaired)", status);
-                        }
+                        authed = status == 0;
                         break;
                     }
                     Ok(ev) => self.handle_event(t, ev),
                     Err(_) => {}
                 },
                 None => {
-                    waited += 500;
+                    waited = waited.saturating_add(500);
                     if waited > 15000 {
-                        println!("[bt] auth timeout (continuing)");
                         break;
                     }
                 }
             }
         }
-        if self.device_mut(&addr).state == DeviceState::Pairing {
-            self.device_mut(&addr).state = DeviceState::Connected;
+        if !authed {
+            return Err(self.fail_connect(t, addr, handle, "bt: authentication failed"));
+        }
+        let mut p = handle.to_le_bytes().to_vec();
+        p.push(0x01); // encryption on
+        if t.send_command(&hci_command(HCI_CMD_SET_CONNECTION_ENCRYPTION, &p)).is_err() {
+            return Err(self.fail_connect(t, addr, handle, "bt: encryption request failed"));
+        }
+        let mut waited = 0u64;
+        let mut encrypted = false;
+        for _ in 0..512 {
+            match t.next_event(500) {
+                Some(pkt) => match parse_event(&pkt) {
+                    Ok(BtEvent::EncryptionChange { status, handle: h, enabled })
+                        if h == handle =>
+                    {
+                        encrypted = status == 0 && enabled;
+                        break;
+                    }
+                    Ok(BtEvent::CommandStatus { opcode, status })
+                        if opcode == HCI_CMD_SET_CONNECTION_ENCRYPTION && status != 0 =>
+                    {
+                        break;
+                    }
+                    Ok(ev) => self.handle_event(t, ev),
+                    Err(_) => {}
+                },
+                None => {
+                    waited = waited.saturating_add(500);
+                    if waited > 15000 {
+                        break;
+                    }
+                }
+            }
+        }
+        if !encrypted {
+            return Err(self.fail_connect(t, addr, handle, "bt: encryption failed"));
+        }
+        if let Some(d) = self.device_mut(&addr) {
+            if d.state == DeviceState::Pairing {
+                d.state = DeviceState::Connected;
+            }
         }
         Ok(handle)
+    }
+
+    /// Drop the ACL and clear channel/device state after a
+    /// failed authentication/encryption step; returns the
+    /// error to propagate.
+    fn fail_connect(
+        &mut self,
+        t: &mut dyn Transport,
+        addr: BdAddr,
+        handle: u16,
+        msg: &'static str,
+    ) -> &'static str {
+        let mut p = handle.to_le_bytes().to_vec();
+        p.push(0x13);
+        let _ = t.send_command(&hci_command(HCI_CMD_DISCONNECT, &p));
+        self.channels.retain(|c| c.addr != addr);
+        if let Some(d) = self.device_mut(&addr) {
+            d.handle = None;
+            d.state = if d.link_key.is_some() {
+                DeviceState::Paired
+            } else {
+                DeviceState::Failed
+            };
+        }
+        msg
     }
 
     fn handle_of(&self, addr: &BdAddr) -> Result<u16, &'static str> {
@@ -1411,12 +1986,40 @@ impl BtStack {
         addr: BdAddr,
         psm: u16,
     ) -> Result<u16, &'static str> {
-        if let Some(ch) = self.channels.iter().find(|c| c.psm == psm) {
+        if !matches!(psm, PSM_SDP | PSM_AVDTP | PSM_AVRCP | PSM_AVRCP_BROWSING) {
+            return Err("bt: unsupported PSM");
+        }
+        if let Some(ch) = self
+            .channels
+            .iter()
+            .find(|c| c.addr == addr && c.psm == psm && c.configured)
+        {
             return Ok(ch.local_cid);
         }
         let handle = self.handle_of(&addr)?;
-        let local_cid = self.next_cid;
-        self.next_cid += 1;
+        // Allocate a CID that is not in use, wrapping through
+        // the dynamic range instead of incrementing into the
+        // reserved range / colliding after 0xFFFF.
+        // Normalise the starting point into the dynamic
+        // range first, so the subtraction cannot underflow
+        // whatever next_cid holds.
+        let start = if self.next_cid < 0x0040 { 0x0040 } else { self.next_cid };
+        let mut local_cid = None;
+        for i in 0..65472u32 {
+            let cand = (0x0040 + ((start as u32 - 0x0040 + i) % 65472)) as u16;
+            let mut in_use = false;
+            for j in 0..self.channels.len() {
+                if self.channels[j].local_cid == cand {
+                    in_use = true;
+                }
+            }
+            if !in_use {
+                local_cid = Some(cand);
+                self.next_cid = if cand == 0xFFFF { 0x0040 } else { cand + 1 };
+                break;
+            }
+        }
+        let local_cid = local_cid.ok_or("bt: no free L2CAP CID")?;
         let id = self.sig_id();
         let mut body = Vec::new();
         body.extend_from_slice(&psm.to_le_bytes());
@@ -1426,63 +2029,31 @@ impl BtStack {
             CID_SIGNALLING,
             &sig_encode(L2CAP_CONN_REQ, id, &body),
         ))?;
-        // Wait for ConnRsp (result 0 = success, 1 = pending).
-        let remote_cid = loop {
+        // Wait for the matching ConnRsp: same identifier, our
+        // SCID, on this device's ACL handle. Anything else is
+        // ignored within a bounded budget (a pending-result
+        // flood used to loop forever).
+        let mut remote_cid = None;
+        for _ in 0..64 {
             let pkt = t.acl_recv()?;
-            let (_h, cid, payload) = l2cap_parse(&pkt)?;
-            if cid == CID_SIGNALLING {
-                match sig_parse(&payload)? {
-                    Sig::ConnRsp { dcid, result, .. } => {
-                        if result == 0 {
-                            break dcid;
-                        } else if result == 1 {
-                            continue;
-                        } else {
-                            return Err("bt: L2CAP connection refused");
-                        }
-                    }
-                    Sig::ConfigReq { id, dcid, .. } => {
-                        // Peer configuring early: accept.
-                        let mut b = Vec::new();
-                        b.extend_from_slice(&dcid.to_le_bytes());
-                        b.extend_from_slice(&0u16.to_le_bytes());
-                        b.extend_from_slice(&0u16.to_le_bytes());
-                        t.acl_send(&l2cap_frame(
-                            handle,
-                            CID_SIGNALLING,
-                            &sig_encode(L2CAP_CONFIG_RSP, id, &b),
-                        ))?;
-                    }
-                    _ => {}
-                }
-            }
-        };
-        // Our config request (MTU 672, the A2DP default).
-        let id = self.sig_id();
-        t.acl_send(&l2cap_frame(
-            handle,
-            CID_SIGNALLING,
-            &sig_encode(L2CAP_CONFIG_REQ, id, &config_req_body(remote_cid, 672)),
-        ))?;
-        let mut got_rsp = false;
-        let mut got_req = false;
-        for _ in 0..8 {
-            if got_rsp && got_req {
-                break;
-            }
-            let pkt = t.acl_recv()?;
-            let (_h, cid, payload) = l2cap_parse(&pkt)?;
-            if cid != CID_SIGNALLING {
+            let (h, cid, payload) = l2cap_parse(&pkt)?;
+            if h != handle || cid != CID_SIGNALLING {
                 continue;
             }
-            match sig_parse(&payload)? {
-                Sig::ConfigRsp { result, .. } => {
-                    if result != 0 {
-                        return Err("bt: L2CAP config refused");
+            match sig_parse(&payload) {
+                Ok(Sig::ConnRsp { id: rid, dcid, scid, result, .. })
+                    if rid == id && scid == local_cid =>
+                {
+                    if result == 0 {
+                        remote_cid = Some(dcid);
+                        break;
+                    } else if result == 1 {
+                        continue;
+                    } else {
+                        return Err("bt: L2CAP connection refused");
                     }
-                    got_rsp = true;
                 }
-                Sig::ConfigReq { id, dcid, .. } => {
+                Ok(Sig::ConfigReq { id: rid, dcid, .. }) if dcid == local_cid => {
                     let mut b = Vec::new();
                     b.extend_from_slice(&dcid.to_le_bytes());
                     b.extend_from_slice(&0u16.to_le_bytes());
@@ -1490,14 +2061,65 @@ impl BtStack {
                     t.acl_send(&l2cap_frame(
                         handle,
                         CID_SIGNALLING,
-                        &sig_encode(L2CAP_CONFIG_RSP, id, &b),
+                        &sig_encode(L2CAP_CONFIG_RSP, rid, &b),
+                    ))?;
+                }
+                _ => {}
+            }
+        }
+        let remote_cid = remote_cid.ok_or("bt: L2CAP connection not answered")?;
+        let cfg_id = self.sig_id();
+        t.acl_send(&l2cap_frame(
+            handle,
+            CID_SIGNALLING,
+            &sig_encode(L2CAP_CONFIG_REQ, cfg_id, &config_req_body(remote_cid, 672)),
+        ))?;
+        let mut got_rsp = false;
+        let mut got_req = false;
+        for _ in 0..64 {
+            if got_rsp && got_req {
+                break;
+            }
+            let pkt = t.acl_recv()?;
+            let (h, cid, payload) = l2cap_parse(&pkt)?;
+            if h != handle || cid != CID_SIGNALLING {
+                continue;
+            }
+            match sig_parse(&payload) {
+                // ConfigRsp SCID names the responder's
+                // endpoint: our peer's remote CID.
+                Ok(Sig::ConfigRsp { id: rid, scid, result })
+                    if rid == cfg_id && scid == remote_cid =>
+                {
+                    if result != 0 {
+                        return Err("bt: L2CAP config refused");
+                    }
+                    got_rsp = true;
+                }
+                Ok(Sig::ConfigReq { id: rid, dcid, .. }) if dcid == local_cid => {
+                    let mut b = Vec::new();
+                    b.extend_from_slice(&dcid.to_le_bytes());
+                    b.extend_from_slice(&0u16.to_le_bytes());
+                    b.extend_from_slice(&0u16.to_le_bytes());
+                    t.acl_send(&l2cap_frame(
+                        handle,
+                        CID_SIGNALLING,
+                        &sig_encode(L2CAP_CONFIG_RSP, rid, &b),
                     ))?;
                     got_req = true;
                 }
                 _ => {}
             }
         }
+        if !(got_rsp && got_req) {
+            // Proceeding "configured" after N unrelated
+            // packets (the old behaviour) sent media on a
+            // channel the peer never agreed to.
+            return Err("bt: L2CAP configuration incomplete");
+        }
         self.channels.push(Channel {
+            addr,
+            handle,
             psm,
             local_cid,
             remote_cid,
@@ -1510,16 +2132,18 @@ impl BtStack {
         Ok(local_cid)
     }
 
-    fn channel(&self, psm: u16) -> Result<Channel, &'static str> {
+    fn channel(&self, addr: BdAddr, psm: u16) -> Result<Channel, &'static str> {
         self.channels
             .iter()
-            .find(|c| c.psm == psm)
+            .find(|c| c.addr == addr && c.psm == psm && c.configured)
             .copied()
             .ok_or("bt: L2CAP channel not open")
     }
 
     /// Send on a channel and read one response packet on it
-    /// (skipping signalling, answering config requests).
+    /// (skipping signalling, answering config requests for
+    /// our own channels). Packets on another device's ACL
+    /// handle are never accepted as this channel's response.
     fn channel_request(
         &mut self,
         t: &mut dyn Transport,
@@ -1527,26 +2151,41 @@ impl BtStack {
         psm: u16,
         payload: &[u8],
     ) -> Result<Vec<u8>, &'static str> {
+        if payload.len() > 672 {
+            return Err("bt: channel payload past MTU");
+        }
         let handle = self.handle_of(&addr)?;
-        let ch = self.channel(psm)?;
+        let ch = self.channel(addr, psm)?;
+        if ch.handle != handle {
+            return Err("bt: stale L2CAP channel");
+        }
         t.acl_send(&l2cap_frame(handle, ch.remote_cid, payload))?;
         for _ in 0..16 {
             let pkt = t.acl_recv()?;
-            let (_h, cid, data) = l2cap_parse(&pkt)?;
+            let (h, cid, data) = l2cap_parse(&pkt)?;
+            if h != handle {
+                continue;
+            }
             if cid == ch.local_cid {
                 return Ok(data);
             }
             if cid == CID_SIGNALLING {
                 if let Ok(Sig::ConfigReq { id, dcid, .. }) = sig_parse(&data) {
-                    let mut b = Vec::new();
-                    b.extend_from_slice(&dcid.to_le_bytes());
-                    b.extend_from_slice(&0u16.to_le_bytes());
-                    b.extend_from_slice(&0u16.to_le_bytes());
-                    t.acl_send(&l2cap_frame(
-                        handle,
-                        CID_SIGNALLING,
-                        &sig_encode(L2CAP_CONFIG_RSP, id, &b),
-                    ))?;
+                    if self
+                        .channels
+                        .iter()
+                        .any(|c| c.addr == addr && c.local_cid == dcid)
+                    {
+                        let mut b = Vec::new();
+                        b.extend_from_slice(&dcid.to_le_bytes());
+                        b.extend_from_slice(&0u16.to_le_bytes());
+                        b.extend_from_slice(&0u16.to_le_bytes());
+                        t.acl_send(&l2cap_frame(
+                            handle,
+                            CID_SIGNALLING,
+                            &sig_encode(L2CAP_CONFIG_RSP, id, &b),
+                        ))?;
+                    }
                 }
             }
         }
@@ -1562,6 +2201,9 @@ impl BtStack {
         self.l2cap_connect(t, addr, PSM_SDP)?;
         let tid = self.transaction() as u16 | 0x100;
         let resp = self.channel_request(t, addr, PSM_SDP, &sdp_search_audio_sink(tid))?;
+        if resp.len() < 5 || u16::from_be_bytes([resp[1], resp[2]]) != tid {
+            return Err("bt: SDP response transaction mismatch");
+        }
         let info = sdp_parse_response(&resp)?;
         println!(
             "[bt] SDP {} audio_sink={} avrcp_target={} psms={:04x?}",
@@ -1571,46 +2213,65 @@ impl BtStack {
             info.psms
         );
         if info.has_audio_sink {
-            self.device_mut(&addr).has_audio_sink = true;
+            if let Some(d) = self.device_mut(&addr) {
+                d.has_audio_sink = true;
+            }
         }
         Ok(info)
     }
 
     /// AVDTP: discover sink endpoint, get SBC caps, set
     /// configuration, open, start. Ready to stream after.
+    /// One AVDTP request/response exchange with matching:
+    /// the reply must be a response (not a command echo),
+    /// carry our transaction label and the signal we sent,
+    /// and not be a (general) reject.
+    fn avdtp_request(
+        &mut self,
+        t: &mut dyn Transport,
+        addr: BdAddr,
+        signal: u8,
+        body: &[u8],
+    ) -> Result<AvdtpMsg, &'static str> {
+        let tr = self.transaction();
+        let resp = self.channel_request(t, addr, PSM_AVDTP, &avdtp_encode(tr, false, signal, body))?;
+        let msg = avdtp_parse(&resp)?;
+        if !msg.is_response || msg.transaction != tr || msg.signal != signal {
+            return Err("bt: AVDTP response mismatch");
+        }
+        if msg.is_reject {
+            return Err("bt: AVDTP request rejected");
+        }
+        Ok(msg)
+    }
+
     pub fn avdtp_open_stream(
         &mut self,
         t: &mut dyn Transport,
         addr: BdAddr,
     ) -> Result<super::sbc::SbcConfig, &'static str> {
-        self.l2cap_connect(t, addr, PSM_AVDTP)?;
-        // Discover
-        let tr = self.transaction();
-        let resp = self.channel_request(
-            t,
-            addr,
-            PSM_AVDTP,
-            &avdtp_encode(tr, false, AVDTP_DISCOVER, &[]),
-        )?;
-        let msg = avdtp_parse(&resp)?;
-        if msg.is_reject {
-            return Err("bt: AVDTP discover rejected");
+        if self.streaming {
+            if self.stream_addr == Some(addr) {
+                if let Some(c) = self.stream_config {
+                    return Ok(c);
+                }
+            }
+            return Err("bt: already streaming to another device");
         }
+        self.l2cap_connect(t, addr, PSM_AVDTP)?;
+        let msg = self.avdtp_request(t, addr, AVDTP_DISCOVER, &[])?;
         let endpoints = avdtp_parse_discover(&msg.body);
         let (acp_seid, _, _) = endpoints
             .iter()
             .find(|(_, is_sink, media)| *is_sink && *media == 0)
             .copied()
             .ok_or("bt: no A2DP sink endpoint")?;
-        // Get capabilities (all)
-        let tr = self.transaction();
-        let resp = self.channel_request(
+        let msg = self.avdtp_request(
             t,
             addr,
-            PSM_AVDTP,
-            &avdtp_encode(tr, false, AVDTP_GET_ALL_CAPABILITIES, &[acp_seid << 2]),
+            AVDTP_GET_ALL_CAPABILITIES,
+            &[(acp_seid & 0x3F) << 2],
         )?;
-        let msg = avdtp_parse(&resp)?;
         let caps = avdtp_parse_sbc_caps(&msg.body)
             .ok_or("bt: sink has no SBC capability")?;
         let config = caps
@@ -1620,52 +2281,23 @@ impl BtStack {
             "[bt] AVDTP sink SEID {} negotiated {} Hz {:?} bitpool {}",
             acp_seid, config.sample_rate, config.channels, config.bitpool
         );
-        // Set configuration (our INT SEID = 1)
-        let tr = self.transaction();
-        let resp = self.channel_request(
+        self.avdtp_request(
             t,
             addr,
-            PSM_AVDTP,
-            &avdtp_encode(
-                tr,
-                false,
-                AVDTP_SET_CONFIGURATION,
-                &avdtp_set_config_body(acp_seid, 1, &SbcCaps::from_config(&config)),
-            ),
+            AVDTP_SET_CONFIGURATION,
+            &avdtp_set_config_body(acp_seid, 1, &SbcCaps::from_config(&config)),
         )?;
-        if avdtp_parse(&resp)?.is_reject {
-            return Err("bt: AVDTP set-configuration rejected");
-        }
-        // Open (media channel is a second L2CAP connection to
-        // the same PSM on real sinks; many accept media on
-        // the signalling channel's sibling — we open a second
-        // channel and use it for media, per spec).
-        let tr = self.transaction();
-        let resp = self.channel_request(
-            t,
-            addr,
-            PSM_AVDTP,
-            &avdtp_encode(tr, false, AVDTP_OPEN, &[acp_seid << 2]),
-        )?;
-        if avdtp_parse(&resp)?.is_reject {
-            return Err("bt: AVDTP open rejected");
-        }
+        self.avdtp_request(t, addr, AVDTP_OPEN, &[(acp_seid & 0x3F) << 2])?;
         self.open_media_channel(t, addr)?;
-        // Start
-        let tr = self.transaction();
-        let resp = self.channel_request(
-            t,
-            addr,
-            PSM_AVDTP,
-            &avdtp_encode(tr, false, AVDTP_START, &[acp_seid << 2]),
-        )?;
-        if avdtp_parse(&resp)?.is_reject {
-            return Err("bt: AVDTP start rejected");
-        }
+        self.avdtp_request(t, addr, AVDTP_START, &[(acp_seid & 0x3F) << 2])?;
         self.stream_config = Some(config);
         self.encoder = Some(super::sbc::SbcEncoder::new(config));
         self.streaming = true;
-        self.device_mut(&addr).state = DeviceState::Streaming;
+        self.stream_addr = Some(addr);
+        self.acp_seid = Some(acp_seid);
+        if let Some(d) = self.device_mut(&addr) {
+            d.state = DeviceState::Streaming;
+        }
         self.status = format!(
             "streaming SBC {} Hz to {}",
             config.sample_rate,
@@ -1680,33 +2312,34 @@ impl BtStack {
         t: &mut dyn Transport,
         addr: BdAddr,
     ) -> Result<(), &'static str> {
-        // Second L2CAP channel to PSM_AVDTP for media. Stored
-        // under a distinct key (PSM | 0x8000).
-        let saved = self.channels.clone();
-        self.channels.retain(|c| c.psm != PSM_AVDTP);
+        // Second L2CAP channel to PSM_AVDTP for media, stored
+        // under a distinct key (PSM | 0x8000) for this device.
+        // Failure is an error: media must not silently fall
+        // back onto the signalling channel.
+        let saved: Vec<Channel> = self
+            .channels
+            .iter()
+            .filter(|c| c.addr == addr && c.psm == PSM_AVDTP)
+            .copied()
+            .collect();
+        self.channels
+            .retain(|c| !(c.addr == addr && c.psm == PSM_AVDTP));
         let r = self.l2cap_connect(t, addr, PSM_AVDTP);
         match r {
             Ok(_) => {
-                // Tag the new channel as media, restore signalling.
                 for c in self.channels.iter_mut() {
-                    if c.psm == PSM_AVDTP {
+                    if c.addr == addr && c.psm == PSM_AVDTP {
                         c.psm = PSM_AVDTP | 0x8000;
                     }
                 }
-                for c in saved {
-                    if c.psm == PSM_AVDTP {
-                        self.channels.push(c);
-                    }
-                }
+                self.channels.extend(saved);
                 Ok(())
             }
             Err(e) => {
-                self.channels = saved;
-                // Some sinks accept media without a separate
-                // channel negotiation race; fall back to the
-                // signalling channel and say so.
-                println!("[bt] media channel open failed ({}) — media on signalling channel", e);
-                Ok(())
+                self.channels
+                    .retain(|c| !(c.addr == addr && c.psm == PSM_AVDTP));
+                self.channels.extend(saved);
+                Err(e)
             }
         }
     }
@@ -1720,23 +2353,35 @@ impl BtStack {
         addr: BdAddr,
         pcm: &[i16],
     ) -> Result<usize, &'static str> {
+        // Only while actually streaming to this device: after
+        // suspend/disconnect the config and encoder linger,
+        // and media must not flow on a suspended stream.
+        if !self.streaming || self.stream_addr != Some(addr) {
+            return Err("bt: stream not open");
+        }
         let config = self.stream_config.ok_or("bt: stream not open")?;
         let handle = self.handle_of(&addr)?;
-        let ch = self
-            .channel(PSM_AVDTP | 0x8000)
-            .or_else(|_| self.channel(PSM_AVDTP))?;
+        let ch = self.channel(addr, PSM_AVDTP | 0x8000)?;
+        if ch.handle != handle {
+            return Err("bt: stale L2CAP channel");
+        }
+        let frame_len = config.frame_length();
+        if frame_len == 0 {
+            return Err("bt: bad SBC frame length");
+        }
         let enc = self.encoder.as_mut().ok_or("bt: no encoder")?;
         let frames = enc.encode(pcm);
         if frames.is_empty() {
             return Ok(0);
         }
-        let frame_len = config.frame_length();
-        let n_frames = frames.len() / frame_len;
-        // Pack up to 5 SBC frames per media packet (fits the
-        // 672-byte MTU at every bitpool we negotiate).
+        if frames.len() % frame_len != 0 {
+            // A partial trailing frame would be sent as
+            // malformed SBC; refuse the whole batch.
+            return Err("bt: encoder produced a partial frame");
+        }
         let mut sent = 0usize;
-        for chunk in frames.chunks(frame_len * 5) {
-            let count = (chunk.len() / frame_len) as u8;
+        for chunk in frames.chunks(frame_len.saturating_mul(5)) {
+            let count = (chunk.len() / frame_len).min(5) as u8;
             let pkt = a2dp_media_packet(
                 self.media_seq,
                 self.media_timestamp,
@@ -1748,41 +2393,52 @@ impl BtStack {
             self.media_seq = self.media_seq.wrapping_add(1);
             self.media_timestamp = self
                 .media_timestamp
-                .wrapping_add(count as u32 * config.samples_per_frame() as u32);
-            self.packets_sent += 1;
-            sent += count as usize;
+                .wrapping_add((count as u32).wrapping_mul(config.samples_per_frame().min(65025) as u32));
+            self.packets_sent = self.packets_sent.saturating_add(1);
+            sent = sent.saturating_add(count as usize);
         }
-        self.frames_sent += sent as u64;
-        let _ = n_frames;
+        self.frames_sent = self.frames_sent.saturating_add(sent as u64);
         Ok(sent)
     }
 
     pub fn suspend(&mut self, t: &mut dyn Transport, addr: BdAddr) -> Result<(), &'static str> {
-        let tr = self.transaction();
-        let resp = self.channel_request(
-            t,
-            addr,
-            PSM_AVDTP,
-            &avdtp_encode(tr, false, AVDTP_SUSPEND, &[1 << 2]),
-        )?;
-        if avdtp_parse(&resp)?.is_reject {
-            return Err("bt: AVDTP suspend rejected");
+        if !self.streaming || self.stream_addr != Some(addr) {
+            return Err("bt: not streaming to this device");
         }
+        // Suspend addresses the sink's ACP SEID (learned at
+        // Discover), not our local INT SEID.
+        let acp_seid = self.acp_seid.ok_or("bt: no stream endpoint")?;
+        self.avdtp_request(t, addr, AVDTP_SUSPEND, &[(acp_seid & 0x3F) << 2])?;
         self.streaming = false;
-        if self.device_mut(&addr).state == DeviceState::Streaming {
-            self.device_mut(&addr).state = DeviceState::Connected;
+        if let Some(d) = self.device_mut(&addr) {
+            if d.state == DeviceState::Streaming {
+                d.state = DeviceState::Connected;
+            }
         }
         Ok(())
     }
 
     /// AVRCP pass-through (play/pause/next/...). Opens the
-    /// AVRCP channel on first use.
+    /// AVRCP channel on first use. A rejected or mismatched
+    /// response is an error, not a logged success.
     pub fn avrcp(
         &mut self,
         t: &mut dyn Transport,
         addr: BdAddr,
         op: u8,
     ) -> Result<(), &'static str> {
+        if !matches!(
+            op,
+            AVRCP_PLAY
+                | AVRCP_PAUSE
+                | AVRCP_STOP
+                | AVRCP_NEXT
+                | AVRCP_PREVIOUS
+                | AVRCP_VOLUME_UP
+                | AVRCP_VOLUME_DOWN
+        ) {
+            return Err("bt: unsupported AVRCP operation");
+        }
         self.l2cap_connect(t, addr, PSM_AVRCP)?;
         for pressed in [true, false] {
             let tr = self.transaction();
@@ -1792,15 +2448,20 @@ impl BtStack {
                 PSM_AVRCP,
                 &avrcp_passthrough(tr, op, pressed),
             )?;
-            match avrcp_parse_response(&resp) {
-                Ok(r) => println!(
-                    "[bt] AVRCP op 0x{:02x} {} ctype 0x{:x}",
-                    r.op,
-                    if r.pressed { "press" } else { "release" },
-                    r.ctype
-                ),
-                Err(e) => println!("[bt] AVRCP response: {}", e),
+            let r = avrcp_parse_response(&resp)?;
+            if r.transaction != tr || r.op != op || r.pressed != pressed {
+                return Err("bt: AVRCP response mismatch");
             }
+            // 0x09 accepted, 0x0C implemented/stable.
+            if r.ctype != 0x09 && r.ctype != 0x0C {
+                return Err("bt: AVRCP command rejected");
+            }
+            println!(
+                "[bt] AVRCP op 0x{:02x} {} ctype 0x{:x}",
+                r.op,
+                if r.pressed { "press" } else { "release" },
+                r.ctype
+            );
         }
         Ok(())
     }
@@ -1815,6 +2476,25 @@ impl BtStack {
         p.push(0x13); // remote user terminated
         t.send_command(&hci_command(HCI_CMD_DISCONNECT, &p))?;
         self.pump(t, 2000);
+        // Clear local state whether or not the disconnection
+        // event arrived: channels/stream must not outlive
+        // the ACL they belong to.
+        self.channels.retain(|c| c.addr != addr);
+        if self.stream_addr == Some(addr) {
+            self.streaming = false;
+            self.stream_addr = None;
+            self.acp_seid = None;
+            self.stream_config = None;
+            self.encoder = None;
+        }
+        if let Some(d) = self.devices.iter_mut().find(|d| d.addr == addr) {
+            d.handle = None;
+            d.state = if d.link_key.is_some() {
+                DeviceState::Paired
+            } else {
+                DeviceState::Discovered
+            };
+        }
         Ok(())
     }
 
@@ -1838,7 +2518,9 @@ impl Default for BtStack {
 }
 
 fn packet_is_inquiry_result(pkt: &[u8]) -> bool {
-    pkt.len() >= 2 && pkt[0] == 0x04 && pkt[1] == HCI_EVT_INQUIRY_RESULT
+    pkt.len() >= 2
+        && pkt[0] == 0x04
+        && (pkt[1] == HCI_EVT_INQUIRY_RESULT || pkt[1] == HCI_EVT_EXTENDED_INQUIRY_RESULT)
 }
 
 // ============================ global state ============================
@@ -1865,6 +2547,9 @@ pub struct FakePeer {
     pub media_sbc_sync_ok: bool,
     next_remote_cid: u16,
     peer_addr: BdAddr,
+    // (remote_cid, local_cid, psm, is_media) per channel, so
+    // the fixture works whatever order channels open in.
+    chans: Vec<(u16, u16, u16, bool)>,
 }
 
 impl FakePeer {
@@ -1877,9 +2562,11 @@ impl FakePeer {
             media_sbc_sync_ok: true,
             next_remote_cid: 0x0050,
             peer_addr: [0x66, 0x55, 0x44, 0x33, 0x22, 0x11],
+            chans: Vec::new(),
         }
     }
     fn event(&mut self, code: u8, params: &[u8]) {
+        let params = &params[..params.len().min(255)];
         let mut p = alloc::vec![0x04, code, params.len() as u8];
         p.extend_from_slice(params);
         self.events.push(p);
@@ -1960,6 +2647,10 @@ impl Transport for FakePeer {
             HCI_CMD_DISCONNECT => {
                 self.event(HCI_EVT_DISCONNECTION_COMPLETE, &[0x00, 0x40, 0x00, 0x13]);
             }
+            HCI_CMD_SET_CONNECTION_ENCRYPTION => {
+                self.event(HCI_EVT_COMMAND_STATUS, &[0x00, 0x01, 0x13, 0x04]);
+                self.event(HCI_EVT_ENCRYPTION_CHANGE, &[0x00, 0x40, 0x00, 0x01]);
+            }
             _ => self.cmd_complete(opcode, &[]),
         }
         Ok(())
@@ -1975,9 +2666,12 @@ impl Transport for FakePeer {
         let (_h, cid, payload) = l2cap_parse(h4)?;
         if cid == CID_SIGNALLING {
             match sig_parse(&payload)? {
-                Sig::ConnReq { id, scid, .. } => {
+                Sig::ConnReq { id, psm, scid } => {
                     let dcid = self.next_remote_cid;
-                    self.next_remote_cid += 1;
+                    let media = psm == PSM_AVDTP
+                        && self.chans.iter().any(|c| c.2 == PSM_AVDTP);
+                    self.chans.push((dcid, scid, psm, media));
+                    self.next_remote_cid = if dcid == 0xFFFF { 0x0050 } else { dcid + 1 };
                     let mut b = Vec::new();
                     b.extend_from_slice(&dcid.to_le_bytes());
                     b.extend_from_slice(&scid.to_le_bytes());
@@ -2001,15 +2695,23 @@ impl Transport for FakePeer {
             }
             return Ok(());
         }
-        // Channel payloads, by remote CID assignment order:
-        // 0x50 SDP, 0x51 AVDTP signalling, 0x52 media, 0x53 AVRCP.
-        // Responses go to the matching local CID (0x40+).
-        let local_cid = 0x0040 + (cid - 0x0050);
-        match cid {
-            0x0050 => {
+        // Channel payloads by the PSM the channel was opened
+        // to (second AVDTP channel = media). An unexpected
+        // CID is an error, not a subtraction underflow.
+        let mut found = None;
+        for i in 0..self.chans.len() {
+            if self.chans[i].0 == cid {
+                found = Some(self.chans[i]);
+                break;
+            }
+        }
+        let Some((_, local_cid, psm, media)) = found else {
+            return Err("fake: unexpected CID");
+        };
+        if psm == PSM_SDP {
                 // SDP response with Audio Sink + AVRCP target.
                 fn seq(items: &[u8]) -> Vec<u8> {
-                    let mut v = alloc::vec![0x35, items.len() as u8];
+                    let mut v = alloc::vec![0x35, items.len().min(255) as u8];
                     v.extend_from_slice(items);
                     v
                 }
@@ -2042,16 +2744,21 @@ impl Transport for FakePeer {
                 attrs.extend_from_slice(&seq(&proto));
                 let attr_list = seq(&attrs);
                 let mut resp = alloc::vec![0x07];
-                resp.extend_from_slice(&0x0100u16.to_be_bytes());
+                // Echo the request transaction id.
+                let tid = if payload.len() >= 3 {
+                    u16::from_be_bytes([payload[1], payload[2]])
+                } else {
+                    0x0100
+                };
+                resp.extend_from_slice(&tid.to_be_bytes());
                 let mut params = Vec::new();
-                params.extend_from_slice(&(attr_list.len() as u16).to_be_bytes());
+                params.extend_from_slice(&(attr_list.len().min(65535) as u16).to_be_bytes());
                 params.extend_from_slice(&attr_list);
                 params.push(0x00); // continuation
-                resp.extend_from_slice(&(params.len() as u16).to_be_bytes());
+                resp.extend_from_slice(&(params.len().min(65535) as u16).to_be_bytes());
                 resp.extend_from_slice(&params);
                 self.acl(local_cid, &resp);
-            }
-            0x0051 => {
+        } else if psm == PSM_AVDTP && !media {
                 let msg = avdtp_parse(&payload)?;
                 let body: Vec<u8> = match msg.signal {
                     AVDTP_DISCOVER => alloc::vec![0x04, 0x08, 0x08, 0x00],
@@ -2075,24 +2782,23 @@ impl Transport for FakePeer {
                     local_cid,
                     &avdtp_encode(msg.transaction, true, msg.signal, &body),
                 );
-            }
-            0x0052 => {
+        } else if psm == PSM_AVDTP && media {
                 // Media packet: validate RTP + SBC sync bytes.
-                self.media_packets += 1;
+                self.media_packets = self.media_packets.saturating_add(1);
                 if payload.len() < 14 || payload[0] != 0x80 || payload[13] != 0x9C {
                     self.media_sbc_sync_ok = false;
                 } else {
-                    self.media_frames += (payload[12] & 0x0F) as usize;
+                    self.media_frames = self.media_frames.saturating_add((payload[12] & 0x0F) as usize);
                 }
-            }
-            0x0053 => {
+        } else if psm == PSM_AVRCP {
+                if payload.len() < 8 {
+                    return Err("fake: short AVRCP packet");
+                }
                 // AVRCP response: accepted.
                 let mut resp = payload.clone();
-                resp[0] |= 0x01; // CR = response
+                resp[0] |= 0x02; // C/R = response
                 resp[3] = 0x09; // ctype accepted
                 self.acl(local_cid, &resp);
-            }
-            _ => {}
         }
         Ok(())
     }
@@ -2124,46 +2830,72 @@ impl Transport for NoController {
     }
 }
 
+fn check(pass: &mut u32, fail: &mut u32, name: &str, ok: bool) {
+    if ok {
+        *pass = pass.saturating_add(1);
+        println!("[bluetooth] PASS {}", name);
+    } else {
+        *fail = fail.saturating_add(1);
+        println!("[bluetooth] FAIL {}", name);
+    }
+}
+
 /// In-guest Bluetooth self-test (serial `bluetooth test`).
 /// Prints PASS/FAIL lines; returns (pass, fail).
 pub fn selftest() -> (u32, u32) {
     let mut pass = 0u32;
     let mut fail = 0u32;
-    let mut check = |name: &str, ok: bool| {
-        if ok {
-            pass += 1;
-            println!("[bluetooth] PASS {}", name);
-        } else {
-            fail += 1;
-            println!("[bluetooth] FAIL {}", name);
-        }
-    };
 
     // Address round-trip.
     let a = parse_addr("11:22:33:44:55:66").unwrap();
-    check("bdaddr parse/fmt", fmt_addr(&a) == "11:22:33:44:55:66");
+    check(&mut pass, &mut fail, "bdaddr parse/fmt", fmt_addr(&a) == "11:22:33:44:55:66");
+    check(
+        &mut pass, &mut fail,
+        "bdaddr strict form",
+        parse_addr("1:2:3:4:5:6").is_none() && parse_addr("+1:22:33:44:55:66").is_none(),
+    );
+    check(
+        &mut pass, &mut fail,
+        "sbc negotiate min>max refused",
+        SbcCaps { min_bitpool: 60, max_bitpool: 53, ..SbcCaps::ours() }
+            .negotiate()
+            .is_none(),
+    );
+    check(
+        &mut pass, &mut fail,
+        "avdtp general reject",
+        avdtp_parse(&[0x51, AVDTP_DISCOVER, 0x31])
+            .map(|m| m.is_reject)
+            .unwrap_or(false),
+    );
 
     // H4 parser: split feeds + garbage resync.
     let mut h4 = H4Parser::new();
     let pkt = hci_command(super::HCI_CMD_RESET, &[]);
     let mut got = h4.feed(&[0xFF, 0x00]);
-    got.extend(h4.feed(&pkt[..2]));
-    got.extend(h4.feed(&pkt[2..]));
-    check("h4 parser split+resync", got.len() == 1 && got[0] == pkt);
+    // get, not slicing: hci_command has no length
+    // contract for the index goals to use (the packet
+    // is 4 bytes; a short one now fails the check
+    // below honestly instead of panicking).
+    got.extend(h4.feed(pkt.get(..2).unwrap_or(&[])));
+    got.extend(h4.feed(pkt.get(2..).unwrap_or(&[])));
+    check(&mut pass, &mut fail, "h4 parser split+resync", got.len() == 1 && got.first() == Some(&pkt));
     let evt = alloc::vec![0x04, 0x0E, 0x04, 0x01, 0x03, 0x0C, 0x00];
     let got = h4.feed(&evt);
     check(
+        &mut pass, &mut fail,
         "h4 event parse",
         got.len() == 1
             && matches!(
-                parse_event(&got[0]),
-                Ok(BtEvent::CommandComplete { opcode: 0x0C03, status: 0, .. })
+                got.first().map(|g| parse_event(g)),
+                Some(Ok(BtEvent::CommandComplete { opcode: 0x0C03, status: 0, .. }))
             ),
     );
 
     // L2CAP signalling round-trip.
     let sig = sig_encode(L2CAP_CONN_REQ, 7, &[0x19, 0x00, 0x40, 0x00]);
     check(
+        &mut pass, &mut fail,
         "l2cap sig round-trip",
         sig_parse(&sig)
             == Ok(Sig::ConnReq { id: 7, psm: PSM_AVDTP, scid: 0x40 }),
@@ -2172,14 +2904,16 @@ pub fn selftest() -> (u32, u32) {
     // SDP request shape + response parse via fake peer below;
     // caps negotiation here.
     let req = sdp_search_audio_sink(0x101);
-    check("sdp request shape", req[0] == 0x06 && req.len() > 10);
+    check(&mut pass, &mut fail, "sdp request shape", req.first() == Some(&0x06) && req.len() == 24);
     let caps = SbcCaps::decode(&[0x3A, 0x17, 2, 53]).unwrap();
     let cfg = caps.negotiate().unwrap();
     check(
+        &mut pass, &mut fail,
         "sbc caps negotiate 48k stereo bp49",
         cfg.sample_rate == 48000 && cfg.bitpool == 49,
     );
     check(
+        &mut pass, &mut fail,
         "sbc caps encode round-trip",
         SbcCaps::decode(&caps.encode()) == Some(caps),
     );
@@ -2187,16 +2921,18 @@ pub fn selftest() -> (u32, u32) {
     // Media packet header.
     let pkt = a2dp_media_packet(5, 1024, 0x4C454E41, &[0x9C, 0xF9], 1);
     check(
+        &mut pass, &mut fail,
         "a2dp media packet header",
-        pkt[0] == 0x80 && pkt[12] == 1 && pkt[13] == 0x9C,
+        pkt.first() == Some(&0x80) && pkt.get(12) == Some(&1) && pkt.get(13) == Some(&0x9C),
     );
 
     // AVRCP encode/parse.
     let cmd = avrcp_passthrough(3, AVRCP_PLAY, true);
     let mut resp = cmd.clone();
-    resp[0] |= 0x01;
+    resp[0] |= 0x02;
     resp[3] = 0x09;
     check(
+        &mut pass, &mut fail,
         "avrcp passthrough round-trip",
         matches!(avrcp_parse_response(&resp), Ok(r) if r.op == AVRCP_PLAY && r.pressed),
     );
@@ -2204,35 +2940,40 @@ pub fn selftest() -> (u32, u32) {
     // No controller: honest failure, no fake success.
     let mut stack = BtStack::new();
     let mut none = NoController;
-    check("no-controller init fails", stack.init(&mut none).is_err());
-    check("no-controller scan fails", stack.scan(&mut none).is_err());
+    check(&mut pass, &mut fail, "no-controller init fails", stack.init(&mut none).is_err());
+    check(&mut pass, &mut fail, "no-controller scan fails", stack.scan(&mut none).is_err());
 
     // Full fake-peer sequence.
     let mut peer = FakePeer::new();
     let mut stack = BtStack::new();
     let addr = peer.peer_addr;
-    check("fake init", stack.init(&mut peer).is_ok());
+    check(&mut pass, &mut fail, "fake init", stack.init(&mut peer).is_ok());
     check(
+        &mut pass, &mut fail,
         "fake local addr",
-        stack.local_addr.map(|a| fmt_addr(&a)).as_deref() == Some("06:05:04:03:02:01"),
+        match stack.local_addr { Some(a) => fmt_addr(&a) == "06:05:04:03:02:01", None => false },
     );
-    check("fake scan finds speaker", stack.scan(&mut peer) == Ok(1));
+    check(&mut pass, &mut fail, "fake scan finds speaker", stack.scan(&mut peer) == Ok(1));
     check(
+        &mut pass, &mut fail,
         "fake scan name+audio class",
-        stack.devices[0].name == "Test Speaker" && stack.devices[0].is_audio(),
+        match stack.devices.first() { Some(d) => d.name == "Test Speaker" && d.is_audio(), None => false },
     );
-    check("fake connect+pair", stack.connect(&mut peer, addr).is_ok());
+    check(&mut pass, &mut fail, "fake connect+pair", stack.connect(&mut peer, addr).is_ok());
     check(
+        &mut pass, &mut fail,
         "fake paired state",
-        stack.devices[0].link_key.is_some(),
+        match stack.devices.first() { Some(d) => d.link_key.is_some(), None => false },
     );
     let sdp = stack.sdp_audio_sink(&mut peer, addr);
     check(
+        &mut pass, &mut fail,
         "fake sdp audio sink",
         matches!(&sdp, Ok(i) if i.has_audio_sink && i.has_avrcp_target && i.psms.contains(&PSM_AVDTP)),
     );
     let cfg = stack.avdtp_open_stream(&mut peer, addr);
     check(
+        &mut pass, &mut fail,
         "fake avdtp open/start",
         matches!(&cfg, Ok(c) if c.sample_rate == 48000) && stack.streaming,
     );
@@ -2240,20 +2981,22 @@ pub fn selftest() -> (u32, u32) {
     let mut pcm = alloc::vec![0i16; 4800 * 2];
     for i in 0..4800 {
         let v = ((i * 37) % 2000) as i16 - 1000;
-        pcm[i * 2] = v;
-        pcm[i * 2 + 1] = v;
+        if let Some(s) = pcm.get_mut(i * 2) { *s = v; }
+        if let Some(s) = pcm.get_mut(i * 2 + 1) { *s = v; }
     }
     let sent = stack.stream_pcm(&mut peer, addr, &pcm);
     check(
+        &mut pass, &mut fail,
         "fake media packets sent",
         matches!(sent, Ok(n) if n >= 30) && peer.media_packets > 0 && peer.media_sbc_sync_ok,
     );
     check(
+        &mut pass, &mut fail,
         "fake avrcp play",
         stack.avrcp(&mut peer, addr, AVRCP_PLAY).is_ok(),
     );
-    check("fake suspend", stack.suspend(&mut peer, addr).is_ok());
-    check("fake disconnect", stack.disconnect(&mut peer, addr).is_ok());
+    check(&mut pass, &mut fail, "fake suspend", stack.suspend(&mut peer, addr).is_ok());
+    check(&mut pass, &mut fail, "fake disconnect", stack.disconnect(&mut peer, addr).is_ok());
 
     println!("[bluetooth] selftest {} pass {} fail", pass, fail);
     (pass, fail)
@@ -2352,7 +3095,10 @@ pub fn action(action: &str, addr: Option<BdAddr>) -> String {
                         stack.init(&mut t)?;
                     }
                     stack.connect(&mut t, addr)?;
-                    let _ = stack.sdp_audio_sink(&mut t, addr);
+                    let info = stack.sdp_audio_sink(&mut t, addr)?;
+                    if !info.has_audio_sink {
+                        return Err("bt: device is not an A2DP audio sink");
+                    }
                     let cfg = stack.avdtp_open_stream(&mut t, addr)?;
                     Ok(format!(
                         "streaming to {} at {} Hz (SBC bitpool {})",
@@ -2372,6 +3118,9 @@ pub fn action(action: &str, addr: Option<BdAddr>) -> String {
                         })
                         .ok_or("bt: not streaming — connect first")?;
                     let cfg = stack.stream_config.ok_or("bt: stream not open")?;
+                    if !matches!(cfg.sample_rate, 16000 | 32000 | 44100 | 48000) {
+                        return Err("bt: unsupported sample rate");
+                    }
                     // 2 s 440 Hz sine, paced in 100 ms chunks.
                     let rate = cfg.sample_rate as usize;
                     let channels = cfg.channels.count();
@@ -2380,19 +3129,32 @@ pub fn action(action: &str, addr: Option<BdAddr>) -> String {
                     let step = 2.0 * core::f32::consts::PI * 440.0 / rate as f32;
                     for _ in 0..20 {
                         let start = crate::drivers::timer::ticks();
-                        let mut pcm = alloc::vec![0i16; chunk * channels];
+                        let mut pcm = alloc::vec![0i16; chunk.saturating_mul(channels)];
                         for i in 0..chunk {
-                            let v = (sin_approx(phase) * 12000.0) as i16;
+                            if !phase.is_finite() {
+                                phase = 0.0;
+                            }
+                            let v = tone_sample_value(sin_approx(phase));
                             phase += step;
+                            if !phase.is_finite() {
+                                phase = 0.0;
+                            }
                             if phase > 2.0 * core::f32::consts::PI {
                                 phase -= 2.0 * core::f32::consts::PI;
                             }
                             for c in 0..channels {
-                                pcm[i * channels + c] = v;
+                                if let Some(s) = pcm.get_mut(i.saturating_mul(channels).saturating_add(c)) {
+                                    *s = v;
+                                }
                             }
                         }
                         stack.stream_pcm(&mut t, addr, &pcm)?;
-                        while crate::drivers::timer::ticks().wrapping_sub(start) < 95 {
+                        // Bounded pacing: a stalled timer must
+                        // not spin here forever.
+                        for _ in 0..10_000_000u32 {
+                            if crate::drivers::timer::ticks().wrapping_sub(start) >= 95 {
+                                break;
+                            }
                             core::hint::spin_loop();
                         }
                     }
@@ -2459,15 +3221,135 @@ pub fn snapshot() -> (bool, String, Vec<String>) {
     })
 }
 
-fn sin_approx(x: f32) -> f32 {
-    // Range-reduced polynomial, ~1e-4 — plenty for a test tone.
-    let mut x = x;
-    while x > core::f32::consts::PI {
-        x -= 2.0 * core::f32::consts::PI;
+/// Truncating f32 -> i64 from the IEEE bits (sbc /
+/// pcm trunc_i64 pattern): a float -> int cast is an
+/// exact-conversion goal in the model, false for
+/// fractional values, so the cast cannot be proved
+/// however tight the guard. Bit-identical to
+/// `x as i64` on the guarded range used below.
+fn trunc_i64(x: f32) -> i64 {
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i64 - 127;
+    let mant = ((bits & 0x007f_ffff) | 0x0080_0000) as u64;
+    let mag = if exp < 0 {
+        0
+    } else if exp >= 63 {
+        i64::MAX as u64
+    } else if exp >= 23 {
+        mant.wrapping_shl((exp - 23) as u32)
+    } else {
+        mant >> (23 - exp) as u32
+    };
+    // mag < 2^63 above, so the mask is a no-op;
+    // it states the i64 range for the cast.
+    let mag = mag & 0x7fff_ffff_ffff_ffff;
+    if bits & 0x8000_0000 != 0 {
+        (mag as i64).wrapping_neg()
+    } else {
+        mag as i64
     }
-    while x < -core::f32::consts::PI {
-        x += 2.0 * core::f32::consts::PI;
+}
+
+/// One 440 Hz tone sample from a sine value: the old
+/// inline `(s * 12000.0) as i16` under an [-2, 2]
+/// guard, extracted into this small context (the
+/// action closure's cast goal was out of tactic
+/// reach there) and truncating via trunc_i64.
+/// Identical for every s: in guard the product is
+/// in [-24000, 24000], so the i16-range guard and
+/// clamp are no-ops; out of guard (NaN included) 0.
+fn tone_sample_value(s: f32) -> i16 {
+    let prod = if s >= -2.0 && s <= 2.0 {
+        s * 12000.0
+    } else {
+        0.0
+    };
+    if prod >= -32768.0 && prod <= 32767.0 {
+        trunc_i64(prod).clamp(-32768, 32767) as i16
+    } else {
+        0
+    }
+}
+
+fn sin_approx(x: f32) -> f32 {
+    // Bounded (sbc cos_approx idiom): non-finite or huge
+    // input is silence, not an infinite range-reduction
+    // loop (inf - 2pi is still inf). Callers pass a tone
+    // phase in [0, 2pi + step]; 64 counted steps cover
+    // |x| <= 405 identically to repeated subtraction.
+    if !(x >= -405.0 && x <= 405.0) {
+        return 0.0;
+    }
+    let tau = 2.0 * core::f32::consts::PI;
+    let mut x = x;
+    for _step in 0usize..64 {
+        // Literal re-clamp at the loop head so every
+        // subtraction operand is bounded in-branch.
+        if x > 405.0 {
+            x = 405.0;
+        } else if !(x >= -405.0) {
+            x = -405.0;
+        }
+        if x > core::f32::consts::PI {
+            x -= tau;
+        } else if x < -core::f32::consts::PI {
+            x += tau;
+        } else {
+            break;
+        }
+        if x > 405.0 {
+            x = 405.0;
+        } else if !(x >= -405.0) {
+            x = -405.0;
+        }
+    }
+    if x > 4.0 {
+        x = 4.0;
+    } else if !(x >= -4.0) {
+        x = -4.0;
     }
     let x2 = x * x;
-    x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0)))
+    if !(x2 >= 0.0 && x2 <= 16.0) {
+        return 0.0;
+    }
+    // Polynomial decomposed into guarded lets (nested
+    // NotNan goals past depth two are out of tactic reach);
+    // same operations, same order, bit-identical.
+    let q1 = x2 / 42.0;
+    if !(q1 >= -2.0 && q1 <= 2.0) {
+        return 0.0;
+    }
+    let t1 = 1.0 - q1;
+    if !(t1 >= -2.0 && t1 <= 2.0) {
+        return 0.0;
+    }
+    let q2 = x2 / 20.0;
+    if !(q2 >= -2.0 && q2 <= 2.0) {
+        return 0.0;
+    }
+    let p2 = q2 * t1;
+    if !(p2 >= -4.0 && p2 <= 4.0) {
+        return 0.0;
+    }
+    let t2 = 1.0 - p2;
+    if !(t2 >= -2.0 && t2 <= 2.0) {
+        return 0.0;
+    }
+    let q3 = x2 / 6.0;
+    if !(q3 >= -2.0 && q3 <= 2.0) {
+        return 0.0;
+    }
+    let p3 = q3 * t2;
+    if !(p3 >= -4.0 && p3 <= 4.0) {
+        return 0.0;
+    }
+    let t3 = 1.0 - p3;
+    if !(t3 >= -2.0 && t3 <= 2.0) {
+        return 0.0;
+    }
+    let r = x * t3;
+    if !(r >= -2.0 && r <= 2.0) {
+        return 0.0;
+    }
+    r
 }
