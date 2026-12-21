@@ -1,0 +1,682 @@
+//! Host regression tests, Rattle round 36 video slice
+//! (r36l log: 1 error -- take_audio's 6 goals
+//! (overflow_sub dropped/adv/avail, not_nan_mul
+//! gain/sample, overflow_add base+c) shaped with
+//! saturating subtractions/index and fmul_or_zero
+//! (exact IEEE product except NaN -> 0, preserving
+//! NaN-volume/muted silence); identity reachable,
+//! boundary + seeded checks below. r36k log:
+//! 2 errors -- ms_to_sample ensures
+//! `0 ≤ result` on i64 typed the literal ℕ against
+//! ℤ; result now u64 clamped to i64::MAX with
+//! ensures result <= i64::MAX in the Rattle mirror,
+//! callers cast back exact, values unchanged;
+//! boundary + seeded checks below pin that against
+//! the old i64 saturating_mul oracle. r36i log: 12
+//! errors -- 2 `<=` scope in that ensures, 10
+//! tactic-goal functions).
+//! GUID 60a11320-94d2-55df-8254-3f4bed46a428.
+//!
+//! Bugs verified pre-fix (new differential checks
+//! failed 3/5, 60/63; LenaOS source identical
+//! bodies), fixed in kernel/src/common/browser/video.rs
+//! and mirrored in LenaOS-Rattle components/video:
+//!  - crafted TimestampScale (u64::MAX) with a
+//!    negative block timestamp drove the Opus
+//!    timeline gap subtraction past i64::MIN: it
+//!    wrapped to a huge positive gap and PLC-
+//!    concealed 480,000 capped frames for a packet
+//!    in the past. Timeline subtractions saturate.
+//!  - controls_hit with an infinite click x on an
+//!    infinite box sought to 0 through inf/inf;
+//!    bounded fsub/fdiv make it None (NaN-box
+//!    PlayPause pin kept).
+//!  - seek_fraction exact-cast goals: both sides
+//!    now shift below 2^24 before the f32 casts
+//!    (ratio error under 2^-23 relative, never
+//!    rounds a before-end position to 1).
+//! Plus shaping with no reachable behaviour change:
+//! bounded float helpers (vorbis resampler phase/
+//! interpolation, controls geometry), PLC channel
+//! normalisation to the decoder's 1..=2 stride,
+//! saturating FEC/PLC indices, keyframe/decode/
+//! show index guards, poll tick range-check.
+//! Full differential (68 checks) in LenaOS-Rattle
+//! components/video/tests/differential.rs.
+//!   rustc -O --edition 2021 \
+//!     tests/rattle_round36_video_host_test.rs -o /tmp/r36video
+//!   /tmp/r36video
+//! (No overflow-checks: the vp8 sibling loop filter
+//! overflows under them on the fixture key frame --
+//! pre-existing, outside this slice.)
+extern crate alloc;
+mod browser {
+    pub mod image {
+        use alloc::vec::Vec;
+        pub struct Image {
+            pub width: u32,
+            pub height: u32,
+            pub pixels: Vec<u32>,
+            pub intrinsic_width: Option<f32>,
+            pub intrinsic_height: Option<f32>,
+            pub intrinsic_ratio: Option<f32>,
+            pub svg_meet: bool,
+        }
+        impl core::fmt::Debug for Image {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                write!(f, "Image({}x{})", self.width, self.height)
+            }
+        }
+        pub(crate) fn check_dims(w: u32, h: u32) -> Result<(), &'static str> {
+            if w == 0 || h == 0 || w > 4096 || h > 4096 {
+                return Err("image dimensions out of range");
+            }
+            if (w as usize).saturating_mul(h as usize) > 1_048_576 {
+                return Err("image too large");
+            }
+            Ok(())
+        }
+        pub(crate) fn decode_vp8l_sized(_d: &[u8], _w: u32, _h: u32)
+            -> Result<Image, &'static str> { Err("vp8l not in host harness") }
+    }
+    #[path = "../../kernel/src/common/browser/vp8.rs"] pub mod vp8;
+    #[path = "../../kernel/src/common/browser/webm.rs"] pub mod webm;
+    #[path = "../../kernel/src/common/browser/opus.rs"] pub mod opus;
+    #[path = "../../kernel/src/common/browser/opus_range.rs"] pub mod opus_range;
+    #[path = "../../kernel/src/common/browser/opus_celt_alloc.rs"] pub mod opus_celt_alloc;
+    #[path = "../../kernel/src/common/browser/opus_celt_energy.rs"] pub mod opus_celt_energy;
+    #[path = "../../kernel/src/common/browser/opus_celt_pvq.rs"] pub mod opus_celt_pvq;
+    #[path = "../../kernel/src/common/browser/opus_celt_rate.rs"] pub mod opus_celt_rate;
+    #[path = "../../kernel/src/common/browser/imdct_fft.rs"] pub mod imdct_fft;
+    #[path = "../../kernel/src/common/browser/opus_celt_synth.rs"] pub mod opus_celt_synth;
+    #[path = "../../kernel/src/common/browser/opus_silk.rs"] pub mod opus_silk;
+    #[path = "../../kernel/src/common/browser/opus_silk_synth.rs"] pub mod opus_silk_synth;
+    #[path = "../../kernel/src/common/browser/opus_hybrid.rs"] pub mod opus_hybrid;
+    #[path = "../../kernel/src/common/browser/vorbis.rs"] pub mod vorbis;
+    #[path = "../../kernel/src/common/browser/video.rs"] pub mod video;
+}
+use browser::video::{controls_hit, seek_fraction, ControlHit, PlayState, VideoPlayer};
+static mut PASS: u32 = 0;
+static mut FAIL: u32 = 0;
+macro_rules! check {
+    ($name:expr, $cond:expr) => {
+        if $cond { unsafe { PASS += 1 } } else {
+            unsafe { FAIL += 1 }
+            println!("FAIL {}", $name);
+        }
+    };
+}
+fn el(id: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut v = id.to_vec();
+    let n = payload.len();
+    if n < 127 { v.push(0x80 | n as u8); }
+    else if n < 16383 { v.extend((0x4000 | n as u16).to_be_bytes()); }
+    else { v.extend((0x200000 | n as u32).to_be_bytes()[1..].iter()); }
+    v.extend(payload); v
+}
+fn uint_el(id: &[u8], val: u64) -> Vec<u8> {
+    let b = val.to_be_bytes();
+    let s = b.iter().position(|&x| x != 0).unwrap_or(7);
+    el(id, &b[s..])
+}
+fn track(num: u64, typ: u64, codec: &str, priv_: Option<&[u8]>, w: u64, h: u64) -> Vec<u8> {
+    let mut p = uint_el(&[0xD7], num);
+    p.extend(uint_el(&[0x83], typ));
+    p.extend(el(&[0x86], codec.as_bytes()));
+    if let Some(pr) = priv_ { p.extend(el(&[0x63, 0xA2], pr)); }
+    if typ == 1 {
+        let mut v = uint_el(&[0xB0], w); v.extend(uint_el(&[0xBA], h));
+        p.extend(el(&[0xE0], &v));
+    }
+    el(&[0xAE], &p)
+}
+fn block(track: u8, ts: i16, flags: u8, payload: &[u8]) -> Vec<u8> {
+    let mut p = vec![0x80 | track];
+    p.extend(ts.to_be_bytes()); p.push(flags); p.extend(payload);
+    el(&[0xA3], &p)
+}
+fn make(duration_ms: Option<f64>, tracks: Vec<Vec<u8>>, cluster_ts: u64, blocks: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut f = el(&[0x1A,0x45,0xDF,0xA3], &el(&[0x42,0x82], b"webm"));
+    let mut seg = Vec::new();
+    if let Some(d) = duration_ms {
+        seg.extend(el(&[0x15,0x49,0xA9,0x66], &el(&[0x44,0x89], &d.to_be_bytes())));
+    }
+    let mut tr = Vec::new(); for t in tracks { tr.extend(t); }
+    seg.extend(el(&[0x16,0x54,0xAE,0x6B], &tr));
+    let mut cl = uint_el(&[0xE7], cluster_ts);
+    for b in blocks { cl.extend(b); }
+    seg.extend(el(&[0x1F,0x43,0xB6,0x75], &cl));
+    f.extend(el(&[0x18,0x53,0x80,0x67], &seg)); f
+}
+
+fn make_scaled(scale: u64, duration_ms: f64, tracks: Vec<Vec<u8>>,
+               blocks: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut f = el(&[0x1A,0x45,0xDF,0xA3], &el(&[0x42,0x82], b"webm"));
+    let mut seg = Vec::new();
+    let mut info = uint_el(&[0x2A,0xD7,0xB1], scale);
+    info.extend(el(&[0x44,0x89], &duration_ms.to_be_bytes()));
+    seg.extend(el(&[0x15,0x49,0xA9,0x66], &info));
+    let mut tr = Vec::new(); for t in tracks { tr.extend(t); }
+    seg.extend(el(&[0x16,0x54,0xAE,0x6B], &tr));
+    let mut cl = uint_el(&[0xE7], 0);
+    for b in blocks { cl.extend(b); }
+    seg.extend(el(&[0x1F,0x43,0xB6,0x75], &cl));
+    f.extend(el(&[0x18,0x53,0x80,0x67], &seg)); f
+}
+fn vtrack(w: u64, h: u64) -> Vec<u8> { track(1, 1, "V_VP8", None, w, h) }
+fn opus_head(channels: u8, pre_skip: u16, gain_q8: i16) -> Vec<u8> {
+    let mut v = b"OpusHead".to_vec();
+    v.push(1); v.push(channels);
+    v.extend(pre_skip.to_le_bytes());
+    v.extend(48000u32.to_le_bytes());
+    v.extend(gain_q8.to_le_bytes());
+    v.push(0); v
+}
+fn pkt(cfg: u8, stereo: bool, fill: u8, len: usize) -> Vec<u8> {
+    let mut v = vec![(cfg << 3) | if stereo { 4 } else { 0 }];
+    v.extend(vec![fill; len]); v
+}
+struct BW { bytes: Vec<u8>, pos: usize }
+impl BW {
+    fn new() -> Self { BW { bytes: Vec::new(), pos: 0 } }
+    fn w(&mut self, val: u32, bits: u32) {
+        for i in 0..bits {
+            let p = self.pos + i as usize;
+            if p / 8 >= self.bytes.len() { self.bytes.push(0); }
+            if (val >> i) & 1 == 1 { self.bytes[p / 8] |= 1 << (p % 8); }
+        }
+        self.pos += bits as usize;
+    }
+    fn bytes(mut self) -> Vec<u8> { if self.bytes.is_empty() { self.bytes.push(0); } self.bytes }
+}
+fn vorbis_private(rate: u32) -> Vec<u8> {
+    let mut id = vec![1u8]; id.extend(b"vorbis");
+    id.extend(0u32.to_le_bytes()); id.push(1);
+    id.extend(rate.to_le_bytes());
+    id.extend(128000i32.to_le_bytes()); id.extend(96000i32.to_le_bytes());
+    id.extend((-1i32).to_le_bytes()); id.push((6 << 4) | 6); id.push(1);
+    let mut cm = vec![3u8]; cm.extend(b"vorbis");
+    cm.extend(4u32.to_le_bytes()); cm.extend(b"test");
+    cm.extend(0u32.to_le_bytes()); cm.push(1);
+    let mut bw = BW::new();
+    bw.w(5, 8); for b in b"vorbis" { bw.w(*b as u32, 8); }
+    bw.w(0, 8); bw.w(0x56_43_42, 24); bw.w(1, 16); bw.w(1, 24);
+    bw.w(0, 1); bw.w(0, 1); bw.w(0, 5); bw.w(2, 4);
+    bw.w((788 << 21) | 1, 32); bw.w(788 << 21, 32);
+    bw.w(0, 4); bw.w(0, 1); bw.w(0, 1);
+    bw.w(0, 6); bw.w(0, 16);
+    bw.w(0, 6); bw.w(1, 16); bw.w(0, 5); bw.w(0, 2); bw.w(5, 4);
+    bw.w(0, 6); bw.w(1, 16); bw.w(0, 24); bw.w(32, 24); bw.w(31, 24);
+    bw.w(0, 6); bw.w(0, 8); bw.w(1, 3); bw.w(0, 1); bw.w(0, 8);
+    bw.w(0, 6); bw.w(0, 16); bw.w(0, 1); bw.w(0, 1); bw.w(0, 2);
+    bw.w(0, 8); bw.w(0, 8); bw.w(0, 8);
+    bw.w(0, 6); bw.w(0, 1); bw.w(0, 16); bw.w(0, 16); bw.w(0, 8);
+    bw.w(1, 1);
+    let setup = bw.bytes();
+    let mut v = vec![2u8];
+    for part in [&id, &cm] {
+        let mut n = part.len();
+        while n >= 255 { v.push(255); n -= 255; }
+        v.push(n as u8);
+    }
+    v.extend(&id); v.extend(&cm); v.extend(&setup); v
+}
+fn vorbis_packet() -> Vec<u8> { vec![0u8] }
+
+const FRAME0: &[u8] = &[
+    0x50,0x25,0x00,0x9d,0x01,0x2a,0x40,0x00,0x30,0x00,0x00,0x47,0x08,0x85,0x85,0x88,
+    0x85,0x84,0x88,0x02,0x02,0x02,0x75,0xba,0x24,0xca,0x7e,0x03,0xf8,0x75,0xfb,0x2f,
+    0xfe,0x6b,0xe4,0x26,0x84,0xfc,0x7b,0xee,0x87,0xec,0x97,0xf6,0xbc,0xb0,0x9e,0x09,
+    0xfe,0x75,0xfc,0x53,0xf5,0xd3,0xfa,0xd7,0xb8,0x1f,0xe9,0x3f,0x89,0xbd,0x80,0x3f,
+    0xdf,0x3f,0x94,0xff,0x80,0xfc,0x4f,0xe0,0x03,0xfc,0x4b,0xf8,0xd7,0xf2,0xcf,0xe5,
+    0x7e,0xea,0x7f,0xc0,0x7f,0x9f,0x7f,0x92,0xec,0x01,0xfe,0x53,0xfc,0x7b,0xd5,0x47,
+    0xf8,0xa7,0x58,0x0f,0xf2,0xff,0xe8,0xde,0x83,0x1f,0xd7,0xff,0xba,0x7d,0xff,0xfe,
+    0x02,0xfe,0xa7,0xff,0x84,0xff,0x57,0xf0,0x03,0xfc,0xdf,0xf9,0x37,0xde,0x97,0xef,
+    0xff,0x28,0x0f,0x70,0x7f,0x4a,0xff,0x80,0xfe,0x19,0xf7,0xc5,0xfd,0x8b,0xa1,0x07,
+    0xae,0x3e,0xa5,0xee,0x02,0xfe,0x4b,0xf8,0x57,0xe1,0x21,0xe6,0x1f,0x86,0x3f,0x93,
+    0x9e,0xfb,0xff,0x2f,0xfc,0x39,0xfc,0x80,0xe3,0x03,0xfc,0x3b,0xf2,0x13,0xf2,0xd7,
+    0x2e,0x1f,0x74,0x07,0xf0,0x07,0xdc,0x07,0xfa,0x87,0xe5,0x1f,0xaa,0x07,0xf5,0x5e,
+    0x40,0x6f,0xe0,0x3f,0xd5,0x7f,0x93,0xfe,0xca,0x7b,0x2b,0x7e,0xe5,0xfc,0xf7,0xf9,
+    0xb7,0xf9,0xdf,0xea,0x3e,0xd8,0xbe,0x01,0xfe,0xe1,0xf9,0x57,0xf4,0x09,0xfc,0x87,
+    0xf8,0xdf,0xf4,0x6f,0xe7,0x1f,0xda,0xbf,0xca,0xff,0x46,0xff,0xff,0xff,0x47,0xec,
+    0xaf,0xa9,0x63,0xf4,0x7f,0xda,0xfd,0xd8,0x85,0x5f,0x4a,0x81,0xa5,0xfa,0x58,0xe7,
+    0x43,0x26,0x29,0xee,0x88,0x30,0x35,0xcf,0x8a,0xa5,0xbe,0x9e,0x5f,0x24,0x47,0xda,
+    0x1a,0xc8,0x7a,0x6f,0xfe,0x78,0xf5,0x91,0x30,0xb7,0xa0,0x23,0x26,0xe7,0xe4,0x24,
+    0x8a,0x8e,0xbf,0x44,0xfc,0x89,0x0f,0x73,0x0c,0xb1,0x42,0x80,0x1b,0x7b,0x56,0xa1,
+    0xd2,0x03,0x78,0x00,0xfe,0xcb,0x75,0xb1,0xc3,0xf7,0x71,0xa7,0xd3,0xcc,0x52,0xf7,
+    0xaa,0x4c,0xed,0x2e,0xe8,0x2d,0x3c,0x77,0x67,0x1b,0xbd,0x34,0x0c,0xf0,0x86,0xc1,
+    0xcf,0xeb,0xc3,0xe4,0x3b,0x39,0x5a,0x05,0x60,0x1c,0x65,0xe7,0x28,0x31,0xcb,0xeb,
+    0x83,0x73,0x3f,0xf0,0x74,0x0a,0x9e,0xb3,0xb1,0xc6,0xed,0x75,0x7d,0x1e,0xe3,0xaa,
+    0xaf,0x8f,0x6c,0xae,0x66,0x73,0x0c,0x74,0x58,0x42,0xf9,0xbe,0x39,0xf5,0x5d,0x3f,
+    0xfd,0x54,0x13,0x47,0x1d,0xb4,0xac,0xe6,0x88,0x6a,0x65,0x97,0x1c,0xec,0x8b,0xe1,
+    0x3f,0x30,0x07,0x57,0xf3,0x59,0x1e,0x57,0xcf,0xa7,0x2c,0xa9,0x31,0x5f,0x9a,0x6c,
+    0x53,0x75,0x29,0x3b,0xa1,0x5a,0x97,0x1c,0xf5,0xd9,0xb2,0xe5,0x01,0x2a,0x83,0x29,
+    0xd6,0xd6,0x65,0x0d,0x92,0x7f,0xff,0xf4,0xbf,0xb4,0x20,0xd9,0x48,0x64,0xe9,0x1b,
+    0x08,0x13,0x2e,0x4f,0xd8,0x2a,0x68,0x4c,0xde,0x5b,0x81,0xee,0xf6,0xd2,0xb6,0x29,
+    0xfa,0x46,0xbf,0xfe,0x7f,0x3d,0xaa,0x3a,0xee,0xfc,0xd1,0x20,0xcd,0xf9,0x8e,0x50,
+    0x11,0x5c,0xd7,0x90,0x83,0x1f,0xfd,0x93,0xb8,0x42,0x74,0xd9,0x51,0x56,0x7f,0xbc,
+    0xba,0x7e,0x41,0xd1,0x49,0x3c,0xf6,0x2f,0x65,0xb0,0x66,0xba,0x84,0x5f,0x75,0xd9,
+    0x62,0xdf,0xf3,0x41,0x5f,0x91,0xbc,0x15,0xaf,0x2e,0x7d,0x5b,0x2b,0x73,0xfe,0x6b,
+    0x63,0x41,0x0d,0xe2,0x8b,0x45,0xac,0xa5,0x31,0x59,0x3e,0xb7,0xd2,0xc0,0x1b,0xe9,
+    0xf9,0x3b,0x0e,0xf0,0xbe,0x71,0x4b,0xad,0xfb,0x84,0xf8,0xf2,0x3a,0xce,0xd8,0x3e,
+    0xf4,0xc0,0xce,0xb9,0xd9,0xff,0xfc,0xd6,0x7e,0x30,0xfd,0xe6,0x5a,0xd0,0xe9,0xbc,
+    0x1c,0xba,0x2f,0x0e,0x8a,0x69,0x31,0xcf,0xe6,0x87,0x5c,0xdb,0xbd,0x7f,0x18,0x39,
+    0xb6,0x87,0x40,0x33,0xbf,0xe5,0x0b,0xe7,0xf0,0x28,0xe6,0xaa,0x62,0x47,0xf9,0x00,
+    0x53,0xd4,0xac,0xd8,0x39,0x1b,0x85,0xfd,0x2c,0xf4,0xfa,0xe4,0xae,0xc8,0x77,0x4f,
+    0xac,0x6b,0x9d,0x92,0xe8,0x3c,0xa3,0xff,0x5a,0xf2,0xd6,0x0a,0xe2,0x02,0x10,0xe6,
+    0x8b,0xbf,0x0b,0x0c,0xde,0x09,0x63,0x38,0xec,0x97,0x48,0x69,0x84,0xb0,0x80,0xc9,
+    0xe9,0x14,0xaf,0xb0,0xbf,0xf5,0xae,0x5c,0xdc,0xc9,0x43,0x7e,0xe1,0xda,0x45,0x01,
+    0x9c,0xe0,0xe0,0xc1,0x68,0x5f,0xb5,0x83,0xbf,0xff,0x38,0xdb,0x8f,0xff,0xe6,0x70,
+    0x55,0x16,0xb5,0x8b,0xc0,0x26,0xaf,0xd3,0xa5,0x69,0xf9,0x65,0xa0,0x34,0x55,0xbb,
+    0xd9,0x53,0x6f,0xe6,0x4c,0x7e,0xb7,0x95,0xb2,0x52,0x53,0x1a,0xf1,0xff,0xa4,0x6b,
+    0xad,0x7f,0x9c,0xbb,0x3f,0x84,0x21,0x25,0xea,0x92,0x1f,0xfc,0x01,0x86,0xd8,0xd8,
+    0x6e,0x68,0x96,0x4e,0x8f,0xe3,0xc1,0x85,0xdc,0x71,0xff,0xba,0x50,0x4e,0xba,0xef,
+    0x3a,0x2f,0xc6,0x0a,0x6b,0x2e,0x11,0x6a,0x80,0xda,0xee,0xb6,0x14,0xee,0x44,0x15,
+    0xcf,0x36,0xf4,0xea,0xf6,0xd6,0x9f,0xf0,0xb0,0x38,0x60,0xa1,0xc6,0x0f,0x3a,0xac,
+    0x36,0x13,0x20,0xc6,0x08,0x3b,0xef,0xcc,0x56,0x68,0x7c,0x6b,0xe4,0xc3,0x3e,0x7b,
+    0x4a,0x30,0x7d,0x5b,0x49,0xa4,0x5d,0xfa,0x5e,0xaf,0xce,0xa7,0x78,0xf0,0xa9,0x55,
+    0x36,0x82,0x57,0x85,0x1c,0x3e,0xcb,0xf1,0x32,0x45,0x44,0x4e,0xad,0x7e,0x8b,0xa2,
+    0xb9,0x96,0xcd,0xdd,0xbf,0x58,0xe4,0x6f,0xff,0xe4,0x53,0xe2,0x48,0x2f,0x1f,0x69,
+    0xe9,0xf0,0xdd,0x33,0xf6,0xc2,0x8c,0x20,0xa1,0x29,0x20,0x4d,0x52,0x67,0x07,0xe9,
+    0x5f,0x8a,0xa4,0x87,0xe3,0x2b,0x08,0x81,0xee,0xe8,0xf3,0x10,0x56,0xb6,0xa0,0x2f,
+    0x46,0xad,0x86,0xff,0xee,0xc3,0xa7,0xff,0xe3,0xc8,0x0f,0xff,0xb0,0xac,0xe9,0x11,
+    0x44,0x2a,0xb1,0xf4,0xf5,0x60,0x66,0x0f,0xd3,0xd5,0x9f,0xb1,0x66,0x7f,0xfb,0xc7,
+    0x1c,0x1c,0xc0,0xcd,0x48,0xc2,0xfe,0xa1,0x99,0x55,0x78,0xd2,0x23,0xde,0x10,0x87,
+    0x17,0x42,0x66,0x49,0x5c,0x99,0xee,0xba,0x97,0x38,0x0c,0x08,0x41,0x8a,0xe8,0xce,
+    0xc9,0x83,0xa1,0x61,0x9f,0x0d,0xff,0xff,0x9d,0xbb,0x8b,0x76,0x0e,0x06,0xf0,0xe7,
+    0x14,0xc2,0xd8,0xc0,0xc4,0x9c,0xaa,0xf4,0xf7,0xfd,0xbe,0xb9,0xba,0xeb,0x54,0x16,
+    0xe7,0x01,0xe1,0x38,0xc3,0xab,0x09,0x2b,0x27,0x2b,0x66,0xf7,0x5d,0x4f,0x16,0x00,
+    0x2c,0x06,0x1d,0x5e,0xc1,0x6f,0x66,0xb7,0xe0,0xea,0xbb,0x2a,0x9a,0x42,0x0f,0xca,
+    0x12,0xe7,0x19,0x86,0x54,0xee,0x3b,0x7a,0x44,0x2b,0x54,0x7f,0xfd,0xd3,0x31,0x50,
+    0x67,0x39,0xa5,0xf3,0xc9,0x2e,0x91,0x94,0x7f,0xfc,0xdd,0x72,0x11,0x0f,0x13,0x07,
+    0x96,0xbf,0xa0,0xd8,0xab,0x87,0x14,0x92,0x6a,0x94,0x56,0xce,0xba,0xc6,0x90,0x2b,
+    0x5a,0xcc,0x5e,0x5a,0xc7,0x13,0x4e,0x55,0xb8,0xc4,0x9c,0xd1,0x49,0x58,0xfd,0x63,
+    0x9d,0xf1,0x20,0x4d,0x54,0xda,0x7f,0xfb,0x09,0x2e,0xf9,0x95,0x6d,0xe4,0xc9,0xfa,
+    0xd6,0xdf,0x5a,0x22,0x95,0x01,0x21,0x0d,0x42,0x93,0xbb,0xda,0xd6,0x85,0xa7,0xf6,
+    0x22,0xd6,0x88,0xad,0x72,0xa7,0xee,0x8b,0x4f,0xcd,0x11,0x91,0x69,0xa1,0x52,0xfe,
+    0x09,0x1e,0x12,0x1e,0x6e,0xf7,0xb8,0xbf,0x7f,0xe5,0x09,0x62,0x2f,0x06,0xdf,0x80,
+    0xde,0xb9,0xc0,0x7b,0x40,0xe3,0xbc,0x46,0xf5,0xa2,0x0b,0x41,0xfa,0xd2,0x31,0xd5,
+    0x77,0xc5,0xb6,0x5c,0xbe,0xb4,0x28,0xd3,0xe0,0x9a,0x93,0xa1,0xee,0x56,0x8b,0xae,
+    0x2d,0xd6,0x25,0xf3,0xad,0x69,0xc2,0xa9,0xb9,0x05,0xb6,0x66,0xab,0x90,0x51,0x8e,
+    0x2c,0xd9,0x98,0x83,0x96,0x97,0xcf,0x56,0xfb,0x5c,0xa2,0xa8,0x23,0x64,0xd4,0x74,
+    0x05,0xea,0x7f,0xe1,0x60,0x7a,0xea,0x80,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x02,0x1b,0x66,0x32,0xc2,0xbb,0xb6,0xf6,0xa4,0xa9,0x99,0x22,0xe2,0xae,0xed,0xbd,
+    0xa9,0x17,0x8c,0x9c,0xfa,0x90,0x64,0xb6,0x7a,0x74,0xa5,0x0b,0x7b,0x9e,0x0f,0xae,
+    0x83,0x40,0xb7,0x50,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x0d,0x78,0xea,
+    0xe0,0x78,0x1a,0xf1,0xd5,0xc0,0xf0,0x42,0x2e,0xb1,0x7c,0x17,0x21,0x08,0xba,0xc5,
+    0xf0,0x5c,0x87,0xff,0xcd,0x06,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x03,
+    0x70,0x69,0xb1,0x26,0x2d,0xa6,0xe0,0xd3,0x62,0x4c,0x5b,0x46,0x7d,0x8f,0x21,0xcf,
+    0x80,0xcf,0xb1,0xe4,0x39,0xf0,0x1f,0x4c,0x84,0x79,0x7a,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x01,0x17,0x69,0xc2,0x23,0x62,0x2e,0xd3,0x84,0x46,0xcf,
+    0xeb,0x0e,0x10,0xd4,0x35,0xfc,0x8f,0xeb,0x0e,0x10,0xd4,0x35,0xfc,0x80,0x00,0x00,
+    0x01,0xcb,0xaf,0xa0,0x44,0x8d,0x87,0xda,0x25,0xba,0x1b,0xfc,0x22,0xc4,0x20,0x00,
+    0x00,0x00,0x00,0x00,0x04,0x6b,0x7f,0x20,0xbf,0x91,0x6e,0xdc,0xb6,0x28,0x80,0x71,
+    0xa2,0x3d,0x61,0x06,0x34,0x30,0x05,0x50,0xb3,0xa4,0xe7,0x9b,0x86,0x03,0x02,0x30,
+    0x74,0x6a,0x67,0xb9,0xf6,0x5d,0xd6,0xbf,0x03,0x64,0xd4,0xc0,0x88,0x55,0xe4,0x7e,
+    0x2c,0x17,0x46,0x1d,0x66,0x64,0x78,0x92,0x5a,0x53,0xc1,0x93,0x00,0x00,0x00,0x02,
+    0x01,0x9c,0xb8,0x67,0x18,0x4e,0x93,0xd0,0xac,0x25,0x00,0x22,0xf4,0x00,0x00,0x00,
+    0x16,0xd1,0xab,0xac,0x51,0xad,0x0d,0x9e,0xdc,0xd2,0xc6,0xde,0x74,0x31,0xba,0xa8,
+    0x05,0x2e,0x97,0x18,0x60,0xfd,0x64,0x0f,0x63,0x62,0xf2,0xc9,0x76,0x1a,0x46,0x32,
+    0x21,0x91,0x67,0x54,0x1e,0x02,0xfb,0x91,0xb7,0x52,0xd0,0x00,0x00,0x00,0x0c,0x6c,
+    0x13,0xd8,0x9c,0x01,0xc5,0xfc,0x27,0xfa,0x00,0x00,0x00,0x00,0x00,0x00,0x9f,0x87,
+    0x37,0x11,0xd1,0xb1,0x20,0xbf,0x47,0x17,0xb6,0xd7,0x32,0xef,0x54,0x38,0x3d,0x0e,
+    0x37,0x5b,0xcd,0xa8,0xb2,0xb0,0x2f,0x64,0x0c,0xde,0x52,0x8b,0x55,0x8e,0x38,0x52,
+    0x32,0x2f,0x10,0x7a,0xab,0xa3,0xc6,0x3d,0x7f,0x00,0x00,0x00,0x01,0x00,0xce,0x5c,
+    0x33,0x8d,0x84,0xd2,0x75,0x80,0x00,0x64,0x00,0x00,0x04,0x67,0xa0,0x5a,0x4e,0xf9,
+    0x5a,0x0d,0xe9,0xb3,0x49,0x77,0x68,0x63,0x56,0x0a,0x00,0xb5,0xc4,0xf2,0x61,0xe9,
+    0x96,0xe3,0xde,0x9d,0x15,0xd1,0xab,0x62,0x38,0x23,0xca,0x5d,0x91,0x84,0xc1,0xa2,
+    0x19,0xa7,0xc4,0xae,0xe2,0x7c,0x3e,0x29,0x28,0x00,
+];
+fn opus_file(packets: Vec<(i16, Vec<u8>)>, head: Option<Vec<u8>>,
+             dur: f64) -> Vec<u8> {
+    let mut blocks = vec![block(1, 0, 0x80, FRAME0),
+                          block(1, 33, 0, FRAME0)];
+    for (ts, p) in &packets { blocks.push(block(2, *ts, 0x80, p)); }
+    make(Some(dur), vec![vtrack(64, 48),
+        track(2, 2, "A_OPUS", head.as_deref(), 0, 0)], 0, blocks)
+}
+fn opus_stream(n: i16, fill: u8) -> Vec<(i16, Vec<u8>)> {
+    (0..n).map(|i| (i * 20, pkt(13, false, fill, 100))).collect()
+}
+fn vorbis_file(rate: u32, n: i16, step: i16) -> Vec<u8> {
+    let priv_ = vorbis_private(rate);
+    let mut blocks = vec![block(1, 0, 0x80, FRAME0)];
+    for i in 0..n {
+        blocks.push(block(2, i * step, 0x80, &vorbis_packet()));
+    }
+    make(Some(1000.0), vec![vtrack(64, 48),
+        track(2, 2, "A_VORBIS", Some(&priv_), 0, 0)], 0, blocks)
+}
+
+
+fn main() {
+    check!("far-future packet pads only to target", {
+        let packets = vec![(0, pkt(13, false, 0, 100)),
+                           (10_000, pkt(13, false, 0, 100))];
+        let mut p = VideoPlayer::new(opus_file(packets,
+            Some(opus_head(1, 0, 0)), 20_000.0)).unwrap();
+        p.play(0);
+        let a = p.take_audio(0);
+        let first = a.len() == 23_040
+            && p.audio_stats.plc_comfort_frames == 2_880
+            && p.audio_stats.silence_frames == 7_680
+            && p.audio_stats.hybrid_packets == 1;
+        p.poll(10_000);
+        let b = p.take_audio(0);
+        first && b.len() == 1_920
+            && p.audio_stats.hybrid_packets == 2
+            && p.audio_stats.dropped_frames == 468_480
+    });
+    check!("late first audio pads only to target", {
+        let packets = vec![(500, pkt(13, false, 0, 100)),
+                           (520, pkt(13, false, 0, 100))];
+        let mut p = VideoPlayer::new(opus_file(packets,
+            Some(opus_head(1, 0, 0)), 2000.0)).unwrap();
+        p.play(0);
+        let a = p.take_audio(0);
+        a.len() == 23_040 && p.audio_stats.silence_frames == 11_520
+            && p.audio_stats.hybrid_packets == 0
+    });
+    check!("huge duration seek/poll/take saturates", {
+        let mut p = VideoPlayer::new(opus_file(opus_stream(5, 0),
+            Some(opus_head(1, 0, 0)), 1.0e30)).unwrap();
+        let dur_ok = p.duration_ms() == u64::MAX;
+        p.seek_ms(i64::MAX, 0);
+        let seek_ok = p.position_ms() == i64::MAX;
+        p.play(0);
+        dur_ok && seek_ok && p.take_audio(0).is_empty()
+    });
+    check!("poll tick extremes saturate and end", {
+        let mut p = VideoPlayer::new(opus_file(opus_stream(5, 0),
+            Some(opus_head(1, 0, 0)), 1.0e30)).unwrap();
+        p.seek_ms(i64::MAX - 10, 0);
+        p.play(0);
+        p.poll(100);
+        p.position_ms() == i64::MAX && p.state() == PlayState::Ended
+    });
+    check!("sink extremes hold, boundary exact", {
+        let mut p = VideoPlayer::new(opus_file(opus_stream(100, 0),
+            Some(opus_head(1, 0, 0)), 4000.0)).unwrap();
+        p.play(0);
+        p.take_audio(19_200).is_empty()
+            && p.take_audio(19_201).is_empty()
+            && p.take_audio(usize::MAX).is_empty()
+            && p.take_audio(usize::MAX / 2).is_empty()
+            && p.audio_stats.holds == 3
+            && p.audio_stats.submitted_frames == 0
+    });
+    check!("vorbis rate extremes refused, boundary plays", {
+        let mut lo = VideoPlayer::new(vorbis_file(1, 10, 8)).unwrap();
+        lo.play(0);
+        let mut hi = VideoPlayer::new(vorbis_file(u32::MAX, 10, 8)).unwrap();
+        hi.play(0);
+        let mut edge = VideoPlayer::new(vorbis_file(4000, 10, 8)).unwrap();
+        edge.play(0);
+        lo.take_audio(0).is_empty() && hi.take_audio(0).is_empty()
+            && lo.audio_error.is_some() && hi.audio_error.is_some()
+            && !edge.take_audio(0).is_empty()
+            && edge.audio_error.is_none()
+    });
+    check!("controls/seek fraction extremes + seeded", {
+        let mut ok = match controls_hit(f32::INFINITY, 100.0,
+                                        f32::INFINITY, 90.0) {
+            ControlHit::Seek(f) => f >= 0.0 && f <= 1.0,
+            _ => true,
+        };
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for _ in 0..64 {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            let f = seek_fraction((seed % 4001) as i64 - 1000,
+                                  (seed >> 20) % 3000);
+            if !(f >= 0.0 && f <= 1.0) { ok = false; }
+        }
+        ok && seek_fraction(i64::MIN, u64::MAX) == 0.0
+            && seek_fraction(i64::MAX, 1) == 1.0
+            && seek_fraction(100, 200) == 0.5
+    });
+
+    check!("crafted scale negative packet no PLC wrap", {
+        let f = make_scaled(u64::MAX, 2000.0,
+            vec![vtrack(64, 48),
+                 track(2, 2, "A_OPUS",
+                       Some(&opus_head(1, 0, 0)), 0, 0)],
+            vec![block(1, 0, 0x80, FRAME0),
+                 block(2, 0, 0x80, &pkt(13, false, 0, 100)),
+                 block(2, -32768, 0x80, &pkt(13, false, 0, 100))]);
+        let mut p = VideoPlayer::new(f).unwrap();
+        p.play(0);
+        let a = p.take_audio(0);
+        a.len() == 1_920 && p.audio_stats.plc_calls == 0
+            && p.audio_stats.hybrid_packets == 2
+    });
+    check!("controls_hit infinite click None, NaN pin kept",
+        controls_hit(f32::INFINITY, 100.0, f32::INFINITY, 90.0)
+            == ControlHit::None
+        && controls_hit(200.0, 100.0, f32::INFINITY, 90.0)
+            == ControlHit::None
+        && controls_hit(f32::NAN, 100.0, 10.0, 90.0)
+            == ControlHit::PlayPause);
+    check!("seek_fraction huge ratio below 1, seeded vs f64", {
+        let near = seek_fraction(i64::MAX - 1, i64::MAX as u64);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut ok = near < 1.0 && near > 0.999_999;
+        for _ in 0..64 {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            let dur = (seed >> 11) | 1;
+            let pos = ((seed % dur) as i64).max(0);
+            let expect = pos as f64 / dur as f64;
+            let got = seek_fraction(pos, dur) as f64;
+            if (got - expect).abs() > 1.0e-6 { ok = false; }
+        }
+        ok && seek_fraction(16_777_215, 16_777_216) < 1.0
+            && seek_fraction(16_777_216, 16_777_217) < 1.0
+            && seek_fraction(1, u64::MAX) == 0.0
+            && (seek_fraction(i64::MAX, u64::MAX) - 0.5).abs()
+                < 1.0e-6
+    });
+    check!("vorbis resample rate boundaries submit silent", {
+        let mut ok = true;
+        for rate in [4000u32, 47999, 48001, 384_000] {
+            let mut p = VideoPlayer::new(vorbis_file(rate, 40, 1))
+                .unwrap();
+            p.play(0);
+            let a = p.take_audio(0);
+            if a.is_empty() || a.len() % 2 != 0
+                || !a.iter().all(|&x| x == 0)
+                || p.audio_error.is_some() { ok = false; }
+        }
+        ok
+    });
+
+    // Round 36 (r36k log): ms_to_sample returns u64
+    // clamped to i64::MAX (ensures result <= MAX;
+    // `0 ≤ result` on i64 typed ℕ against ℤ). Values
+    // must stay identical to the old i64
+    // saturating_mul. Exact sample value is
+    // observable as dropped_frames: hold the cursor
+    // at 0 (sink-full take), poll to position P
+    // (duration i64::MAX, so P < MAX does not end
+    // playback), then take_audio drops the stale
+    // cursor to ms_to_sample(P). T = i64::MAX / 48
+    // is the last ms whose product fits; T+1..
+    // saturate at i64::MAX (31 past T*48), neither
+    // wrapping (u64 saturate then cast) nor
+    // clamping to T*48.
+    check!("ms_to_sample saturation boundary exact", {
+        let t = i64::MAX / 48;
+        let mut ok = true;
+        for pos in [121i64, 1000, t - 1, t, t + 1, t + 2,
+                    i64::MAX - 1] {
+            let mut p = VideoPlayer::new(opus_file(
+                opus_stream(5, 0),
+                Some(opus_head(1, 0, 0)), 1.0e30)).unwrap();
+            p.play(0);
+            let held = p.take_audio(usize::MAX).is_empty();
+            p.poll(pos as u64);
+            let a = p.take_audio(0);
+            let expect = pos.saturating_mul(48) as u64;
+            if !held || !a.is_empty()
+                || p.position_ms() != pos
+                || p.audio_stats.dropped_frames != expect
+                || !p.audio_status_line().contains(
+                    &format!("cursor_ms={}", expect / 48))
+            { ok = false; }
+        }
+        // Seek path at the extreme itself (poll to
+        // MAX would end playback): cursor saturates
+        // at i64::MAX, cursor_ms = MAX / 48 = T,
+        // nothing submitted, nothing dropped.
+        let mut p = VideoPlayer::new(opus_file(
+            opus_stream(5, 0),
+            Some(opus_head(1, 0, 0)), 1.0e30)).unwrap();
+        p.seek_ms(i64::MAX, 0);
+        p.play(0);
+        ok && p.take_audio(0).is_empty()
+            && p.audio_status_line().contains(
+                &format!("cursor_ms={}", t))
+            && p.audio_stats.dropped_frames == 0
+    });
+    check!("ms_to_sample seeded positions vs i64 oracle", {
+        let mut seed = 0x366b_1921_5358_4101u64;
+        let mut ok = true;
+        for _ in 0..32 {
+            seed ^= seed << 13; seed ^= seed >> 7;
+            seed ^= seed << 17;
+            // 121..i64::MAX-1, spanning the
+            // saturation threshold T above.
+            let pos = 121 + (seed % ((i64::MAX - 121) as u64))
+                as i64;
+            let mut p = VideoPlayer::new(opus_file(
+                opus_stream(5, 0),
+                Some(opus_head(1, 0, 0)), 1.0e30)).unwrap();
+            p.play(0);
+            let held = p.take_audio(usize::MAX).is_empty();
+            p.poll(pos as u64);
+            let a = p.take_audio(0);
+            let expect = pos.saturating_mul(48) as u64;
+            if !held || !a.is_empty()
+                || p.position_ms() != pos
+                || p.audio_stats.dropped_frames != expect
+            { ok = false; }
+        }
+        ok
+    });
+
+    // Round 36 (r36l log): take_audio's 6 tactic
+    // goals -- overflow_sub dropped/adv/avail,
+    // not_nan_mul gain/sample, overflow_add base+c.
+    // Reachable state never overflows (cursor and
+    // queue_start >= 0, gain = exp2 of a bounded
+    // OpusHead dB value), but the tactic sees only
+    // i64/f32 field ranges, over which the old
+    // forms do overflow / make NaN (probe: old
+    // forms panic under overflow-checks at
+    // MAX-MIN etc). Shaping is identity reachable:
+    // saturating timeline subtractions and index,
+    // fmul_or_zero (exact IEEE product except
+    // NaN -> 0, preserving NaN-volume/muted
+    // silence; 500k seeded bit patterns + specials
+    // exact vs the old product downstream).
+    check!("take_audio gain/volume extremes boundary", {
+        let run = |gain_q8: i16, vol: f32, muted: bool| {
+            let mut p = VideoPlayer::new(opus_file(
+                opus_stream(20, 0xff),
+                Some(opus_head(1, 0, gain_q8)), 1000.0)).unwrap();
+            p.volume = vol;
+            p.muted = muted;
+            p.play(0);
+            let a = p.take_audio(0);
+            (a.len(), a.iter().map(|x| x.abs()).max().unwrap_or(0),
+             p.audio_stats.submitted_frames)
+        };
+        let mut ok = true;
+        for gain_q8 in [i16::MIN, -256, -1, 0, 1, 256, i16::MAX] {
+            for vol in [f32::NAN, f32::NEG_INFINITY, -1.0, 0.0] {
+                let (len, peak, sub) = run(gain_q8, vol, false);
+                if len != 23_040 || peak != 0 || sub != 11_520 {
+                    ok = false;
+                }
+            }
+            // Muted silence whatever the volume/gain.
+            let (len, peak, _) = run(gain_q8, f32::INFINITY, true);
+            if len != 23_040 || peak != 0 { ok = false; }
+        }
+        // Max OpusHead gain (~+128 dB) clamps loud;
+        // min gain (~-128 dB) is inaudible; a
+        // subnormal volume times max gain is still
+        // silence (exact product, not bound-clamped).
+        ok && run(i16::MAX, 1.0, false).1 == 32767
+            && run(i16::MAX, f32::INFINITY, false).1 == 32767
+            && run(i16::MAX, 2.0, false).1 == 32767
+            && run(i16::MIN, 1.0, false).1 <= 1
+            && run(i16::MAX, 1.0e-45, false).1 == 0
+            && run(0, 1.0, false).1 == 32767
+    });
+    check!("take_audio seeded volume/gain vs clamp oracle", {
+        let mut seed = 0x7236_6c5f_7461_6b65u64;
+        let mut ok = true;
+        for i in 0..32 {
+            seed ^= seed << 13; seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let gain_q8 = (seed >> 16) as i16;
+            let vol = if i % 8 == 7 {
+                [f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+                 -0.0][(i / 8) % 4]
+            } else {
+                (seed % 4001) as f32 / 1000.0 - 2.0
+            };
+            let oracle = if vol >= 0.0 && vol <= 1.0 { vol }
+                else if vol > 1.0 { 1.0 } else { 0.0 };
+            let run = |v: f32| {
+                let mut p = VideoPlayer::new(opus_file(
+                    opus_stream(20, 0xff),
+                    Some(opus_head(1, 0, gain_q8)), 1000.0)).unwrap();
+                p.volume = v;
+                p.play(0);
+                (p.take_audio(0), p.audio_stats.submitted_frames,
+                 p.audio_stats.dropped_frames)
+            };
+            if run(vol) != run(oracle) { ok = false; }
+        }
+        ok
+    });
+    check!("take_audio drop/sink boundaries exact", {
+        let mut ok = true;
+        // Drop-late boundary: cursor held at 0;
+        // 119/120 ms late drops nothing, 121 drops
+        // exactly 121*48 (120 ms threshold, strict <).
+        for (pos, expect_drop) in [(119u64, 0u64), (120, 0),
+                                   (121, 5_808)] {
+            let mut p = VideoPlayer::new(opus_file(
+                opus_stream(20, 0),
+                Some(opus_head(1, 0, 0)), 1000.0)).unwrap();
+            p.play(0);
+            let held = p.take_audio(usize::MAX).is_empty();
+            p.poll(pos);
+            let a = p.take_audio(0);
+            if !held || a.len() != 23_040
+                || p.audio_stats.dropped_frames != expect_drop
+                || p.audio_stats.submitted_frames != 11_520
+            { ok = false; }
+        }
+        // Sink boundary around the 240 ms target
+        // (11_520) and 400 ms hold (19_200).
+        for (sink, expect_len, expect_sub, expect_holds) in
+            [(11_519usize, 2usize, 1u64, 0u64),
+             (11_520, 0, 0, 0), (11_521, 0, 0, 0),
+             (19_200, 0, 0, 0), (19_201, 0, 0, 1)] {
+            let mut p = VideoPlayer::new(opus_file(
+                opus_stream(20, 0),
+                Some(opus_head(1, 0, 0)), 1000.0)).unwrap();
+            p.play(0);
+            let a = p.take_audio(sink);
+            if a.len() != expect_len
+                || p.audio_stats.submitted_frames != expect_sub
+                || p.audio_stats.holds != expect_holds
+            { ok = false; }
+        }
+        ok
+    });
+    println!("{}/{} passed", unsafe { PASS }, unsafe { PASS + FAIL });
+    if unsafe { FAIL } > 0 { std::process::exit(1); }
+}
