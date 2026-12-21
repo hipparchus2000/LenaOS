@@ -578,15 +578,16 @@ fn hex_bytes(s: &str) -> alloc::vec::Vec<u8> {
             _ => 0,
         }
     };
-    for i in (0..b.len()).step_by(2) {
-        out.push((nib(b[i]) << 4) | nib(b[i + 1]));
+    // Odd length: trailing lone nibble dropped, was a panic (round 19).
+    for i in 0..b.len() / 2 {
+        out.push((nib(b[i * 2]) << 4) | nib(b[i * 2 + 1]));
     }
     out
 }
 
 /// True if `bytes` hex-encode to `hex` (lowercase).
 fn hex_eq(bytes: &[u8], hex: &str) -> bool {
-    if bytes.len() * 2 != hex.len() {
+    if hex.len() % 2 != 0 || bytes.len() != hex.len() / 2 {
         return false;
     }
     let hb = hex.as_bytes();

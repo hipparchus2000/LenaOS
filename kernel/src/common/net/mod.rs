@@ -63,6 +63,7 @@ impl MacAddress {
 }
 
 fn hex_nibble(n: u8) -> u8 {
+    let n = n & 0xF; // total for any byte (round 19)
     if n < 10 {
         b'0' + n
     } else {
@@ -403,18 +404,20 @@ pub fn poll() -> usize {
     drivers::cdc_ecm::try_register();
     dhcp::tick();
     let count = interface_count();
-    let mut processed = 0;
+    let mut processed: usize = 0;
     let mut buf = [0u8; 2048];
     for idx in 0..count {
         // Drain up to 32 packets per interface per call.
         for _ in 0..32 {
             match receive_packet(idx, &mut buf) {
                 Ok(n) if n > 0 => {
+                    // Clamp: a driver returning n > buf.len() panicked (round 19).
+                    let n = n.min(buf.len());
                     let frame = buf[..n].to_vec();
                     // Lock is released inside receive_packet, so
                     // process_packet may send replies safely.
                     process_packet(&frame);
-                    processed += 1;
+                    processed = processed.saturating_add(1);
                 }
                 _ => break,
             }

@@ -117,7 +117,12 @@ pub struct Webm {
 
 impl Webm {
     pub fn frame_bytes<'a>(&self, data: &'a [u8], f: &FrameRef) -> &'a [u8] {
-        data.get(f.start..f.start + f.len).unwrap_or(&[])
+        // Checked end: f.start + f.len overflowed for a
+        // crafted FrameRef near usize::MAX (Rattle round 20).
+        match f.start.checked_add(f.len) {
+            Some(end) => data.get(f.start..end).unwrap_or(&[]),
+            None => &[],
+        }
     }
     /// Index of the last keyframe at or before `ms`
     /// (0 when none precedes it).
@@ -267,13 +272,17 @@ impl<'a> Reader<'a> {
         Some((id, start, end))
     }
     fn uint(&self, start: usize, end: usize) -> u64 {
+        let start = start.min(self.data.len());
+        let end = end.min(self.data.len()).max(start);
         let mut v = 0u64;
-        for &b in &self.data[start..end.min(start + 8)] {
-            v = (v << 8) | b as u64;
+        for i in start..end.min(start.saturating_add(8)) {
+            v = (v << 8) | self.data[i] as u64;
         }
         v
     }
     fn float(&self, start: usize, end: usize) -> f64 {
+        let start = start.min(self.data.len());
+        let end = end.min(self.data.len()).max(start);
         match end - start {
             4 => {
                 let b = [
@@ -293,6 +302,8 @@ impl<'a> Reader<'a> {
         }
     }
     fn text(&self, start: usize, end: usize) -> String {
+        let start = start.min(self.data.len());
+        let end = end.min(self.data.len()).max(start);
         String::from_utf8_lossy(&self.data[start..end]).into_owned()
     }
 }
@@ -377,7 +388,7 @@ impl Demux {
                     ID_CODEC_ID => track.codec = tr.text(ts, te),
                     ID_DEFAULT_DURATION => track.default_duration_ns = tr.uint(ts, te),
                     ID_CODEC_PRIVATE => {
-                        if te - ts <= MAX_CODEC_PRIVATE_BYTES {
+                        if te.saturating_sub(ts) <= MAX_CODEC_PRIVATE_BYTES {
                             track.codec_private = data[ts..te].to_vec();
                         }
                     }
@@ -387,8 +398,8 @@ impl Demux {
                         let mut vr = Reader::new(data, ts, te);
                         while let Some((vid, vs, ve)) = vr.next_element() {
                             match vid {
-                                ID_PIXEL_WIDTH => track.width = vr.uint(vs, ve) as u32,
-                                ID_PIXEL_HEIGHT => track.height = vr.uint(vs, ve) as u32,
+                                ID_PIXEL_WIDTH => track.width = vr.uint(vs, ve).min(u32::MAX as u64) as u32,
+                                ID_PIXEL_HEIGHT => track.height = vr.uint(vs, ve).min(u32::MAX as u64) as u32,
                                 _ => {}
                             }
                         }
@@ -398,7 +409,7 @@ impl Demux {
                         while let Some((aid, a_s, a_e)) = ar.next_element() {
                             match aid {
                                 ID_SAMPLING_FREQ => track.sample_rate = ar.float(a_s, a_e) as u32,
-                                ID_CHANNELS => track.channels = ar.uint(a_s, a_e) as u32,
+                                ID_CHANNELS => track.channels = ar.uint(a_s, a_e).min(u32::MAX as u64) as u32,
                                 _ => {}
                             }
                         }
@@ -425,7 +436,7 @@ impl Demux {
         let Some(track) = read_unsigned_vint(data, &mut pos, end) else {
             return;
         };
-        if pos + 3 > end {
+        if end.saturating_sub(pos) < 3 {
             return;
         }
         let rel_ts = i16::from_be_bytes([data[pos], data[pos + 1]]) as i64;
@@ -434,8 +445,11 @@ impl Demux {
         let keyframe = flags & 0x80 != 0;
         let invisible = flags & 0x08 != 0;
         let lacing = (flags >> 1) & 0x03;
-        let ts_units = cluster_ts as i64 + rel_ts;
-        let timestamp_ms = ts_units * (self.timestamp_scale_ns as i64) / 1_000_000;
+        // File-controlled u64s: clamp + saturate so a crafted
+        // huge cluster timestamp/scale cannot overflow.
+        let ts_units = (cluster_ts.min(i64::MAX as u64) as i64).saturating_add(rel_ts);
+        let scale = self.timestamp_scale_ns.min(i64::MAX as u64) as i64;
+        let timestamp_ms = ts_units.saturating_mul(scale) / 1_000_000;
 
         // Lace sizes.
         let mut lace_sizes: Vec<usize> = Vec::new();
@@ -462,7 +476,7 @@ impl Demux {
                             }
                             let b = data[pos] as usize;
                             pos += 1;
-                            size += b;
+                            size = size.saturating_add(b);
                             if b < 255 {
                                 break;
                             }
@@ -486,23 +500,34 @@ impl Demux {
                     let Some(first) = read_unsigned_vint(data, &mut pos, end) else {
                         return;
                     };
-                    lace_sizes.push(first as usize);
+                    let Ok(first_usize) = usize::try_from(first) else {
+                        return;
+                    };
+                    lace_sizes.push(first_usize);
                     let mut prev = first as i64;
                     for _ in 1..n_laces - 1 {
                         let Some(delta) = read_signed_vint(data, &mut pos, end) else {
                             return;
                         };
-                        prev += delta;
+                        let Some(next) = prev.checked_add(delta) else {
+                            return;
+                        };
+                        prev = next;
                         if prev < 0 {
                             return;
                         }
-                        lace_sizes.push(prev as usize);
+                        let Ok(prev_usize) = usize::try_from(prev) else {
+                            return;
+                        };
+                        lace_sizes.push(prev_usize);
                     }
                 }
             }
             if lacing != 2 {
-                let used: usize = lace_sizes.iter().sum();
-                if pos + used > end {
+                let used: usize = lace_sizes
+                    .iter()
+                    .fold(0usize, |a, &sz| a.saturating_add(sz));
+                if used > end.saturating_sub(pos) {
                     return;
                 }
                 lace_sizes.push(end - pos - used);
@@ -519,7 +544,7 @@ impl Demux {
         // each lace with the block time and let the player
         // order by file position within equal timestamps.
         for size in lace_sizes {
-            if pos + size > end {
+            if size > end.saturating_sub(pos) {
                 return;
             }
             if is_video {
@@ -536,7 +561,7 @@ impl Demux {
                     discard_padding_ns,
                 });
             } else {
-                self.audio_frames += 1;
+                self.audio_frames = self.audio_frames.saturating_add(1);
                 if self.audio_frame_refs.len() < MAX_FRAMES {
                     self.audio_frame_refs.push(FrameRef {
                         track,
