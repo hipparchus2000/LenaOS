@@ -36,6 +36,11 @@ const SECRET_FILES: &[&str] = &[
 ];
 
 pub fn category_of(path: &str) -> Option<&'static str> {
+    // Round 30: '..' components used to ride the
+    // /HOME/ etc prefix rules to arbitrary paths.
+    if path.contains("/../") || path.ends_with("/..") || path.contains('\\') {
+        return None;
+    }
     let p = path.to_ascii_uppercase();
     if p == MANIFEST_PATH {
         return Some("manifest");
@@ -168,7 +173,13 @@ fn status_set(pairs: &[(&str, String)]) {
         })
         .collect();
     for (k, v) in pairs {
-        lines.push(format!("{}={}", k, v));
+        // Round 30: a value with newline/'=' (e.g. a
+        // crafted destination) corrupted status parsing.
+        let clean: String = v
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
+        lines.push(format!("{}={}", k, clean));
     }
     lines.sort();
     let text = format!("{}\n", lines.join("\n"));
@@ -210,11 +221,24 @@ struct CreateOpts {
 }
 
 fn create(passphrase: &str, opts: &CreateOpts) -> Result<String, String> {
-    let wanted = if opts.explicit.is_empty() {
+    let mut wanted = if opts.explicit.is_empty() {
         default_paths(opts.include_secrets)
     } else {
         opts.explicit.clone()
     };
+    // Round 30: duplicate explicit paths were archived
+    // twice; the destination must not be an input.
+    wanted.sort_by_key(|p| p.to_ascii_uppercase());
+    wanted.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    if wanted
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(&opts.destination))
+    {
+        return Err(format!(
+            "destination {} is also a backup input",
+            opts.destination
+        ));
+    }
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut manifest = String::from("# LenaOS backup manifest v1\n");
     if let Some(now) = crate::drivers::timer::wall_clock_unix() {
@@ -239,7 +263,7 @@ fn create(passphrase: &str, opts: &CreateOpts) -> Result<String, String> {
         }
         let data = crate::fs::boot_disk::read_file(path)
             .ok_or_else(|| format!("cannot read {} — aborting, no archive written", path))?;
-        total += data.len() as u64;
+        total = total.saturating_add(data.len() as u64);
         manifest.push_str(&format!(
             "{}|{}|{}|{}\n",
             cat,
@@ -257,6 +281,11 @@ fn create(passphrase: &str, opts: &CreateOpts) -> Result<String, String> {
         grants.len(),
         hex(&crate::crypto::sha256::hash(grants.as_bytes()))
     ));
+    // Round 30: grants+manifest count toward the cap
+    // (they were excluded from `total`).
+    total = total
+        .saturating_add(grants.len() as u64)
+        .saturating_add(manifest.len() as u64);
     files.push((GRANTS_PATH.to_string(), grants.into_bytes()));
     files.push((MANIFEST_PATH.to_string(), manifest.into_bytes()));
 
@@ -336,7 +365,13 @@ fn restore(
     let files = backup_open(passphrase, &data)?;
     let mut selected: Vec<(String, Vec<u8>)> = Vec::new();
     for (path, body) in &files {
-        let cat = category_of(path).unwrap_or("legacy");
+        // Round 30: unknown paths were 'legacy' and
+        // written under the broker -- an archive could
+        // restore over any path. Refuse them outright.
+        let Some(cat) = category_of(path) else {
+            println!("[backup] skipping uncategorised {} (refused)", path);
+            continue;
+        };
         if let Some(want) = category {
             if cat != want && cat != "manifest" {
                 continue;
@@ -402,19 +437,21 @@ fn restore(
     if let Some(ex) = executor.as_mut() { let _ = ex.snapshot_done(); }
     let mut written = 0usize;
     let mut grants_msg = String::new();
+    let mut grants_body: Option<Vec<u8>> = None;
     for (path, body) in &selected {
         if path == MANIFEST_PATH {
             continue;
         }
         if path == GRANTS_PATH {
-            let (imported, skipped) =
-                permissions::import_grants(&String::from_utf8_lossy(body));
-            grants_msg = format!("; grants imported {} ({} skipped)", imported, skipped);
+            // Round 30: import only after every file is
+            // written and read-back verified -- a later
+            // failure rolled back files but not grants.
+            grants_body = Some(body.clone());
             continue;
         }
         ensure_parents(path);
         if permissions::with_system_broker(|| crate::fs::boot_disk::write_file(path, body)) {
-            written += 1;
+            written = written.saturating_add(1);
             if let Some(ex) = executor.as_mut() { let _ = ex.applied_file(true); }
             println!("[backup] restored {} ({} bytes)", path, body.len());
         } else {
@@ -454,6 +491,11 @@ fn restore(
         println!("[backup] slice11 executor commit={:?} applied={}",
             ex.commit(), ex.applied);
     }
+    if let Some(body) = &grants_body {
+        let (imported, skipped) =
+            permissions::import_grants(&String::from_utf8_lossy(body));
+        grants_msg = format!("; grants imported {} ({} skipped)", imported, skipped);
+    }
     // Reload in-memory state so stale RAM cannot clobber the restore.
     super::load_settings();
     crate::scheduler::reload_after_restore();
@@ -478,11 +520,24 @@ fn wrap_passphrase(passphrase: &str) -> Option<String> {
         material.extend_from_slice(&(i as u64).to_le_bytes());
         let stream = crate::crypto::sha256::hash(&material);
         for (j, b) in chunk.iter().enumerate() {
-            cipher.push(b ^ stream[j]);
+            cipher.push(b ^ stream.get(j).copied().unwrap_or(0));
         }
     }
     let mac = crate::crypto::sha256::hmac(&key, &cipher);
     Some(format!("{}:{}:{}", hex(&nonce), hex(&cipher), hex(&mac)))
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for i in 0..b.len() / 2 {
+        let pair = b.get(i * 2..i * 2 + 2)?;
+        out.push(u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok()?);
+    }
+    Some(out)
 }
 
 fn unwrap_passphrase(wrapped: &str) -> Option<String> {
@@ -491,20 +546,9 @@ fn unwrap_passphrase(wrapped: &str) -> Option<String> {
     if parts.len() != 3 {
         return None;
     }
-    let decode = |s: &str| -> Option<Vec<u8>> {
-        let b = s.as_bytes();
-        if b.len() % 2 != 0 {
-            return None;
-        }
-        let mut out = Vec::new();
-        for i in (0..b.len()).step_by(2) {
-            out.push(u8::from_str_radix(core::str::from_utf8(&b[i..i + 2]).ok()?, 16).ok()?);
-        }
-        Some(out)
-    };
-    let nonce = decode(parts[0])?;
-    let cipher = decode(parts[1])?;
-    let mac = decode(parts[2])?;
+    let nonce = hex_decode(parts[0])?;
+    let cipher = hex_decode(parts[1])?;
+    let mac = hex_decode(parts[2])?;
     if crate::crypto::sha256::hmac(&key, &cipher).as_slice() != mac.as_slice() {
         return None;
     }
@@ -516,7 +560,7 @@ fn unwrap_passphrase(wrapped: &str) -> Option<String> {
         material.extend_from_slice(&(i as u64).to_le_bytes());
         let stream = crate::crypto::sha256::hash(&material);
         for (j, b) in chunk.iter().enumerate() {
-            plain.push(b ^ stream[j]);
+            plain.push(b ^ stream.get(j).copied().unwrap_or(0));
         }
     }
     String::from_utf8(plain).ok()
@@ -535,7 +579,7 @@ pub fn tick() {
     {
         let mut last = LAST_TICK_MINUTE.lock();
         let now_sec = crate::drivers::timer::elapsed_sec();
-        if now_sec < *last + 30 && *last != 0 {
+        if now_sec < last.saturating_add(30) && *last != 0 {
             return;
         }
         *last = now_sec;
@@ -554,7 +598,10 @@ pub fn tick() {
     if status_get("schedule_last_day").as_deref() == Some(today.as_str()) {
         return;
     }
-    status_set(&[("schedule_last_day", today)]);
+    // Round 30: schedule_last_day is recorded only
+    // after a successful create (below), so a failed
+    // scheduled backup retries instead of consuming
+    // the day.
     let Some(passphrase) = status_get("wrapped_passphrase")
         .and_then(|w| unwrap_passphrase(&w))
     else {
@@ -569,7 +616,7 @@ pub fn tick() {
     // Rotate oldest out.
     for i in (1..keep).rev() {
         let src = format!("{}/BACKUP{}.BIN", dir, i);
-        let dst = format!("{}/BACKUP{}.BIN", dir, i + 1);
+        let dst = format!("{}/BACKUP{}.BIN", dir, i.saturating_add(1));
         if crate::fs::boot_disk::is_file(&src) {
             let _ = permissions::with_system_broker(|| crate::fs::boot_disk::delete_file(&dst));
             let _ = permissions::with_system_broker(|| {
@@ -583,7 +630,10 @@ pub fn tick() {
         explicit: Vec::new(),
     };
     match create(&passphrase, &opts) {
-        Ok(msg) => println!("[backup] scheduled {}", msg),
+        Ok(msg) => {
+            status_set(&[("schedule_last_day", today)]);
+            println!("[backup] scheduled {}", msg)
+        }
         Err(e) => {
             println!("[backup] scheduled backup failed: {}", e);
             status_set(&[("last_failure", e)]);
@@ -711,7 +761,20 @@ pub fn handle_command(rest: &str) {
                 println!("[backup] schedule off");
                 return;
             }
-            if parts.len() >= 4 && parts[1] == "daily" {
+            // Round 30: validate HH:MM -- an invalid time
+            // was stored and silently never matched tick.
+            let valid_hhmm = parts.get(2).map(|s| {
+                let mut it = s.split(':');
+                matches!(
+                    (it.next(), it.next(), it.next()),
+                    (Some(h), Some(m), None)
+                        if h.len() == 2
+                            && m.len() == 2
+                            && h.parse::<u32>().map(|v| v < 24).unwrap_or(false)
+                            && m.parse::<u32>().map(|v| v < 60).unwrap_or(false)
+                )
+            }).unwrap_or(false);
+            if parts.len() >= 4 && parts[1] == "daily" && valid_hhmm {
                 let mut dir = String::from("/data");
                 let mut keep = String::from("3");
                 let mut i = 4;

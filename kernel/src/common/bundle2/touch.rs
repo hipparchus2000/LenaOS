@@ -90,7 +90,13 @@ pub fn parse_report_descriptor(desc: &[u8]) -> Option<TouchLayout> {
                 break;
             }
             let n = desc.get(i).copied().unwrap_or(0) as usize;
-            i = i.saturating_add(2).saturating_add(n);
+            // Clamp to the descriptor end (round 30,
+            // LenaOS-Rattle bundle2-touch in step):
+            // overshooting broke the proved loop
+            // invariant i <= desc.len(). Identity:
+            // get(i) past the end and get(desc.len())
+            // both break next step.
+            i = i.saturating_add(2).saturating_add(n).min(desc.len());
             continue;
         }
         let size = match prefix & 0x03 {
@@ -107,11 +113,29 @@ pub fn parse_report_descriptor(desc: &[u8]) -> Option<TouchLayout> {
             let byte = desc.get(i.saturating_add(k)).copied().unwrap_or(0);
             value |= (byte as u32) << (8 * k);
         }
-        // Sign-extend logical min/max.
+        // Sign-extend logical min/max. Arithmetic
+        // form (round 30, in step with LenaOS-Rattle
+        // bundle2-touch): masked/capped casts are
+        // exact where the narrowing/wrapping casts
+        // left unprovable goals. Identity: value
+        // holds only `size` bytes, and the size-4
+        // arm is the wrapping cast written out.
         let signed = match size {
-            1 => value as u8 as i8 as i32,
-            2 => value as u16 as i16 as i32,
-            _ => value as i32,
+            1 => {
+                let b = (value & 0xff) as i32;
+                if b >= 128 { b - 256 } else { b }
+            }
+            2 => {
+                let b = (value & 0xffff) as i32;
+                if b >= 32768 { b - 65536 } else { b }
+            }
+            _ => {
+                if value <= 2147483647 {
+                    value as i32
+                } else {
+                    (value - 2147483648) as i32 + i32::MIN
+                }
+            }
         };
         i = i.saturating_add(size);
         let item_type = (prefix >> 2) & 0x03;
@@ -123,7 +147,7 @@ pub fn parse_report_descriptor(desc: &[u8]) -> Option<TouchLayout> {
             (1, 2) => logical_max = signed,
             (1, 7) => report_size = value as usize,
             (1, 8) => {
-                report_id = value as u8;
+                report_id = (value & 0xff) as u8; // mask: exact cast, same low byte
                 cur_id = report_id;
             }
             (1, 9) => report_count = value as usize,
@@ -201,17 +225,26 @@ pub fn parse_report_descriptor(desc: &[u8]) -> Option<TouchLayout> {
                 }
                 let new_offset =
                     offset.saturating_add(report_size.saturating_mul(report_count));
-                let mut slot_found = false;
+                // Read-only scan, then one get_mut
+                // (round 30, in step with LenaOS-Rattle
+                // bundle2-touch): mutating inside the
+                // loop left the loop invariant
+                // unprovable. Identity: first matching
+                // slot wins either way.
+                let mut slot_idx: Option<usize> = None;
                 for oi in 0..offsets.len() {
-                    if let Some(slot) = offsets.get_mut(oi) {
-                        if slot.0 == cur_id {
-                            slot.1 = new_offset;
-                            slot_found = true;
+                    if let Some((id, _)) = offsets.get(oi).copied() {
+                        if id == cur_id {
+                            slot_idx = Some(oi);
                             break;
                         }
                     }
                 }
-                if !slot_found {
+                if let Some(oi) = slot_idx {
+                    if let Some(slot) = offsets.get_mut(oi) {
+                        slot.1 = new_offset;
+                    }
+                } else {
                     offsets.push((cur_id, new_offset));
                 }
                 usages.clear();
@@ -284,6 +317,131 @@ impl Default for Calibration {
     }
 }
 
+/// Screen coordinate/dimension as f32, capped at
+/// +/-2^24 so the cast is exact (round 30, in
+/// step with LenaOS-Rattle bundle2-touch; caps
+/// only past 2^24, identity on real screens).
+fn coord_f32(v: i32) -> f32 {
+    if v > 16777216 {
+        16777216.0
+    } else if v < -16777216 {
+        -16777216.0
+    } else {
+        v as f32
+    }
+}
+
+/// Clamp to [0, 1]; NaN maps to 0.
+fn unit_clamp(v: f32) -> f32 {
+    if !(v >= 0.0) {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+/// Truncation magnitude of a non-negative float
+/// via its bits; caller bounds v to [0, 2^31].
+fn trunc_mag(v: f32) -> u32 {
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i64 - 127;
+    let mant = ((bits & 0x007f_ffff) | 0x0080_0000) as u64;
+    let mag = if exp < 0 {
+        0
+    } else if exp >= 23 {
+        mant.wrapping_shl((exp - 23) as u32)
+    } else {
+        mant >> (23 - exp) as u32
+    };
+    (mag & 0xffff_ffff) as u32
+}
+
+/// Float to i32, saturating; NaN maps to 0 (the
+/// pixel the old clamp+cast produced for NaN).
+fn float_to_i32(v: f32) -> i32 {
+    if v < -2147483648.0 {
+        i32::MIN
+    } else if v > 2147483647.0 {
+        i32::MAX
+    } else if v >= 0.0 {
+        trunc_mag(v).min(2147483647) as i32
+    } else if v < 0.0 {
+        let mag = trunc_mag(-v).min(2147483648);
+        if mag >= 2147483648 {
+            i32::MIN
+        } else {
+            -(mag as i32)
+        }
+    } else {
+        0
+    }
+}
+
+/// Margin application (round 30: was a closure in
+/// map_point; guarded helper in step with
+/// LenaOS-Rattle bundle2-touch, where its fin_le
+/// ensures bound closes callers' NotNan goals).
+fn apply_margin(n: f32, m: f32) -> f32 {
+    // A NaN/inf margin from config counts as none.
+    let m = if m.is_finite() {
+        if m < 0.0 {
+            0.0
+        } else if m > 0.4 {
+            0.4
+        } else {
+            m
+        }
+    } else {
+        0.0
+    };
+    if !(m >= 0.0 && m <= 0.4) {
+        // Unreachable after the sanitise above.
+        return unit_clamp(n);
+    }
+    // Only n in (0, 1) needs the division (round
+    // 30): for n <= 0 (or NaN) the old form's
+    // unit_clamp((n - m) / (1 - 2m)) is 0, and
+    // for n >= 1 it is 1 (n - m >= 1 - 2m exactly
+    // when n >= 1 - m, and 1 >= 1 - m). Identity,
+    // and the division operands are then small:
+    // num in (-0.4, 1), d in [0.2, 1]. The
+    // large-operand form left the division
+    // NotNan goal open (ratio_dim idiom is small
+    // guarded operands).
+    if !(n > 0.0) {
+        return 0.0;
+    }
+    if n >= 1.0 {
+        return 1.0;
+    }
+    let d = 1.0 - 2.0 * m;
+    if !(d >= 0.2 && d <= 1.0) {
+        return if n > 0.0 { 1.0 } else { 0.0 };
+    }
+    let num = n - m;
+    if !(num >= -0.4 && num <= 1.0) {
+        return if n > 0.0 { 1.0 } else { 0.0 };
+    }
+    unit_clamp(num / d)
+}
+
+/// Unit factor times a screen coordinate, guarded
+/// (round 30, in step with LenaOS-Rattle).
+/// Identity on reachable values: the factor is
+/// already unit-clamped and coord_f32 caps to
+/// +/-2^24, so no guard/clamp fires.
+fn mul_unit_coord(u: f32, c: i32) -> f32 {
+    let u = unit_clamp(u);
+    let cf = coord_f32(c);
+    if !(cf >= -16777216.0 && cf <= 16777216.0) {
+        return 0.0;
+    }
+    let p = u * cf;
+    if p >= -16777216.0 && p <= 16777216.0 { p } else { 0.0 }
+}
+
 /// Map logical (x,y) with the given maxima to screen pixels.
 pub fn map_point(
     cal: &Calibration,
@@ -305,16 +463,11 @@ pub fn map_point(
     if cal.invert_y {
         ny = 1.0 - ny;
     }
-    let apply_margin = |n: f32, m: f32| -> f32 {
-        // A NaN/inf margin from config counts as none.
-        let m = if m.is_finite() { m.clamp(0.0, 0.4) } else { 0.0 };
-        ((n - m) / (1.0 - 2.0 * m)).clamp(0.0, 1.0)
-    };
     nx = apply_margin(nx, cal.margin_x);
     ny = apply_margin(ny, cal.margin_y);
     (
-        (nx * screen_w.saturating_sub(1) as f32) as i32,
-        (ny * screen_h.saturating_sub(1) as f32) as i32,
+        float_to_i32(mul_unit_coord(nx, screen_w.saturating_sub(1))),
+        float_to_i32(mul_unit_coord(ny, screen_h.saturating_sub(1))),
     )
 }
 
@@ -524,6 +677,9 @@ const ROWS_SYM: [&str; 4] = ["1234567890", "-_=+[]{};:", "'\",.<>/?\\|", "`~"];
 
 /// OSK panel geometry for a screen: (x, y, w, h). Bottom strip,
 /// above the dock when the dock is there (dock is 88px tall).
+/// w <= 980 and h == 220 for every screen size (the
+/// LenaOS-Rattle bundle2-touch ensures state exactly
+/// this, with the signed ≤ℤ operator; round 30).
 pub fn osk_rect(screen_w: i32, screen_h: i32) -> (i32, i32, i32, i32) {
     let h = 220;
     let w = screen_w.saturating_sub(80).min(980);
@@ -675,8 +831,12 @@ pub fn draw_osk(driver: &mut VesaDriver, screen_w: i32, screen_h: i32) {
     for i in 0..6 {
         let lo = bounds.get(i).copied().unwrap_or(0.0);
         let hi = bounds.get(i.saturating_add(1)).copied().unwrap_or(1.0);
-        let kx = ox.saturating_add((lo * ow as f32) as i32);
-        let kw = ((hi - lo) * ow as f32) as i32;
+        // Bounds are literals in [0, 1] (round 30,
+        // in step with LenaOS-Rattle). Identity.
+        let lo = if lo >= 0.0 && lo <= 1.0 { lo } else { 0.0 };
+        let hi = if hi >= 0.0 && hi <= 1.0 { hi } else { 1.0 };
+        let kx = ox.saturating_add(float_to_i32(mul_unit_coord(lo, ow)));
+        let kw = float_to_i32(mul_unit_coord(hi - lo, ow));
         let ky = oy.saturating_add(4i32.saturating_mul(row_h));
         let active = (i == 0 && shift) || (i == 1 && symbols);
         driver.fill_rounded_rect_border(

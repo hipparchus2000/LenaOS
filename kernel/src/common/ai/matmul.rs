@@ -23,9 +23,11 @@ use super::stream::{GgufStream, StreamError};
 /// compares the two) and as the fallback on arches with no SIMD
 /// path below.
 pub fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
+    // Mismatched lengths dot the common prefix (round 30;
+    // the SIMD paths read b up to a.len(), so this was UB).
+    let n = a.len().min(b.len());
     let mut s = 0.0f32;
-    for i in 0..a.len() {
+    for i in 0..n {
         s += a[i] * b[i];
     }
     s
@@ -39,7 +41,8 @@ pub fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
 /// 4-wide. Summation order differs from `dot_scalar`, so results
 /// agree to float rounding, not bit-exactly.
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
     #[cfg(target_arch = "x86_64")]
     unsafe {
         dot_sse2(a, b)

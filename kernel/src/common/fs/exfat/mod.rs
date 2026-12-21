@@ -214,7 +214,7 @@ fn utf16_to_string(units: &[u16]) -> String {
         if (0xD800..0xDC00).contains(&u) && i + 1 < units.len() {
             let lo = units[i + 1];
             if (0xDC00..0xE000).contains(&lo) {
-                let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
+                let cp = 0x10000 + ((u as u32 - 0xD800) * 1024 + (lo as u32 - 0xDC00));
                 s.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
                 i += 2;
                 continue;
@@ -286,7 +286,9 @@ impl ExFatFs {
             return Err(FsError::InvalidFilesystem);
         }
         let sectors_per_cluster = 1u32 << sectors_per_cluster_shift;
-        let bytes_per_cluster = bytes_per_sector * sectors_per_cluster;
+        let bytes_per_cluster = bytes_per_sector
+            .checked_mul(sectors_per_cluster)
+            .ok_or(FsError::InvalidFilesystem)?;
         if fat_count == 0 || fat_count > 2 {
             println!("[exfat] NumberOfFats {} invalid (want 1 or 2); refusing mount", fat_count);
             return Err(FsError::InvalidFilesystem);
@@ -361,9 +363,15 @@ impl ExFatFs {
         while sectors_read < fat_length as usize {
             let n = (fat_length as usize - sectors_read).min(256);
             let nbytes = n * bytes_per_sector as usize;
+            if nbytes > chunk.len() {
+                return Err(FsError::IoError);
+            }
             device.read_blocks(fat_offset + sectors_read as u64, n, &mut chunk[..nbytes])
                 .map_err(|_| FsError::IoError)?;
             for i in 0..nbytes / 4 {
+                if i * 4 + 3 >= chunk.len() {
+                    return Err(FsError::IoError);
+                }
                 let entry = u32::from_le_bytes([
                     chunk[i * 4], chunk[i * 4 + 1], chunk[i * 4 + 2], chunk[i * 4 + 3],
                 ]);
@@ -449,7 +457,12 @@ impl ExFatFs {
         fs.bitmap_len = bitmap_len;
         // Bitmap must cover every cluster (one bit per cluster).
         let bitmap_need = (cluster_count as u64 + 7) / 8;
-        if bitmap_len < bitmap_need {
+        // Round 30 cap: at most one cluster of padding past
+        // the need; an absurd DataLength aborted on
+        // Vec::with_capacity(len) before any chain check.
+        if bitmap_len < bitmap_need
+            || bitmap_len > bitmap_need.saturating_add(fs.bytes_per_cluster as u64)
+        {
             println!("[exfat] Allocation Bitmap is {} bytes but {} are needed for {} clusters; refusing mount",
                      bitmap_len, bitmap_need, cluster_count);
             return Err(FsError::InvalidFilesystem);
@@ -460,6 +473,10 @@ impl ExFatFs {
         // to the full 65536-entry BMP table; the count must land
         // exactly on 65536 (Linux's rule — a short table leaves
         // entries zero and breaks non-ASCII comparison).
+        if upcase_len > 262144 {
+            println!("[exfat] Up-case Table length {} is absurd; refusing mount", upcase_len);
+            return Err(FsError::InvalidFilesystem);
+        }
         let upcase_compressed = fs.read_chain_bytes(upcase_first, upcase_len, false)?;
         if upcase_compressed.len() % 2 != 0 {
             println!("[exfat] Up-case Table has an odd byte length; refusing mount");
@@ -519,12 +536,17 @@ impl ExFatFs {
 
     /// Cluster number -> first sector of that cluster.
     fn cluster_to_sector(&self, cluster: u32) -> u64 {
-        self.heap_offset + (cluster.saturating_sub(2) as u64) * (self.sectors_per_cluster as u64)
+        self.heap_offset.saturating_add(
+            (cluster.saturating_sub(2) as u64)
+                .saturating_mul(self.sectors_per_cluster as u64),
+        )
     }
 
     /// Read one whole cluster.
     fn read_cluster(&self, cluster: u32, buf: &mut [u8]) -> FsResult<()> {
-        debug_assert_eq!(buf.len(), self.bytes_per_cluster as usize);
+        if buf.len() != self.bytes_per_cluster as usize {
+            return Err(FsError::IoError);
+        }
         let sector = self.cluster_to_sector(cluster);
         self.device.read_blocks(sector, self.sectors_per_cluster as usize, buf)
             .map_err(|_| FsError::IoError)
@@ -532,7 +554,9 @@ impl ExFatFs {
 
     /// Write one whole cluster (buf must be exactly bytes_per_cluster).
     fn write_cluster(&self, cluster: u32, buf: &[u8]) -> FsResult<()> {
-        debug_assert_eq!(buf.len(), self.bytes_per_cluster as usize);
+        if buf.len() != self.bytes_per_cluster as usize {
+            return Err(FsError::IoError);
+        }
         let sector = self.cluster_to_sector(cluster);
         self.device.write_blocks(sector, self.sectors_per_cluster as usize, buf)
             .map_err(|_| FsError::IoError)
@@ -543,7 +567,7 @@ impl ExFatFs {
     /// of following it off the volume).
     fn next_cluster(&self, cluster: u32) -> Option<u32> {
         let entry = *self.fat.lock().get(cluster as usize)?;
-        if (2..=FAT_ENTRY_NEXT_MAX).contains(&entry) && entry <= self.cluster_count + 1 {
+        if (2..=FAT_ENTRY_NEXT_MAX).contains(&entry) && entry <= self.cluster_count.saturating_add(1) {
             Some(entry)
         } else {
             None
@@ -553,15 +577,18 @@ impl ExFatFs {
     /// Read a FAT chain starting at `first` until end-of-chain,
     /// capped at `max_bytes` (cycle-bounded by cluster_count).
     fn read_chain_full(&self, first: u32, max_bytes: u64) -> FsResult<Vec<u8>> {
+        if max_bytes > MAX_DIR_BYTES {
+            return Err(FsError::InvalidFilesystem);
+        }
         let mut out = Vec::new();
         let mut cluster = first;
         let mut seen = 0u32;
         let mut buf = vec![0u8; self.bytes_per_cluster as usize];
-        while cluster >= 2 && cluster <= self.cluster_count + 1 {
+        while cluster >= 2 && cluster <= self.cluster_count.saturating_add(1) {
             if seen > self.cluster_count {
                 return Err(FsError::InvalidFilesystem);
             }
-            seen += 1;
+            seen = seen.saturating_add(1);
             if out.len() as u64 >= max_bytes {
                 return Err(FsError::InvalidFilesystem);
             }
@@ -585,14 +612,25 @@ impl ExFatFs {
         if len == 0 {
             return Ok(Vec::new());
         }
-        if first < 2 || first > self.cluster_count + 1 {
+        if first < 2 || first > self.cluster_count.saturating_add(1) {
             return Err(FsError::IoError);
         }
-        let mut out = Vec::with_capacity(len as usize);
+        // Round 30: check len against the volume before
+        // allocating; cap the initial capacity.
+        let volume_bytes = (self.cluster_count as u64)
+            .saturating_mul(self.bytes_per_cluster as u64);
+        if len > volume_bytes {
+            return Err(FsError::IoError);
+        }
+        let mut out = Vec::with_capacity(len.min(1048576) as usize);
         let mut buf = vec![0u8; self.bytes_per_cluster as usize];
         if no_fat_chain {
             let nclusters = len.div_ceil(self.bytes_per_cluster as u64);
-            if first.checked_add(nclusters as u32 - 1).map_or(true, |end| end > self.cluster_count + 1) {
+            if nclusters > self.cluster_count as u64 {
+                return Err(FsError::IoError);
+            }
+            let last = (first as u64).saturating_add(nclusters.saturating_sub(1));
+            if last > self.cluster_count.saturating_add(1) as u64 {
                 return Err(FsError::IoError);
             }
             let mut cluster = first;
@@ -600,7 +638,10 @@ impl ExFatFs {
                 self.read_cluster(cluster, &mut buf)?;
                 let n = ((len - out.len() as u64) as usize).min(buf.len());
                 out.extend_from_slice(&buf[..n]);
-                cluster += 1;
+                cluster = cluster.saturating_add(1);
+            }
+            if (out.len() as u64) != len {
+                return Err(FsError::IoError);
             }
             return Ok(out);
         }
@@ -610,7 +651,7 @@ impl ExFatFs {
             if cluster < 2 || cluster > self.cluster_count + 1 || seen > self.cluster_count {
                 return Err(FsError::IoError);
             }
-            seen += 1;
+            seen = seen.saturating_add(1);
             self.read_cluster(cluster, &mut buf)?;
             let n = ((len - out.len() as u64) as usize).min(buf.len());
             out.extend_from_slice(&buf[..n]);
@@ -621,6 +662,9 @@ impl ExFatFs {
                 Some(next) => cluster = next,
                 None => return Err(FsError::IoError),
             }
+        }
+        if (out.len() as u64) != len {
+            return Err(FsError::IoError);
         }
         Ok(out)
     }
@@ -721,7 +765,7 @@ impl ExFatFs {
         let mut cluster = first;
         let mut seen = 0u32;
         let mut freed = 0u32;
-        while cluster >= 2 && cluster <= self.cluster_count + 1 && seen <= self.cluster_count {
+        while cluster >= 2 && cluster <= self.cluster_count.saturating_add(1) && seen <= self.cluster_count {
             seen += 1;
             let next = self.next_cluster(cluster);
             self.set_fat_entry(cluster, FAT_ENTRY_FREE)?;
@@ -751,7 +795,7 @@ impl ExFatFs {
         if data.is_empty() {
             return Ok(());
         }
-        if first < 2 || first > self.cluster_count + 1 {
+        if first < 2 || first > self.cluster_count.saturating_add(1) {
             return Err(FsError::IoError);
         }
         let bpc = self.bytes_per_cluster as usize;
@@ -1031,7 +1075,10 @@ impl ExFatFs {
     /// Uppercase a UTF-16 name through the volume's Up-case Table
     /// (identity for code points the table leaves alone).
     fn upcase_units(&self, units: &[u16]) -> Vec<u16> {
-        units.iter().map(|&u| self.upcase[u as usize]).collect()
+        units
+            .iter()
+            .map(|&u| self.upcase.get(u as usize).copied().unwrap_or(u))
+            .collect()
     }
 
     /// Scan a directory chain into parsed file records (system
@@ -1095,6 +1142,9 @@ impl ExFatFs {
                     i += set_len * 32;
                     continue;
                 }
+                if out.len() >= 131072 {
+                    return Err(FsError::InvalidFilesystem);
+                }
                 out.push(ExFatEntry {
                     name: utf16_to_string(&units),
                     name_units: units,
@@ -1137,7 +1187,14 @@ impl ExFatFs {
     /// Resolve a path: returns (parent directory cluster, entry for
     /// the final component, or None for the root itself).
     fn resolve(&self, path: &str) -> FsResult<(u32, Option<ExFatEntry>)> {
+        // Round 30 caps: each component rescans a directory.
+        if path.len() > 4096 {
+            return Err(FsError::InvalidArgument);
+        }
         let comps: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+        if comps.len() > 128 {
+            return Err(FsError::InvalidArgument);
+        }
         if comps.is_empty() {
             return Ok((self.root_cluster, None));
         }
@@ -1153,7 +1210,7 @@ impl ExFatFs {
             }
             dir = found.first_cluster;
         }
-        unreachable!()
+        Err(FsError::NotFound)
     }
 
     /// Read a whole file from the volume, e.g. "/hello.txt".
@@ -1168,7 +1225,11 @@ impl ExFatFs {
                      path, entry.data_len, MAX_READ_FILE_BYTES / (1024 * 1024));
             return Err(FsError::OutOfMemory);
         }
-        self.read_file_data(&entry)
+        let data = self.read_file_data(&entry)?;
+        if data.len() as u64 > MAX_READ_FILE_BYTES {
+            return Err(FsError::OutOfMemory);
+        }
+        Ok(data)
     }
 
     /// Read the data of a parsed directory entry.
@@ -1538,13 +1599,24 @@ impl FileSystem for ExFatFs {
         // chain (files this kernel writes always use FAT chains;
         // contiguous files read correctly through `read_file`, not
         // here — documented in the module docs).
+        if inode.as_u64() > 4294967295 {
+            return Err(FsError::InvalidArgument);
+        }
         let cluster = inode.as_u64() as u32;
         if cluster < 2 {
             return Err(FsError::InvalidArgument);
         }
         let bpc = self.bytes_per_cluster as u64;
+        if bpc == 0 {
+            return Err(FsError::InvalidFilesystem);
+        }
         let mut cur = cluster;
         let mut skip = offset / bpc;
+        // Round 30: past cluster_count skips is EOF, not a
+        // cyclic-chain walk of up to 2^64 steps.
+        if skip > self.cluster_count as u64 {
+            return Ok(0);
+        }
         while skip > 0 {
             match self.next_cluster(cur) {
                 Some(next) => cur = next,
@@ -1555,7 +1627,7 @@ impl FileSystem for ExFatFs {
         let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
         self.read_cluster(cur, &mut cluster_data)?;
         let byte_off = (offset % bpc) as usize;
-        let n = buf.len().min(cluster_data.len() - byte_off);
+        let n = buf.len().min(cluster_data.len().saturating_sub(byte_off));
         buf[..n].copy_from_slice(&cluster_data[byte_off..byte_off + n]);
         Ok(n)
     }
@@ -1568,6 +1640,9 @@ impl FileSystem for ExFatFs {
         // start cluster. The trait has no parent to recover the
         // NoFatChain flag from, so this walks the FAT chain (files
         // this kernel writes always use FAT chains).
+        if inode.as_u64() > 4294967295 {
+            return Err(FsError::InvalidArgument);
+        }
         let start_cluster = inode.as_u64() as u32;
         if start_cluster < 2 {
             return Err(FsError::InvalidArgument);
@@ -1637,6 +1712,12 @@ impl FileSystem for ExFatFs {
     }
 
     fn lookup(&self, parent: INode, name: &str) -> FsResult<INode> {
+        if name.len() > 1024 {
+            return Err(FsError::InvalidArgument);
+        }
+        if parent.as_u64() > 4294967295 {
+            return Err(FsError::InvalidArgument);
+        }
         let parent_cluster = parent.as_u64() as u32;
         let units = string_to_units(name);
         let entry = self.find_in_dir(parent_cluster, &units)?.ok_or(FsError::NotFound)?;
@@ -1644,6 +1725,9 @@ impl FileSystem for ExFatFs {
     }
 
     fn create(&self, parent: INode, name: &str, file_type: FileType) -> FsResult<INode> {
+        if parent.as_u64() > 4294967295 {
+            return Err(FsError::InvalidArgument);
+        }
         let parent_cluster = parent.as_u64() as u32;
         let units = Self::validate_name(name)?;
         if self.find_in_dir(parent_cluster, &units)?.is_some() {
@@ -1664,6 +1748,9 @@ impl FileSystem for ExFatFs {
     }
 
     fn remove(&self, parent: INode, name: &str) -> FsResult<()> {
+        if parent.as_u64() > 4294967295 {
+            return Err(FsError::InvalidArgument);
+        }
         let parent_cluster = parent.as_u64() as u32;
         let units = string_to_units(name);
         let entry = self.find_in_dir(parent_cluster, &units)?.ok_or(FsError::NotFound)?;
@@ -1679,6 +1766,9 @@ impl FileSystem for ExFatFs {
     }
 
     fn read_dir(&self, inode: INode) -> FsResult<Vec<(String, INode)>> {
+        if inode.as_u64() > 4294967295 {
+            return Err(FsError::InvalidArgument);
+        }
         let cluster = inode.as_u64() as u32;
         Ok(self.scan_dir(cluster)?
             .into_iter()
@@ -1715,12 +1805,15 @@ impl ExFatPagedFile {
     }
 
     fn ensure_window(&mut self, index: u32) -> FsResult<bool> {
+        if index > self.fs.cluster_count {
+            return Ok(false);
+        }
         if self.window_index == Some(index) {
             return Ok(true);
         }
         if self.no_fat_chain {
             let cluster = self.start_cluster.checked_add(index).ok_or(FsError::IoError)?;
-            if cluster < 2 || cluster > self.fs.cluster_count + 1 {
+            if cluster < 2 || cluster > self.fs.cluster_count.saturating_add(1) {
                 return Ok(false);
             }
             self.cur_cluster = cluster;
@@ -1734,13 +1827,13 @@ impl ExFatPagedFile {
                 match self.fs.next_cluster(self.cur_cluster) {
                     Some(next) => {
                         self.cur_cluster = next;
-                        self.cur_index += 1;
+                        self.cur_index = self.cur_index.saturating_add(1);
                     }
                     None => return Ok(false),
                 }
             }
         }
-        if self.cur_cluster < 2 || self.cur_cluster > self.fs.cluster_count + 1 {
+        if self.cur_cluster < 2 || self.cur_cluster > self.fs.cluster_count.saturating_add(1) {
             return Ok(false);
         }
         self.fs.read_cluster(self.cur_cluster, &mut self.window)?;
@@ -1755,14 +1848,20 @@ impl ExFatPagedFile {
         }
         let mut out = 0usize;
         while out < buf.len() && self.pos < self.size {
+            if self.pos / bpc > 4294967295 {
+                return Err(FsError::IoError);
+            }
             let index = (self.pos / bpc) as u32;
             if !self.ensure_window(index)? {
                 break;
             }
             let off = (self.pos % bpc) as usize;
-            let avail = (self.window.len() - off)
-                .min(buf.len() - out)
-                .min((self.size - self.pos) as usize);
+            let avail = self.window.len().saturating_sub(off)
+                .min(buf.len().saturating_sub(out))
+                .min(self.size.saturating_sub(self.pos).min(usize::MAX as u64) as usize);
+            if off + avail > self.window.len() {
+                return Err(FsError::IoError);
+            }
             buf[out..out + avail].copy_from_slice(&self.window[off..off + avail]);
             self.pos += avail as u64;
             out += avail;

@@ -253,7 +253,7 @@ impl SilkPacket {
     /// Regular (non-LBRR) frame for a channel/interval,
     /// if coded.
     pub fn regular(&self, channel: usize, interval: usize) -> Option<&SilkFrame> {
-        self.frames[..self.frame_count]
+        self.frames[..self.frame_count.min(self.frames.len())]
             .iter()
             .filter_map(|f| f.as_ref())
             .find(|f| !f.lbrr && f.channel == channel && f.interval == interval)
@@ -263,7 +263,7 @@ impl SilkPacket {
     /// the *previous* packet's intervals, not this
     /// packet's regular audio (slice 12 FEC).
     pub fn lbrr(&self, channel: usize, interval: usize) -> Option<&SilkFrame> {
-        self.frames[..self.frame_count]
+        self.frames[..self.frame_count.min(self.frames.len())]
             .iter()
             .filter_map(|f| f.as_ref())
             .find(|f| f.lbrr && f.channel == channel && f.interval == interval)
@@ -318,7 +318,7 @@ impl SilkDecoder {
                 }
             }
             if let Some(f) = last {
-                self.prev_log_gain[ch] = Some(f.log_gains[f.subframes - 1]);
+                self.prev_log_gain[ch] = Some(f.log_gains[f.subframes.clamp(1, 4) - 1]);
                 self.have_prev_lsf[ch] = true;
                 if ch == 0 {
                     if let Some(w) = f.stereo_weights_q13 {
@@ -491,10 +491,10 @@ impl SilkDecoder {
                         self.push(&mut pkt, f);
                     } else if lbrr {
                         if mid_coded && mid_only == Some(false) {
-                            pkt.side_lbrr_missing += 1;
+                            pkt.side_lbrr_missing = pkt.side_lbrr_missing.saturating_add(1);
                         }
                     } else {
-                        pkt.side_uncoded_intervals += 1;
+                        pkt.side_uncoded_intervals = pkt.side_uncoded_intervals.saturating_add(1);
                     }
                 }
             }
@@ -621,11 +621,11 @@ impl SilkDecoder {
             // Clamp source for an independently coded
             // first gain: last regular gain of the
             // previous packet, if any.
-            self.prev_log_gain[ctx.channel]
+            self.prev_log_gain[ctx.channel.min(1)]
         } else {
             None
         };
-        for k in 0..ctx.subframes {
+        for k in 0..ctx.subframes.min(4) {
             let independent = k == 0 && (first_coded || !prev_coded);
             let log_gain = if independent {
                 let msb_pdf: &[u16] = match signal {
@@ -635,16 +635,16 @@ impl SilkDecoder {
                 };
                 let idx = (sym(dec, msb_pdf) * 8 + sym(dec, &GAIN_LSB)) as i32;
                 match prev_gain {
-                    Some(p) => idx.max(p - 16),
+                    Some(p) => idx.max(p.saturating_sub(16)),
                     None => idx,
                 }
             } else {
                 let delta = sym(dec, &GAIN_DELTA) as i32;
                 let p = prev_gain.unwrap_or(0);
-                (2 * delta - 16).max(p + delta - 4).clamp(0, 63)
+                (2 * delta - 16).max(p.saturating_add(delta).saturating_sub(4)).clamp(0, 63)
             };
             log_gains[k] = log_gain;
-            gains_q16[k] = gain_q16(log_gain);
+            gains_q16[k] = gain_q16_clamped(log_gain);
             prev_gain = Some(log_gain);
         }
 
@@ -659,11 +659,22 @@ impl SilkDecoder {
         let lpc_order = bw.lpc_order();
         let mut nlsf_stage2 = [0i32; 16];
         for (k, slot) in nlsf_stage2.iter_mut().take(lpc_order).enumerate() {
-            let codebook = if bw == SilkBandwidth::Wide {
-                NLSF_STAGE2_SEL_WB[nlsf_stage1].as_bytes()[k] - b'i'
+            let codebook = (if bw == SilkBandwidth::Wide {
+                NLSF_STAGE2_SEL_WB[nlsf_stage1.min(31)]
+                    .as_bytes()
+                    .get(k)
+                    .copied()
+                    .unwrap_or(b'i')
+                    .saturating_sub(b'i')
             } else {
-                NLSF_STAGE2_SEL_NBMB[nlsf_stage1].as_bytes()[k] - b'a'
-            } as usize;
+                NLSF_STAGE2_SEL_NBMB[nlsf_stage1.min(31)]
+                    .as_bytes()
+                    .get(k)
+                    .copied()
+                    .unwrap_or(b'a')
+                    .saturating_sub(b'a')
+            } as usize)
+                .min(7);
             let pdf: &[u16] = if bw == SilkBandwidth::Wide {
                 &NLSF_STAGE2_WB[codebook]
             } else {
@@ -682,7 +693,7 @@ impl SilkDecoder {
         let (lsf_interp_raw, lsf_interp_effective) = if ctx.subframes == 4 {
             let raw = sym(dec, &LSF_INTERP_PDF) as u8;
             let forced = !ctx.lbrr
-                && ((ctx.interval == 0 && !self.have_prev_lsf[ctx.channel])
+                && ((ctx.interval == 0 && !self.have_prev_lsf[ctx.channel.min(1)])
                     || (ctx.interval > 0 && !prev_coded));
             (Some(raw), Some(if forced { 4 } else { raw }))
         } else {
@@ -708,7 +719,7 @@ impl SilkDecoder {
                 if delta == 0 {
                     decode_absolute_lag(dec, bw, lag_scale, lag_min)
                 } else {
-                    seq.prev_lag.unwrap_or(lag_min) + (delta - 9)
+                    seq.prev_lag.unwrap_or(lag_min).saturating_add(delta - 9)
                 }
             };
             pitch_lag_primary = Some(lag);
@@ -720,13 +731,13 @@ impl SilkDecoder {
             };
             let contour = sym(dec, contour_pdf);
             pitch_contour_index = Some(contour);
-            for k in 0..ctx.subframes {
+            for k in 0..ctx.subframes.min(4) {
                 let off = contour_offset(bw, ctx.subframes, contour, k);
-                pitch_lags[k] = (lag + off).clamp(lag_min, lag_max);
+                pitch_lags[k] = lag.saturating_add(off).clamp(lag_min, lag_max);
             }
             let per = sym(dec, &PERIODICITY_PDF);
             periodicity = Some(per);
-            for k in 0..ctx.subframes {
+            for k in 0..ctx.subframes.min(4) {
                 let idx = sym(dec, LTP_FILTER_PDFS[per]);
                 ltp_filter_index[k] = idx;
                 ltp_taps_q7[k] = ltp_taps(per, idx);
@@ -759,12 +770,12 @@ impl SilkDecoder {
             let mut count = sym(dec, &PULSE_COUNT_PDFS[rate_level]);
             let mut lsbs = 0usize;
             while count == 17 {
-                lsbs += 1;
+                lsbs = lsbs.saturating_add(1);
                 let level = if lsbs >= 10 { 10 } else { 9 };
                 count = sym(dec, &PULSE_COUNT_PDFS[level]);
             }
-            pulse_counts[b] = count as u8;
-            extra_lsbs[b] = lsbs as u8;
+            pulse_counts[b] = count.min(255) as u8;
+            extra_lsbs[b] = lsbs.min(255) as u8;
         }
         let coded_samples = shell_blocks * 16;
         let mut pulses = [0i32; 320];
@@ -779,7 +790,7 @@ impl SilkDecoder {
                 for _ in 0..extra_lsbs[b] {
                     let bit = sym(dec, &LSB_PDF) as i32;
                     let m = &mut pulses[b * 16 + j];
-                    *m = *m * 2 + bit;
+                    *m = m.saturating_mul(2).saturating_add(bit);
                 }
             }
         }
@@ -798,7 +809,7 @@ impl SilkDecoder {
             for j in 0..16 {
                 let m = &mut pulses[b * 16 + j];
                 if *m != 0 && sym(dec, pdf) == 0 {
-                    *m = -*m;
+                    *m = m.saturating_neg();
                 }
             }
         }
@@ -863,7 +874,7 @@ fn decode_absolute_lag(
         SilkBandwidth::Wide => &LAG_LOW_WB,
     };
     let low = sym(dec, low_pdf) as i32;
-    high * lag_scale + low + lag_min
+    high * lag_scale.clamp(0, 8) + low + lag_min.clamp(0, 32)
 }
 
 /// Recursive shell pulse-location split (§4.2.7.8.3),
@@ -875,11 +886,12 @@ fn shell_split(
     offset: usize,
     out: &mut [i32; 320],
 ) {
-    if pulses == 0 {
+    if pulses <= 0 || offset >= 320 {
         return;
     }
-    if size == 1 {
-        out[offset] += pulses;
+    let size = size.min(16);
+    if size <= 1 {
+        out[offset] = out[offset].saturating_add(pulses);
         return;
     }
     let pdf = shell_pdf(size, pulses as usize);
@@ -888,11 +900,55 @@ fn shell_split(
     shell_split(dec, size / 2, pulses - left, offset + size / 2, out);
 }
 
+/// gain_q16 of the clamped index, in a small
+/// context so the requires discharge is local.
+fn gain_q16_clamped(log_gain: i32) -> i32 {
+    gain_q16(log_gain.clamp(0, 63))
+}
+
 /// Dequantize a log-gain index to Q16 (§4.2.7.4):
 /// `silk_log2lin((0x1D1C71*log_gain>>16) + 2090)`.
 pub fn gain_q16(log_gain: i32) -> i32 {
     let in_log_q7 = ((0x1D1C71i64 * log_gain as i64) >> 16) as i32 + 2090;
     log2lin(in_log_q7)
+}
+
+/// 2^i for i in 0..=30 (clamped), as a table so
+/// the bound is literal for the tactic.
+fn pow2_i32(i: i32) -> i32 {
+    match i.clamp(0, 30) {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        3 => 8,
+        4 => 16,
+        5 => 32,
+        6 => 64,
+        7 => 128,
+        8 => 256,
+        9 => 512,
+        10 => 1024,
+        11 => 2048,
+        12 => 4096,
+        13 => 8192,
+        14 => 16384,
+        15 => 32768,
+        16 => 65536,
+        17 => 131072,
+        18 => 262144,
+        19 => 524288,
+        20 => 1048576,
+        21 => 2097152,
+        22 => 4194304,
+        23 => 8388608,
+        24 => 16777216,
+        25 => 33554432,
+        26 => 67108864,
+        27 => 134217728,
+        28 => 268435456,
+        29 => 536870912,
+        _ => 1073741824,
+    }
 }
 
 /// `silk_log2lin` (log2lin.c): approximate
@@ -904,9 +960,16 @@ pub fn log2lin(in_log_q7: i32) -> i32 {
     if in_log_q7 >= 3967 {
         return i32::MAX;
     }
-    let i = in_log_q7 >> 7;
-    let f = in_log_q7 & 127;
-    (1i32 << i) + (((-174 * f * (128 - f)) >> 16) + f) * ((1i32 << i) >> 7)
+    let i = (in_log_q7 >> 7).clamp(0, 30);
+    let f = (in_log_q7 & 127).clamp(0, 127);
+    // Saturating form: identity in the stated
+    // domain (max 2139095040 at i=30, f=127).
+    let term = (((-174i32)
+        .saturating_mul(f)
+        .saturating_mul(128 - f))
+        >> 16)
+        .saturating_add(f);
+    pow2_i32(i).saturating_add(term.saturating_mul(pow2_i32(i) >> 7))
 }
 
 /// Decode one symbol from a /256 PDF via the range
@@ -915,8 +978,9 @@ pub fn log2lin(in_log_q7: i32) -> i32 {
 fn sym(dec: &mut RangeDecoder, pdf: &[u16]) -> usize {
     let fs = dec.decode_bin(8);
     let mut fl = 0u32;
-    for (k, &p) in pdf.iter().enumerate() {
-        let fh = fl + p as u32;
+    for k in 0..pdf.len() {
+        let p = pdf[k];
+        let fh = fl.saturating_add(p as u32);
         if fs >= fl && fs < fh {
             dec.dec_update(fl, fh, 256);
             return k;
@@ -928,7 +992,7 @@ fn sym(dec: &mut RangeDecoder, pdf: &[u16]) -> usize {
     // checks in the host test keep this unreachable.
     let last = pdf.len() - 1;
     let fh = 256u32;
-    let fl = fh - pdf[last] as u32;
+    let fl = fh.saturating_sub(pdf[last] as u32);
     dec.dec_update(fl, fh, 256);
     last
 }
@@ -1179,10 +1243,10 @@ fn contour_offset(bw: SilkBandwidth, subframes: usize, index: usize, k: usize) -
         [-9, -3, 3, 9],
     ];
     match (bw, subframes) {
-        (SilkBandwidth::Narrow, 2) => NB_10[index][k] as i32,
-        (SilkBandwidth::Narrow, _) => NB_20[index][k] as i32,
-        (_, 2) => MBWB_10[index][k] as i32,
-        (_, _) => MBWB_20[index][k] as i32,
+        (SilkBandwidth::Narrow, 2) => NB_10[index.min(2)][k.min(1)] as i32,
+        (SilkBandwidth::Narrow, _) => NB_20[index.min(10)][k.min(3)] as i32,
+        (_, 2) => MBWB_10[index.min(11)][k.min(1)] as i32,
+        (_, _) => MBWB_20[index.min(33)][k.min(3)] as i32,
     }
 }
 
@@ -1262,9 +1326,9 @@ fn ltp_taps(periodicity: usize, index: usize) -> [i8; 5] {
         [2, 0, 9, 10, 88],
     ];
     match periodicity {
-        0 => PER0[index],
-        1 => PER1[index],
-        _ => PER2[index],
+        0 => PER0[index.min(7)],
+        1 => PER1[index.min(15)],
+        _ => PER2[index.min(31)],
     }
 }
 
@@ -1448,7 +1512,7 @@ fn shell_pdf(size: usize, pulses: usize) -> &'static [u16] {
         4 => &P4,
         _ => &P2,
     };
-    table[(pulses - 1).min(15)]
+    table[pulses.saturating_sub(1).min(15)]
 }
 
 /// Count of PDFs in this module that sum to exactly
@@ -1460,9 +1524,9 @@ pub fn pdf_table_check() -> (usize, usize) {
     let mut ok = 0usize;
     let mut total = 0usize;
     let mut check = |pdf: &[u16]| {
-        total += 1;
+        total = total.saturating_add(1);
         if pdf.iter().map(|&p| p as u32).sum::<u32>() == 256 {
-            ok += 1;
+            ok = ok.saturating_add(1);
         }
     };
     check(&LBRR_FLAGS_40MS);

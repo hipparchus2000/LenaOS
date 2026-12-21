@@ -37,22 +37,34 @@ use super::gguf::ggml_block;
 use super::matmul::{dot, sum_f32};
 use super::math::f16_to_f32;
 
+/// Widest row dequantised (round 30 Rattle prep): real rows
+/// are thousands wide; past this, length products and
+/// allocations are refused rather than overflowed.
+pub const MAX_COLS: usize = 1_048_576;
+
 /// Bytes of one row of `cols` elements of ggml type `ty`, or None for
 /// an unknown type / a column count that is not a whole number of
 /// blocks. (K-quant rows need `cols % 256 == 0`; Q4_0/Q8_0 need
 /// `cols % 32 == 0`.)
+
 pub fn row_bytes(ty: u32, cols: usize) -> Option<usize> {
+    if cols > MAX_COLS {
+        return None;
+    }
     let (block_elems, block_bytes) = ggml_block(ty)?;
     if cols % block_elems as usize != 0 {
         return None;
     }
-    Some(cols / block_elems as usize * block_bytes as usize)
+    (cols / block_elems as usize).checked_mul(block_bytes as usize)
 }
 
 /// Unpack the 6-bit scale/min of group `j` (0..8) from a Q4_K/Q5_K
 /// `scales[12]` array. Direct transcription of
 /// `get_scale_min_k4` in ggml-quants.c.
 fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j >= 8 || q.len() < 12 {
+        return (0, 0);
+    }
     if j < 4 {
         (q[j] & 63, q[j + 4] & 63)
     } else {
@@ -65,8 +77,10 @@ fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
 
 /// Dequantise one 144-byte Q4_K block into 256 f32 values.
 pub fn dequant_q4k_block(block: &[u8], out: &mut [f32]) {
-    debug_assert_eq!(block.len(), 144);
-    debug_assert_eq!(out.len(), 256);
+    // Short block/out is a no-op, not a release panic (round 30).
+    if block.len() < 144 || out.len() < 256 {
+        return;
+    }
     let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
     let dmin = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
     let scales = &block[4..16];
@@ -97,8 +111,10 @@ pub fn dequant_q4k_block(block: &[u8], out: &mut [f32]) {
 /// Layout (llama.cpp `block_q6_K`): ql[128], qh[64], scales[16]
 /// (i8), d: f16 LAST — not first (M4 fix, issue #87).
 pub fn dequant_q6k_block(block: &[u8], out: &mut [f32]) {
-    debug_assert_eq!(block.len(), 210);
-    debug_assert_eq!(out.len(), 256);
+    // Short block/out is a no-op, not a release panic (round 30).
+    if block.len() < 210 || out.len() < 256 {
+        return;
+    }
     let d = f16_to_f32(u16::from_le_bytes([block[208], block[209]]));
     // ql[128] at 0..128, qh[64] at 128..192, scales[16] (i8) at 192..208.
     let mut ql_off = 0usize;
@@ -132,8 +148,10 @@ pub fn dequant_q6k_block(block: &[u8], out: &mut [f32]) {
 
 /// Dequantise one 18-byte Q4_0 block into 32 f32 values.
 pub fn dequant_q4_0_block(block: &[u8], out: &mut [f32]) {
-    debug_assert_eq!(block.len(), 18);
-    debug_assert_eq!(out.len(), 32);
+    // Short block/out is a no-op, not a release panic (round 30).
+    if block.len() < 18 || out.len() < 32 {
+        return;
+    }
     let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
     for l in 0..16 {
         out[l] = d * (block[2 + l] & 0xF) as f32 - 8.0 * d;
@@ -143,8 +161,10 @@ pub fn dequant_q4_0_block(block: &[u8], out: &mut [f32]) {
 
 /// Dequantise one 34-byte Q8_0 block into 32 f32 values.
 pub fn dequant_q8_0_block(block: &[u8], out: &mut [f32]) {
-    debug_assert_eq!(block.len(), 34);
-    debug_assert_eq!(out.len(), 32);
+    // Short block/out is a no-op, not a release panic (round 30).
+    if block.len() < 34 || out.len() < 32 {
+        return;
+    }
     let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
     for l in 0..32 {
         out[l] = d * block[2 + l] as i8 as f32;
@@ -155,13 +175,20 @@ pub fn dequant_q8_0_block(block: &[u8], out: &mut [f32]) {
 /// the element count) of any supported ggml type. Returns an error
 /// string for an unknown type or a length mismatch.
 pub fn dequant_row(ty: u32, data: &[u8], out: &mut [f32]) -> Result<(), &'static str> {
+    if out.len() > MAX_COLS {
+        return Err("row too wide");
+    }
     let (block_elems, block_bytes) = ggml_block(ty).ok_or("unknown ggml type")?;
     let block_elems = block_elems as usize;
     let block_bytes = block_bytes as usize;
     if out.len() % block_elems != 0 {
         return Err("row length is not a whole number of blocks");
     }
-    if data.len() != out.len() / block_elems * block_bytes {
+    let want = match (out.len() / block_elems).checked_mul(block_bytes) {
+        Some(w) => w,
+        None => return Err("row byte length does not match element count"),
+    };
+    if data.len() != want {
         return Err("row byte length does not match element count");
     }
     match ty {
@@ -244,9 +271,19 @@ pub fn dequant_row(ty: u32, data: &[u8], out: &mut [f32]) -> Result<(), &'static
 /// one pass over the quantised bytes, no scratch traffic. Q4_K uses the
 /// group structure: per 32-group, d*sc*sum(q*x) - dmin*m*sum(x).
 pub fn dequant_dot_scalar(ty: u32, data: &[u8], x: &[f32]) -> Result<f32, &'static str> {
+    if x.len() > MAX_COLS {
+        return Err("row too wide");
+    }
+    if ty == 30 {
+        return Err("BF16 weights not supported");
+    }
     let (block_elems, block_bytes) = ggml_block(ty).ok_or("unknown ggml type")?;
     let (be, bb) = (block_elems as usize, block_bytes as usize);
-    if x.len() % be != 0 || data.len() != x.len() / be * bb {
+    let want = match (x.len() / be).checked_mul(bb) {
+        Some(w) => w,
+        None => return Err("row length mismatch"),
+    };
+    if x.len() % be != 0 || data.len() != want {
         return Err("row length mismatch");
     }
     let mut total = 0.0f32;
@@ -399,14 +436,16 @@ pub fn dequant_dot_scalar(ty: u32, data: &[u8], x: &[f32]) -> Result<f32, &'stat
 /// The Stage 67 scalar version (`dequant_dot_scalar`) is kept as
 /// the reference. Same maths throughout, different summation
 /// order: agrees to float rounding (checked by `ai dotbench`).
-pub fn dequant_dot(ty: u32, data: &[u8], x: &[f32]) -> Result<f32, &'static str> {
-    // Types with a min/base term need sum(x) per 32-element
-    // block; computing it inside the row loop would re-sum x for
-    // every weight row. `gemv` precomputes it once per matrix
-    // via dequant_dot_xsums; this wrapper is for one-off calls.
-    if matches!(ty, 2 | 3 | 6 | 7 | 12) {
-        let xsums: alloc::vec::Vec<f32> =
-            x.chunks_exact(32).map(|c| sum_f32(c)).collect();
+pub fn dequant_dot(ty: u32, data: &[u8], x: &[f32]) -> Result<f32, &'static str>
+{
+    if x.len() > MAX_COLS {
+        return Err("row too wide");
+    }
+    if ty == 2 || ty == 3 || ty == 6 || ty == 7 || ty == 12 {
+        let mut xsums: alloc::vec::Vec<f32> = alloc::vec::Vec::new();
+        for dot_xs_b in 0..x.len() / 32 {
+            xsums.push(sum_f32(&x[dot_xs_b * 32..(dot_xs_b + 1) * 32]));
+        }
         dequant_dot_xsums(ty, data, x, &xsums)
     } else {
         dequant_dot_xsums(ty, data, x, &[])
@@ -415,22 +454,39 @@ pub fn dequant_dot(ty: u32, data: &[u8], x: &[f32]) -> Result<f32, &'static str>
 
 /// `dequant_dot` with per-32-block sums of x precomputed by the
 /// caller (`xsums[b] = sum(x[b*32..(b+1)*32])`; ignored for
-/// types without a min/base term).
+/// types without a min/base term). A too-short xsums for a
+/// type that needs it is Err (round 30; was a panic).
 pub fn dequant_dot_xsums(
     ty: u32,
     data: &[u8],
     x: &[f32],
     xsums: &[f32],
-) -> Result<f32, &'static str> {
+) -> Result<f32, &'static str>
+{
+    if x.len() > MAX_COLS {
+        return Err("row too wide");
+    }
+    if (ty == 2 || ty == 3 || ty == 6 || ty == 7 || ty == 12)
+        && xsums.len() < x.len() / 32
+    {
+        return Err("xsums too short");
+    }
     let (block_elems, block_bytes) = ggml_block(ty).ok_or("unknown ggml type")?;
     let (be, bb) = (block_elems as usize, block_bytes as usize);
-    if x.len() % be != 0 || data.len() != x.len() / be * bb {
+    let want = match (x.len() / be).checked_mul(bb) {
+        Some(w) => w,
+        None => return Err("row length mismatch"),
+    };
+    if x.len() % be != 0 || data.len() != want {
         return Err("row length mismatch");
     }
-    // Per-type dispatch (see doc comment above).
+    // Per-type dispatch (see doc comment above). Round 30:
+    // the formerly-dead 3|6|7|12|14 arms below this dispatch
+    // are removed; only 0|1|2 reach the body.
     match ty {
         3 | 6 | 7 | 12 | 14 => return dequant_dot_multiacc(ty, data, x, xsums),
         8 => return dequant_dot_scalar(ty, data, x),
+        30 => return Err("BF16 weights not supported"),
         _ => {}
     }
     let mut total = 0.0f32;
@@ -438,136 +494,37 @@ pub fn dequant_dot_xsums(
         0 | 1 => {
             // F32 / F16: convert in 128-element chunks, SIMD dot.
             let mut q = [0.0f32; 128];
-            let mut i = 0usize;
-            while i < x.len() {
-                let n = (x.len() - i).min(128);
-                for j in 0..n {
-                    q[j] = if ty == 0 {
-                        f32::from_le_bytes(
-                            data[(i + j) * 4..(i + j) * 4 + 4].try_into().unwrap(),
-                        )
+            let nchunks = x.len().div_ceil(128);
+            for xs_chunk in 0..nchunks {
+                let i = xs_chunk * 128;
+                let n = x.len().saturating_sub(i).min(128);
+                for xs_j in 0..n {
+                    q[xs_j] = if ty == 0 {
+                        f32::from_le_bytes([
+                            data[(i + xs_j) * 4], data[(i + xs_j) * 4 + 1],
+                            data[(i + xs_j) * 4 + 2], data[(i + xs_j) * 4 + 3],
+                        ])
                     } else {
-                        f16_to_f32(u16::from_le_bytes(
-                            data[(i + j) * 2..(i + j) * 2 + 2].try_into().unwrap(),
-                        ))
+                        f16_to_f32(u16::from_le_bytes([
+                            data[(i + xs_j) * 2], data[(i + xs_j) * 2 + 1],
+                        ]))
                     };
                 }
                 total += dot(&q[..n], &x[i..i + n]);
-                i += n;
             }
         }
         2 => {
             // Q4_0: value d*(nibble-8).
             let mut q = [0.0f32; 32];
-            for b in 0..x.len() / 32 {
-                let blk = &data[b * 18..(b + 1) * 18];
+            for xs_b2 in 0..x.len() / 32 {
+                let blk = &data[xs_b2 * 18..(xs_b2 + 1) * 18];
                 let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                for l in 0..16 {
-                    q[l] = (blk[2 + l] & 0xF) as f32;
-                    q[16 + l] = (blk[2 + l] >> 4) as f32;
+                for xs_l2 in 0..16usize {
+                    q[xs_l2] = (blk[2 + xs_l2] & 0xF) as f32;
+                    q[16 + xs_l2] = (blk[2 + xs_l2] >> 4) as f32;
                 }
-                let xb = &x[b * 32..(b + 1) * 32];
-                total += d * (dot(&q, xb) - 8.0 * xsums[b]);
-            }
-        }
-        3 | 6 | 7 => {
-            // Q4_1 / Q5_0 / Q5_1 (Q5_0 is most of Qwen2.5-0.5B).
-            let mut q = [0.0f32; 32];
-            for b in 0..x.len() / 32 {
-                let blk = &data[b * bb..(b + 1) * bb];
-                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                let (m, qh, qs_off) = match ty {
-                    3 => (f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])), 0u32, 4),
-                    6 => (0.0, u32::from_le_bytes(blk[2..6].try_into().unwrap()), 6),
-                    _ => (
-                        f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])),
-                        u32::from_le_bytes(blk[4..8].try_into().unwrap()),
-                        8,
-                    ),
-                };
-                for l in 0..16 {
-                    q[l] = ((blk[qs_off + l] & 0xF) as u32 | (((qh >> l) & 1) << 4)) as f32;
-                    q[16 + l] =
-                        ((blk[qs_off + l] >> 4) as u32 | (((qh >> (l + 16)) & 1) << 4)) as f32;
-                }
-                let xb = &x[b * 32..(b + 1) * 32];
-                let base = if ty == 6 { -16.0 * d } else { m };
-                total += d * dot(&q, xb) + base * xsums[b];
-            }
-        }
-        8 => {
-            // Q8_0: value d*i8.
-            let mut q = [0.0f32; 32];
-            for b in 0..x.len() / 32 {
-                let blk = &data[b * 34..(b + 1) * 34];
-                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                for l in 0..32 {
-                    q[l] = blk[2 + l] as i8 as f32;
-                }
-                total += d * dot(&q, &x[b * 32..(b + 1) * 32]);
-            }
-        }
-        12 => {
-            // Q4_K: eight 32-groups, value d*sc*q - dmin*m.
-            let mut q = [0.0f32; 32];
-            for b in 0..x.len() / 256 {
-                let blk = &data[b * 144..(b + 1) * 144];
-                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
-                let scales = &blk[4..16];
-                let qs = &blk[16..144];
-                let xb = &x[b * 256..(b + 1) * 256];
-                let mut is = 0usize;
-                for chunk in 0..4 {
-                    let (sc0, m0) = scale_min_k4(is, scales);
-                    let (sc1, m1) = scale_min_k4(is + 1, scales);
-                    for l in 0..32 {
-                        q[l] = (qs[chunk * 32 + l] & 0xF) as f32;
-                    }
-                    let x0 = &xb[chunk * 64..chunk * 64 + 32];
-                    total += d * sc0 as f32 * dot(&q, x0) - dmin * m0 as f32 * xsums[b * 8 + chunk * 2];
-                    for l in 0..32 {
-                        q[l] = (qs[chunk * 32 + l] >> 4) as f32;
-                    }
-                    let x1 = &xb[chunk * 64 + 32..chunk * 64 + 64];
-                    total += d * sc1 as f32 * dot(&q, x1) - dmin * m1 as f32 * xsums[b * 8 + chunk * 2 + 1];
-                    is += 2;
-                }
-            }
-        }
-        14 => {
-            // Q6_K: value d*scale16*(q-32), scales per 16 elements.
-            let mut q = [0.0f32; 256];
-            for b in 0..x.len() / 256 {
-                let blk = &data[b * 210..(b + 1) * 210];
-                let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
-                let xb = &x[b * 256..(b + 1) * 256];
-                let mut ql_off = 0usize;
-                let mut qh_off = 128usize;
-                let mut ooff = 0usize;
-                for _ in 0..2 {
-                    for l in 0..32 {
-                        q[ooff + l] = (((blk[ql_off + l] & 0xF)
-                            | (((blk[qh_off + l] >> 0) & 3) << 4)) as i32
-                            - 32) as f32;
-                        q[ooff + 32 + l] = (((blk[ql_off + l + 32] & 0xF)
-                            | (((blk[qh_off + l] >> 2) & 3) << 4)) as i32
-                            - 32) as f32;
-                        q[ooff + 64 + l] = (((blk[ql_off + l] >> 4)
-                            | (((blk[qh_off + l] >> 4) & 3) << 4)) as i32
-                            - 32) as f32;
-                        q[ooff + 96 + l] = (((blk[ql_off + l + 32] >> 4)
-                            | (((blk[qh_off + l] >> 6) & 3) << 4)) as i32
-                            - 32) as f32;
-                    }
-                    ooff += 128;
-                    ql_off += 64;
-                    qh_off += 32;
-                }
-                for g in 0..16 {
-                    let scale = blk[192 + g] as i8 as f32;
-                    total += d * scale * dot(&q[g * 16..(g + 1) * 16], &xb[g * 16..(g + 1) * 16]);
-                }
+                let xb = &x[xs_b2 * 32..(xs_b2 + 1) * 32];
+                total += d * (dot(&q, xb) - 8.0 * xsums[xs_b2]);
             }
         }
         _ => return Err("ggml type known but no dequantiser implemented"),
@@ -586,9 +543,22 @@ pub fn dequant_dot_multiacc(
     x: &[f32],
     xsums: &[f32],
 ) -> Result<f32, &'static str> {
+    if x.len() > MAX_COLS {
+        return Err("row too wide");
+    }
+    if matches!(ty, 2 | 3 | 6 | 7 | 12) && xsums.len() < x.len() / 32 {
+        return Err("xsums too short");
+    }
+    if ty == 30 {
+        return Err("BF16 weights not supported");
+    }
     let (block_elems, block_bytes) = ggml_block(ty).ok_or("unknown ggml type")?;
     let (be, bb) = (block_elems as usize, block_bytes as usize);
-    if x.len() % be != 0 || data.len() != x.len() / be * bb {
+    let want = match (x.len() / be).checked_mul(bb) {
+        Some(w) => w,
+        None => return Err("row length mismatch"),
+    };
+    if x.len() % be != 0 || data.len() != want {
         return Err("row length mismatch");
     }
     let mut total = 0.0f32;

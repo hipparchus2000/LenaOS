@@ -222,6 +222,7 @@ pub fn reconstruct_nlsf_q15(
     stage1: usize,
     stage2: &[i32; 16],
 ) -> [i32; 16] {
+    let stage1 = stage1.min(31);
     let order = bw.lpc_order();
     let wide = bw == SilkBandwidth::Wide;
     // Stage-2 residual dequantization, backwards
@@ -434,6 +435,7 @@ fn lpc_inverse_pred_gain_q30(a_q12: &[i32; 16], order: usize) -> i32 {
 /// Q12 (§4.2.7.5.6-5.8), including range and
 /// prediction-gain limiting. First `order` valid.
 pub fn lpc_from_nlsf_q15(nlsf_q15: &[i32; 16], order: usize) -> [i32; 16] {
+    let order = if order == 16 { 16 } else { 10 };
     let d2 = order / 2;
     // Reordered, table-approximated cosines Q17.
     let mut c_q17 = [0i32; 16];
