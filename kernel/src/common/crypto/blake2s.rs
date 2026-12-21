@@ -92,7 +92,7 @@ impl Blake2s {
         while !data.is_empty() {
             if self.buf_len == 64 {
                 let block = self.buf;
-                self.total += 64;
+                self.total = self.total.wrapping_add(64);
                 self.compress(&block, self.total, false);
                 self.buf_len = 0;
             }
@@ -104,7 +104,7 @@ impl Blake2s {
     }
 
     pub fn finalize(mut self) -> [u8; 32] {
-        self.total += self.buf_len as u64;
+        self.total = self.total.wrapping_add(self.buf_len as u64);
         let mut block = [0u8; 64];
         block[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
         self.compress(&block, self.total, true);
