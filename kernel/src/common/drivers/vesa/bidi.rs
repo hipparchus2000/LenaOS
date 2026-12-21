@@ -190,7 +190,16 @@ fn form_for(cp: u32, join_prev: bool, join_next: bool) -> u32 {
 /// through unchanged. The result is still logical order —
 /// reorder with `visual_order` for display.
 pub fn shape_arabic(text: &str) -> String {
-    if !text.chars().any(|c| (0x0600..=0x06FF).contains(&(c as u32))) {
+    // Counted scan (not an `any` closure): the closure form left
+    // the char-to-u32 cast goal unproved in the proved build.
+    let mut has_arabic = false;
+    for c in text.chars() {
+        if ('\u{600}'..='\u{6FF}').contains(&c) {
+            has_arabic = true;
+            break;
+        }
+    }
+    if !has_arabic {
         return String::from(text);
     }
     let chars: Vec<char> = text.chars().collect();
@@ -199,31 +208,32 @@ pub fn shape_arabic(text: &str) -> String {
     while i < chars.len() {
         let cp = chars[i] as u32;
         // Neighbour joining, skipping transparent marks.
+        // Counted neighbour scans with checked `get`: the
+        // open-ended while form lost j < chars.len() at the
+        // loop head, leaving the indexing goal unproved.
         let prev_join = {
-            let mut j = i;
             let mut joins = false;
-            while j > 0 {
-                j -= 1;
-                match joining(chars[j] as u32) {
-                    Join::T => continue,
-                    Join::D | Join::C => joins = true,
-                    _ => {}
+            for j in (0..i).rev() {
+                if let Some(&c) = chars.get(j) {
+                    match joining(c as u32) {
+                        Join::T => continue,
+                        Join::D | Join::C => joins = true,
+                        _ => {}
+                    }
                 }
                 break;
             }
             joins
         };
         let next_join = {
-            let mut j = i + 1;
             let mut joins = false;
-            while j < chars.len() {
-                match joining(chars[j] as u32) {
-                    Join::T => {
-                        j += 1;
-                        continue;
+            for j in i + 1..chars.len() {
+                if let Some(&c) = chars.get(j) {
+                    match joining(c as u32) {
+                        Join::T => continue,
+                        Join::D | Join::R | Join::C => joins = true,
+                        _ => {}
                     }
-                    Join::D | Join::R | Join::C => joins = true,
-                    _ => {}
                 }
                 break;
             }
@@ -284,7 +294,7 @@ fn resolve(items: &mut [Item], base_rtl: bool) {
         match cp {
             0x202A | 0x202D => {
                 // LRE / LRO: least even level above current.
-                let nl = (cur_level + 2) & !1;
+                let nl = cur_level.saturating_add(2) & !1;
                 if nl <= 125 && stack.len() < 64 {
                     stack.push((nl, (cp == 0x202D).then_some(Class::L), false));
                 }
@@ -292,7 +302,7 @@ fn resolve(items: &mut [Item], base_rtl: bool) {
                 it.hidden = true;
             }
             0x202B | 0x202E => {
-                let nl = (cur_level + 1) | 1;
+                let nl = cur_level.saturating_add(1) | 1;
                 if nl <= 125 && stack.len() < 64 {
                     stack.push((nl, (cp == 0x202E).then_some(Class::R), false));
                 }
@@ -305,9 +315,9 @@ fn resolve(items: &mut [Item], base_rtl: bool) {
                 // the caller split lines; scan is in visual_order).
                 let rtl = cp == 0x2067 || (cp == 0x2068 && base_rtl);
                 let nl = if rtl {
-                    (cur_level + 1) | 1
+                    cur_level.saturating_add(1) | 1
                 } else {
-                    (cur_level + 2) & !1
+                    cur_level.saturating_add(2) & !1
                 };
                 if nl <= 125 && stack.len() < 64 {
                     stack.push((nl, None, true));
@@ -386,15 +396,33 @@ fn resolve(items: &mut [Item], base_rtl: bool) {
             items[i].class = p;
         }
     }
-    // W5: ET adjacent to EN becomes EN.
+    // W5: ET adjacent to EN becomes EN. Explicit counted
+    // scans with checked `get` (the take_while/map closures
+    // indexed items[j] with no bound the tactic could use):
+    // skip the ET run on each side; EN iff the first non-ET
+    // beyond it is EN. Same sequential mutation as before.
     for i in 0..n {
         if items[i].class == Class::Et {
-            let prev_en = (0..i).rev().take_while(|&j| items[j].class == Class::Et)
-                .last().map(|j| j > 0 && items[j - 1].class == Class::En)
-                .unwrap_or(i > 0 && items[i - 1].class == Class::En);
-            let next_en = (i + 1..n).take_while(|&j| items[j].class == Class::Et)
-                .last().map(|j| j + 1 < n && items[j + 1].class == Class::En)
-                .unwrap_or(i + 1 < n && items[i + 1].class == Class::En);
+            let mut prev_en = false;
+            for j in (0..i).rev() {
+                if let Some(it) = items.get(j) {
+                    if it.class == Class::Et {
+                        continue;
+                    }
+                    prev_en = it.class == Class::En;
+                }
+                break;
+            }
+            let mut next_en = false;
+            for j in i + 1..n {
+                if let Some(it) = items.get(j) {
+                    if it.class == Class::Et {
+                        continue;
+                    }
+                    next_en = it.class == Class::En;
+                }
+                break;
+            }
             if prev_en || next_en {
                 items[i].class = Class::En;
             }
@@ -450,20 +478,22 @@ fn resolve(items: &mut [Item], base_rtl: bool) {
         } else {
             items[start].level % 2 == 1
         };
-        for it in &mut items[start..i] {
-            it.class = if rtl { Class::R } else { Class::L };
+        if let Some(run) = items.get_mut(start..i) {
+            for it in run {
+                it.class = if rtl { Class::R } else { Class::L };
+            }
         }
     }
     // I1/I2: implicit levels.
     for it in items.iter_mut() {
         if it.level % 2 == 0 {
             match it.class {
-                Class::R => it.level += 1,
-                Class::En | Class::An => it.level += 2,
+                Class::R => it.level = it.level.saturating_add(1),
+                Class::En | Class::An => it.level = it.level.saturating_add(2),
                 _ => {}
             }
         } else if matches!(it.class, Class::L | Class::En | Class::An) {
-            it.level += 1;
+            it.level = it.level.saturating_add(1);
         }
     }
 }
@@ -497,10 +527,14 @@ pub fn visual_order_line(text: &str, base_rtl: Option<bool>) -> String {
     // reorders (bidi-span-002: '(' and ')' in separate inline
     // boxes must come out as "()", not ")("). Only an LTR (or
     // first-strong) base with no RTL content is a no-op.
-    if base_rtl != Some(true)
-        && !has_rtl(&shaped)
-        && !shaped.chars().any(|c| is_control(c as u32))
-    {
+    let mut has_control = false;
+    for c in shaped.chars() {
+        if is_control(c as u32) {
+            has_control = true;
+            break;
+        }
+    }
+    if base_rtl != Some(true) && !has_rtl(&shaped) && !has_control {
         return shaped;
     }
     let base = base_rtl.or_else(|| first_strong_rtl(&shaped)).unwrap_or(false);
@@ -530,7 +564,9 @@ pub fn visual_order_line(text: &str, base_rtl: Option<bool>) -> String {
                     while i < items.len() && items[i].level >= lvl {
                         i += 1;
                     }
-                    items[start..i].reverse();
+                    if let Some(run) = items.get_mut(start..i) {
+                        run.reverse();
+                    }
                 } else {
                     i += 1;
                 }
@@ -580,6 +616,19 @@ pub fn visual_order_override(text: &str, rtl: bool) -> String {
         .collect()
 }
 
+/// True iff the atom at visual position `i` (via `order`)
+/// has level at least `lvl`; checked, false if out of range
+/// (unreachable for a permutation order).
+fn level_at(items: &[Item], order: &[usize], i: usize, lvl: u8) -> bool {
+    match order.get(i) {
+        Some(&idx) => match items.get(idx) {
+            Some(it) => it.level >= lvl,
+            None => false,
+        },
+        None => false,
+    }
+}
+
 /// Atom-level ordering for inline layout: each atom is
 /// classified 0 = strong L, 1 = strong R/AL, 2 = number,
 /// 3 = neutral. Returns atom indices in visual order for a
@@ -608,18 +657,23 @@ pub fn visual_atom_order(classes: &[u8], base_rtl: bool) -> Vec<usize> {
         .collect();
     resolve(&mut items, base_rtl);
     let mut order: Vec<usize> = (0..items.len()).collect();
-    // L2 on indices by level.
+    // L2 on indices by level. Checked lookups throughout:
+    // order is a permutation of 0..items.len(), but that
+    // invariant is not available at the loop heads, so
+    // items[order[i]] indexing goals were unprovable.
     let max_level = items.iter().map(|i| i.level).max().unwrap_or(0);
     if let Some(min_odd) = items.iter().map(|i| i.level).filter(|l| l % 2 == 1).min() {
         for lvl in (min_odd..=max_level).rev() {
             let mut i = 0;
             while i < order.len() {
-                if items[order[i]].level >= lvl {
+                if level_at(&items, &order, i, lvl) {
                     let start = i;
-                    while i < order.len() && items[order[i]].level >= lvl {
+                    while i < order.len() && level_at(&items, &order, i, lvl) {
                         i += 1;
                     }
-                    order[start..i].reverse();
+                    if let Some(run) = order.get_mut(start..i) {
+                        run.reverse();
+                    }
                 } else {
                     i += 1;
                 }

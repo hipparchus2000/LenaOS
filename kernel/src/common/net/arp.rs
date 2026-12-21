@@ -273,7 +273,12 @@ pub fn resolve(ip: Ipv4Address) -> Option<MacAddress> {
     }
 
     let start = crate::drivers::timer::elapsed_ms();
-    loop {
+    // Counted wait: the 1s deadline normally ends this after
+    // ~101 sleeps, but the attempt bound also ends it if the
+    // timer is frozen or goes backwards (saturating_sub: a clock
+    // step back must not underflow or look like a huge elapsed
+    // time). 1000 attempts x 10ms sleep is a generous ceiling.
+    for _attempt in 0..1000 {
         {
             let cache = ARP_CACHE.lock();
             if let Some(entry) = cache.get(&target_ip) {
@@ -282,12 +287,13 @@ pub fn resolve(ip: Ipv4Address) -> Option<MacAddress> {
                 }
             }
         }
-        if crate::drivers::timer::elapsed_ms() - start > 1000 {
+        if crate::drivers::timer::elapsed_ms().saturating_sub(start) > 1000 {
             return None;
         }
         super::poll();
         crate::drivers::timer::sleep_ms(10);
     }
+    None
 }
 
 /// Clean up expired ARP entries
@@ -295,9 +301,11 @@ pub fn cleanup_cache() {
     let now = crate::drivers::timer::elapsed_ms();
     let mut cache = ARP_CACHE.lock();
     
+    // saturating_sub: a future timestamp (clock stepped back)
+    // is age zero, not an underflow/wrapped huge age expiring it.
     let expired: Vec<_> = cache
         .iter()
-        .filter(|(_, e)| !e.pending && now - e.timestamp > ARP_TIMEOUT_MS)
+        .filter(|(_, e)| !e.pending && now.saturating_sub(e.timestamp) > ARP_TIMEOUT_MS)
         .map(|(k, _)| *k)
         .collect();
     
