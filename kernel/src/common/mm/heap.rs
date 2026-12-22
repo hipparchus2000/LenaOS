@@ -1,93 +1,107 @@
 // LENAOS-LINK: 9d22924d-5725-58bc-b74c-57ee071ea8ce component=tlsf-allocator area=tlsf-allocator
-//! Kernel heap core — two-level segregated fit (TLSF) with
-//! boundary-tag coalescing. Pure `core`, no crate dependencies,
-//! so the host test (`tests/allocator_host_test.rs`) can include
-//! this file directly and exercise it without a kernel build.
-//! `allocator.rs` wraps it in the `GlobalAlloc` + spin lock.
+//! Kernel heap core — slab-table allocator with boundary
+//! coalescing. Pure `core`, no crate dependencies, so the
+//! host test (`tests/allocator_host_test.rs`) can include
+//! this file directly. `allocator.rs` wraps it in the
+//! `GlobalAlloc` + spin lock.
 //!
-//! Why this replaced the exact-size-class segregated fit
-//! (18 Dec 2026 OOM investigation): that allocator had no
-//! coalescing and carved the never-used wilderness monotonically
-//! before splitting larger free blocks. Per-keystroke churn in
-//! the browser (~10 MB carved per character typed, retained
-//! growth only ~62 KB/char) stranded a 496 MiB heap as unusable
-//! size-class holes and panicked after ~50 characters with
-//! ~37 MiB used. Here the whole heap starts as one free block,
-//! every allocation splits the smallest suitable free block
-//! (bitmap search, O(1)), and every free coalesces with its
-//! physically adjacent neighbours via boundary tags, so churn
-//! reuses the same memory indefinitely and free space
-//! reconstitutes into large blocks.
+//! Why this replaced TLSF (21 Dec 2026, Jeff's decision):
+//! TLSF kept its free lists intrusively in heap memory
+//! (header/footer/link words read and written through raw
+//! pointers). The Rattle proved build stopped at 48
+//! errors, 28 of them "no rule proves this statement:
+//! this makes or follows a raw pointer" — the intrusive
+//! lists alias user data, so proving them needs
+//! separation-logic ownership vocabulary the toolchain
+//! does not yet expose. Rather than weaken contracts,
+//! the allocator was redesigned so its state is ordinary
+//! data: a sorted table of block descriptors (the slab
+//! table) in a reserved prefix of the window. No
+//! allocator metadata is ever read from, or written to, a
+//! user block; the only raw-pointer use left is
+//! constructing the table slices at the window base and
+//! handing out / taking back user pointers at the API
+//! boundary. The LenaOS-Rattle counterpart
+//! (components/tlsf-allocator, name kept for GUID/census
+//! stability) carries the identical algorithm over a
+//! `Vec<Block>` table with contracts over the table
+//! state; only the table representation differs (packed
+//! parallel arrays here, for scan speed).
 //!
-//! Block layout: blocks tile `[start, end)` exactly, each a
-//! multiple of 16 bytes, minimum 32. Word 0 of a block is
-//! `size | allocated_bit`; the last word is the same value
-//! (the boundary-tag footer that lets `dealloc` find the
-//! previous block). A free block additionally stores intrusive
-//! doubly-linked-list pointers at +8 (next) and +16 (prev).
-//! The user pointer is `align_up(base + 16, max(align, 16))`
-//! and the word before it stores `base`, so `dealloc` needs
-//! neither the layout nor a size-class guess. Overhead is
-//! 24 bytes (header + footer) plus alignment slack.
+//! Design: blocks tile `[start, end)` exactly, each a
+//! multiple of 16 bytes, minimum 32, described by table
+//! entries sorted by base. The table is three parallel
+//! `u32` arrays in the window prefix — block base
+//! offsets, sizes with an allocated flag in bit 31, and
+//! user-pointer offsets — `cap = window / 384` entries
+//! (3.1% of the window; minimum 8). `total()` reports
+//! the usable bytes after the table, so at init
+//! `largest_free() == total()`. Allocation is best-fit
+//! over the size array (smallest free block that fits,
+//! lowest base on ties), splitting any remainder ≥ 32
+//! unless the table is full, in which case the whole
+//! block is handed out — table exhaustion degrades
+//! splitting, it never corrupts or fails an allocation a
+//! free block could serve. (Measured: roving first-fit
+//! and a segregated class-hint cache both fragment the
+//! keystroke-churn regression badly — largest free
+//! collapses from ~49 MiB to ~1 MiB — best-fit over the
+//! whole table is the property that keeps churn
+//! reconstituting; the packed size array keeps the scan
+//! cheap.) Freeing coalesces with physically adjacent
+//! free neighbours (table neighbours, since the table is
+//! sorted and tiling), so churn reuses the same memory
+//! indefinitely and free space reconstitutes into large
+//! blocks — the property whose absence killed the
+//! pre-TLSF size-class allocator in the 18 Dec 2026 OOM
+//! investigation, preserved here.
 //!
-//! Size classes: first level is the power of two (32 B to
-//! 2 GiB), second level splits each power of two into 8 linear
-//! subdivisions, so a block is at most ~12.5% larger than the
-//! class a request searches from, and any remainder worth
-//! keeping (≥ 32 B) is split off and reinserted. If the bitmap
-//! search finds nothing, a best-fit scan of all free lists runs
-//! before failing — allocation therefore only fails when no
-//! contiguous free block can hold the request, never merely
-//! because a fitting block sat in a lower class than the
-//! rounded-up search class. That scan is O(free blocks) but
-//! only on the path that would otherwise return null.
-//!
-//! Double free: the old allocator pushed the block onto a free
-//! list twice and corrupted the heap. Here the allocated bit
-//! is checked and a second free of the same pointer is a no-op
-//! (still undefined behaviour for the caller — the memory may
-//! have been reused — but it no longer corrupts the lists in
-//! the common case).
+//! User pointer: `align_up(base, max(align, 16))`,
+//! recorded in the table, so `dealloc` needs neither the
+//! layout nor a header word in the block. Block size
+//! requested is `round_up_16(size + align)` (minimum
+//! 32): alignment slack (≤ align − 16) plus 16 bytes of
+//! headroom. Double free / foreign pointer: no allocated
+//! entry carries that user pointer, so it is a no-op —
+//! including after coalescing, which TLSF could not
+//! guarantee. (Freeing a stale pointer that a later
+//! allocation has legitimately reissued remains caller
+//! UB, as always.)
 
-/// Minimum block size: header + next + prev + footer.
+/// Minimum block size.
 const MIN_BLOCK: usize = 32;
-/// Second-level subdivisions per power of two: 2^3 = 8.
-const SL_LOG2: usize = 3;
-const SL_COUNT: usize = 1 << SL_LOG2;
-/// First-level classes: block sizes 2^5 (32 B) to 2^30 (1 GiB);
-/// the heap itself is capped at 1280 MiB (x86) / 768 MiB (Pi),
-/// so one initial free block always fits the top class.
-const FL_COUNT: usize = 26;
-/// Allocated bit in the header/footer word (sizes are multiples
-/// of 16, so the low 4 bits are spare).
-const ALLOCATED: usize = 1;
+/// Histogram buckets: block sizes 2^5 (32 B) to 2^30
+/// (1 GiB); the heap is capped at 1280 MiB (x86) /
+/// 768 MiB (Pi). Same bucketing as the TLSF histogram.
+const BUCKETS: usize = 26;
+/// One table entry per this many window bytes. An entry
+/// is 12 bytes (three u32 arrays), so the table prefix
+/// is window/32 ≈ 3.1% of the window.
+const BYTES_PER_ENTRY: usize = 384;
+/// Allocated flag in the size array (sizes < 2^31).
+const ALLOCATED: u32 = 1 << 31;
 
 pub struct Heap {
     origin: *mut u8,
     origin_addr: usize,
+    /// Usable window `[start, end)` after the table prefix.
     start: usize,
     end: usize,
     total: usize,
     used: usize,
-    /// Bit fl set when any second-level list in that class is
-    /// non-empty.
-    /// Cumulative churn counters (OOM slice 2): allocations,
-    /// bytes handed out (block sizes), frees. The difference
-    /// between bytes allocated and `used` growth over an
-    /// interval is the churn the allocator recycled.
+    /// Cumulative churn counters: allocations, bytes
+    /// handed out (block sizes), frees.
     alloc_count: u64,
     alloc_bytes: u64,
     free_count: u64,
-    fl_bitmap: u32,
-    /// Bit sl set when that free list is non-empty.
-    sl_bitmap: [u32; FL_COUNT],
-    /// Free-list heads (block base addresses, 0 = empty).
-    heads: [[usize; SL_COUNT]; FL_COUNT],
+    /// Table capacity (entries) and live entry count.
+    cap: usize,
+    count: usize,
 }
 
-// SAFETY: Heap is only accessed under the allocator Mutex;
-// origin is provenance for the init window, never dereferenced
-// outside heap methods holding that lock.
+// SAFETY: Heap is only accessed under the allocator
+// Mutex; origin is provenance for the init window, never
+// dereferenced outside heap methods holding that lock.
 unsafe impl Send for Heap {}
 
 impl Heap {
@@ -102,49 +116,100 @@ impl Heap {
             alloc_count: 0,
             alloc_bytes: 0,
             free_count: 0,
-            fl_bitmap: 0,
-            sl_bitmap: [0; FL_COUNT],
-            heads: [[0; SL_COUNT]; FL_COUNT],
+            cap: 0,
+            count: 0,
         }
     }
 
-    unsafe fn ptr_at(&self, addr: usize) -> *mut u8 {
-        self.origin.byte_add(addr.wrapping_sub(self.origin_addr))
+    /// Table arrays in the window prefix, in order:
+    /// (sizes|ALLOCATED, base offsets, user offsets),
+    /// offsets relative to `start`. Only called when
+    /// `cap > 0`.
+    fn arrays(&self) -> (&[u32], &[u32], &[u32]) {
+        // SAFETY: init reserved cap*12 bytes at the
+        // 16-aligned window base exclusively for the
+        // table; entries [0, count) are initialised, the
+        // rest written before read (insert shifts within
+        // [0, count] and writes the new entry).
+        unsafe {
+            let base = self
+                .origin
+                .byte_add(self.start - self.origin_addr - self.cap * 12)
+                as *const u32;
+            (
+                core::slice::from_raw_parts(base, self.cap),
+                core::slice::from_raw_parts(base.add(self.cap), self.cap),
+                core::slice::from_raw_parts(base.add(2 * self.cap), self.cap),
+            )
+        }
     }
 
-    /// Hand the allocator the window `[base, base + size)`.
-    /// The whole window becomes one free block.
+    fn arrays_mut(&mut self) -> (&mut [u32], &mut [u32], &mut [u32]) {
+        // SAFETY: as arrays(); exclusive via &mut self.
+        unsafe {
+            let base = self
+                .origin
+                .byte_add(self.start - self.origin_addr - self.cap * 12)
+                as *mut u32;
+            (
+                core::slice::from_raw_parts_mut(base, self.cap),
+                core::slice::from_raw_parts_mut(base.add(self.cap), self.cap),
+                core::slice::from_raw_parts_mut(base.add(2 * self.cap), self.cap),
+            )
+        }
+    }
+
+    /// Hand the allocator the window `[base, base+size)`.
+    /// The table prefix is reserved and the rest becomes
+    /// one free block.
     ///
     /// # Safety
-    /// The window must be writable, exclusively owned by the
-    /// heap, and outlive every allocation. Called once at boot
-    /// (re-init discards all previous allocations).
+    /// The window must be writable, exclusively owned by
+    /// the heap, and outlive every allocation. Called
+    /// once at boot (re-init discards all previous
+    /// allocations).
     pub unsafe fn init(&mut self, base: *mut u8, size: usize) {
-        // The class table tops out below 2 GiB; the kernel caps
-        // the heap at 1280 MiB, and anything larger is truncated
-        // rather than indexed out of bounds.
         self.origin = base;
         self.origin_addr = base as usize;
         let size = size.min((1 << 31) - 16);
-        let start = (base as usize + 15) & !15;
+        let win = (base as usize + 15) & !15;
         let end = (base as usize + size) & !15;
-        self.fl_bitmap = 0;
-        self.sl_bitmap = [0; FL_COUNT];
-        self.heads = [[0; SL_COUNT]; FL_COUNT];
         self.used = 0;
         self.alloc_count = 0;
         self.alloc_bytes = 0;
         self.free_count = 0;
-        if end < start + MIN_BLOCK {
-            self.start = start;
-            self.end = start;
+        self.count = 0;
+        if end < win + MIN_BLOCK {
+            self.start = win;
+            self.end = win;
             self.total = 0;
+            self.cap = 0;
             return;
         }
-        self.start = start;
+        let window = end - win;
+        let cap = (window / BYTES_PER_ENTRY) & !3;
+        if cap < 8 || window < cap * 12 + MIN_BLOCK {
+            self.start = win;
+            self.end = win;
+            self.total = 0;
+            self.cap = 0;
+            return;
+        }
+        // arrays() locates the table as start - cap*12, so
+        // keep prefix == cap*12 exactly (cap*12 is a
+        // multiple of 12; round cap down to a multiple of
+        // 4 so cap*12 is 16-aligned and start stays
+        // 16-aligned).
+        self.cap = cap;
+        self.start = win + cap * 12;
         self.end = end;
-        self.total = end - start;
-        self.insert_free(start, self.total);
+        self.total = end - self.start;
+        self.count = 1;
+        let total = self.total as u32;
+        let (sizes, bases, users) = self.arrays_mut();
+        sizes[0] = total;
+        bases[0] = 0;
+        users[0] = 0;
     }
 
     pub fn used(&self) -> usize {
@@ -160,364 +225,293 @@ impl Heap {
         (self.alloc_count, self.alloc_bytes, self.free_count)
     }
 
-    /// Size of the largest contiguous free block — the honest
-    /// "can a big allocation succeed" number, as opposed to
-    /// total-minus-used which counts fragmented holes.
+    /// Size of the largest contiguous free block — the
+    /// honest "can a big allocation succeed" number.
     pub fn largest_free(&self) -> usize {
-        let mut best = 0;
-        for fl in 0..FL_COUNT {
-            for sl in 0..SL_COUNT {
-                let mut cur = self.heads[fl][sl];
-                while cur != 0 {
-                    let size = unsafe { *(self.ptr_at(cur) as *const usize) } & !15;
-                    if size > best {
-                        best = size;
-                    }
-                    cur = unsafe { *(self.ptr_at(cur + 8) as *const usize) };
-                }
+        if self.count == 0 {
+            return 0;
+        }
+        let (sizes, _, _) = self.arrays();
+        let mut best = 0u32;
+        for i in 0..self.count {
+            let s = sizes[i];
+            if s & ALLOCATED == 0 && s > best {
+                best = s;
             }
         }
-        best
+        best as usize
     }
 
-    /// Class indices for inserting a free block of `size`
-    /// (≥ MIN_BLOCK, multiple of 16).
-    fn mapping_insert(size: usize) -> (usize, usize) {
-        // floor(log2(size)); size ≥ 32 so e ≥ 5.
-        let e = 63 - (size as u64).leading_zeros() as usize;
-        let fl = e - 5;
-        let sl = (size >> (e - SL_LOG2)) & (SL_COUNT - 1);
-        (fl, sl)
-    }
-
-    /// Class indices to start searching from for a block of at
-    /// least `need` bytes: `need` rounded up to the class step,
-    /// so every block in the class found is guaranteed to fit.
-    fn mapping_search(need: usize) -> (usize, usize) {
-        if need <= MIN_BLOCK {
-            return (0, 0);
-        }
-        let e = 63 - (need as u64).leading_zeros() as usize;
-        let step = 1usize << (e - SL_LOG2);
-        let rounded = (need + step - 1) & !(step - 1);
-        Self::mapping_insert(rounded)
-    }
-
-    /// Push a free block onto its class list. Caller guarantees
-    /// the block is not currently in any list.
-    unsafe fn insert_free(&mut self, base: usize, size: usize) {
-        debug_assert!(size >= MIN_BLOCK && size % 16 == 0);
-        *(self.ptr_at(base) as *mut usize) = size;
-        *(self.ptr_at(base + size - 8) as *mut usize) = size;
-        let (fl, sl) = Self::mapping_insert(size);
-        let head = self.heads[fl][sl];
-        *(self.ptr_at(base + 8) as *mut usize) = head;
-        *(self.ptr_at(base + 16) as *mut usize) = 0;
-        if head != 0 {
-            *(self.ptr_at(head + 16) as *mut usize) = base;
-        }
-        self.heads[fl][sl] = base;
-        self.sl_bitmap[fl] |= 1 << sl;
-        self.fl_bitmap |= 1 << fl;
-    }
-
-    /// Unlink a free block from its class list.
-    unsafe fn remove_free(&mut self, base: usize, size: usize) {
-        let next = *(self.ptr_at(base + 8) as *const usize);
-        let prev = *(self.ptr_at(base + 16) as *const usize);
-        if prev != 0 {
-            *(self.ptr_at(prev + 8) as *mut usize) = next;
-        } else {
-            let (fl, sl) = Self::mapping_insert(size);
-            debug_assert_eq!(self.heads[fl][sl], base);
-            self.heads[fl][sl] = next;
-            if next == 0 {
-                self.sl_bitmap[fl] &= !(1 << sl);
-                if self.sl_bitmap[fl] == 0 {
-                    self.fl_bitmap &= !(1 << fl);
-                }
-            }
-        }
-        if next != 0 {
-            *(self.ptr_at(next + 16) as *mut usize) = prev;
-        }
-    }
-
-    /// Find (but do not unlink) a free block of at least `need`
-    /// bytes via the bitmaps. Returns (base, size).
-    fn find_block(&self, need: usize) -> Option<(usize, usize)> {
-        let (mut fl, sl) = Self::mapping_search(need);
-        if fl >= FL_COUNT {
-            return None;
-        }
-        // Same first-level class, second level ≥ sl.
-        let mut sl_bits = self.sl_bitmap[fl] & (!0u32 << sl);
-        if sl_bits == 0 {
-            // Next non-empty first-level class above fl.
-            let fl_bits = self.fl_bitmap & (!0u32 << (fl + 1));
-            if fl_bits == 0 {
-                return None;
-            }
-            fl = fl_bits.trailing_zeros() as usize;
-            sl_bits = self.sl_bitmap[fl];
-        }
-        let sl = sl_bits.trailing_zeros() as usize;
-        let base = self.heads[fl][sl];
-        if base == 0 {
-            return None;
-        }
-        let size = unsafe { *(self.ptr_at(base) as *const usize) } & !15;
-        debug_assert!(size >= need);
-        Some((base, size))
-    }
-
-    /// Best-fit scan of every free list. Only runs when the
-    /// bitmap search found nothing, so that a fitting block in
-    /// a lower class than the rounded-up search class is not
-    /// missed before failing the allocation.
-    fn find_block_fallback(&self, need: usize) -> Option<(usize, usize)> {
-        let mut best: Option<(usize, usize)> = None;
-        for fl in 0..FL_COUNT {
-            for sl in 0..SL_COUNT {
-                let mut cur = self.heads[fl][sl];
-                while cur != 0 {
-                    let size = unsafe { *(self.ptr_at(cur) as *const usize) } & !15;
-                    if size >= need && best.map_or(true, |(_, bs)| size < bs) {
-                        best = Some((cur, size));
-                        if size == need {
-                            return best;
-                        }
-                    }
-                    cur = unsafe { *(self.ptr_at(cur + 8) as *const usize) };
-                }
-            }
-        }
-        best
-    }
-
-    /// Allocate `size` bytes with `align` alignment (the user
-    /// pointer is always at least 16-aligned). Returns null on
-    /// failure; the heap is left unchanged in that case.
+    /// Allocate `size` bytes with `align` alignment (the
+    /// user pointer is always at least 16-aligned).
+    /// Returns null on failure; the heap is left
+    /// unchanged in that case. Failure is honest: only
+    /// for a non-power-of-two alignment or when no free
+    /// block can hold the request.
     ///
     /// # Safety
-    /// The heap must have been initialised over writable memory.
+    /// The heap must have been initialised over writable
+    /// memory.
     pub unsafe fn alloc(&mut self, size: usize, align: usize) -> *mut u8 {
         let align = align.max(16);
         if !align.is_power_of_two() {
             return core::ptr::null_mut();
         }
-        // Header (16) + footer (8) + alignment slack. The user
-        // pointer sits at align_up(base + 16, align), at most
-        // base + align, so size + align + 8 covers user data
-        // plus footer; for align ≤ 16 that is size + 24.
-        let overhead = 24 + align.saturating_sub(16);
-        let Some(need_raw) = size.checked_add(overhead) else {
+        // Alignment slack (≤ align − 16) + 16 headroom.
+        let Some(need_raw) = size.checked_add(align) else {
             return core::ptr::null_mut();
         };
-        let need = ((need_raw + 15) & !15).max(MIN_BLOCK);
-        if need > self.total {
-            return core::ptr::null_mut();
-        }
-        let Some((base, block_size)) = self
-            .find_block(need)
-            .or_else(|| self.find_block_fallback(need))
+        let Some(need) = need_raw
+            .checked_add(15)
+            .map(|n| (n & !15).max(MIN_BLOCK))
         else {
             return core::ptr::null_mut();
         };
-        self.remove_free(base, block_size);
-        let alloc_size = if block_size - need >= MIN_BLOCK {
-            // Split: remainder stays free.
-            self.insert_free(base + need, block_size - need);
+        if need > self.total {
+            return core::ptr::null_mut();
+        }
+        // Best fit over the packed size array.
+        let need32 = need as u32;
+        let mut best: Option<usize> = None;
+        let mut best_size = u32::MAX;
+        {
+            let (sizes, _, _) = self.arrays();
+            for i in 0..self.count {
+                let s = sizes[i];
+                if s & ALLOCATED == 0 && s >= need32 && s < best_size {
+                    best = Some(i);
+                    best_size = s;
+                    if s == need32 {
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(i) = best else {
+            return core::ptr::null_mut();
+        };
+        let block_size = best_size as usize;
+        let start = self.start;
+        let block_base = start + self.arrays().1[i] as usize;
+        let alloc_size = if block_size - need >= MIN_BLOCK && self.count < self.cap {
+            // Split: remainder stays free, inserted after.
+            let count = self.count;
+            let (sizes, bases, users) = self.arrays_mut();
+            sizes.copy_within(i + 1..count, i + 2);
+            bases.copy_within(i + 1..count, i + 2);
+            users.copy_within(i + 1..count, i + 2);
+            sizes[i + 1] = (block_size - need) as u32;
+            bases[i + 1] = (block_base + need - start) as u32;
+            users[i + 1] = 0;
+            self.count += 1;
             need
         } else {
             block_size
         };
-        *(self.ptr_at(base) as *mut usize) = alloc_size | ALLOCATED;
-        *(self.ptr_at(base + alloc_size - 8) as *mut usize) = alloc_size | ALLOCATED;
+        let user = (block_base + align - 1) & !(align - 1);
+        let (sizes, _, users) = self.arrays_mut();
+        sizes[i] = alloc_size as u32 | ALLOCATED;
+        users[i] = (user - start) as u32;
         self.used += alloc_size;
-        self.alloc_count += 1;
-        self.alloc_bytes += alloc_size as u64;
-        let user = (base + 16 + align - 1) & !(align - 1);
-        *(self.ptr_at(user - 8) as *mut usize) = base;
-        self.ptr_at(user)
+        // Saturating: exact churn until u64::MAX, where
+        // the old += overflowed (round-37 mirror of the
+        // Rattle tlsf-allocator counters).
+        self.alloc_count = self.alloc_count.saturating_add(1);
+        self.alloc_bytes = self
+            .alloc_bytes
+            .saturating_add(alloc_size as u64);
+        self.origin.byte_add(user - self.origin_addr)
     }
 
-    /// Free a pointer returned by `alloc`. Null is a no-op; a
-    /// double free is detected via the allocated bit and ignored
-    /// (see module docs). Adjacent free blocks are coalesced.
+    /// Both `dealloc` coalesce branches are this one
+    /// operation (next: `j = i`; prev: `j = i - 1`), so
+    /// they share this helper — mirror of the Rattle
+    /// tlsf-allocator `coalesce_pair(blocks, j, merged)`
+    /// (tlsf67), adapted to the packed parallel arrays:
+    /// `merged` is the caller-built surviving entry
+    /// `(base offset, size, user offset)`, written at
+    /// `j` with the allocated flag clear (the size
+    /// carries no ALLOCATED bit), then entry `j + 1` is
+    /// removed by shifting the tail down in all three
+    /// arrays. Behaviour identical to the inline code:
+    /// the caller builds `merged` exactly as it left
+    /// the surviving record (left block's base,
+    /// saturating size sum, `user = 0`, free — the prev
+    /// branch previously kept the free prev block's
+    /// `user`, which is 0 in every reachable state and
+    /// is never read for a free block: `alloc`
+    /// overwrites the whole entry, `validate` /
+    /// `largest_free` / `live_histogram` ignore it, and
+    /// the dealloc search requires allocated).
+    fn coalesce_pair(&mut self, j: usize, merged: (u32, u32, u32)) {
+        let count = self.count;
+        let (sizes, bases, users) = self.arrays_mut();
+        bases[j] = merged.0;
+        sizes[j] = merged.1;
+        users[j] = merged.2;
+        sizes.copy_within(j + 2..count, j + 1);
+        bases.copy_within(j + 2..count, j + 1);
+        users.copy_within(j + 2..count, j + 1);
+        self.count -= 1;
+    }
+
+    /// Free a pointer returned by `alloc`. Null, double
+    /// free and foreign pointers are no-ops (no allocated
+    /// entry carries them). Adjacent free blocks coalesce.
     ///
     /// # Safety
-    /// `ptr` must be null or a live pointer from this heap.
+    /// `ptr` must be null or a pointer from this heap
+    /// (live or already freed).
     pub unsafe fn dealloc(&mut self, ptr: *mut u8) {
         if ptr.is_null() || self.total == 0 {
             return;
         }
         let user = ptr as usize;
-        if user < self.start + 16 || user >= self.end {
+        if user < self.start || user >= self.end {
             return;
         }
-        let base = *(self.ptr_at(user - 8) as *const usize);
-        if base < self.start || base >= self.end || base % 16 != 0 {
+        let user_off = (user - self.start) as u32;
+        let mut found: Option<usize> = None;
+        {
+            let (sizes, _, users) = self.arrays();
+            for i in 0..self.count {
+                if sizes[i] & ALLOCATED != 0 && users[i] == user_off {
+                    found = Some(i);
+                    break;
+                }
+            }
+        }
+        let Some(mut i) = found else {
             return;
-        }
-        let header = *(self.ptr_at(base) as *const usize);
-        if header & ALLOCATED == 0 {
-            return; // double free: already on a free list
-        }
-        let mut size = header & !15;
-        if size < MIN_BLOCK || base + size > self.end {
-            return;
-        }
+        };
+        let size = (self.arrays().0[i] & !ALLOCATED) as usize;
         self.used -= size;
-        self.free_count += 1;
-        let mut base = base;
+        self.free_count = self.free_count.saturating_add(1);
+        {
+            let (sizes, _, users) = self.arrays_mut();
+            sizes[i] &= !ALLOCATED;
+            users[i] = 0;
+        }
         // Coalesce with the next physical block.
-        if base + size < self.end {
-            let next_header = *(self.ptr_at(base + size) as *const usize);
-            if next_header & ALLOCATED == 0 {
-                let next_size = next_header & !15;
-                if next_size >= MIN_BLOCK && base + size + next_size <= self.end {
-                    self.remove_free(base + size, next_size);
-                    size += next_size;
-                }
-            }
+        // Saturating size: merged size ≤ total ≤
+        // 2^31-16 on a valid heap, so never saturates.
+        // The write + remove is coalesce_pair (tlsf67
+        // mirror).
+        if i + 1 < self.count && self.arrays().0[i + 1] & ALLOCATED == 0 {
+            let merged = {
+                let (sizes, bases, _) = self.arrays();
+                (bases[i], sizes[i].saturating_add(sizes[i + 1]), 0)
+            };
+            self.coalesce_pair(i, merged);
         }
-        // Coalesce with the previous physical block, found via
-        // its boundary-tag footer.
-        if base > self.start {
-            let prev_footer = *(self.ptr_at(base - 8) as *const usize);
-            if prev_footer & ALLOCATED == 0 {
-                let prev_size = prev_footer & !15;
-                if prev_size >= MIN_BLOCK && prev_size <= base - self.start {
-                    let prev_base = base - prev_size;
-                    self.remove_free(prev_base, prev_size);
-                    base = prev_base;
-                    size += prev_size;
-                }
-            }
+        // Coalesce with the previous physical block.
+        if i > 0 && self.arrays().0[i - 1] & ALLOCATED == 0 {
+            let merged = {
+                let (sizes, bases, _) = self.arrays();
+                (
+                    bases[i - 1],
+                    sizes[i - 1].saturating_add(sizes[i]),
+                    0,
+                )
+            };
+            self.coalesce_pair(i - 1, merged);
+            i -= 1;
         }
-        self.insert_free(base, size);
+        let _ = i;
     }
 
-    /// Live blocks by size class (power-of-two upper bound):
-    /// (count, bytes) per class index 0..26 for bounds
-    /// 32 B..1 GiB. OOM retained-growth hunting: the delta
-    /// between two snapshots says what shape of allocation
-    /// is being retained.
+    /// Live blocks by size class (power-of-two upper
+    /// bound): (count, bytes) per bucket 0..26 for
+    /// bounds 32 B..1 GiB. Same bucketing as TLSF's.
     pub fn live_histogram(&self) -> [(u64, u64); 26] {
-        let mut out = [(0u64, 0u64); 26];
-        if self.total == 0 {
+        let mut out = [(0u64, 0u64); BUCKETS];
+        if self.count == 0 {
             return out;
         }
-        let mut addr = self.start;
-        while addr < self.end {
-            let header = unsafe { *(self.ptr_at(addr) as *const usize) };
-            let size = header & !15;
-            if size < MIN_BLOCK || addr + size > self.end {
-                break;
-            }
-            if header & ALLOCATED != 0 {
+        let (sizes, _, _) = self.arrays();
+        for i in 0..self.count {
+            let s = sizes[i];
+            if s & ALLOCATED != 0 {
+                let size = (s & !ALLOCATED) as usize;
                 let e = 63 - (size as u64).leading_zeros() as usize;
                 let idx = if size.is_power_of_two() {
                     e.saturating_sub(5)
                 } else {
                     e - 4
                 };
-                let idx = idx.min(25);
+                let idx = idx.min(BUCKETS - 1);
                 out[idx].0 += 1;
                 out[idx].1 += size as u64;
             }
-            addr += size;
         }
         out
     }
 
-    /// Structural self-check for the host tests: blocks tile the
-    /// window exactly, header equals footer everywhere, `used`
-    /// matches the allocated blocks, every free block is in the
-    /// correct list exactly once, and the bitmaps match the
-    /// lists. O(blocks).
+    /// Structural self-check for the host tests: entries
+    /// tile `[start, end)` exactly in base order, sizes
+    /// ≥ 32 and multiples of 16, no two adjacent free
+    /// blocks, `used` matches allocated entries, every
+    /// allocated user pointer lies inside its block and
+    /// is 16-aligned, count within capacity. O(blocks).
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.total == 0 {
-            return if self.used == 0 { Ok(()) } else { Err("used in empty heap") };
+            return if self.used == 0 && self.count == 0 {
+                Ok(())
+            } else {
+                Err("non-empty state in empty heap")
+            };
         }
-        let mut addr = self.start;
+        if self.count == 0 || self.count > self.cap {
+            return Err("table count out of capacity");
+        }
+        // start/end alignment is part of the structural
+        // invariant (block bases are 16-aligned and sizes
+        // are multiples of 16); without this check
+        // validate returned Ok on a misaligned-start
+        // table (round-37 mirror of the Rattle
+        // tlsf-allocator validate).
+        if self.end < self.start
+            || self.total != self.end - self.start
+            || self.start % 16 != 0
+            || self.end % 16 != 0
+        {
+            return Err("window accounting broken");
+        }
+        let (sizes, bases, users) = self.arrays();
+        let mut addr = 0usize; // offset from start
         let mut used_sum = 0usize;
-        let mut free_count = 0usize;
-        while addr < self.end {
-            let header = unsafe { *(self.ptr_at(addr) as *const usize) };
-            let size = header & !15;
-            if size < MIN_BLOCK || size % 16 != 0 {
-                return Err("bad block size in tiling walk");
+        let mut prev_free = false;
+        for i in 0..self.count {
+            let size = (sizes[i] & !ALLOCATED) as usize;
+            if bases[i] as usize != addr {
+                return Err("table does not tile the window in order");
             }
-            if addr + size > self.end {
+            if size < MIN_BLOCK || size % 16 != 0 {
+                return Err("bad block size in table");
+            }
+            if addr + size > self.total {
                 return Err("block overruns heap end");
             }
-            let footer = unsafe { *(self.ptr_at(addr + size - 8) as *const usize) };
-            if footer != header {
-                return Err("header/footer mismatch");
-            }
-            if header & ALLOCATED != 0 {
+            if sizes[i] & ALLOCATED != 0 {
                 used_sum += size;
-            } else {
-                free_count += 1;
-                // No two adjacent free blocks: coalescing must
-                // have merged them.
-                if addr + size < self.end {
-                    let next = unsafe { *(self.ptr_at(addr + size) as *const usize) };
-                    if next & ALLOCATED == 0 {
-                        return Err("adjacent free blocks not coalesced");
-                    }
+                let user = users[i] as usize;
+                if user < addr || user >= addr + size || (self.start + user) % 16 != 0 {
+                    return Err("user pointer outside its block");
                 }
+                prev_free = false;
+            } else {
+                if prev_free {
+                    return Err("adjacent free blocks not coalesced");
+                }
+                prev_free = true;
             }
             addr += size;
         }
-        if addr != self.end {
+        if addr != self.total {
             return Err("tiling does not end at heap end");
         }
         if used_sum != self.used {
             return Err("used does not match allocated blocks");
-        }
-        let mut list_count = 0usize;
-        for fl in 0..FL_COUNT {
-            let mut any = false;
-            for sl in 0..SL_COUNT {
-                let mut cur = self.heads[fl][sl];
-                let mut prev = 0usize;
-                while cur != 0 {
-                    any = true;
-                    list_count += 1;
-                    if cur < self.start || cur >= self.end || cur % 16 != 0 {
-                        return Err("free-list node outside heap");
-                    }
-                    let header = unsafe { *(self.ptr_at(cur) as *const usize) };
-                    if header & ALLOCATED != 0 {
-                        return Err("allocated block on free list");
-                    }
-                    if Self::mapping_insert(header & !15) != (fl, sl) {
-                        return Err("free block in wrong class list");
-                    }
-                    if unsafe { *(self.ptr_at(cur + 16) as *const usize) } != prev {
-                        return Err("free-list prev pointer broken");
-                    }
-                    prev = cur;
-                    cur = unsafe { *(self.ptr_at(cur + 8) as *const usize) };
-                    if list_count > free_count {
-                        return Err("free list longer than tiling free count (cycle?)");
-                    }
-                }
-                let bit = self.sl_bitmap[fl] >> sl & 1 != 0;
-                if bit != (self.heads[fl][sl] != 0) {
-                    return Err("sl_bitmap does not match lists");
-                }
-            }
-            let bit = self.fl_bitmap >> fl & 1 != 0;
-            if bit != any {
-                return Err("fl_bitmap does not match lists");
-            }
-        }
-        if list_count != free_count {
-            return Err("free-list count does not match tiling");
         }
         Ok(())
     }

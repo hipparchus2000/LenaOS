@@ -13245,7 +13245,7 @@ fn layout_block_children(
                     candidates.push(f.y_end);
                 }
             }
-            candidates.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            candidates.sort_by(|a, b| a.total_cmp(b));
             candidates.dedup();
             let mut placed: Option<(f32, f32)> = None;
             for &fy in &candidates {
@@ -14264,7 +14264,7 @@ fn layout_vertical_block(
                     v_candidates.push(f.1 + f.3);
                 }
             }
-            v_candidates.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v_candidates.sort_by(|a, b| a.total_cmp(b));
             v_candidates.dedup();
             let mut placed: Option<(f32, f32)> = None;
             for &v in &v_candidates {
@@ -29147,12 +29147,12 @@ fn lanes_dense_opening(
     let mut occ: Vec<(f32, f32)> = (lane..lane + span)
         .flat_map(|k| intervals[k].iter().copied())
         .collect();
-    occ.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    occ.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut tries: Vec<f32> = vec![0.0];
     for &(_, e) in &occ {
         tries.push(e + flow_gap);
     }
-    tries.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    tries.sort_by(|a, b| a.total_cmp(b));
     tries.iter().copied().find(|&s| {
         occ.iter().all(|&(os, oe)| {
             !(s >= os - 0.01 && s < oe - 0.01)

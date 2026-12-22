@@ -1,9 +1,8 @@
-//! Kernel heap allocator — `GlobalAlloc` wrapper over the TLSF
-//! heap core in `heap.rs` (two-level segregated fit with
-//! boundary-tag coalescing; see that file for the design and
-//! why it replaced the exact-size-class allocator that panicked
-//! after ~50 typed characters in the writer — OOM investigation,
-//! 18 Dec 2026).
+//! Kernel heap allocator — `GlobalAlloc` wrapper over the slab-table
+//! heap core in `heap.rs` (sorted block-descriptor table with
+//! coalescing; see that file for the design and why it replaced
+//! TLSF on 21 Dec 2026 — intrusive free lists in heap memory
+//! could not be proved in Rattle, 28 raw-pointer goals).
 //!
 //! This file owns only the kernel plumbing: the spin lock, the
 //! `#[global_allocator]` static, heap initialisation (x86 page
@@ -23,10 +22,10 @@ use super::HEAP_START;
 use super::heap::Heap;
 use super::HEAP_SIZE_BYTES;
 
-/// Global heap allocator (TLSF + coalescing, spin-locked).
-pub struct TlsfHeap(Mutex<Heap>);
+/// Global heap allocator (slab table + coalescing, spin-locked).
+pub struct SlabHeap(Mutex<Heap>);
 
-unsafe impl GlobalAlloc for TlsfHeap {
+unsafe impl GlobalAlloc for SlabHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         self.0.lock().alloc(layout.size(), layout.align())
     }
@@ -37,7 +36,7 @@ unsafe impl GlobalAlloc for TlsfHeap {
 }
 
 #[global_allocator]
-static ALLOCATOR: TlsfHeap = TlsfHeap(Mutex::new(Heap::empty()));
+static ALLOCATOR: SlabHeap = SlabHeap(Mutex::new(Heap::empty()));
 
 /// Initialize the kernel heap, mapping `heap_size` bytes at HEAP_START
 /// with 4KB pages (issue #83: sized from installed RAM, not fixed).

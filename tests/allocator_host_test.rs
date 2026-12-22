@@ -1,6 +1,8 @@
 //! Host test for the kernel heap core
-//! (`kernel/src/common/mm/heap.rs` — TLSF two-level segregated
-//! fit with boundary-tag coalescing, OOM slice 1, 18 Dec 2026).
+//! (`kernel/src/common/mm/heap.rs` — slab-table allocator
+//! with boundary coalescing, replacing TLSF 21 Dec 2026:
+//! TLSF's intrusive free lists could not be proved in
+//! Rattle, 28 raw-pointer goals; see heap.rs).
 //!
 //! Compiles standalone, no cargo / no kernel build:
 //!   rustc -O --edition 2021 tests/allocator_host_test.rs -o /tmp/allocator_host_test
@@ -459,6 +461,71 @@ fn test_growth_pattern() {
     println!("growth pattern ok");
 }
 
+/// Slab-table specifics: double free after coalescing is a
+/// no-op (TLSF could not guarantee this), foreign pointers
+/// are ignored, exact accounting for the table prefix and
+/// block sizes, and table exhaustion degrades splitting
+/// instead of corrupting or failing servable allocations.
+fn test_slab_table() {
+    let mut h = TestHeap::new(1 << 20);
+    // 1 MiB window: cap = 1048576/384 = 2730 -> 2728 entries,
+    // prefix 32736 bytes, usable total the rest.
+    check!(h.heap.total() == (1 << 20) - 32736, "table prefix accounting");
+    check!(h.heap.largest_free() == h.heap.total(), "one free block at init");
+    let a = h.alloc(100, 8);
+    check!(h.heap.used() == 128, "alloc 100 block is round16(100+16)=128");
+    check!(a as usize % 16 == 0, "user pointer 16-aligned");
+    let (allocs, bytes, frees) = h.heap.churn();
+    check!((allocs, bytes, frees) == (1, 128, 0), "churn after one alloc");
+    let hist = h.heap.live_histogram();
+    check!(hist[2] == (1, 128), "histogram bucket for 128-byte block");
+    // Double free after coalescing: b freed merges with the
+    // remainder, then a freed merges everything; freeing a
+    // or b again must not corrupt the single free block.
+    let b = h.alloc(1000, 16);
+    h.free(b);
+    h.free(a);
+    check!(h.heap.used() == 0 && h.heap.largest_free() == h.heap.total(), "coalesced");
+    h.free(a);
+    h.free(b);
+    check!(h.heap.used() == 0 && h.heap.largest_free() == h.heap.total(), "double free after coalesce is a no-op");
+    h.validate("double free after coalesce");
+    // Foreign pointer (inside window but never handed out,
+    // and outside the window) is ignored.
+    h.free(unsafe { h.backing.add(12345) });
+    let mut stack_byte = 0u8;
+    h.free(&mut stack_byte as *mut u8);
+    h.validate("foreign free ignored");
+    check!(h.heap.used() == 0, "foreign free changed nothing");
+    println!("slab table ok");
+
+    // Table exhaustion: a 64 KiB window has cap 168 entries.
+    // Fill with minimum blocks until splitting stops; every
+    // allocation must still succeed while a free block fits,
+    // validate must hold, and freeing all must reconstitute.
+    let mut h = TestHeap::new(64 << 10);
+    let mut ptrs = Vec::new();
+    loop {
+        let p = h.alloc(1, 16);
+        if p.is_null() {
+            break;
+        }
+        ptrs.push(p);
+        if ptrs.len() > 100_000 {
+            panic!("alloc never failed on a 64 KiB heap");
+        }
+    }
+    check!(ptrs.len() > 100, "many minimum blocks before exhaustion");
+    h.validate("table exhaustion");
+    for p in ptrs {
+        h.free(p);
+    }
+    check!(h.heap.used() == 0, "exhaustion heap fully freed");
+    check!(h.heap.largest_free() == h.heap.total(), "exhaustion heap reconstitutes");
+    h.validate("table exhaustion freed");
+    println!("table exhaustion ok");
+}
+
 fn main() {
     test_basic();
     test_alignment();
@@ -469,6 +536,7 @@ fn main() {
     test_keystroke_churn();
     test_pinned_fragmentation();
     test_growth_pattern();
+    test_slab_table();
     test_stress();
     println!("PASS: allocator host test ({} checks)", unsafe { CHECKS });
 }
