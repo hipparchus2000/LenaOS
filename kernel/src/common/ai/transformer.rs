@@ -116,6 +116,18 @@ impl Model {
         if n_embd == 0 || n_layer == 0 || n_head == 0 || n_kv == 0 || n_ff == 0 {
             return Err(String::from("zero hyper-parameter in metadata"));
         }
+        // Round 37 caps: crafted metadata sized the KV
+        // cache / RunState allocations (real Qwen2.5:
+        // embd 1536, 28 layers, ff 8960, vocab 151936).
+        if n_embd > 16384
+            || n_layer > 256
+            || n_head > 256
+            || n_kv > 256
+            || n_ff > 65536
+            || max_pos > 1048576
+        {
+            return Err(String::from("hyper-parameter past cap in metadata"));
+        }
         if n_embd % n_head != 0 {
             return Err(String::from("embedding_length not divisible by head_count"));
         }
@@ -128,7 +140,7 @@ impl Model {
         }
         let kv_dim = n_kv.saturating_mul(head_dim);
         let rope_base = meta_f32(parsed, &format!("{}rope.freq_base", p)).unwrap_or(10000.0);
-        if !(rope_base > 0.0 && rope_base.is_finite()) {
+        if !(rope_base > 0.0 && rope_base <= 1_000_000_000.0) {
             // ln(rope_base) would be NaN/-inf and poison
             // every RoPE rotation silently.
             return Err(String::from("invalid qwen2.rope.freq_base"));
@@ -144,7 +156,7 @@ impl Model {
             .get(vocab_idx)
             .and_then(|t| t.dims.get(1).copied())
             .unwrap_or(0) as usize;
-        if vocab == 0 {
+        if vocab == 0 || vocab > 1048576 {
             return Err(String::from("cannot determine vocab size"));
         }
         // Cross-check tensor dims against the hyper-parameters:
@@ -252,15 +264,17 @@ impl Model {
     pub fn kv_bytes(&self) -> usize {
         // Saturating: huge (crafted/manual) dims must not
         // overflow-panic or wrap to a small byte count.
-        match self
-            .n_layer
-            .checked_mul(self.max_pos)
-            .and_then(|n| n.checked_mul(self.kv_dim))
-            .and_then(|n| n.checked_mul(8))
-        {
-            Some(n) => n,
-            None => usize::MAX,
-        }
+        // saturating_mul chain, not checked_mul matches
+        // (round 37): checked_mul returned MAX when an
+        // intermediate product overflowed even if a later
+        // factor is 0 (n_layer = max_pos = 2^32,
+        // kv_dim = 0 gives MAX, but the product is 0).
+        // The saturating chain is the exact product
+        // capped at MAX in all cases.
+        self.n_layer
+            .saturating_mul(self.max_pos)
+            .saturating_mul(self.kv_dim)
+            .saturating_mul(8)
     }
 }
 
@@ -415,22 +429,46 @@ pub fn sample(logits: &[f32], temp: f32, top_p: f32, rng: &mut u64) -> usize {
     if logits.is_empty() {
         return 0; // was probs[keep - 1] panic at temp > 0
     }
-    if temp <= 0.0 {
+    // Round 37: non-finite temp is greedy (NaN temp
+    // poisoned the softmax sum and the draw fell
+    // through to the last index); NaN logits are
+    // excluded below, a +inf logit wins outright
+    // (first such), all-NaN/-inf is greedy. Finite
+    // behaviour unchanged.
+    if !(temp > 0.0 && temp.is_finite()) {
         return argmax(logits);
     }
     let mut max = f32::NEG_INFINITY;
-    for v in logits {
+    for (i, v) in logits.iter().enumerate() {
+        if *v == f32::INFINITY {
+            return i;
+        }
         if *v > max {
             max = *v;
         }
+    }
+    if !max.is_finite() {
+        return argmax(logits);
     }
     // Probabilities (temperature softmax), with their token ids.
     let mut probs: Vec<(usize, f32)> = Vec::with_capacity(logits.len());
     let mut sum = 0.0f32;
     for (i, v) in logits.iter().enumerate() {
-        let p = exp_f32((*v - max) / temp);
+        let p = if v.is_finite() {
+            let e = exp_f32((*v - max) / temp);
+            if e >= 0.0 && e <= 1.0 {
+                e
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
         probs.push((i, p));
         sum += p;
+    }
+    if !(sum > 0.0 && sum.is_finite()) {
+        return argmax(logits);
     }
     let inv = 1.0 / sum;
     for (_, p) in probs.iter_mut() {
@@ -519,6 +557,21 @@ fn state_ok(model: &Model, st: &RunState, want_logits: bool) -> bool {
         && model.ffn_down.len() >= model.n_layer
 }
 
+/// Activation bound 2^60 (round 37, as Rattle
+/// dequant/transformer): past it or non-finite is
+/// loud Err(NonFiniteWeight), never silent NaN
+/// logits. Identity on real activations.
+const ACT_B: f32 = 1152921504606846976.0;
+
+fn check_act(a: &[f32]) -> Result<(), StreamError> {
+    for v in a {
+        if !(*v >= -ACT_B && *v <= ACT_B) {
+            return Err(StreamError::NonFiniteWeight);
+        }
+    }
+    Ok(())
+}
+
 /// One forward pass: embed `token` at position `pos`, run all
 /// layers, leave the logits in `st.logits`. KV cache is written at
 /// `pos` (caller advances `pos`; repeats at the same `pos` are
@@ -566,12 +619,13 @@ pub fn forward_logits(
         &mut st.x,
         &mut st.row_buf,
     )?;
-
+    check_act(&st.x)?;
     let scale = 1.0 / sqrt_f32(model.head_dim as f32);
     for l in 0..model.n_layer {
         // --- attention ---
         read_f32_tensor(stream, model.attn_norm[l], &mut st.w)?;
         rmsnorm(&st.x, &st.w, &mut st.h);
+        check_act(&st.h)?;
         gemv(
             stream,
             model.attn_q[l],
@@ -609,8 +663,13 @@ pub fn forward_logits(
                 }
             }
         }
+        check_act(&st.q)?;
+        check_act(&st.k)?;
+        check_act(&st.v)?;
         apply_rope(&mut st.q, model.head_dim, pos, model.rope_ln_base);
         apply_rope(&mut st.k, model.head_dim, pos, model.rope_ln_base);
+        check_act(&st.q)?;
+        check_act(&st.k)?;
 
         // KV cache write at pos.
         let kv_off = l
@@ -667,13 +726,16 @@ pub fn forward_logits(
             &mut st.row_buf,
             &mut st.deq,
         )?;
+        check_act(&st.attn)?;
         for i in 0..model.n_embd {
             st.x[i] += st.tmp[i];
         }
+        check_act(&st.x)?;
 
         // --- feed-forward (SwiGLU) ---
         read_f32_tensor(stream, model.ffn_norm[l], &mut st.w)?;
         rmsnorm(&st.x, &st.w, &mut st.h);
+        check_act(&st.h)?;
         gemv(
             stream,
             model.ffn_gate[l],
@@ -690,9 +752,12 @@ pub fn forward_logits(
             &mut st.row_buf,
             &mut st.deq,
         )?;
+        check_act(&st.gate)?;
+        check_act(&st.up)?;
         for i in 0..model.n_ff {
             st.gate[i] = silu(st.gate[i]) * st.up[i];
         }
+        check_act(&st.gate)?;
         gemv(
             stream,
             model.ffn_down[l],
@@ -704,6 +769,7 @@ pub fn forward_logits(
         for i in 0..model.n_embd {
             st.x[i] += st.tmp[i];
         }
+        check_act(&st.x)?;
     }
 
     // --- output ---
@@ -711,7 +777,9 @@ pub fn forward_logits(
         return Ok(());
     }
     read_f32_tensor(stream, model.output_norm, &mut st.w)?;
+    check_act(&st.x)?;
     rmsnorm(&st.x, &st.w, &mut st.h);
+    check_act(&st.h)?;
     let out_idx = model.output.unwrap_or(model.tok_embd);
     gemv(
         stream,
@@ -721,6 +789,7 @@ pub fn forward_logits(
         &mut st.row_buf,
         &mut st.deq,
     )?;
+    check_act(&st.logits)?;
     Ok(())
 }
 
@@ -807,6 +876,7 @@ pub fn forward_batch(
         )?;
     }
 
+    check_act(&*x)?;
     let scale = 1.0 / sqrt_f32(model.head_dim as f32);
     for l in 0..model.n_layer {
         // --- attention ---
@@ -816,7 +886,9 @@ pub fn forward_batch(
                 &x[b * embd..(b + 1) * embd],
                 &mut h[b * embd..(b + 1) * embd],
             );
+            check_act(xs)?;
             rmsnorm(xs, &st.w, hs);
+            check_act(hs)?;
         }
         gemv_batch(stream, model.attn_q[l], &*h, &mut *q, batch, &mut st.row_buf, &mut st.deq)?;
         gemv_batch(stream, model.attn_k[l], &*h, &mut *k, batch, &mut st.row_buf, &mut st.deq)?;
@@ -839,6 +911,9 @@ pub fn forward_batch(
                 }
             }
         }
+        check_act(&*q)?;
+        check_act(&*k)?;
+        check_act(&*v)?;
         for b in 0..batch {
             let pos = pos0.saturating_add(b);
             apply_rope(&mut q[b * embd..(b + 1) * embd], model.head_dim, pos, model.rope_ln_base);
@@ -858,6 +933,8 @@ pub fn forward_batch(
                 _ => return Err(StreamError::BadTensorIndex),
             }
         }
+        check_act(&*q)?;
+        check_act(&*k)?;
         // GQA attention per token (causal: p <= its own pos).
         for b in 0..batch {
             let pos = pos0.saturating_add(b);
@@ -902,9 +979,11 @@ pub fn forward_batch(
             &mut st.row_buf,
             &mut st.deq,
         )?;
+        check_act(&*attn)?;
         for i in 0..batch.saturating_mul(embd) {
             x[i] += tmp[i];
         }
+        check_act(&*x)?;
 
         // --- feed-forward (SwiGLU) ---
         read_f32_tensor(stream, model.ffn_norm[l], &mut st.w)?;
@@ -913,13 +992,18 @@ pub fn forward_batch(
                 &x[b * embd..(b + 1) * embd],
                 &mut h[b * embd..(b + 1) * embd],
             );
+            check_act(xs)?;
             rmsnorm(xs, &st.w, hs);
+            check_act(hs)?;
         }
         gemv_batch(stream, model.ffn_gate[l], &*h, &mut *gate, batch, &mut st.row_buf, &mut st.deq)?;
         gemv_batch(stream, model.ffn_up[l], &*h, &mut *up, batch, &mut st.row_buf, &mut st.deq)?;
+        check_act(&*gate)?;
+        check_act(&*up)?;
         for i in 0..batch.saturating_mul(ff) {
             gate[i] = silu(gate[i]) * up[i];
         }
+        check_act(&*gate)?;
         gemv_batch(
             stream,
             model.ffn_down[l],
@@ -932,6 +1016,7 @@ pub fn forward_batch(
         for i in 0..batch.saturating_mul(embd) {
             x[i] += tmp[i];
         }
+        check_act(&*x)?;
     }
 
     if !want_logits {
@@ -941,6 +1026,7 @@ pub fn forward_batch(
     read_f32_tensor(stream, model.output_norm, &mut st.w)?;
     let last = batch - 1;
     rmsnorm(&x[last * embd..(last + 1) * embd], &st.w, &mut st.h);
+    check_act(&st.h)?;
     let out_idx = model.output.unwrap_or(model.tok_embd);
     gemv(
         stream,
@@ -950,6 +1036,7 @@ pub fn forward_batch(
         &mut st.row_buf,
         &mut st.deq,
     )?;
+    check_act(&st.logits)?;
     st.batch_buf = buf;
     Ok(())
 }

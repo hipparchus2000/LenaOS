@@ -245,7 +245,14 @@ unsafe fn sum_neon(a: &[f32]) -> f32 {
 /// elsewhere. Bit-exact vs the scalar loop (same per-element
 /// multiply-add order; no FMA contraction in either path).
 pub fn axpy(dst: &mut [f32], a: f32, src: &[f32]) {
-    debug_assert_eq!(dst.len(), src.len());
+    // Round 37: common prefix only -- dst longer than
+    // src read out of bounds in the SIMD paths (only a
+    // debug_assert guarded it), as dot/sum_f32 already
+    // do. Exact float semantics kept in the kernel;
+    // the Rattle copy saturates (no Err channel).
+    let n = dst.len().min(src.len());
+    let dst = &mut dst[..n];
+    let src = &src[..n];
     #[cfg(target_arch = "x86_64")]
     unsafe {
         axpy_sse2(dst, a, src)
@@ -331,19 +338,27 @@ pub fn read_dequant_row(
         if t.dims.len() < 2 {
             return Err(StreamError::BadTensorIndex);
         }
-        (t.dims[0] as usize, t.ty)
+        (
+            usize::try_from(t.dims[0]).map_err(|_| StreamError::BadTensorIndex)?,
+            t.ty,
+        )
     };
     if out.len() != cols {
         return Err(StreamError::BadTensorIndex);
     }
     let rb = row_bytes(ty, cols).ok_or(StreamError::UnknownTensorType)?;
-    if let Some(bytes) = stream.cached_range(idx, (row * rb) as u64, rb) {
+    // Round 37: checked u64 offset (row * rb wrapped in
+    // usize and could alias a low row).
+    let off = (row as u64)
+        .checked_mul(rb as u64)
+        .ok_or(StreamError::TensorTruncated)?;
+    if let Some(bytes) = stream.cached_range(idx, off, rb) {
         return dequant_row(ty, bytes, out).map_err(dequant_err);
     }
     if row_buf.len() < rb {
         row_buf.resize(rb, 0);
     }
-    let n = stream.read_tensor(idx, (row * rb) as u64, &mut row_buf[..rb])?;
+    let n = stream.read_tensor(idx, off, &mut row_buf[..rb])?;
     if n != rb {
         return Err(StreamError::TensorTruncated);
     }
@@ -358,19 +373,28 @@ pub fn read_f32_tensor(
     idx: usize,
     out: &mut Vec<f32>,
 ) -> Result<(), StreamError> {
-    let (n, ty) = {
+    let (n64, ty) = {
         let t = stream
             .parsed
             .tensors
             .get(idx)
             .ok_or(StreamError::BadTensorIndex)?;
-        (t.n_elements() as usize, t.ty)
+        (t.n_elements(), t.ty)
     };
     if ty != 0 && ty != 1 {
         return Err(StreamError::UnknownTensorType);
     }
+    // Round 37: element cap + checked size (crafted
+    // dims wrapped n * elem_bytes / panicked in
+    // reserve before the truncated check).
+    if n64 > 67_108_864 {
+        return Err(StreamError::TensorTruncated);
+    }
+    let n = usize::try_from(n64).map_err(|_| StreamError::TensorTruncated)?;
     let elem_bytes = if ty == 0 { 4 } else { 2 };
-    let size = n * elem_bytes;
+    let size = n
+        .checked_mul(elem_bytes)
+        .ok_or(StreamError::TensorTruncated)?;
     let mut buf = alloc::vec![0u8; size];
     let got = stream.read_tensor(idx, 0, &mut buf)?;
     if got != size {
@@ -380,11 +404,15 @@ pub fn read_f32_tensor(
     out.reserve(n);
     for i in 0..n {
         let v = if ty == 0 {
-            f32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap())
+            let b = buf
+                .get(i * 4..i * 4 + 4)
+                .ok_or(StreamError::TensorTruncated)?;
+            f32::from_le_bytes(b.try_into().unwrap_or([0; 4]))
         } else {
-            f16_to_f32(u16::from_le_bytes(
-                buf[i * 2..i * 2 + 2].try_into().unwrap(),
-            ))
+            let b = buf
+                .get(i * 2..i * 2 + 2)
+                .ok_or(StreamError::TensorTruncated)?;
+            f16_to_f32(u16::from_le_bytes(b.try_into().unwrap_or([0; 2])))
         };
         // Round 31: norm/bias weights are rejected at load
         // if non-finite, never clamped to zero.
@@ -417,11 +445,18 @@ pub fn gemv(
         if t.dims.len() < 2 {
             return Err(StreamError::BadTensorIndex);
         }
-        (t.dims[0] as usize, t.dims[1] as usize)
+        (
+            usize::try_from(t.dims[0]).map_err(|_| StreamError::BadTensorIndex)?,
+            usize::try_from(t.dims[1]).map_err(|_| StreamError::BadTensorIndex)?,
+        )
     };
     if x.len() != cols || y.len() != rows {
         return Err(StreamError::BadTensorIndex);
     }
+    // Round 37: row_bytes (MAX_COLS) checked before
+    // sizing the xsums scratch from cols.
+    let ty = stream.parsed.tensors[idx].ty;
+    let rb = row_bytes(ty, cols).ok_or(StreamError::UnknownTensorType)?;
     // Per-32-block sums of x, computed once for the whole matrix
     // (the min/base terms need them; per-row recomputation was
     // measurably slower than the scalar path, Stage 72 bench).
@@ -433,8 +468,6 @@ pub fn gemv(
     for b in 0..nblocks {
         deq[b] = sum_f32(&x[b * 32..(b + 1) * 32]);
     }
-    let ty = stream.parsed.tensors[idx].ty;
-    let rb = row_bytes(ty, cols).ok_or(StreamError::UnknownTensorType)?;
     if row_buf.len() < rb {
         row_buf.resize(rb, 0);
     }
@@ -448,12 +481,12 @@ pub fn gemv(
         }
         // Zero-copy row view when RAM-cached (Stage 74): no
         // per-row memcpy of the weights.
-        if let Some(bytes) = stream.cached_range(idx, (r * rb) as u64, rb) {
+        if let Some(bytes) = stream.cached_range(idx, (r as u64).saturating_mul(rb as u64), rb) {
             y[r] = dequant_dot_xsums(ty, bytes, x, &deq[..nblocks])
                 .map_err(dequant_err)?;
             continue;
         }
-        let n = stream.read_tensor(idx, (r * rb) as u64, &mut row_buf[..rb])?;
+        let n = stream.read_tensor(idx, (r as u64).saturating_mul(rb as u64), &mut row_buf[..rb])?;
         if n != rb {
             return Err(StreamError::TensorTruncated);
         }
@@ -494,9 +527,20 @@ pub fn gemv_batch(
         if t.dims.len() < 2 {
             return Err(StreamError::BadTensorIndex);
         }
-        (t.dims[0] as usize, t.dims[1] as usize)
+        (
+            usize::try_from(t.dims[0]).map_err(|_| StreamError::BadTensorIndex)?,
+            usize::try_from(t.dims[1]).map_err(|_| StreamError::BadTensorIndex)?,
+        )
     };
-    if batch == 0 || xs.len() != batch * cols || ys.len() != batch * rows {
+    // Round 37: checked products (batch * cols wrapped
+    // to a small length and hung / indexed OOB).
+    let xs_need = batch
+        .checked_mul(cols)
+        .ok_or(StreamError::BadTensorIndex)?;
+    let ys_need = batch
+        .checked_mul(rows)
+        .ok_or(StreamError::BadTensorIndex)?;
+    if batch == 0 || xs.len() != xs_need || ys.len() != ys_need {
         return Err(StreamError::BadTensorIndex);
     }
     let ty = stream.parsed.tensors[idx].ty;
@@ -506,8 +550,11 @@ pub fn gemv_batch(
     }
     // Per-batch, per-32-block sums of x (min/base terms).
     let nblocks = cols / 32;
-    if deq.len() < batch * nblocks {
-        deq.resize(batch * nblocks, 0.0);
+    let deq_need = batch
+        .checked_mul(nblocks)
+        .ok_or(StreamError::BadTensorIndex)?;
+    if deq.len() < deq_need {
+        deq.resize(deq_need, 0.0);
     }
     for b in 0..batch {
         for blk in 0..nblocks {
@@ -520,7 +567,7 @@ pub fn gemv_batch(
             crate::drivers::timer::watchdog_kick();
         }
         // Zero-copy row view when RAM-cached (Stage 74), as in gemv.
-        if let Some(bytes) = stream.cached_range(idx, (r * rb) as u64, rb) {
+        if let Some(bytes) = stream.cached_range(idx, (r as u64).saturating_mul(rb as u64), rb) {
             for b in 0..batch {
                 ys[b * rows + r] = dequant_dot_xsums(
                     ty,
@@ -532,7 +579,7 @@ pub fn gemv_batch(
             }
             continue;
         }
-        let n = stream.read_tensor(idx, (r * rb) as u64, &mut row_buf[..rb])?;
+        let n = stream.read_tensor(idx, (r as u64).saturating_mul(rb as u64), &mut row_buf[..rb])?;
         if n != rb {
             return Err(StreamError::TensorTruncated);
         }

@@ -248,8 +248,8 @@ impl Color {
         }
         if let Some(hex) = t.strip_prefix('#') {
             let hex = hex.trim();
-            let nib = |i: usize| u8::from_str_radix(&hex[i..i + 1], 16).ok();
-            let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+            let nib = |i: usize| hex.get(i..i + 1).and_then(|s| u8::from_str_radix(s, 16).ok());
+            let byte = |i: usize| hex.get(i..i + 2).and_then(|s| u8::from_str_radix(s, 16).ok());
             return match hex.len() {
                 3 => Some(Self::rgb(nib(0)? * 17, nib(1)? * 17, nib(2)? * 17)),
                 4 => Some(Self::rgba(nib(0)? * 17, nib(1)? * 17, nib(2)? * 17, nib(3)? * 17)),
@@ -4159,7 +4159,7 @@ fn parse_factor(b: &[u8], i: &mut usize, ctx: &LengthCtx) -> Option<f32> {
                     "calc" if args.len() == 1 => Some(args[0]),
                     "min" => args.iter().copied().reduce(f32::min),
                     "max" => args.iter().copied().reduce(f32::max),
-                    "clamp" if args.len() == 3 => Some(args[1].clamp(args[0], args[2])),
+                    "clamp" if args.len() == 3 => Some(args[0].max(args[1].min(args[2]))),
                     _ => None,
                 };
             }

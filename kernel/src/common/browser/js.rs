@@ -26156,7 +26156,7 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
             };
             let total = buffer.lock().len();
             let offset = arg_num(&args, 1, 0.0);
-            if offset < 0.0 || offset as usize > total {
+            if offset < 0.0 || offset > total as f64 || offset as usize > total {
                 return Err(ctx.throw_error("RangeError",
                     String::from("Start offset is outside the bounds of the buffer")));
             }
@@ -26164,7 +26164,7 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
             let length = match args.get(2) {
                 Some(v) => {
                     let l = v.to_number();
-                    if l < 0.0 || offset + l as usize > total {
+                    if l < 0.0 || l > total as f64 || offset + l as usize > total {
                         return Err(ctx.throw_error("RangeError",
                             String::from("Invalid DataView length")));
                     }
@@ -26214,7 +26214,7 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
                     } else if let Some(b) = src_bytes {
                         let total = b.lock().len();
                         let offset_f = arg_num(&args, 1, 0.0);
-                        if offset_f < 0.0 || offset_f as usize > total
+                        if offset_f < 0.0 || offset_f > total as f64 || offset_f as usize > total
                             || (offset_f as usize) % size != 0 {
                             return Err(ctx.throw_error("RangeError",
                                 String::from("Start offset is outside the bounds of the buffer")));
@@ -26223,7 +26223,7 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
                         let length = match args.get(2) {
                             Some(v) => {
                                 let l = v.to_number();
-                                if l < 0.0 || offset + l as usize * size > total {
+                                if l < 0.0 || l > total as f64 || offset + l as usize * size > total {
                                     return Err(ctx.throw_error("RangeError",
                                         String::from("Invalid typed array length")));
                                 }
@@ -26843,7 +26843,7 @@ fn native_typed_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Va
     let v = match kind {
         0 => {
             let offset_f = arg_num(&args, 1, 0.0);
-            if offset_f < 0.0 {
+            if offset_f < 0.0 || offset_f > t.length as f64 {
                 return Err(ctx.throw_error("RangeError", String::from("Offset is out of bounds")));
             }
             let offset = offset_f as usize;
@@ -27071,7 +27071,7 @@ fn native_dataview_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec
     let elem = [0u8, 1, 3, 4, 5, 6, 7, 8, 9, 10][(kind % 10) as usize];
     let size = typed_elem_size(elem);
     let offset_f = arg_num(&args, 0, 0.0);
-    if offset_f < 0.0 || offset_f as usize + size > t.length {
+    if offset_f < 0.0 || offset_f > t.length as f64 || offset_f as usize + size > t.length {
         return Err(ctx.throw_error("RangeError",
             String::from("Offset is outside the bounds of the DataView")));
     }
