@@ -1,5 +1,7 @@
 # LenaOS
 
+**[LenaOS Team showcase — everything playable in the browser](https://hipparchus2000.github.io/)**
+
 **⬇ [Download LenaOS](https://github.com/hipparchus2000/LenaOS/releases)** — latest: [v1.01-beta](https://github.com/hipparchus2000/LenaOS/releases/tag/v1.01-beta) (x86_64 and Pi 3/4/5 images, QEMU bundles, SHA256SUMS)
 
 ## How to run the beta
