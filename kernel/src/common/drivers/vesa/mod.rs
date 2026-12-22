@@ -674,12 +674,10 @@ impl VesaDriver {
         if y < 0 || y >= self.info.height as i32 {
             return;
         }
-        let x0 = x.clamp(0, self.info.width as i32) as u32;
-        let x1 = (x.saturating_add(w as i32)).clamp(0, self.info.width as i32) as u32;
-
-        for px in x0..x1 {
-            self.set_pixel(px, y as u32, color);
-        }
+        // Speedup slice 1: one row fill via fill_rect
+        // (backbuffer slice fill in-frame) instead of
+        // per-pixel set_pixel + colour conversion.
+        self.fill_rect(x, y, w, 1, color);
     }
     
     /// Draw vertical line
@@ -689,7 +687,21 @@ impl VesaDriver {
         }
         let y0 = y.clamp(0, self.info.height as i32) as u32;
         let y1 = (y.saturating_add(h as i32)).clamp(0, self.info.height as i32) as u32;
-
+        // Speedup slice 1: convert colour once, write
+        // the backbuffer column directly in-frame.
+        if self.in_frame && self.info.bytes_per_pixel == 4 {
+            let pixel = self.color_to_pixel(color);
+            if let Some(buf) = self.backbuffer.as_mut() {
+                let stride = self.info.width as usize;
+                for py in y0..y1 {
+                    let idx = py as usize * stride + x as usize;
+                    if idx < buf.len() {
+                        buf[idx] = pixel;
+                    }
+                }
+                return;
+            }
+        }
         for py in y0..y1 {
             self.set_pixel(x as u32, py, color);
         }
