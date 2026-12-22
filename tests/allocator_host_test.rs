@@ -526,33 +526,6 @@ fn test_slab_table() {
     println!("table exhaustion ok");
 }
 
-fn test_scan_stats() {
-    // Speedup instrumentation: exact scan/shift counts
-    // on a known sequence. Fresh heap: 1 free entry.
-    let mut h = TestHeap::new(1 << 20);
-    check!(h.heap.table().0 == 1, "scan: one entry at init");
-    check!(h.heap.scan_stats() == (0, 0, 0), "scan: zero at init");
-    let a = h.alloc(64, 16); // scans 1, splits (shift 0)
-    check!(!a.is_null(), "scan: alloc a");
-    check!(h.heap.scan_stats() == (1, 0, 0), "scan: alloc scanned 1");
-    check!(h.heap.table().0 == 2, "scan: split to 2 entries");
-    let b = h.alloc(64, 16); // best-fit scans both entries
-    check!(!b.is_null(), "scan: alloc b");
-    check!(h.heap.scan_stats().0 == 3, "scan: second alloc scanned 2");
-    h.free(a); // found at index 0: scanned 1, no coalesce
-    check!(h.heap.scan_stats().1 == 1, "scan: free a scanned 1");
-    h.free(b); // index 1: scanned 2, coalesces both ways
-    let (asc, dsc, sh) = h.heap.scan_stats();
-    check!(dsc == 3, "scan: free b scanned 2 more");
-    check!(sh == 0, "scan: tail coalesce shifts 0");
-    check!(h.heap.table().0 == 1, "scan: back to one entry");
-    check!(asc == 3, "scan: alloc total stable");
-    // Foreign/double free still counts its scan honestly.
-    h.free(a);
-    check!(h.heap.scan_stats().1 == 4, "scan: double free scanned 1");
-    println!("scan stats ok");
-}
-
 fn main() {
     test_basic();
     test_alignment();
@@ -565,6 +538,5 @@ fn main() {
     test_growth_pattern();
     test_slab_table();
     test_stress();
-    test_scan_stats();
     println!("PASS: allocator host test ({} checks)", unsafe { CHECKS });
 }

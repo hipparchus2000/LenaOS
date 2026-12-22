@@ -94,16 +94,6 @@ pub struct Heap {
     alloc_count: u64,
     alloc_bytes: u64,
     free_count: u64,
-    /// Speedup instrumentation (22 Dec 2026): table
-    /// entries examined by alloc/dealloc searches and
-    /// entries shifted by split/coalesce, cumulative.
-    /// Incremented once per op by the scan/shift
-    /// length, saturating like churn. Bounds the
-    /// O(count) hot paths with real numbers before
-    /// any algorithm change is proposed.
-    alloc_scan_entries: u64,
-    dealloc_scan_entries: u64,
-    shift_entries: u64,
     /// Table capacity (entries) and live entry count.
     cap: usize,
     count: usize,
@@ -126,9 +116,6 @@ impl Heap {
             alloc_count: 0,
             alloc_bytes: 0,
             free_count: 0,
-            alloc_scan_entries: 0,
-            dealloc_scan_entries: 0,
-            shift_entries: 0,
             cap: 0,
             count: 0,
         }
@@ -191,9 +178,6 @@ impl Heap {
         self.alloc_count = 0;
         self.alloc_bytes = 0;
         self.free_count = 0;
-        self.alloc_scan_entries = 0;
-        self.dealloc_scan_entries = 0;
-        self.shift_entries = 0;
         self.count = 0;
         if end < win + MIN_BLOCK {
             self.start = win;
@@ -239,22 +223,6 @@ impl Heap {
     /// (allocations, cumulative bytes allocated, frees).
     pub fn churn(&self) -> (u64, u64, u64) {
         (self.alloc_count, self.alloc_bytes, self.free_count)
-    }
-
-    /// (live table entries, table capacity): bounds
-    /// every O(count) scan in this file.
-    pub fn table(&self) -> (usize, usize) {
-        (self.count, self.cap)
-    }
-
-    /// (alloc scan, dealloc scan, shift) cumulative
-    /// table entries; see field docs.
-    pub fn scan_stats(&self) -> (u64, u64, u64) {
-        (
-            self.alloc_scan_entries,
-            self.dealloc_scan_entries,
-            self.shift_entries,
-        )
     }
 
     /// Size of the largest contiguous free block — the
@@ -306,7 +274,6 @@ impl Heap {
         let need32 = need as u32;
         let mut best: Option<usize> = None;
         let mut best_size = u32::MAX;
-        let mut scanned = self.count as u64;
         {
             let (sizes, _, _) = self.arrays();
             for i in 0..self.count {
@@ -315,14 +282,11 @@ impl Heap {
                     best = Some(i);
                     best_size = s;
                     if s == need32 {
-                        scanned = i as u64 + 1;
                         break;
                     }
                 }
             }
         }
-        self.alloc_scan_entries =
-            self.alloc_scan_entries.saturating_add(scanned);
         let Some(i) = best else {
             return core::ptr::null_mut();
         };
@@ -332,9 +296,6 @@ impl Heap {
         let alloc_size = if block_size - need >= MIN_BLOCK && self.count < self.cap {
             // Split: remainder stays free, inserted after.
             let count = self.count;
-            self.shift_entries = self
-                .shift_entries
-                .saturating_add((count - (i + 1)) as u64);
             let (sizes, bases, users) = self.arrays_mut();
             sizes.copy_within(i + 1..count, i + 2);
             bases.copy_within(i + 1..count, i + 2);
@@ -384,9 +345,6 @@ impl Heap {
     /// the dealloc search requires allocated).
     fn coalesce_pair(&mut self, j: usize, merged: (u32, u32, u32)) {
         let count = self.count;
-        self.shift_entries = self
-            .shift_entries
-            .saturating_add(count.saturating_sub(j + 2) as u64);
         let (sizes, bases, users) = self.arrays_mut();
         bases[j] = merged.0;
         sizes[j] = merged.1;
@@ -414,19 +372,15 @@ impl Heap {
         }
         let user_off = (user - self.start) as u32;
         let mut found: Option<usize> = None;
-        let mut scanned = self.count as u64;
         {
             let (sizes, _, users) = self.arrays();
             for i in 0..self.count {
                 if sizes[i] & ALLOCATED != 0 && users[i] == user_off {
                     found = Some(i);
-                    scanned = i as u64 + 1;
                     break;
                 }
             }
         }
-        self.dealloc_scan_entries =
-            self.dealloc_scan_entries.saturating_add(scanned);
         let Some(mut i) = found else {
             return;
         };

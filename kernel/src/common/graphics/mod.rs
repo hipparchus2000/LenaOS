@@ -120,21 +120,9 @@ impl GraphicsContext {
         let y0 = (y as i64).max(0);
         let x1 = (x as i64 + w as i64).min(self.width as i64);
         let y1 = (y as i64 + h as i64).min(self.height as i64);
-        if x1 <= x0 || y1 <= y0 {
-            return;
-        }
-        // Speedup slice 1 (22 Dec 2026): row slice fills
-        // instead of per-pixel set_pixel_i64 (bounds +
-        // init_buffer check + get_mut per pixel). Same
-        // clipped pixels, bit-exact; host bench in
-        // docs/SPEEDUP-PLAN.md.
-        self.init_buffer();
-        let stride = self.width as usize;
         for py in y0..y1 {
-            let start = py as usize * stride + x0 as usize;
-            let end = py as usize * stride + x1 as usize;
-            if end <= self.pixels.len() {
-                self.pixels[start..end].fill(color);
+            for px in x0..x1 {
+                self.set_pixel_i64(px, py, color);
             }
         }
     }
@@ -243,36 +231,10 @@ impl GraphicsContext {
 
     /// Blit another graphics context onto this one
     pub fn blit(&mut self, src: &GraphicsContext, x: i32, y: i32) {
-        // Speedup slice 1: clipped row copies instead of
-        // per-pixel get/set. A source with no buffer
-        // (oversize canvas) reads as zeroes via
-        // get_pixel, so that case keeps the old path.
-        if src.pixels.is_empty() {
-            for sy in 0..src.height {
-                for sx in 0..src.width {
-                    let color = src.get_pixel(sx, sy);
-                    self.set_pixel_i64(x as i64 + sx as i64, y as i64 + sy as i64, color);
-                }
-            }
-            return;
-        }
-        let dx0 = (x as i64).max(0);
-        let dy0 = (y as i64).max(0);
-        let dx1 = (x as i64 + src.width as i64).min(self.width as i64);
-        let dy1 = (y as i64 + src.height as i64).min(self.height as i64);
-        if dx1 <= dx0 || dy1 <= dy0 {
-            return;
-        }
-        self.init_buffer();
-        let (dstride, sstride) = (self.width as usize, src.width as usize);
-        let run = (dx1 - dx0) as usize;
-        for dy in dy0..dy1 {
-            let sy = (dy - y as i64) as usize;
-            let sx = (dx0 - x as i64) as usize;
-            let s = sy * sstride + sx;
-            let d = dy as usize * dstride + dx0 as usize;
-            if s + run <= src.pixels.len() && d + run <= self.pixels.len() {
-                self.pixels[d..d + run].copy_from_slice(&src.pixels[s..s + run]);
+        for sy in 0..src.height {
+            for sx in 0..src.width {
+                let color = src.get_pixel(sx, sy);
+                self.set_pixel_i64(x as i64 + sx as i64, y as i64 + sy as i64, color);
             }
         }
     }
@@ -584,33 +546,6 @@ mod tests {
             let mut ctx = GraphicsContext::new(16, 16);
             ctx.draw_char('#', x, 0, 0xFFFF_FFFF, 1);
             assert_eq!(ctx.pixels().iter().any(|&p| p != 0), draws, "x={x}");
-        }
-        // Speedup slice 1 regression: row fill/blit
-        // clipping at limit-1/limit/limit+1 and seeded
-        // random rects vs per-pixel reference.
-        let mut seed2 = 0x1234_5678u32;
-        let mut rnd = move || { seed2 ^= seed2 << 13; seed2 ^= seed2 >> 17; seed2 ^= seed2 << 5; seed2 };
-        for _ in 0..40 {
-            let (x, y) = ((rnd() % 24) as i32 - 6, (rnd() % 24) as i32 - 6);
-            let (w, h) = (rnd() % 20, rnd() % 20);
-            let mut a = GraphicsContext::new(16, 16);
-            let mut b = GraphicsContext::new(16, 16);
-            a.fill_rect(x, y, w, h, 0xAABBCCDD);
-            for py in y..y + h as i32 { for px in x..x + w as i32 {
-                if px >= 0 && py >= 0 && px < 16 && py < 16 { b.set_pixel(px as u32, py as u32, 0xAABBCCDD); }
-            }}
-            assert_eq!(a.pixels(), b.pixels(), "fill {x} {y} {w} {h}");
-            let mut src = GraphicsContext::new(8, 8);
-            src.fill_rect(0, 0, 8, 8, 0x11223344);
-            src.set_pixel(3, 3, 0xFF000000);
-            let mut c = GraphicsContext::new(16, 16);
-            let mut d = GraphicsContext::new(16, 16);
-            c.blit(&src, x, y);
-            for sy in 0..8 { for sx in 0..8 {
-                let (px, py) = (x + sx, y + sy);
-                if px >= 0 && py >= 0 && px < 16 && py < 16 { d.set_pixel(px as u32, py as u32, src.get_pixel(sx as u32, sy as u32)); }
-            }}
-            assert_eq!(c.pixels(), d.pixels(), "blit {x} {y}");
         }
         // Seeded-random in-range origins draw inside.
         let mut seed = 0x9E37_79B9u32;

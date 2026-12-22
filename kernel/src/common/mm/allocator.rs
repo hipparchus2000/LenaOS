@@ -125,16 +125,6 @@ pub fn churn() -> (u64, u64, u64) {
     ALLOCATOR.0.lock().churn()
 }
 
-/// (live table entries, capacity, alloc scan,
-/// dealloc scan, shift entries) — speedup
-/// instrumentation, one lock acquisition.
-pub fn table_stats() -> (usize, usize, u64, u64, u64) {
-    let heap = ALLOCATOR.0.lock();
-    let (count, cap) = heap.table();
-    let (a, d, s) = heap.scan_stats();
-    (count, cap, a, d, s)
-}
-
 /// (used, total, largest free) without blocking, for the
 /// panic handler: a panic inside the allocator holds the
 /// heap lock, and the halt path must not deadlock on it.

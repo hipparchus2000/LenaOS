@@ -601,17 +601,14 @@ pub fn snapshot() -> HeapSnapshot {
 pub fn snapshot_line() -> alloc::string::String {
     let s = snapshot();
     let (_, samples, _) = history();
-    let (tbl_count, tbl_cap, a_scan, d_scan, shifts) =
-        allocator::table_stats();
     alloc::format!(
-        "resource: used_kib={} free_kib={} total_kib={} largest_kib={} fragmented_kib={} peak_kib={} warn_free_kib={} refuse_free_kib={} pressure={:?} emergency={} allocs={} frees={} history_samples={} table={}/{} alloc_scan={} dealloc_scan={} shifts={}",
+        "resource: used_kib={} free_kib={} total_kib={} largest_kib={} fragmented_kib={} peak_kib={} warn_free_kib={} refuse_free_kib={} pressure={:?} emergency={} allocs={} frees={} history_samples={}",
         s.used / 1024, s.free / 1024, s.total / 1024,
         s.largest_free / 1024, s.fragmented / 1024,
         s.peak_used / 1024, s.warn_free / 1024,
         s.refuse_free / 1024, s.pressure,
         if s.emergency_held { "held" } else { "not-held" },
-        s.allocs, s.frees, samples,
-        tbl_count, tbl_cap, a_scan, d_scan, shifts
+        s.allocs, s.frees, samples
     )
 }
 
