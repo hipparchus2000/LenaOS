@@ -516,6 +516,10 @@ impl DesktopManager {
             users::logout(old_session);
         }
         self.session_id = Some(session_id);
+        // Per-user fonts: create ~/Fonts if needed and
+        // register its faces for this session (user
+        // faces lead the fallback chain; see ttf.rs).
+        crate::drivers::vesa::ttf::scan_user_fonts(&user.home_directory);
         self.current_user = Some(user);
         self.show_login = false;
         self.show_desktop = true;
@@ -533,6 +537,9 @@ impl DesktopManager {
         if let Some(session_id) = self.session_id.take() {
             users::logout(session_id);
         }
+        // The next user (and the login screen) must not
+        // inherit this user's ~/Fonts faces.
+        crate::drivers::vesa::ttf::clear_user_fonts();
         self.windows.clear();
         self.active_window = None;
         self.current_user = None;

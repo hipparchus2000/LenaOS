@@ -462,6 +462,13 @@ impl Browser {
                 let document = Arc::new(Mutex::new(document));
                 self.document = Some(document.clone());
                 // Fresh JS context per page, sharing the document.
+                // Timed separately: this sat in the unlabelled
+                // parse->css gap (75-86 s guest, 22 Dec retest).
+                crate::hanglog::phase("nav-jsctx");
+                let t_jsctx = crate::drivers::timer::elapsed_ms();
+                let (ac0, _, fc0) = crate::mm::allocator::churn();
+                let (tc0, _, as0, ds0, sh0) =
+                    crate::mm::allocator::table_stats();
                 self.js = Some(js::JsContext::with_dom(document));
                 // Stage 61 (fetch/XHR): the page URL is the base
                 // for relative fetch() / XHR URLs.
@@ -479,6 +486,16 @@ impl Browser {
                     );
                     js.viewport_width = self.config.viewport_width as f64;
                     js.viewport_height = self.config.viewport_height as f64;
+                }
+                {
+                    let (ac1, _, fc1) = crate::mm::allocator::churn();
+                    let (tc1, _, as1, ds1, sh1) =
+                        crate::mm::allocator::table_stats();
+                    crate::hanglog::event("nav-phase", &alloc::format!(
+                        "stage=jsctx ms={} allocs={} frees={} table={}->{} alloc_scan={} dealloc_scan={} shifts={} url={}",
+                        crate::drivers::timer::elapsed_ms() - t_jsctx,
+                        ac1 - ac0, fc1 - fc0, tc0, tc1,
+                        as1 - as0, ds1 - ds0, sh1 - sh0, url));
                 }
                 
                 // Apply CSS if enabled
@@ -1992,6 +2009,7 @@ impl Browser {
             return false;
         }
         let path = item.dom_path.clone();
+        self.note_user_activation();
         println!("[a11y] activating {}: {}", item.role, item.text);
         self.set_focus(Some(path.clone()), false);
         let handled = self.dispatch_click_path(&path, 0.0, 0.0, 1).handled;
@@ -2410,14 +2428,25 @@ fn timer_log_maybe(now_ms: u64) {
     if ran == 0 && repaints == 0 {
         return;
     }
+    let lc = &crate::browser::layout::LAYOUT_COUNTERS;
     println!(
-        "[timers] ran_polls={} mutated={} coalesced={} repaints={} layout_render_avg_ms={} window_guest_ms={}",
+        "[timers] ran_polls={} mutated={} coalesced={} repaints={} layout_render_avg_ms={} window_guest_ms={} layout_build={} layout_calc={} measure_miss={} measure_bytes={} natural={} minc={} natcontent={} measure_calls={} eval={} decl={}",
         ran,
         mutated,
         coalesced,
         repaints,
         if repaints > 0 { lr_ms / repaints } else { 0 },
-        now_ms.saturating_sub(last)
+        now_ms.saturating_sub(last),
+        lc[0].swap(0, Relaxed),
+        lc[1].swap(0, Relaxed),
+        lc[2].swap(0, Relaxed),
+        lc[3].swap(0, Relaxed),
+        lc[4].swap(0, Relaxed),
+        lc[5].swap(0, Relaxed),
+        lc[6].swap(0, Relaxed),
+        lc[7].swap(0, Relaxed),
+        lc[8].swap(0, Relaxed),
+        lc[9].swap(0, Relaxed)
     );
 }
 
@@ -3389,17 +3418,18 @@ impl Browser {
         if self.js.is_none() {
             return;
         }
-        fn walk(
-            b: &layout::LayoutBox,
+        let t0 = crate::drivers::timer::elapsed_ms();
+        fn walk<'a>(
+            b: &'a layout::LayoutBox,
             ox: f32,
             oy: f32,
-            out: &mut Vec<(String, f32, f32, f32, f32)>,
+            out: &mut Vec<(&'a str, f32, f32, f32, f32)>,
         ) {
             let ax = b.x + ox;
             let ay = b.y + oy;
             if let Some(p) = &b.dom_path {
                 if b.width > 0.0 || b.height > 0.0 {
-                    out.push((p.clone(), ax, ay, b.width, b.height));
+                    out.push((p.as_str(), ax, ay, b.width, b.height));
                 }
             }
             for c in &b.children {
@@ -3410,15 +3440,47 @@ impl Browser {
         if let Some(tree) = &self.render_context.layout_tree {
             walk(&tree.root, 0.0, -self.scroll_y, &mut rects);
         }
+        let n_rects = rects.len();
         // Deepest/last box for a path wins (text boxes share the
-        // parent path and come after it).
-        for (path, x, y, w, h) in rects {
+        // parent path and come after it). Only the last rect
+        // per path is observable -- every earlier write to the
+        // same wrapper is overwritten below -- so dedupe
+        // before touching JS objects. LenaWord has ~4.9k
+        // boxes (mostly text atoms sharing ~200 paths) and
+        // the per-atom wrapper/property writes, each a
+        // BTreeMap insert with a fresh key string under the
+        // guest allocator, kept navigate in the render stage
+        // for >44 guest s after render itself finished
+        // (15.8 s) on 22 Dec 2026. Stable sort keeps walk
+        // order inside a path, so the last of each run is
+        // exactly the rect the old loop ended with.
+        rects.sort_by(|a, b| a.0.cmp(b.0));
+        let scroll_y = self.scroll_y;
+        let mut n_paths = 0usize;
+        let mut i = 0usize;
+        while i < rects.len() {
+            let mut j = i + 1;
+            while j < rects.len() && rects[j].0 == rects[i].0 {
+                j += 1;
+            }
+            let (path, x, y, w, h) = rects[j - 1];
+            i = j;
+            n_paths += 1;
+            // One wrapper lookup per path (the old loop did
+            // eight: one read + seven writes).
+            let wrapper = match self.js.as_mut() {
+                Some(ctx) => ctx.element_wrapper(path),
+                None => return,
+            };
+            let js::Value::Object(wrapper) = wrapper else {
+                continue;
+            };
             // Reuse the existing __lena_rect object and skip
             // property writes whose value is unchanged: most
             // elements do not move when one character is typed,
             // and each write was a BTreeMap insert with a fresh
             // key string (OOM slice 2).
-            let existing = self.wrapper_prop(&path, "__lena_rect");
+            let existing = wrapper.lock().get("__lena_rect");
             let rect = match &existing {
                 js::Value::Object(_) => existing.clone(),
                 _ => js::Value::Object(js::JsObject::arc()),
@@ -3438,14 +3500,22 @@ impl Browser {
                 }
             }
             if changed {
-                self.set_wrapper_prop(&path, "__lena_rect", rect);
-                self.set_wrapper_prop(&path, "offsetWidth", js::Value::Number(w as f64));
-                self.set_wrapper_prop(&path, "offsetHeight", js::Value::Number(h as f64));
-                self.set_wrapper_prop(&path, "clientWidth", js::Value::Number(w as f64));
-                self.set_wrapper_prop(&path, "clientHeight", js::Value::Number(h as f64));
-                self.set_wrapper_prop(&path, "offsetLeft", js::Value::Number(x as f64));
-                self.set_wrapper_prop(&path, "offsetTop", js::Value::Number((y + self.scroll_y) as f64));
+                let mut o = wrapper.lock();
+                o.set("__lena_rect", rect);
+                o.set("offsetWidth", js::Value::Number(w as f64));
+                o.set("offsetHeight", js::Value::Number(h as f64));
+                o.set("clientWidth", js::Value::Number(w as f64));
+                o.set("clientHeight", js::Value::Number(h as f64));
+                o.set("offsetLeft", js::Value::Number(x as f64));
+                o.set("offsetTop", js::Value::Number((y + scroll_y) as f64));
             }
+        }
+        let ms = crate::drivers::timer::elapsed_ms().saturating_sub(t0);
+        if ms >= 250 {
+            println!(
+                "[render] sync_rects ms={} rects={} paths={}",
+                ms, n_rects, n_paths
+            );
         }
     }
 
@@ -4257,7 +4327,18 @@ impl Browser {
     /// Pointer press at viewport coords. button: 0 left, 1 middle,
     /// 2 right (DOM numbering). Fires pointerdown/mousedown, then
     /// the focus/caret default action unless prevented.
+    /// Real-input user activation for the system-webapp
+    /// broker (1.1 slice B): only the genuine input
+    /// entry points below call this; script
+    /// dispatchEvent/element.click() never reach them.
+    fn note_user_activation(&mut self) {
+        if let Some(js) = self.js.as_mut() {
+            js.note_user_activation();
+        }
+    }
+
     pub fn pointer_down(&mut self, x: f32, y: f32, button: u8, mods: u8) -> EventResult {
+        self.note_user_activation();
         self.sync_focus_from_js();
         self.mouse_pos = (x, y);
         self.mouse_buttons |= 1 << button;
@@ -4397,6 +4478,7 @@ impl Browser {
     /// on the common ancestor of press/release targets),
     /// dblclick, contextmenu (right), drop/dragend.
     pub fn pointer_up(&mut self, x: f32, y: f32, button: u8, mods: u8) -> EventResult {
+        self.note_user_activation();
         self.mouse_pos = (x, y);
         self.mouse_buttons &= !(1 << button);
         let hit = self.hit_test(x, y);
@@ -4562,6 +4644,42 @@ impl Browser {
                     if let Some(c) = control {
                         self.set_focus(Some(c.clone()), false);
                         self.dispatch_click_path(&c, 0.0, 0.0, 1);
+                    }
+                    return;
+                }
+                "summary" => {
+                    // Toggle the parent <details> open state
+                    // (Composer's Export menu, More-chords
+                    // disclosure). Only the first summary
+                    // child is the disclosure control; layout
+                    // suppresses the rest while closed, so a
+                    // click here is that control in practice.
+                    if let Some((details, _)) = anc.rsplit_once('/') {
+                        let details = String::from(details);
+                        if self.tag_of(&details).as_deref() == Some("details") {
+                            let open = !self.has_attr(&details, "open");
+                            if let Some(doc_rc) = self.document.clone() {
+                                let mut doc = doc_rc.lock();
+                                if let Some(e) =
+                                    html::element_at_mut(&mut doc, &details)
+                                {
+                                    if open {
+                                        html::set_attr(e, "open", "");
+                                    } else {
+                                        e.attributes
+                                            .retain(|(k, _)| k != "open");
+                                    }
+                                }
+                            }
+                            self.dispatch_rich(
+                                Target::Element(details),
+                                "toggle",
+                                Vec::new(),
+                                false,
+                            );
+                            let _ = self.layout();
+                            let _ = self.render();
+                        }
                     }
                     return;
                 }
@@ -4843,6 +4961,9 @@ impl Browser {
         down: bool,
         repeat: bool,
     ) -> bool {
+        if down {
+            self.note_user_activation();
+        }
         // One layout+render for the whole key press, not one
         // per dispatched event within it (OOM slice 2).
         self.begin_layout_defer();

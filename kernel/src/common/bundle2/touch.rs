@@ -672,6 +672,10 @@ pub fn set_osk(on: bool) {
 }
 
 const ROWS_LOWER: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"];
+const ROWS_AR: [&str; 4] = ["١٢٣٤٥٦٧٨٩٠", "ضصثقفغعهخح", "شسيبلاتنمكط", "ئءؤرلاىةوزظ"];
+const ROWS_HE: [&str; 4] = ["1234567890", "קראטוןםפ", "שדגכעיחלךף", "זסבהנמצתץ"];
+const ROWS_JA: [&str; 4] = ["1234567890", "たていすかんなにらせ", "ちとしはきくまのりれ", "つさそひこみもねるめ"];
+const ROWS_ZH: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"];
 const ROWS_UPPER: [&str; 4] = ["!@#$%^&*()", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"];
 const ROWS_SYM: [&str; 4] = ["1234567890", "-_=+[]{};:", "'\",.<>/?\\|", "`~"];
 
@@ -709,7 +713,7 @@ pub fn osk_hit(screen_w: i32, screen_h: i32, x: i32, y: i32, shift: bool, symbol
     if x < ox || x >= ox.saturating_add(ow) || y < oy || y >= oy.saturating_add(oh) {
         return None;
     }
-    let rows: &[&str; 4] = if symbols {
+    let rows: &[&str; 4] = if !symbols && !shift && crate::platform::keyboard_layout() == crate::platform::KeyboardLayout::Ar { &ROWS_AR } else if !symbols && !shift && crate::platform::keyboard_layout() == crate::platform::KeyboardLayout::He { &ROWS_HE } else if !symbols && !shift && crate::platform::keyboard_layout() == crate::platform::KeyboardLayout::Ja { &ROWS_JA } else if symbols {
         &ROWS_SYM
     } else if shift {
         &ROWS_UPPER
@@ -801,7 +805,7 @@ pub fn draw_osk(driver: &mut VesaDriver, screen_w: i32, screen_h: i32) {
     driver.fill_rounded_rect_border(ox, oy, ow as u32, oh as u32, 12, 0xFF555555, 0xF01C1F28);
     let shift = OSK_SHIFT.load(Ordering::Relaxed);
     let symbols = OSK_SYMBOLS.load(Ordering::Relaxed);
-    let rows: &[&str; 4] = if symbols {
+    let rows: &[&str; 4] = if !symbols && !shift && crate::platform::keyboard_layout() == crate::platform::KeyboardLayout::Ar { &ROWS_AR } else if !symbols && !shift && crate::platform::keyboard_layout() == crate::platform::KeyboardLayout::He { &ROWS_HE } else if !symbols && !shift && crate::platform::keyboard_layout() == crate::platform::KeyboardLayout::Ja { &ROWS_JA } else if symbols {
         &ROWS_SYM
     } else if shift {
         &ROWS_UPPER

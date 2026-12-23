@@ -99,11 +99,13 @@ pub fn run() {
         let sys = ["/users.txt", "/EFI/BOOT/BOOTX64.EFI", "/system/apps/write.htm",
                    "/APPS/ADDED/REG.TXT", "/settings.cfg", "/BUNDLE2.TXT",
                    "/home/../users.txt", "\\system\\x", "/QWEN.GGUF",
-                   "/linux/etc/passwd", "/STORE/CATALOG.TXT"];
+                   "/linux/etc/passwd", "/STORE/CATALOG.TXT",
+                   "/fonts/cjk.ttf"];
         t.check("policy system paths recognised",
                 sys.iter().all(|p| is_system_path(p)));
         t.check("policy user paths open",
                 !is_system_path("/home/user/notes.txt")
+                    && !is_system_path("/home/user/Fonts/mine.ttf")
                     && !is_system_path("/paint.png")
                     && !is_system_path("/data/users.txt")
                     && !is_system_path("/linux/home/jeff/file.txt"));

@@ -241,9 +241,16 @@ pub fn shape_arabic(text: &str) -> String {
         };
         let join_prev = prev_join && matches!(joining(cp), Join::D | Join::R | Join::C);
         let join_next = next_join && matches!(joining(cp), Join::D | Join::C);
-        // Lam-alef ligature: U+0644 + alef variant.
-        if cp == 0x0644 && i + 1 < chars.len() {
-            let lig = match chars[i + 1] as u32 {
+        // Allah ligature U+0627 U+0644 U+0644 U+0647 -> U+FDF2.
+        if cp == 0x0627 && chars.get(i+1).map(|c| *c as u32)==Some(0x0644) && chars.get(i+2).map(|c| *c as u32)==Some(0x0644) && chars.get(i+3).map(|c| *c as u32)==Some(0x0647) {
+            out.push('\u{fdf2}'); i += 4; continue;
+        }
+        // Lam-alef across transparent vowel marks (marks kept after ligature).
+        if cp == 0x0644 {
+            let mut j = i + 1;
+            while j < chars.len() && matches!(joining(chars[j] as u32), Join::T) { j += 1; }
+            if j < chars.len() {
+            let lig = match chars[j] as u32 {
                 0x0622 => Some(0xFEF5),
                 0x0623 => Some(0xFEF7),
                 0x0625 => Some(0xFEF9),
@@ -253,8 +260,10 @@ pub fn shape_arabic(text: &str) -> String {
             if let Some(iso) = lig {
                 let form = if join_prev { iso + 1 } else { iso };
                 out.push(char::from_u32(form).unwrap());
-                i += 2;
+                for k in i+1..j { out.push(chars[k]); }
+                i = j + 1;
                 continue;
+            }
             }
         }
         let shaped = form_for(cp, join_prev, join_next);

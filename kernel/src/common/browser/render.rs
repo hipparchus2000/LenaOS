@@ -28,18 +28,62 @@ use crate::browser::layout::{
 use crate::browser::BrowserError;
 use crate::println;
 
+/// Slice A render counters (22 Dec 2026): LenaWord layout
+/// completes guest but navigate stayed in the render
+/// stage; these name the paint category. [0]=boxes
+/// [1]=text calls [2]=chars [3]=unused (blend_px is a
+/// plain Framebuffer field -- an atomic bump per pixel
+/// is itself a guest cost) [4]=fill_rounded calls
+/// [5]=paint_background calls [6]=svg nodes
+/// [7]=shadow calls. The stage hang itself was after
+/// render_focus, in sync_rects (see mod.rs).
+pub static RENDER_COUNTERS: [core::sync::atomic::AtomicU64; 8] = [
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+];
+static RENDER_START_MS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static RENDER_LAST_LOG_MS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static RENDER_BLEND_BASE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+fn rbump(idx: usize) {
+    RENDER_COUNTERS[idx]
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn render_counter_line(tag: &str, ms: u64, base: &[u64; 8], blend_px: u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let c: [u64; 8] = core::array::from_fn(|i| {
+        RENDER_COUNTERS[i].load(Relaxed) - base[i]
+    });
+    println!(
+        "[render] {} ms={} boxes={} text={} chars={} blend_px={} rounded={} bg={} svg={} shadow={}",
+        tag, ms, c[0], c[1], c[2], blend_px, c[4], c[5], c[6], c[7]
+    );
+}
+
 /// Framebuffer for rendering
 pub struct Framebuffer {
     pub width: u32,
     pub height: u32,
     /// Pixel data (0xAARRGGBB)
     pub data: Vec<u32>,
+    /// blend_pixel calls (slice A render counter).
+    pub blend_px: u64,
 }
 
 impl Framebuffer {
     pub fn new(width: u32, height: u32) -> Self {
         let size = (width * height) as usize;
-        Self { width, height, data: vec![0xFFFFFFFF; size] }
+        Self { width, height, data: vec![0xFFFFFFFF; size], blend_px: 0 }
     }
 
     pub fn clear(&mut self, color: u32) {
@@ -66,6 +110,7 @@ impl Framebuffer {
 
     /// Alpha-blend one pixel (color alpha * `alpha` 0..=255).
     pub fn blend_pixel(&mut self, x: i32, y: i32, color: u32, alpha: u32) {
+        self.blend_px += 1;
         if x < 0 || x >= self.width as i32 || y < 0 || y >= self.height as i32 {
             return;
         }
@@ -198,7 +243,7 @@ impl RenderContext {
             return;
         }
         data.resize(size, 0xFFFFFFFF);
-        self.framebuffer = Some(Framebuffer { width, height, data });
+        self.framebuffer = Some(Framebuffer { width, height, data, blend_px: 0 });
     }
 }
 
@@ -389,6 +434,14 @@ pub fn render_focus(
         _ => framebuffer.clear(0xFFFFFFFF),
     }
     let clip = Clip { x0: 0, y0: 0, x1: framebuffer.width as i32, y1: framebuffer.height as i32 };
+    let render_t0 = crate::drivers::timer::elapsed_ms();
+    RENDER_START_MS.store(render_t0, core::sync::atomic::Ordering::Relaxed);
+    RENDER_LAST_LOG_MS.store(render_t0, core::sync::atomic::Ordering::Relaxed);
+    RENDER_BLEND_BASE.store(
+        framebuffer.blend_px, core::sync::atomic::Ordering::Relaxed);
+    let render_base: [u64; 8] = core::array::from_fn(|i| {
+        RENDER_COUNTERS[i].load(core::sync::atomic::Ordering::Relaxed)
+    });
     PAINTED_NEGATIVE.lock().clear();
     let mut deferred: Vec<Deferred> = Vec::new();
     render_box(
@@ -406,6 +459,16 @@ pub fn render_focus(
         false,
     );
     flush_deferred(&mut deferred, framebuffer, canvas);
+    let render_ms = crate::drivers::timer::elapsed_ms() - render_t0;
+    if render_ms >= 250 {
+        render_counter_line(
+            "done",
+            render_ms,
+            &render_base,
+            framebuffer.blend_px
+                - RENDER_BLEND_BASE.load(core::sync::atomic::Ordering::Relaxed),
+        );
+    }
     if let Some(path) = focus_path {
         if let Some((x, y, w, h)) = find_box(&layout_tree.root, path, 0.0, -scroll_y) {
             let color = 0xFFFF00FF;
@@ -494,6 +557,7 @@ fn fill_rounded<F: Fn(i32, i32) -> u32>(
     alpha: u32,
     color_at: F,
 ) {
+    rbump(4);
     if w <= 0 || h <= 0 {
         return;
     }
@@ -518,17 +582,27 @@ fn fill_rounded<F: Fn(i32, i32) -> u32>(
         }
         return;
     }
+    // Clip the loop bounds, not just each pixel: a tall or
+    // mostly off-screen rounded box (page-height container
+    // below the fold) otherwise iterates its full w*h
+    // discarding pixels. Identical output -- every pixel
+    // outside clip/framebuffer was already dropped.
+    let cx0 = x.max(clip.x0).max(0);
+    let cx1 = (x + w).min(clip.x1).min(fb.width as i32);
+    let cy0 = y.max(clip.y0).max(0);
+    let cy1 = (y + h).min(clip.y1).min(fb.height as i32);
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return;
+    }
     if r == 0 {
-        for row in y..y + h {
-            for col in x..x + w {
-                if clip.contains(col, row) {
-                    fb.blend_pixel(col, row, color_at(col, row), alpha);
-                }
+        for row in cy0..cy1 {
+            for col in cx0..cx1 {
+                fb.blend_pixel(col, row, color_at(col, row), alpha);
             }
         }
         return;
     }
-    for row in y..y + h {
+    for row in cy0..cy1 {
         // Horizontal inset for corner rows.
         let dy = if row < y + r {
             (y + r - 1 - row) as f32
@@ -544,10 +618,8 @@ fn fill_rounded<F: Fn(i32, i32) -> u32>(
         } else {
             0
         };
-        for col in (x + inset)..(x + w - inset) {
-            if clip.contains(col, row) {
-                fb.blend_pixel(col, row, color_at(col, row), alpha);
-            }
+        for col in (x + inset).max(cx0)..(x + w - inset).min(cx1) {
+            fb.blend_pixel(col, row, color_at(col, row), alpha);
         }
     }
 }
@@ -749,6 +821,7 @@ fn render_rotated_box(
         width: src_w as u32,
         height: src_h as u32,
         data,
+        blend_px: 0,
     };
     let off_clip = Clip { x0: 0, y0: 0, x1: src_w, y1: src_h };
     render_box_inner(
@@ -865,6 +938,22 @@ fn render_box_inner<'a>(
 ) {
     if b.box_type == BoxType::None {
         return;
+    }
+    rbump(0);
+    if RENDER_COUNTERS[0].load(core::sync::atomic::Ordering::Relaxed) % 2048 == 0 {
+        let now = crate::drivers::timer::elapsed_ms();
+        let last = RENDER_LAST_LOG_MS.load(core::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(last) >= 5000 {
+            RENDER_LAST_LOG_MS.store(now, core::sync::atomic::Ordering::Relaxed);
+            render_counter_line(
+                "progress",
+                now - RENDER_START_MS.load(core::sync::atomic::Ordering::Relaxed),
+                &[0; 8],
+                fb.blend_px
+                    - RENDER_BLEND_BASE
+                        .load(core::sync::atomic::Ordering::Relaxed),
+            );
+        }
     }
     let alpha = alpha * (b.styles.opacity.clamp(0.0, 1.0) * 255.0) as u32 / 255;
     if alpha == 0 {
@@ -1132,6 +1221,7 @@ fn render_box_inner<'a>(
     if !hidden && w > 0 && (h > 0 || b.list_marker.is_some()) {
         // Box shadow (outer only; inset approximated as inner edge).
         if let Some(shadow) = &b.styles.box_shadow.filter(|_| b.inline_fragments.is_empty()) {
+            rbump(7);
             if !shadow.inset {
                 let spread = (shadow.blur / 2.0) as i32;
                 fill_rounded(
@@ -1835,6 +1925,7 @@ fn paint_background(
     alpha: u32,
     scale: (f32, f32),
 ) {
+    rbump(5);
     let (sx, sy) = scale;
     let border = (
         (b.border.left * sx) as i32,
@@ -2192,11 +2283,14 @@ fn paint_borders_masked(
             .map(|c| rgba_to_u32(*c))
             .unwrap_or_else(|| b.styles.color.map(rgba_to_u32).unwrap_or(0xFF000000));
         let bw = widths.iter().copied().max().unwrap_or(1).max(1);
-        for row in y..y + h {
-            for col in x..x + w {
-                if !clip.contains(col, row) {
-                    continue;
-                }
+        // Loop bounds clipped like fill_rounded (identical
+        // pixels; tall rounded boxes no longer scan w*h).
+        let cx0 = x.max(clip.x0).max(0);
+        let cx1 = (x + w).min(clip.x1).min(fb.width as i32);
+        let cy0 = y.max(clip.y0).max(0);
+        let cy1 = (y + h).min(clip.y1).min(fb.height as i32);
+        for row in cy0..cy1 {
+            for col in cx0..cx1 {
                 if inside_rounded(col, row, x, y, w, h, radius)
                     && !inside_rounded(col, row, x + bw, y + bw, w - 2 * bw, h - 2 * bw, (radius - bw).max(0))
                 {
@@ -2602,7 +2696,10 @@ fn paint_text_box(
     }
     // text-overflow: ellipsis when the run overflows its box and
     // the box clips.
-    let mut display: String = String::from(text);
+    // Borrow unless ellipsis truncation rewrites it: this
+    // allocated a String per text box (~4.7k on LenaWord).
+    let mut display: alloc::borrow::Cow<'_, str> =
+        alloc::borrow::Cow::Borrowed(text);
     if b.styles.text_overflow_ellipsis && w > 0 {
         let avail = (w - ((b.padding.left + b.padding.right) * scale.0) as i32) as f32;
         if crate::browser::layout::measure_text_width(text, font_size) > avail {
@@ -2614,7 +2711,7 @@ fn paint_text_box(
                 }
                 truncated.push(ch);
             }
-            display = format!("{}…", truncated);
+            display = alloc::borrow::Cow::Owned(format!("{}…", truncated));
         }
     }
     if crate::browser::layout::is_ahem_family(&b.styles.font_family) {
@@ -2753,6 +2850,11 @@ fn render_text_dir(
             fill_rect_clip(fb, clip, tx, y + char_height + 1, char_width * 2 + 4, 1, 0xFF8A7D5A, alpha);
         }
     }
+    rbump(1);
+    RENDER_COUNTERS[2].fetch_add(
+        text.chars().count() as u64,
+        core::sync::atomic::Ordering::Relaxed,
+    );
     let unit = font_size * 0.6 / 8.0;
     let mut char_x = x + x_frac;
     // Mahjong tile codepoints (U+1F000..) have no glyph in the
@@ -4295,6 +4397,7 @@ fn paint_svg_node(
     if depth > 32 {
         return;
     }
+    rbump(6);
     let style = parent_style.inherit(node, root);
     if style.display_none || style.visibility_hidden {
         return;

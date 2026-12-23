@@ -22,19 +22,19 @@ use crate::println;
 /// (WCAG-style maximum contrast); constants become functions so
 /// every existing call site follows the setting.
 mod palette {
-    fn hc() -> bool {
-        crate::platform::high_contrast()
+    fn p() -> crate::platform::accessibility11::Palette {
+        crate::platform::contrast_theme().palette()
     }
-    pub fn menu_bar_bg() -> u32 { if hc() { 0xFF000000 } else { 0xFF16222F } }
-    pub fn menu_bar_text() -> u32 { if hc() { 0xFFFFFF00 } else { 0xFFF2F6FA } }
-    pub fn dock_bg() -> u32 { if hc() { 0xFF000000 } else { 0xE60A1119 } }
-    pub fn dock_border() -> u32 { if hc() { 0xFFFFFF00 } else { 0xFF2A3B4D } }
-    pub fn icon_bg() -> u32 { if hc() { 0xFF000000 } else { 0xFFFFFFFF } }
-    pub fn desktop_bg() -> u32 { if hc() { 0xFF000000 } else { 0xFF2B5B84 } }
-    pub fn window_bg() -> u32 { if hc() { 0xFF000000 } else { 0xFFFFFFFF } }
-    pub fn window_title() -> u32 { if hc() { 0xFF222222 } else { 0xFFE0E0E0 } }
-    pub fn text_black() -> u32 { if hc() { 0xFFFFFF00 } else { 0xFF000000 } }
-    pub fn text_white() -> u32 { 0xFFFFFFFF }
+    pub fn menu_bar_bg() -> u32 { p().menu_bar_bg }
+    pub fn menu_bar_text() -> u32 { p().menu_bar_text }
+    pub fn dock_bg() -> u32 { p().dock_bg }
+    pub fn dock_border() -> u32 { p().dock_border }
+    pub fn icon_bg() -> u32 { p().icon_bg }
+    pub fn desktop_bg() -> u32 { p().desktop_bg }
+    pub fn window_bg() -> u32 { p().window_bg }
+    pub fn window_title() -> u32 { p().window_title }
+    pub fn text_black() -> u32 { p().text }
+    pub fn text_white() -> u32 { p().text_on_dark }
 }
 
 
@@ -52,6 +52,12 @@ static FRAME_BG_MS: AtomicU64 = AtomicU64::new(0);
 static FRAME_WIN_MS: AtomicU64 = AtomicU64::new(0);
 static FRAME_OVER_MS: AtomicU64 = AtomicU64::new(0);
 static FRAME_PRESENT_MS: AtomicU64 = AtomicU64::new(0);
+/// Damage present (1.1): pixels copied to the visible
+/// framebuffer and full-present count over the same
+/// window, so present_avg_ms can be read against how
+/// much of the frame actually moved.
+static FRAME_PRESENT_PX: AtomicU64 = AtomicU64::new(0);
+static FRAME_PRESENT_FULL: AtomicU64 = AtomicU64::new(0);
 static FRAME_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
 /// Set by LenaOS-menu logout; the global click wrapper shows
 /// the login screen once it has dropped the driver lock.
@@ -64,6 +70,7 @@ fn frame_timing_record(
     win_ms: u64,
     over_ms: u64,
     present_ms: u64,
+    present_stats: crate::drivers::vesa::damage::PresentStats,
 ) {
     let total = bg_ms + win_ms + over_ms + present_ms;
     FRAME_N.fetch_add(1, Ordering::Relaxed);
@@ -72,6 +79,10 @@ fn frame_timing_record(
     FRAME_WIN_MS.fetch_add(win_ms, Ordering::Relaxed);
     FRAME_OVER_MS.fetch_add(over_ms, Ordering::Relaxed);
     FRAME_PRESENT_MS.fetch_add(present_ms, Ordering::Relaxed);
+    FRAME_PRESENT_PX.fetch_add(present_stats.pixels, Ordering::Relaxed);
+    if present_stats.kind == crate::drivers::vesa::damage::PresentKind::Full {
+        FRAME_PRESENT_FULL.fetch_add(1, Ordering::Relaxed);
+    }
     let mut max = FRAME_MAX_MS.load(Ordering::Relaxed);
     while total > max {
         match FRAME_MAX_MS.compare_exchange(
@@ -100,9 +111,11 @@ fn frame_timing_record(
     let win = FRAME_WIN_MS.swap(0, Ordering::Relaxed);
     let over = FRAME_OVER_MS.swap(0, Ordering::Relaxed);
     let present = FRAME_PRESENT_MS.swap(0, Ordering::Relaxed);
+    let present_px = FRAME_PRESENT_PX.swap(0, Ordering::Relaxed);
+    let present_full = FRAME_PRESENT_FULL.swap(0, Ordering::Relaxed);
     FRAME_LOG_LAST_MS.store(now, Ordering::Relaxed);
     println!(
-        "[frame] n={} avg_ms={} max_ms={} bg_avg_ms={} windows_avg_ms={} overlay_avg_ms={} present_avg_ms={} res={}x{} window_guest_ms={}",
+        "[frame] n={} avg_ms={} max_ms={} bg_avg_ms={} windows_avg_ms={} overlay_avg_ms={} present_avg_ms={} present_px_avg={} present_full={} res={}x{} window_guest_ms={}",
         n,
         total_ms / n,
         max_ms,
@@ -110,6 +123,8 @@ fn frame_timing_record(
         win / n,
         over / n,
         present / n,
+        present_px / n,
+        present_full,
         screen_w,
         screen_h,
         now.saturating_sub(last)
@@ -268,10 +283,16 @@ const LAUNCHER_APPS: &[LauncherItem] = &[
     LauncherItem { name: "Photos", url: "file:///APPS/photos.html", glyph: "P", colour: 0xFF7D3C98 },
     LauncherItem { name: "Music", url: "file:///APPS/music.html", glyph: "M", colour: 0xFF1E8449 },
     LauncherItem { name: "Email", url: "file:///APPS/email.html", glyph: "@", colour: 0xFF2471A3 },
+    LauncherItem { name: "Composer", url: "file:///APPS/composer.html", glyph: "\u{266a}", colour: 0xFF17122B },
     // Jeff (20 Dec 2026): Paint and Users move off the dock into
     // Apps. They are native app windows, not pages: the
     // "native:<app>" url is intercepted by launch_item and opens
     // the hosted app instead of navigating the browser.
+    // 1.1 slice B: Settings is the first system webapp
+    // (signed bundle, broker bridge); the native window
+    // remains for Jobs/Bluetooth/wallpaper/face unlock.
+    LauncherItem { name: "Settings", url: "file:///APPS/settings.html", glyph: "S", colour: 0xFF34495E },
+    LauncherItem { name: "Jobs & more", url: "native:settings", glyph: "J", colour: 0xFF7D6608 },
     LauncherItem { name: "Paint", url: "native:paint", glyph: "P", colour: 0xFF8E44AD },
     LauncherItem { name: "Users", url: "native:usermanager", glyph: "U", colour: 0xFF6C5CE7 },
 ];
@@ -831,6 +852,9 @@ impl DesktopUI {
 
     /// Update mouse position
     pub fn update_mouse(&mut self, x: i32, y: i32) {
+        if x != self.mouse_x || y != self.mouse_y {
+            crate::platform::power_note_activity();
+        }
         self.old_mouse_x = self.mouse_x;
         self.old_mouse_y = self.mouse_y;
         // Trust that coordinates from mouse driver are already clamped
@@ -1186,6 +1210,24 @@ impl DesktopUI {
         crate::bundle2::touch::draw_osk(driver, screen_w as i32, screen_h as i32);
         self.draw_permission_prompt(driver, screen_w as i32, screen_h as i32);
 
+        // 1.1 power policy overlay: dim halves brightness,
+        // display-off/sleep-due blanks. Framebuffer overlay
+        // only — no DPMS/backlight actuator in tree (stated
+        // in power_policy.rs). Any input wakes (activity).
+        match crate::platform::power_state() {
+            crate::platform::power_policy::PowerState::Dimmed => {
+                driver.fill_rect_blend(0, 0, screen_w, screen_h);
+            }
+            crate::platform::power_policy::PowerState::DisplayOff
+            | crate::platform::power_policy::PowerState::SleepDue => {
+                driver.fill_rect(0, 0, screen_w, screen_h, 0xFF000000);
+                driver.draw_text_prop(
+                    "Display off (power policy) - move mouse or press a key",
+                    24, 24, 0xFF666666, 1);
+            }
+            crate::platform::power_policy::PowerState::Active => {}
+        }
+
         // Issue #79: refresh the cursor save-under buffer from the
         // freshly drawn frame BEFORE drawing the cursor on top.
         // draw() repaints the whole frame (e.g. after a window
@@ -1207,8 +1249,10 @@ impl DesktopUI {
         }
 
         let frame_t_over = crate::drivers::timer::elapsed_ms();
-        // TK-02: flip the finished frame to the visible framebuffer.
-        driver.present();
+        // TK-02: flip the finished frame to the visible
+        // framebuffer (1.1: damaged rects only when the
+        // shadow is valid; stats feed the [frame] log).
+        let present_stats = driver.present();
         let frame_t_end = crate::drivers::timer::elapsed_ms();
         frame_timing_record(
             screen_w,
@@ -1217,6 +1261,7 @@ impl DesktopUI {
             frame_t_win.saturating_sub(frame_t_bg),
             frame_t_over.saturating_sub(frame_t_win),
             frame_t_end.saturating_sub(frame_t_over),
+            present_stats,
         );
     }
 
@@ -2388,7 +2433,7 @@ impl DesktopUI {
                         String::from(if on { msg("on") } else { msg("off") })
                     };
                     let rows: [(&str, String); 14] = [
-                        (msg("high_contrast"), on_off(crate::platform::high_contrast())),
+                        (msg("high_contrast"), crate::platform::contrast_theme().label().into()),
                         (msg("text_scale"), format!("{}", crate::platform::text_scale())),
                         (msg("screen_reader"), on_off(crate::platform::screen_reader())),
                         (msg("reader_voice"), if crate::platform::reader_voice_piper() { "Piper".into() } else { "formant".into() }),
@@ -2564,7 +2609,7 @@ impl DesktopUI {
                         ("Slow keys", format!("{} ms", a11y::slow_keys_ms())),
                         ("Dwell click", format!("{} ms", a11y::dwell_ms())),
                         ("Switch access", onoff(a11y::switch_access())),
-                        ("Magnifier", format!("{}x", a11y::magnifier())),
+                        ("Magnifier", a11y::magnifier_label()),
                         ("Cursor size", format!("{}", a11y::cursor_size())),
                         ("Visual alerts", onoff(a11y::visual_alerts())),
                         ("Reduced motion", onoff(a11y::reduced_motion())),
@@ -2593,6 +2638,59 @@ impl DesktopUI {
                     driver.draw_text_prop("Terminal: command line for this machine (type 'help' there).",
                         x + 12, y + 104, 0xFF666666, 1);
                     btn(driver, x + 12, y + 132, 180, msg("terminal"), false);
+                    // Fonts: user faces from ~/Fonts first
+                    // (writable, scanned on login), then
+                    // the read-only system pack/embedded
+                    // faces. Rescan picks up files copied
+                    // in during the session.
+                    use crate::drivers::vesa::ttf;
+                    driver.draw_text_prop("Fonts", x + 12, y + 176, palette::text_black(), 1);
+                    let dir = ttf::user_font_dir()
+                        .unwrap_or_else(|| String::from("~/Fonts (log in to create it)"));
+                    driver.draw_text_prop(
+                        &format!("Your fonts folder: {} - copy .ttf/.otf files in, then Rescan", dir),
+                        x + 12, y + 196, 0xFF666666, 1);
+                    btn(driver, x + 560, y + 168, 110, "Rescan", false);
+                    let inventory = ttf::font_inventory();
+                    let user_count = inventory.iter()
+                        .filter(|f| f.source == ttf::FontSource::User).count();
+                    let mut ly = y + 220;
+                    if user_count == 0 {
+                        driver.draw_text_prop("No user fonts yet - system fonts below are read-only.",
+                            x + 12, ly, 0xFF666666, 1);
+                        ly += 18;
+                    }
+                    for font in inventory.iter().take(12) {
+                        let line = format!("{} [{}] {} glyphs, {}, {}",
+                            font.family, font.source.label(), font.glyphs,
+                            if font.cff { "CFF" } else { "glyf" }, font.path);
+                        let shown: String = line.chars().take(94).collect();
+                        driver.draw_text_prop(&shown, x + 12, ly, palette::text_black(), 1);
+                        ly += 18;
+                    }
+                    if inventory.len() > 12 {
+                        driver.draw_text_prop(
+                            &format!("... and {} more (serial: fonts)", inventory.len() - 12),
+                            x + 12, ly, 0xFF666666, 1);
+                        ly += 18;
+                    }
+                    // 1.1: power policy + print spool at a glance
+                    // (serial: power policy | print attrs <ip>).
+                    let mut ay = ly + 8;
+                    for line in [
+                        format!("Power: {}", crate::platform::power_status_line()),
+                        format!("Print spool: {} job(s); IPP attrs/cancel/jobs via serial 'print'", crate::platform::spool_jobs().len()),
+                        format!("Contrast: {}; magnifier {}; reader queue {}",
+                            crate::platform::contrast_theme().label(),
+                            crate::platform::accessibility::magnifier_label(),
+                            crate::platform::accessibility::announce_queue_len()),
+                    ] {
+                        for wrapped in wrap_lines(&line, (w as i32 - 24).max(1) as usize) {
+                            driver.draw_text_prop(&wrapped, x + 12, ay, 0xFF666666, 1);
+                            ay += 16;
+                        }
+                        ay += 4;
+                    }
                 } else {
                     // Backup tab: status + schedule (create/restore
                     // need a passphrase, so they live on serial).
@@ -2609,6 +2707,8 @@ impl DesktopUI {
                         "Serial: backup create <passphrase> --to /data/BACKUP.BIN",
                         "        backup restore <passphrase> [--category appdata] [--dry-run]",
                         "        backup schedule daily 02:00 <passphrase> --keep 3",
+                        "        backup diff [--save]  (what changed since the saved manifest)",
+                        "        backup sync-plan <remote-manifest>  (upload/download/conflict plan)",
                     ] {
                         driver.draw_text_prop(line, x + 12, iy, 0xFF666666, 1);
                         iy += 20;
@@ -2744,14 +2844,14 @@ impl DesktopUI {
     /// the area around the pointer, parked in the corner away
     /// from the pointer so it never covers what it magnifies.
     fn draw_magnifier(&self, driver: &mut VesaDriver, screen_w: u32, screen_h: u32) {
-        let factor = crate::platform::accessibility::magnifier();
-        if factor < 2 {
+        let tenths = crate::platform::accessibility::magnifier_tenths();
+        if tenths <= 10 {
             return;
         }
         let (lw, lh) = (260i32, 180i32);
         let lx = if self.mouse_x < screen_w as i32 / 2 { screen_w as i32 - lw - 10 } else { 10 };
         let ly = 34;
-        let (sw, sh) = (lw / factor as i32, lh / factor as i32);
+        let (sw, sh) = (lw * 10 / tenths as i32, lh * 10 / tenths as i32);
         // Snapshot the source first (the lens may overlap it).
         let mut src = alloc::vec![0u32; (sw * sh) as usize];
         for dy in 0..sh {
@@ -2766,11 +2866,12 @@ impl DesktopUI {
         driver.fill_rounded_rect_border(lx - 2, ly - 2, (lw + 4) as u32, (lh + 4) as u32, 8, 0xFFFFFF00, 0xFF000000);
         for dy in 0..lh {
             for dx in 0..lw {
-                let c = src[((dy / factor as i32) * sw + dx / factor as i32) as usize];
+                let c = src[(crate::platform::accessibility11::magnifier_src_index(dy, tenths) * sw
+                    + crate::platform::accessibility11::magnifier_src_index(dx, tenths)) as usize];
                 driver.set_pixel((lx + dx) as u32, (ly + dy) as u32, c);
             }
         }
-        driver.draw_text_prop(&format!("{}x", factor), lx + 6, ly + lh - 16, 0xFFFFFF00, 1);
+        driver.draw_text_prop(&crate::platform::accessibility::magnifier_label(), lx + 6, ly + lh - 16, 0xFFFFFF00, 1);
     }
 
     /// "Read this window" (voice command / F6 / a11y read-window):
@@ -3285,6 +3386,14 @@ impl DesktopUI {
                 "calendar" => {
                     if self.browser_open
                         && self.browser_url == "file:///APPS/calendar.html" {
+                        Some(WinId::Browser)
+                    } else {
+                        None
+                    }
+                }
+                "settings" => {
+                    if self.browser_open
+                        && self.browser_url == "file:///APPS/settings.html" {
                         Some(WinId::Browser)
                     } else {
                         None
@@ -3916,7 +4025,7 @@ impl DesktopUI {
                         let row = (y - (oy + 74)) / 26;
                         if y >= oy + 74 && (0..14).contains(&row) {
                             match row {
-                                0 => crate::platform::set_high_contrast(!crate::platform::high_contrast()),
+                                0 => { crate::platform::cycle_contrast_theme(); }
                                 1 => crate::platform::set_text_scale(if crate::platform::text_scale() == 1 { 2 } else { 1 }),
                                 2 => crate::platform::set_screen_reader(!crate::platform::screen_reader()),
                                 3 => crate::platform::set_reader_voice_piper(!crate::platform::reader_voice_piper()),
@@ -3987,7 +4096,7 @@ impl DesktopUI {
                                 5 => a11y::set_slow_keys_ms(match a11y::slow_keys_ms() { 0 => 300, 300 => 600, _ => 0 }),
                                 6 => a11y::set_dwell_ms(match a11y::dwell_ms() { 0 => 900, 900 => 1500, _ => 0 }),
                                 7 => a11y::set_switch_access(!a11y::switch_access()),
-                                8 => a11y::set_magnifier(if a11y::magnifier() >= 4 { 1 } else { a11y::magnifier() + 1 }),
+                                8 => { a11y::cycle_magnifier(); }
                                 9 => a11y::set_cursor_size(if a11y::cursor_size() >= 3 { 1 } else { a11y::cursor_size() + 1 }),
                                 10 => a11y::set_visual_alerts(!a11y::visual_alerts()),
                                 11 => a11y::set_reduced_motion(!a11y::reduced_motion()),
@@ -4007,6 +4116,27 @@ impl DesktopUI {
                         crate::hanglog::event("app-open", "app=terminal");
                         crate::platform::accessibility::announce("Window", "Terminal");
                         *app = crate::desktop::apps::AppWindow::new(AppKind::Terminal);
+                    } else if x >= ox + 560 && x < ox + 670
+                        && y >= oy + 168 && y < oy + 192
+                    {
+                        // Fonts Rescan (geometry as drawn):
+                        // re-register ~/Fonts for the
+                        // logged-in user.
+                        match crate::users::current_user() {
+                            Some(user) => {
+                                let scan = crate::drivers::vesa::ttf::scan_user_fonts(
+                                    &user.home_directory);
+                                app.set_status = format!(
+                                    "Fonts: {} user font(s) from {} ({} rejected)",
+                                    scan.loaded.len(), scan.dir,
+                                    scan.rejected.len());
+                            }
+                            None => {
+                                app.set_status = String::from(
+                                    "Fonts: log in first (fonts are per-user)");
+                            }
+                        }
+                        println!("[desktop] Settings fonts rescan: {}", app.set_status);
                     }
                 } else if app.set_tab == 3 {
                     // Apps prompt buttons: y+268, x+12+i*120, 110x24.
@@ -4534,6 +4664,9 @@ impl DesktopUI {
                             "calendar" => self.browser_open
                                 && self.browser_url
                                     == "file:///APPS/calendar.html",
+                            "settings" => self.browser_open
+                                && self.browser_url
+                                    == "file:///APPS/settings.html",
                             "filemanager" => self.filemanager_open,
                             other => match (
                                 crate::desktop::apps::AppKind::from_name(other),
@@ -4545,7 +4678,7 @@ impl DesktopUI {
                         };
                         if running {
                             let win = match app_name.as_str() {
-                                "browser" | "appstore" | "calendar" => WinId::Browser,
+                                "browser" | "appstore" | "calendar" | "settings" => WinId::Browser,
                                 "filemanager" => WinId::FileManager,
                                 _ => WinId::App,
                             };
@@ -4588,6 +4721,23 @@ impl DesktopUI {
                             self.raise(WinId::Browser);
                             self.browser_url =
                                 String::from("file:///APPS/calendar.html");
+                            self.browser_navigate();
+                            return true;
+                        } else if app_name == "settings" {
+                            // 1.1 slice B: dock Settings opens
+                            // the signed Settings system webapp;
+                            // native Settings (Jobs/Bluetooth/
+                            // wallpaper/face) is in Apps as
+                            // "Jobs & more" and serial launch.
+                            println!("[desktop] Opening Settings system webapp");
+                            crate::hanglog::event("app-open", "app=settings-webapp");
+                            crate::platform::accessibility::announce("Window", "Settings");
+                            self.browser_open = true;
+                            self.browser_chrome_shown = false;
+                            self.sync_browser_viewport();
+                            self.raise(WinId::Browser);
+                            self.browser_url =
+                                String::from("file:///APPS/settings.html");
                             self.browser_navigate();
                             return true;
                         } else if app_name == "appstore" {
@@ -4881,14 +5031,15 @@ impl DesktopUI {
         let mut owned = *ev_in;
         let ev = &mut owned;
         if ev.down {
+            crate::platform::power_note_activity();
             match ev.keycode {
                 0x40 => { // F6 read window
                     self.read_current_window();
                     return true;
                 }
                 0x41 => { // F7 magnifier cycle
-                    a11y::set_magnifier(if a11y::magnifier() >= 4 { 1 } else { a11y::magnifier() + 1 });
-                    a11y::announce("Magnifier", &format!("{}x", a11y::magnifier()));
+                    a11y::cycle_magnifier();
+                    a11y::announce("Magnifier", &a11y::magnifier_label());
                     return true;
                 }
                 0x42 if a11y::switch_access() => { // F8 switch select
@@ -6035,6 +6186,15 @@ lazy_static! {
     static ref DESKTOP_UI: Mutex<DesktopUI> = Mutex::new(DesktopUI::new());
 }
 
+/// True when desktop input/display is owned by the login
+/// screen: logged out, or 1.1 screenlock engaged (session
+/// and windows preserved behind the unlock prompt). Every
+/// global input wrapper and timer redraw gates on this, so
+/// nothing paints over or clicks through the prompt.
+fn input_blocked() -> bool {
+    DESKTOP_UI.lock().logged_out || crate::platform::screenlock_is_locked()
+}
+
 /// TK-15: repaint just the menu bar (one 24 px strip) so the clock
 /// can tick without a full desktop redraw — a full draw() takes
 /// seconds (TK-02) and would flash the screen every minute. Lock
@@ -6042,7 +6202,7 @@ lazy_static! {
 /// Note: this can erase the mouse cursor if it happens to sit in
 /// the menu bar; the cursor is redrawn on the next mouse move.
 pub fn refresh_menu_bar_clock() {
-    if DESKTOP_UI.lock().logged_out {
+    if input_blocked() {
         return; // login screen owns the display
     }
     crate::mm::sample_history();
@@ -6057,6 +6217,11 @@ pub fn refresh_menu_bar_clock() {
 
 /// Show the desktop
 pub fn show() {
+    if crate::platform::screenlock_is_locked() {
+        // Never paint the desktop over the unlock prompt.
+        println!("[desktop_ui] show refused while screenlocked");
+        return;
+    }
     println!("[desktop_ui] Showing graphical desktop");
     let mut driver = vesa::driver().lock();
 
@@ -6080,7 +6245,7 @@ pub fn show() {
 
 /// Update mouse position and redraw only the cursor
 pub fn update_mouse(x: i32, y: i32) {
-    if DESKTOP_UI.lock().logged_out {
+    if input_blocked() {
         return; // login screen owns the display (no cursor)
     }
     // Use atomics instead of static mut for thread safety
@@ -6224,7 +6389,7 @@ pub fn update_mouse(x: i32, y: i32) {
 /// title bar stays below the menu bar); on release the grab ends.
 /// No-op when nothing is being dragged.
 pub fn update_drag(buttons: u8, x: i32, y: i32) {
-    if DESKTOP_UI.lock().logged_out {
+    if input_blocked() {
         return;
     }
     // CRITICAL: Lock ordering must match show() - driver first, then desktop!
@@ -6309,7 +6474,7 @@ pub fn update_drag(buttons: u8, x: i32, y: i32) {
 /// Handle a typed key (from the desktop event loop's keyboard poll).
 /// Routes it to the browser URL bar when focused; redraws if consumed.
 pub fn handle_key(ascii: u8) {
-    if DESKTOP_UI.lock().logged_out {
+    if input_blocked() {
         return; // keys route to login via handle_key_events
     }
     // CRITICAL: Lock ordering must match show() - driver first, then desktop!
@@ -6331,7 +6496,7 @@ pub fn handle_key(ascii: u8) {
 /// chars/sec and lets the keyboard queue back up. Draining the queue
 /// and drawing once per tick keeps typing responsive.
 pub fn handle_keys(keys: &[char]) {
-    if DESKTOP_UI.lock().logged_out {
+    if input_blocked() {
         return;
     }
     // CRITICAL: Lock ordering must match show() - driver first, then desktop!
@@ -6357,12 +6522,24 @@ pub fn handle_keys(keys: &[char]) {
 /// command before the desktop is shown; `show()` / the event loop
 /// draws it. Returns true if the name is a hosted app.
 pub fn open_app(name: &str) -> bool {
+    if crate::platform::screenlock_is_locked() {
+        return false;
+    }
     let mut desktop = DESKTOP_UI.lock();
     desktop.open_app_window(name)
 }
 
 /// Handle mouse click (single)
 pub fn handle_click(x: i32, y: i32) {
+    // Slice-D pen test: this wrapper (and double-click)
+    // missed the input_blocked gate every other wrapper
+    // has — clicks while screenlocked/logged-out reached
+    // the desktop behind the unlock prompt, redrew it over
+    // the prompt, and could approve sandbox permission
+    // prompts. The login screen owns input while blocked.
+    if input_blocked() {
+        return;
+    }
     // CRITICAL: Lock ordering must match show() - driver first, then desktop!
     let mut driver = vesa::driver().lock();
     if !driver.is_initialized() {
@@ -6413,6 +6590,9 @@ pub fn handle_click(x: i32, y: i32) {
 
 /// Handle mouse double-click
 pub fn handle_double_click(x: i32, y: i32) {
+    if input_blocked() {
+        return; // see handle_click: login screen owns input
+    }
     let mut driver = vesa::driver().lock();
     if !driver.is_initialized() {
         return;
@@ -6441,6 +6621,8 @@ pub fn overlay_active() -> bool {
     desktop.launcher.is_some() || desktop.snip_mode
         || desktop.power_menu || desktop.power_confirm.is_some()
         || desktop.logged_out
+        // Screenlocked: Escape must not exit to the shell.
+        || crate::platform::screenlock_is_locked()
 }
 
 /// Check if desktop is active
@@ -6455,7 +6637,7 @@ pub fn handle_key_events(events: &[KeyEvent]) {
     // screen (the desktop event loop keeps running; Esc is
     // held by overlay_active). A successful login clears
     // logged_out and redraws the desktop.
-    if DESKTOP_UI.lock().logged_out {
+    if input_blocked() {
         for ev in events {
             if ev.down && ev.ascii != 0 {
                 if crate::login_screen::handle_key(ev.ascii)
@@ -6468,6 +6650,21 @@ pub fn handle_key_events(events: &[KeyEvent]) {
             }
         }
         return;
+    }
+    // 1.1 screenlock manual lock: Ctrl+Alt+L. Checked
+    // before desktop dispatch so no app sees the chord.
+    for ev in events {
+        let mods = ev.modifiers;
+        if ev.down
+            && mods & crate::drivers::input::MOD_CTRL != 0
+            && mods & crate::drivers::input::MOD_ALT != 0
+            && matches!(ev.ascii, b'l' | b'L' | 12)
+        {
+            if let Some(user) = crate::platform::screenlock_lock_now() {
+                crate::login_screen::show_unlock(&user);
+            }
+            return;
+        }
     }
     let mut driver = vesa::driver().lock();
     if !driver.is_initialized() {
@@ -6487,7 +6684,7 @@ pub fn handle_key_events(events: &[KeyEvent]) {
 
 /// Slice C: pointer release (button: 0 left, 1 middle, 2 right).
 pub fn handle_mouse_release(x: i32, y: i32, button: u8) {
-    if DESKTOP_UI.lock().logged_out {
+    if input_blocked() {
         return;
     }
     let mut driver = vesa::driver().lock();
@@ -6508,7 +6705,7 @@ pub fn handle_mouse_release(x: i32, y: i32, button: u8) {
 
 /// Slice C: right/middle pointer press in the page.
 pub fn handle_mouse_button_press(x: i32, y: i32, button: u8) {
-    if DESKTOP_UI.lock().logged_out {
+    if input_blocked() {
         return;
     }
     let mut driver = vesa::driver().lock();
@@ -6523,7 +6720,7 @@ pub fn handle_mouse_button_press(x: i32, y: i32, button: u8) {
 
 /// Slice C: wheel over the page (delta_y px, positive = down).
 pub fn handle_wheel(x: i32, y: i32, delta_y: i32) {
-    if DESKTOP_UI.lock().logged_out {
+    if input_blocked() {
         return;
     }
     let mut driver = vesa::driver().lock();
@@ -6540,6 +6737,9 @@ pub fn handle_wheel(x: i32, y: i32, delta_y: i32) {
 /// animation mutations re-render the page framebuffer in
 /// poll_timers, but nothing repainted the desktop with it).
 pub fn redraw_if_browser_open() {
+    if input_blocked() {
+        return;
+    }
     let mut driver = vesa::driver().lock();
     if !driver.is_initialized() {
         return;
@@ -6555,6 +6755,9 @@ pub fn redraw_if_browser_open() {
 /// timer/handler maximises the window and resizes the viewport;
 /// exiting restores it. Redraws only on change.
 pub fn sync_browser_geometry() {
+    if input_blocked() {
+        return;
+    }
     let mut driver = vesa::driver().lock();
     if !driver.is_initialized() {
         return;
@@ -6568,6 +6771,9 @@ pub fn sync_browser_geometry() {
 /// Per-tick accessibility poll from the desktop event loop.
 /// Cheap no-op unless dwell/switch/slow-keys/listen is active.
 pub fn poll_accessibility() {
+    if input_blocked() {
+        return;
+    }
     use crate::platform::accessibility as a11y;
     if a11y::dwell_ms() == 0 && !a11y::switch_access() && a11y::slow_keys_ms() == 0 {
         return;
@@ -6582,8 +6788,43 @@ pub fn poll_accessibility() {
     }
 }
 
+/// Per-tick power-policy + announcement-queue poll from the
+/// desktop event loop (1.1). Redraws only on a visible
+/// power-state transition.
+pub fn poll_power() {
+    // 1.1 screenlock idle timeout, beside power policy.
+    if let Some(user) = crate::platform::screenlock_poll() {
+        crate::login_screen::show_unlock(&user);
+        return;
+    }
+    // Polite announcements (notification content) are held
+    // while locked/logged-out, not spoken to whoever is at
+    // the machine; they drain after unlock.
+    if !input_blocked() {
+        crate::platform::accessibility::announce_poll();
+    }
+    if crate::platform::power_poll() {
+        let mut driver = vesa::driver().lock();
+        if driver.is_initialized() {
+            let mut desktop = DESKTOP_UI.lock();
+            if !desktop.logged_out
+                && !crate::platform::screenlock_is_locked()
+            {
+                desktop.draw(&mut driver);
+            }
+        }
+    }
+}
+
 /// "Read this window" for voice commands / serial.
 pub fn read_current_window() {
+    // While locked/logged-out the window contents are
+    // exactly what the lock protects: do not read them
+    // aloud to whoever is standing at the machine.
+    if input_blocked() {
+        println!("[desktop] read-window refused while locked/logged out");
+        return;
+    }
     let desktop = DESKTOP_UI.lock();
     desktop.read_current_window();
 }
@@ -6591,7 +6832,7 @@ pub fn read_current_window() {
 /// Open a named window for voice commands (browser/files/apps).
 pub fn open_named(name: &str) -> bool {
     let mut desktop = DESKTOP_UI.lock();
-    if desktop.logged_out {
+    if desktop.logged_out || crate::platform::screenlock_is_locked() {
         return false;
     }
     match name {
