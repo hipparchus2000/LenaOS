@@ -471,6 +471,14 @@ impl JsObject {
     }
 
     pub fn set(&mut self, key: &str, value: Value) {
+        // Existing key: replace in place. Inserting allocated
+        // a fresh key String on every write even when the
+        // key was already present (sync_rects writes the
+        // same eight rect keys per element per render).
+        if let Some(slot) = self.properties.get_mut(key) {
+            *slot = value;
+            return;
+        }
         self.properties.insert(String::from(key), value);
     }
     pub fn desc(&self, key: &str) -> (bool, bool, bool) {
@@ -1988,6 +1996,13 @@ pub struct JsContext {
     /// Whether the last dispatched click was preventDefault-ed
     /// (so mod can skip link navigation).
     pub last_click_prevented: bool,
+    /// 1.1 slice B: guest-ms of the last real input event
+    /// in this page (pointer/key/a11y entry points in
+    /// browser::mod, never script dispatchEvent/click()).
+    /// The Settings system-webapp bridge treats a recent
+    /// activation as the broker's user confirmation for
+    /// settings writes; load-time/timer writes refuse.
+    user_activated_ms: Option<u64>,
     /// TK2-04: steps executed by the current script block / event
     /// handler, against MAX_STEPS below. An infinite loop used to
     /// wedge the whole system (the interpreter runs on the kernel's
@@ -2456,6 +2471,7 @@ impl JsContext {
             print_requested: false,
             pending_loop_label: None,
             last_click_prevented: false,
+            user_activated_ms: None,
             strict: false,
             var_define: false,
             error_protos: BTreeMap::new(),
@@ -2566,6 +2582,10 @@ impl JsContext {
         // `window.window === window`, `window.document === document`.
         ctx.window_obj.as_ref().unwrap().lock().set("window", Value::Object(ctx.window_obj.as_ref().unwrap().clone()));
         ctx.window_obj.as_ref().unwrap().lock().set("document", Value::Object(ctx.document_obj.as_ref().unwrap().clone()));
+        // `window.LenaAI === LenaAI` (1.1 bridge).
+        if let Some(ai) = ctx.global.get("LenaAI") {
+            ctx.window_obj.as_ref().unwrap().lock().set("LenaAI", ai);
+        }
         ctx
     }
 
@@ -2581,6 +2601,58 @@ impl JsContext {
 
     pub fn set_principal(&mut self, principal: crate::platform::permissions::Principal) {
         self.principal = principal;
+        self.refresh_system_webapp_bridge();
+    }
+
+    /// Inject `lenaosSettings` only when this page's
+    /// principal is the verified Settings system webapp
+    /// (signed manifest hash at the exact bundled path —
+    /// permissions resolves that identity, the page cannot
+    /// claim it). Any other page gets no bridge at all.
+    fn refresh_system_webapp_bridge(&mut self) {
+        let is_settings = self.principal.app_id
+            == crate::platform::system_webapp::SETTINGS_ID
+            && self.principal.source_path.eq_ignore_ascii_case(
+                crate::platform::system_webapp::SETTINGS_ENTRY,
+            );
+        if is_settings {
+            let bridge = make_object(vec![
+                (String::from("get"), native_fn("get", 0, native_system_settings)),
+                (String::from("set"), native_fn("set", 1, native_system_settings)),
+                (String::from("action"), native_fn("action", 2, native_system_settings)),
+            ]);
+            self.define_global("lenaosSettings", bridge.clone());
+            if let Some(win) = self.window_obj.clone() {
+                win.lock().set("lenaosSettings", bridge);
+            }
+            crate::println!("[syswebapp] lenaosSettings bridge injected for verified Settings page");
+        } else {
+            self.global.vars.lock().remove("lenaosSettings");
+            if let Some(win) = self.window_obj.clone() {
+                win.lock().properties.remove("lenaosSettings");
+            }
+        }
+    }
+
+    /// Record real user activation (pointer/key/a11y
+    /// entry points in browser::mod — never script
+    /// dispatchEvent or element.click(), which reach
+    /// dispatch_event_at below and must not forge it).
+    pub fn note_user_activation(&mut self) {
+        self.user_activated_ms =
+            Some(crate::drivers::timer::elapsed_ms());
+    }
+
+    /// Broker user-confirmation for system-webapp writes:
+    /// a real input event in this page within the last
+    /// 10 s. Script-dispatched events do not count.
+    fn user_confirmed(&self) -> bool {
+        match self.user_activated_ms {
+            Some(ms) => crate::drivers::timer::elapsed_ms()
+                .saturating_sub(ms)
+                <= 10_000,
+            None => false,
+        }
     }
 
     /// Set the viewport size reported as window.innerWidth /
@@ -2889,6 +2961,18 @@ impl JsContext {
         // Stage 70 web platform quick wins.
         self.define_global("localStorage", storage_object(false));
         self.define_global("LenaOS", lenaos_broker_object());
+        // LenaAI (1.1): string-in/string-out local inference
+        // for apps. Present in every context for
+        // discoverability; every call re-checks the current
+        // principal (it can change after construction) and
+        // web/sideloaded pages always get not-permitted.
+        // Policy: ai::lenaai; docs/LENAAI.md.
+        self.define_global("LenaAI", make_object(vec![
+            (String::from("available"),
+             native_fn("available", 0, native_lenaai)),
+            (String::from("chat"),
+             native_fn("chat", 1, native_lenaai)),
+        ]));
         self.define_global("sessionStorage", storage_object(true));
         self.define_global("history", history_object());
         self.define_global("atob", native_fn("atob", 0, native_webapi));
@@ -5636,6 +5720,34 @@ impl<'a> Tokenizer<'a> {
                                 let mut t = self.read_template();
                                 out.append(&mut t);
                             }
+                            // Regex literals inside ${...}:
+                            // same operand-position rule as the
+                            // main tokenizer, except the chunk
+                            // token that opened the interpolation
+                            // is operand position, not a value
+                            // (Composer: `${s.replace(/</g, …)}`
+                            // died as a parse error, blanking
+                            // its JS-populated selects).
+                            Some(b'/')
+                                if self.peek_at(1) != Some(b'/')
+                                    && self.peek_at(1) != Some(b'*')
+                                    && (Self::regex_allowed(out.last())
+                                        || matches!(
+                                            out.last(),
+                                            Some(Token::TemplateText(_, true))
+                                                | Some(Token::TemplateChunk(_, true))
+                                        )) =>
+                            {
+                                match self.read_regex() {
+                                    Some((pattern, flags)) => {
+                                        out.push(Token::Regex(pattern, flags))
+                                    }
+                                    None => match self.next_token() {
+                                        Some(t) => out.push(t),
+                                        None => break,
+                                    },
+                                }
+                            }
                             Some(_) => match self.next_token() {
                                 Some(t) => out.push(t),
                                 None => break,
@@ -6162,7 +6274,30 @@ impl Parser {
                 self.next();
                 continue;
             }
-            stmts.push(self.parse_statement()?);
+            match self.parse_statement() {
+                Ok(stmt) => stmts.push(stmt),
+                Err(e) => {
+                    // A bare JsError gives no clue which
+                    // construct failed (Composer's module
+                    // died silently, leaving its selects
+                    // blank). Log the token position and a
+                    // short window; token text is page code,
+                    // already visible to the page itself.
+                    let start = self.pos.saturating_sub(4);
+                    let window: Vec<String> = self.tokens
+                        [start..(self.pos + 6).min(self.tokens.len())]
+                        .iter()
+                        .map(|t| alloc::format!("{:?}", t))
+                        .collect();
+                    crate::println!(
+                        "[js] parse error at token {} of {}: {}",
+                        self.pos,
+                        self.tokens.len(),
+                        window.join(" ")
+                    );
+                    return Err(e);
+                }
+            }
         }
         Ok(stmts)
     }
@@ -14389,18 +14524,18 @@ impl JsContext {
         let mut out: Vec<Vec<(String, String)>> = Vec::new();
         for i in 0..chain.len() {
             let decls = cascade.declarations_for(&chain[..i], &chain[i], &vars);
-            for (prop, value) in &decls {
+            for (prop, value) in decls.iter() {
                 if prop.starts_with("--") {
                     vars.push((prop.clone(), value.clone()));
                 }
             }
-            out.push(decls);
+            out.push((*decls).clone());
         }
         if let Some(name) = pseudo {
             if let Some(last) = chain.last() {
                 let decls = cascade.declarations_for_pseudo(
                     &chain[..chain.len() - 1], last, &vars, name);
-                out.push(decls);
+                out.push((*decls).clone());
             }
         }
         out
@@ -15059,6 +15194,11 @@ impl JsContext {
     /// Dispatch an event to the element at `path` — the input
     /// slices' entry point. Returns (handled, default_prevented).
     pub fn dispatch_event_at(&mut self, path: &str, init: &EventInit) -> (bool, bool) {
+        // NOT a user-activation source: script
+        // element.click()/dispatchEvent reach here too.
+        // Real input records activation in browser::mod
+        // (pointer_down/up, dispatch_key_event,
+        // a11y_activate) via note_user_activation.
         crate::platform::permissions::enter_actor(&self.principal.clone());
         let result = self.dispatch_event_at_inner(path, init);
         crate::platform::permissions::exit_actor();
@@ -15579,6 +15719,212 @@ fn native_console(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>
     };
     ctx.log(&msg);
     Ok(Value::Undefined)
+}
+
+/// Settings system-webapp bridge (1.1 slice B). Exists
+/// only in the verified Settings page (see
+/// refresh_system_webapp_bridge); every call re-checks
+/// the principal and goes through the broker in
+/// platform::system_webapp. kind: 0 get, 1 set, 2 action.
+/// All values cross as strings; errors throw.
+fn native_system_settings(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    if ctx.principal.app_id != crate::platform::system_webapp::SETTINGS_ID {
+        return Err(ctx.throw_error(
+            "Error",
+            String::from("lenaosSettings is only available to the Settings system webapp"),
+        ));
+    }
+    let arg = |i: usize| args.get(i).map(|v| v.to_string()).unwrap_or_default();
+    let confirmed = ctx.user_confirmed();
+    let result = match kind {
+        0 => crate::platform::system_webapp::bridge_get(&arg(0)),
+        1 => crate::platform::system_webapp::bridge_set(&arg(0), &arg(1), confirmed),
+        _ => crate::platform::system_webapp::bridge_action(&arg(0), confirmed),
+    };
+    match result {
+        Ok(v) => Ok(Value::String(v)),
+        Err(e) => Err(ctx.throw_error("Error", e)),
+    }
+}
+
+/// LenaAI bridge (1.1, mirrored=no): `LenaAI.available()`
+/// (kind 0) and `LenaAI.chat(prompt[, opts])` (kind 1,
+/// returns a Promise<string>). Policy in `ai::lenaai`,
+/// backend plain chat in `ai::ask::chat_once` — never the
+/// tool loop, so no app prompt can actuate anything.
+/// Inference runs synchronously in this native call (same
+/// as Jobs / `ai ask` on the main loops): the promise is
+/// already settled when it returns, and the desktop is
+/// busy for the generation. That is the v1 limit, stated
+/// in docs/LENAAI.md; the API shape does not change when
+/// inference moves off the UI loop.
+static LENAAI_GATE: crate::ai::lenaai::InferenceGate =
+    crate::ai::lenaai::InferenceGate::new();
+static LENAAI_RATE: Mutex<crate::ai::lenaai::RateLimiter> =
+    Mutex::new(crate::ai::lenaai::RateLimiter::new());
+
+fn native_lenaai(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    use crate::ai::lenaai;
+    if kind == 0 {
+        // available(): synchronous, never prompts.
+        let permitted = lenaai_permitted(ctx);
+        let model = crate::fs::boot_disk::is_file(lenaai::MODEL_PATH);
+        let table = crate::fs::boot_disk::is_file(lenaai::TABLE_PATH);
+        return Ok(match lenaai::availability(permitted, model, table) {
+            Ok(()) => make_object(vec![
+                (String::from("ok"), Value::Boolean(true)),
+                (String::from("model"),
+                 Value::String(String::from(lenaai::MODEL_PATH))),
+            ]),
+            Err(e) => make_object(vec![
+                (String::from("ok"), Value::Boolean(false)),
+                (String::from("reason"),
+                 Value::String(String::from(e.reason()))),
+            ]),
+        });
+    }
+    // chat(): always a promise; failures reject with the
+    // plain reason string (e === "no-model" etc.).
+    let (out, inner) = ctx.new_promise();
+    match lenaai_chat(ctx, &args) {
+        Ok(text) => ctx.settle_promise(
+            &inner, PromiseState::Fulfilled, Value::String(text)),
+        Err(e) => ctx.settle_promise(
+            &inner, PromiseState::Rejected,
+            Value::String(String::from(e.reason()))),
+    }
+    Ok(out)
+}
+
+/// May this page's principal use LenaAI at all? First-party
+/// apps by declaration, store apps by declaration + user
+/// grant. Web/sideloaded pages never (v1): a web page must
+/// not burn the CPU or prompt its way into the model.
+fn lenaai_permitted(ctx: &JsContext) -> bool {
+    use crate::platform::permissions::Tier;
+    matches!(ctx.principal.tier, Tier::FirstParty | Tier::Store)
+        && ctx.principal.can(crate::ai::lenaai::CAPABILITY)
+}
+
+fn lenaai_chat(
+    ctx: &mut JsContext,
+    args: &[Value],
+) -> Result<String, crate::ai::lenaai::LenaAiError> {
+    use crate::ai::lenaai::{self, LenaAiError};
+    use crate::platform::permissions::Tier;
+    let principal = ctx.principal.clone();
+    // 1. Permission. Store apps that declared `ai` but have
+    //    no grant yet queue the just-in-time prompt and fail
+    //    closed; the app retries after the user decides.
+    if !matches!(principal.tier, Tier::FirstParty | Tier::Store) {
+        return Err(LenaAiError::NotPermitted);
+    }
+    if !principal.can(lenaai::CAPABILITY) {
+        if principal.tier == Tier::Store {
+            principal.request(lenaai::CAPABILITY);
+        }
+        return Err(LenaAiError::NotPermitted);
+    }
+    // 2. Arguments, strictly typed: no toString coercion of
+    //    arbitrary objects, no getter invocation. Options
+    //    are a plain object with data properties. The prompt
+    //    is borrowed, not cloned — an over-cap string must
+    //    not cost a second copy before it is refused.
+    let prompt: &str = match args.first() {
+        Some(Value::String(s)) => s.as_str(),
+        _ => return Err(LenaAiError::BadRequest),
+    };
+    let mut system: Option<String> = None;
+    let mut max_chars: Option<usize> = None;
+    match args.get(1) {
+        None | Some(Value::Undefined) | Some(Value::Null) => {}
+        Some(Value::Object(o)) => {
+            let o = o.lock();
+            match o.get("system") {
+                Value::Undefined => {}
+                // Clone only after the length check: system
+                // is capped at 500 chars, so the copy is
+                // bounded (validate re-checks regardless).
+                Value::String(s)
+                    if s.chars().count() <= lenaai::MAX_SYSTEM_CHARS =>
+                {
+                    system = Some(s)
+                }
+                Value::String(_) => return Err(LenaAiError::TooLong),
+                _ => return Err(LenaAiError::BadRequest),
+            }
+            match o.get("maxChars") {
+                Value::Undefined => {}
+                Value::Number(n) if n.is_finite() && n >= 1.0 => {
+                    max_chars = Some(if n > 1_000_000.0 {
+                        usize::MAX
+                    } else {
+                        n as usize
+                    });
+                }
+                _ => return Err(LenaAiError::BadRequest),
+            }
+        }
+        Some(_) => return Err(LenaAiError::BadRequest),
+    }
+    // 3. Caps (prompt/system chars, result clamp).
+    let v = lenaai::validate(prompt, system.as_deref(), max_chars)?;
+    // 4. Model presence, before gate/rate: a no-model call
+    //    must not consume rate quota.
+    lenaai::availability(
+        true,
+        crate::fs::boot_disk::is_file(lenaai::MODEL_PATH),
+        crate::fs::boot_disk::is_file(lenaai::TABLE_PATH),
+    )?;
+    // 5. One at a time (bridge gate + scheduled jobs).
+    if crate::scheduler::job_running() {
+        return Err(LenaAiError::Busy);
+    }
+    let _gate = LENAAI_GATE.try_enter().ok_or(LenaAiError::Busy)?;
+    // 6. Per-app rate limit (keyed by user + app, so one
+    //    user's quota is not another's), recorded only now
+    //    that inference will actually start.
+    LENAAI_RATE.lock().check_and_record(
+        &alloc::format!("{}:{}", principal.user, principal.app_id),
+        crate::drivers::timer::elapsed_ms(),
+    )?;
+    // 7. Consume an allow-once grant at the last moment.
+    if !principal.authorize(lenaai::CAPABILITY) {
+        return Err(LenaAiError::NotPermitted);
+    }
+    // 8. Inference. Log counts only — never prompt or
+    //    result content (shared serial log, other apps).
+    let app: String = principal
+        .app_id
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    let t0 = crate::drivers::timer::elapsed_ms();
+    let result = crate::ai::ask::chat_once(
+        lenaai::MODEL_PATH,
+        lenaai::TABLE_PATH,
+        v.system,
+        v.prompt,
+        v.max_chars,
+    );
+    let ms = crate::drivers::timer::elapsed_ms().saturating_sub(t0);
+    match &result {
+        Ok(text) => crate::println!(
+            "[lenaai] {} chat ok: prompt {} chars, result {} chars, {} ms",
+            app,
+            v.prompt.chars().count(),
+            text.chars().count(),
+            ms
+        ),
+        Err(e) => crate::println!(
+            "[lenaai] {} chat {}: prompt {} chars, {} ms",
+            app,
+            e.reason(),
+            v.prompt.chars().count(),
+            ms
+        ),
+    }
+    result
 }
 
 /// Math.* (kind per method id installed in `install_builtins`).
