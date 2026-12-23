@@ -370,6 +370,8 @@ fn main() {
             source: "s <b>".into(),
             text: "body".into(),
             score: 1,
+            coverage_milli: 1000,
+            runner_up_score: 0,
         };
         let fb = grounding_feedback(&p);
         !fb.contains('<') && !fb.contains('>')

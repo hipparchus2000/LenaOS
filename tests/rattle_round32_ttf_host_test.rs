@@ -68,6 +68,24 @@ mod fs {
         pub fn read_file(_p: &str) -> Option<Vec<u8>> {
             None
         }
+        pub fn list_dir(_p: &str) -> Option<Vec<String>> {
+            None
+        }
+        pub fn create_dir(_p: &str) -> Result<(), ()> {
+            Err(())
+        }
+        pub fn is_dir(_p: &str) -> bool {
+            false
+        }
+        pub struct Reader;
+        impl Reader {
+            pub fn size(&self) -> u64 {
+                0
+            }
+        }
+        pub fn open_reader_quiet(_p: &str) -> Option<Reader> {
+            None
+        }
     }
 }
 pub mod font_data {

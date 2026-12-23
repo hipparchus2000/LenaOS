@@ -36,6 +36,48 @@ extern crate alloc;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+// Counting allocator (layout-cost evidence): the guest
+// allocator's per-alloc cost is high (sorted free table),
+// so allocation count during layout is the number that
+// predicts QEMU layout time better than host ms.
+static ALLOC_N: AtomicU64 = AtomicU64::new(0);
+static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+// Size histogram: buckets <=16,32,64,128,256,512,1k,4k,16k,>16k
+static ALLOC_HIST: [AtomicU64; 10] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+fn alloc_note(size: usize) {
+    ALLOC_N.fetch_add(1, Ordering::Relaxed);
+    ALLOC_BYTES.fetch_add(size as u64, Ordering::Relaxed);
+    let bucket = match size {
+        0..=16 => 0, 17..=32 => 1, 33..=64 => 2, 65..=128 => 3,
+        129..=256 => 4, 257..=512 => 5, 513..=1024 => 6,
+        1025..=4096 => 7, 4097..=16384 => 8, _ => 9,
+    };
+    ALLOC_HIST[bucket].fetch_add(1, Ordering::Relaxed);
+}
+struct CountingAlloc;
+unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        alloc_note(layout.size());
+        std::alloc::System.alloc(layout)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        std::alloc::System.dealloc(ptr, layout)
+    }
+    unsafe fn realloc(
+        &self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize,
+    ) -> *mut u8 {
+        alloc_note(new_size);
+        std::alloc::System.realloc(ptr, layout, new_size)
+    }
+}
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
 // ---- platform stubs -------------------------------------------------
 
 macro_rules! println {
@@ -148,6 +190,75 @@ pub mod platform {
     // policy over the stubbed fs/users/crypto edges above.
     #[path = "../../../../../kernel/src/common/platform/permissions.rs"]
     pub mod permissions;
+    // Settings system-webapp edge (1.1 slice B): the real
+    // module pulls the folder-model broker + signed-bundle
+    // verification, which are guest surfaces. On host no page
+    // is ever the verified Settings bundle, so identity
+    // resolution fails closed and the bridge refuses — the
+    // same outcome as a tampered bundle in the guest. The
+    // constants must match platform/system_webapp.rs.
+    pub mod system_webapp {
+        pub const SETTINGS_ID: &str = "org.lenaos.settings";
+        pub const SETTINGS_ENTRY: &str = "/APPS/settings.html";
+        pub fn is_verified_settings_code(_code_hash_hex: &str) -> bool {
+            false
+        }
+        pub fn bridge_get(_key: &str) -> Result<String, String> {
+            Err(String::from("settings bridge unavailable on host"))
+        }
+        pub fn bridge_set(
+            _key: &str,
+            _value: &str,
+            _user_activated: bool,
+        ) -> Result<String, String> {
+            Err(String::from("settings bridge unavailable on host"))
+        }
+        pub fn bridge_action(
+            _action: &str,
+            _user_activated: bool,
+        ) -> Result<String, String> {
+            Err(String::from("settings bridge unavailable on host"))
+        }
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Locale { EnGb }
+    impl Locale {
+        pub fn name(self) -> &'static str { "en-GB" }
+    }
+    pub fn locale() -> Locale { Locale::EnGb }
+}
+
+// LenaAI edge (1.1, mirrored=no): see src/ai/mod.rs.
+pub mod ai;
+
+// Scheduled-jobs edge: no job ever runs on host, so the
+// LenaAI busy gate never trips from the scheduler side.
+pub mod scheduler {
+    pub fn job_running() -> bool { false }
+}
+
+// Hang instrumentation + heap-pressure edges: no-ops on host
+// (virtual clock, unbounded heap), same API as the kernel.
+pub mod hanglog {
+    pub fn phase(_name: &'static str) {}
+    pub fn phase_js_run() {}
+    pub fn phase_start_ms() -> u64 { 0 }
+    pub fn phase_restore(_name: &'static str, _start_ms: u64) {}
+    pub fn phase_done() {}
+    pub fn event(_kind: &str, _detail: &str) {}
+}
+
+pub mod mm {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum HeapPressure { Ok, Warn, Refuse }
+    pub fn heap_pressure() -> HeapPressure { HeapPressure::Ok }
+    pub fn ensure_emergency_reserve() {}
+    pub fn release_emergency_reserve() -> bool { false }
+    pub mod allocator {
+        pub fn used_heap() -> usize { 0 }
+        pub fn free_heap() -> usize { usize::MAX / 2 }
+        pub fn largest_free_block() -> usize { usize::MAX / 2 }
+    }
 }
 
 pub mod drivers {
@@ -215,6 +326,7 @@ pub mod drivers {
                 pub alpha: Vec<u8>,
             }
             pub fn use_vector(_cp: u32, _px: f32, _atlas_has: bool) -> bool { false }
+            pub fn pack_generation() -> u32 { 0 }
             pub fn embedded_advance(_cp: u32, _px: f32) -> Option<f32> { None }
         }
         pub fn cached_glyph(_ch: char, _px: f32) -> Option<ttf::GlyphBitmap> { None }
@@ -888,6 +1000,22 @@ fn parse_subtests(json: &str) -> Vec<(String, i64, String)> {
 const REFTEST_W: u32 = 800;
 const REFTEST_H: u32 = 600;
 
+/// LENAOS_VIEWPORT=1024x768 overrides the reftest viewport
+/// (guest browser viewport) for render/page cost probes.
+/// Default stays the WPT 800x600.
+fn viewport() -> (u32, u32) {
+    if let Ok(v) = std::env::var("LENAOS_VIEWPORT") {
+        if let Some((w, h)) = v.split_once('x') {
+            if let (Ok(w), Ok(h)) = (w.parse(), h.parse()) {
+                if w > 0 && h > 0 {
+                    return (w, h);
+                }
+            }
+        }
+    }
+    (REFTEST_W, REFTEST_H)
+}
+
 /// Normalise `src` (relative to page `rel`, or root-absolute)
 /// to a suite-relative path. None for remote/data/fragment.
 fn resolve_rel(rel: &str, src: &str) -> Option<String> {
@@ -1065,6 +1193,15 @@ fn inject_iframes(root: &str, rel: &str, elem: &mut browser::html::Element) {
 fn render_page(root: &str, rel: &str)
     -> Result<(browser::render::Framebuffer, Vec<String>), String>
 {
+    let t_phase = std::time::Instant::now();
+    let phase = |name: &str, t: &mut std::time::Instant| {
+        if std::env::var_os("LENAOS_PHASE_TIMING").is_some() {
+            eprintln!("[phase] {} {:.1}ms", name,
+                t.elapsed().as_secs_f64() * 1000.0);
+        }
+        *t = std::time::Instant::now();
+    };
+    let mut t_phase = t_phase;
     let bytes = std::fs::read(format!("{}/{}", root, rel))
         .map_err(|e| format!("read {}: {}", rel, e))?;
     let mut doc = browser::html::parse(&bytes)
@@ -1112,6 +1249,7 @@ fn render_page(root: &str, rel: &str)
     }
     expand_dom_styles(root, rel, &mut doc.root);
     inject_iframes(root, rel, &mut doc.root);
+    phase("parse+css-expand", &mut t_phase);
 
     // Scripts (external resolved from the clone), load event,
     // virtual-clock timer pump — same as WPT testharness mode.
@@ -1120,8 +1258,9 @@ fn render_page(root: &str, rel: &str)
     drivers::timer::reset();
     let mut ctx = JsContext::with_dom(doc_rc.clone());
     ctx.set_base_url(&format!("http://web-platform.test/{}", rel));
-    ctx.viewport_width = REFTEST_W as f64;
-    ctx.viewport_height = REFTEST_H as f64;
+    let (vw, vh) = viewport();
+    ctx.viewport_width = vw as f64;
+    ctx.viewport_height = vh as f64;
     for script in &scripts {
         let code: Option<String> = if let Some(src) = &script.src {
             match read_subresource(root, rel, src) {
@@ -1149,6 +1288,7 @@ fn render_page(root: &str, rel: &str)
     }
     ctx.fire_load();
     pump(&mut ctx);
+    phase("scripts+load", &mut t_phase);
     if doc_rc.lock().root.get_attr("class")
         .map(|c| c.split_whitespace().any(|x| x == "reftest-wait"))
         .unwrap_or(false)
@@ -1319,15 +1459,51 @@ fn render_page(root: &str, rel: &str)
         }
     }
 
-    let tree = browser::layout::layout(&doc_rc.lock(), REFTEST_W, REFTEST_H)
+    phase("images", &mut t_phase);
+    let alloc0 = ALLOC_N.load(Ordering::Relaxed);
+    let allocb0 = ALLOC_BYTES.load(Ordering::Relaxed);
+    let hist0: Vec<u64> = ALLOC_HIST.iter()
+        .map(|c| c.load(Ordering::Relaxed)).collect();
+    let (vw, vh) = viewport();
+    let tree = browser::layout::layout(&doc_rc.lock(), vw, vh)
         .map_err(|e| format!("layout {:?}", e))?;
-    let mut fb = browser::render::Framebuffer::new(REFTEST_W, REFTEST_H);
+    phase("layout", &mut t_phase);
+    if std::env::var_os("LENAOS_PHASE_TIMING").is_some() {
+        let lc = &browser::layout::LAYOUT_COUNTERS;
+        let v: Vec<u64> = lc.iter()
+            .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            .collect();
+        eprintln!("[layout-counters] build={} calc={} measure_miss={} measure_bytes={} natural={} minc={} natcontent={} measure_calls={} eval={} decl={} allocs={} alloc_bytes={}",
+            v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9],
+            ALLOC_N.load(Ordering::Relaxed) - alloc0,
+            ALLOC_BYTES.load(Ordering::Relaxed) - allocb0);
+        let hist: Vec<String> = ALLOC_HIST.iter().zip(&hist0)
+            .map(|(c, h0)| (c.load(Ordering::Relaxed) - h0).to_string())
+            .collect();
+        eprintln!("[alloc-hist] <=16,32,64,128,256,512,1k,4k,16k,>16k = {}",
+            hist.join(","));
+        eprintln!("[box-size] LayoutBox={} LayoutStyles={}",
+            std::mem::size_of::<browser::layout::LayoutBox>(),
+            std::mem::size_of::<browser::layout::LayoutStyles>());
+        for (i, name) in browser::layout::TAG_COUNTER_NAMES.iter().enumerate() {
+            let c: Vec<u64> = (0..4)
+                .map(|k| browser::layout::TAG_COUNTERS[i * 4 + k]
+                    .load(std::sync::atomic::Ordering::Relaxed))
+                .collect();
+            if c.iter().any(|v| *v > 0) {
+                eprintln!("[tag] {} calc={} natural={} minc={} natcontent={}",
+                    name, c[0], c[1], c[2], c[3]);
+            }
+        }
+    }
+    let mut fb = browser::render::Framebuffer::new(vw, vh);
     let mut canvas = std::collections::BTreeMap::new();
     for path in ctx.canvas_paths() {
         canvas.insert(path.clone(), ctx.canvas_ops(&path));
     }
     browser::render::render_focus(&tree, &mut fb, 0.0, None, &canvas)
         .map_err(|e| format!("render {:?}", e))?;
+    phase("render", &mut t_phase);
     Ok((fb, notes))
 }
 
@@ -1552,9 +1728,21 @@ fn real_main() -> i32 {
                 Some(String::from_utf8_lossy(&script.content).to_string())
             } else { None };
             if let Some(code) = code {
-                match ctx.run(code.as_bytes()) {
-                    Ok(()) => {}
-                    Err(e) => std::println!("script error {:?}", e),
+                // Module scripts run as modules, as in
+                // render mode and the guest (Composer is a
+                // module; running it classic made `export`
+                // a syntax error and its selects stayed
+                // blank on host while the guest worked).
+                let result = if script.is_module {
+                    let url = format!(
+                        "http://web-platform.test/{}",
+                        script.src.as_deref().unwrap_or(&rel));
+                    ctx.run_as_module(code.as_bytes(), &url)
+                } else {
+                    ctx.run(code.as_bytes())
+                };
+                if let Err(e) = result {
+                    std::println!("script error {:?}", e);
                 }
             }
         }

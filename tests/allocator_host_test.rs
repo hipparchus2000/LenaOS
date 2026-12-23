@@ -468,9 +468,9 @@ fn test_growth_pattern() {
 /// instead of corrupting or failing servable allocations.
 fn test_slab_table() {
     let mut h = TestHeap::new(1 << 20);
-    // 1 MiB window: cap = 1048576/384 = 2730 -> 2728 entries,
-    // prefix 32736 bytes, usable total the rest.
-    check!(h.heap.total() == (1 << 20) - 32736, "table prefix accounting");
+    // 1 MiB window: cap = 1048576/512 = 2048 entries,
+    // prefix 40960 bytes (5 u32 arrays), usable the rest.
+    check!(h.heap.total() == (1 << 20) - 40960, "table prefix accounting");
     check!(h.heap.largest_free() == h.heap.total(), "one free block at init");
     let a = h.alloc(100, 8);
     check!(h.heap.used() == 128, "alloc 100 block is round16(100+16)=128");
@@ -499,7 +499,7 @@ fn test_slab_table() {
     check!(h.heap.used() == 0, "foreign free changed nothing");
     println!("slab table ok");
 
-    // Table exhaustion: a 64 KiB window has cap 168 entries.
+    // Table exhaustion: a 64 KiB window has cap 128 entries.
     // Fill with minimum blocks until splitting stops; every
     // allocation must still succeed while a free block fits,
     // validate must hold, and freeing all must reconstitute.
@@ -526,6 +526,71 @@ fn test_slab_table() {
     println!("table exhaustion ok");
 }
 
+fn test_scan_stats() {
+    // Speedup instrumentation: exact scan/shift counts
+    // on a known sequence. Fresh heap: 1 free entry.
+    let mut h = TestHeap::new(1 << 20);
+    check!(h.heap.table().0 == 1, "scan: one entry at init");
+    check!(h.heap.scan_stats() == (0, 0, 0), "scan: zero at init");
+    // Alloc scan counts free-index probes/shifts plus
+    // table binary-search probes; dealloc likewise.
+    let a = h.alloc(64, 16);
+    check!(!a.is_null(), "scan: alloc a");
+    check!(h.heap.scan_stats() == (3, 0, 0), "scan: alloc a work 3");
+    check!(h.heap.table().0 == 2, "scan: split to 2 entries");
+    let b = h.alloc(64, 16);
+    check!(!b.is_null(), "scan: alloc b");
+    check!(h.heap.scan_stats().0 == 6, "scan: alloc b work 3 more");
+    h.free(a);
+    check!(h.heap.scan_stats().1 == 4, "scan: free a work 4");
+    h.free(b); // coalesces both ways
+    let (asc, dsc, sh) = h.heap.scan_stats();
+    check!(dsc == 9, "scan: free b work 5 more");
+    check!(sh == 0, "scan: tail coalesce shifts 0");
+    check!(h.heap.table().0 == 1, "scan: back to one entry");
+    check!(asc == 6, "scan: alloc total stable");
+    h.free(a); // double free: containing probe only
+    check!(h.heap.scan_stats().1 == 10, "scan: double free probed 1");
+    println!("scan stats ok");
+}
+
+fn test_free_index_churn() {
+    // Regression for the guest jsctx quadratic: with a
+    // large live table, repeated alloc/free must use
+    // the free index, not scan the table.
+    // Scan entries per op must stay bounded (~log count
+    // + cache ways), not O(count).
+    let mut h = TestHeap::new(64 << 20);
+    let mut live = Vec::new();
+    for i in 0..20_000usize {
+        let p = h.alloc(32 + (i % 97) * 16, 16);
+        check!(!p.is_null(), "index: live alloc");
+        live.push(p);
+    }
+    check!(h.heap.table().0 > 20_000, "index: large table");
+    let (a0, d0, _) = h.heap.scan_stats();
+    for _ in 0..2_000 {
+        let p = h.alloc(200, 16);
+        check!(!p.is_null(), "index: churn alloc");
+        h.free(p);
+        let q = h.alloc(64, 16);
+        check!(!q.is_null(), "index: churn alloc 2");
+        h.free(q);
+    }
+    let (a1, d1, _) = h.heap.scan_stats();
+    // 8000 ops; O(count) would be ~1.6e8 scan entries.
+    check!(a1 - a0 < 8000 * 40, "index: alloc scan bounded");
+    check!(d1 - d0 < 8000 * 40, "index: dealloc scan bounded");
+    h.validate("free index churn");
+    for p in live {
+        h.free(p);
+    }
+    check!(h.heap.used() == 0, "index: fully freed");
+    check!(h.heap.largest_free() == h.heap.total(), "index: reconstitutes");
+    println!("free index churn ok: alloc_scan={} dealloc_scan={}",
+             a1 - a0, d1 - d0);
+}
+
 fn main() {
     test_basic();
     test_alignment();
@@ -538,5 +603,7 @@ fn main() {
     test_growth_pattern();
     test_slab_table();
     test_stress();
+    test_scan_stats();
+    test_free_index_churn();
     println!("PASS: allocator host test ({} checks)", unsafe { CHECKS });
 }

@@ -312,6 +312,12 @@ pub mod platform {
         }
     }
     pub fn load_settings() {}
+    pub fn power_inhibit_guard() {}
+    pub mod accessibility {
+        pub fn announce_polite(_kind: &str, _text: &str) {}
+    }
+    #[path = "../../kernel/src/common/platform/sync_manifest.rs"]
+    pub mod sync_manifest;
     #[path = "../../kernel/src/common/platform/backup.rs"]
     pub mod backup;
 }

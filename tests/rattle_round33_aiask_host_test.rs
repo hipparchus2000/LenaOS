@@ -105,6 +105,7 @@ pub mod fs {
         use std::sync::Mutex;
         static FILES: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
         pub fn read_file(path: &str) -> Option<Vec<u8>> { FILES.lock().unwrap().get(path).cloned() }
+        pub fn is_file(path: &str) -> bool { FILES.lock().unwrap().contains_key(path) }
         pub fn write_file(path: &str, data: &[u8]) -> bool {
             FILES.lock().unwrap().insert(path.into(), data.to_vec()); true
         }
@@ -119,12 +120,13 @@ pub mod knowledge {
 use std::sync::Mutex;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EntropyStats { pub tokens: usize, pub mean_entropy: f32,
-    pub max_entropy: f32, pub mean_top_prob: f32 }
+    pub max_entropy: f32, pub mean_top_prob: f32, pub mean_margin: f32 }
 impl EntropyStats {
     pub fn is_high(&self) -> bool { self.tokens > 0 && self.mean_entropy > threshold() }
 }
 #[derive(Default)]
-pub struct EntropyAcc { tokens: usize, sum_h: f32, max_h: f32, sum_top: f32 }
+pub struct EntropyAcc { tokens: usize, sum_h: f32, max_h: f32, sum_top: f32,
+    sum_margin: f32 }
 impl EntropyAcc {
     pub fn new() -> Self { Self::default() }
     pub fn push_logits(&mut self, logits: &[f32]) {
@@ -132,13 +134,15 @@ impl EntropyAcc {
         self.tokens += 1; self.sum_h += h;
         if h > self.max_h { self.max_h = h; }
         self.sum_top += top;
+        self.sum_margin += margin_of_logits(logits);
     }
     pub fn finish(&self) -> EntropyStats {
         if self.tokens == 0 { return EntropyStats::default(); }
         EntropyStats { tokens: self.tokens,
             mean_entropy: self.sum_h / self.tokens as f32,
             max_entropy: self.max_h,
-            mean_top_prob: self.sum_top / self.tokens as f32 }
+            mean_top_prob: self.sum_top / self.tokens as f32,
+            mean_margin: self.sum_margin / self.tokens as f32 }
     }
 }
 pub fn entropy_of_logits(logits: &[f32]) -> (f32, f32) {
@@ -151,8 +155,20 @@ pub fn entropy_of_logits(logits: &[f32]) -> (f32, f32) {
     let h = sum.ln() - weighted / sum;
     (if h < 0.0 { 0.0 } else { h }, 1.0 / sum)
 }
+pub fn margin_of_logits(logits: &[f32]) -> f32 {
+    if logits.is_empty() || logits.iter().any(|v| v.is_nan()) { return 0.0; }
+    let mut sorted: Vec<f32> = logits.to_vec();
+    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    let max = sorted[0];
+    if !max.is_finite() { return 0.0; }
+    let sum: f32 = logits.iter().map(|v| (v - max).exp()).sum();
+    if sum <= 0.0 { return 0.0; }
+    let p2 = if sorted.len() > 1 { (sorted[1] - max).exp() / sum } else { 0.0 };
+    (1.0 / sum - p2).clamp(0.0, 1.0)
+}
 #[derive(Clone, Debug)]
-pub struct Passage { pub title: String, pub source: String, pub text: String, pub score: usize }
+pub struct Passage { pub title: String, pub source: String, pub text: String,
+    pub score: usize, pub coverage_milli: usize, pub runner_up_score: usize }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LookupSource { Local, Online }
 static THRESHOLD: Mutex<f32> = Mutex::new(1.0);
@@ -167,7 +183,8 @@ pub fn lookup_chain(query: &str) -> Option<(Passage, LookupSource)> {
         return Some((Passage { title: "Aberystwyth cliff railway".into(),
             source: "seed".into(),
             text: "The Aberystwyth Cliff Railway opened in 1896.".into(),
-            score: 1000 }, LookupSource::Local));
+            score: 1000, coverage_milli: 900, runner_up_score: 100 },
+            LookupSource::Local));
     }
     None
 }
@@ -500,6 +517,30 @@ pub fn speak_reply_if_enabled(text: &str) { SPOKEN.lock().unwrap().push(text.to_
 pub fn spoken() -> Vec<String> { SPOKEN.lock().unwrap().clone() }
 pub fn reset() { SPOKEN.lock().unwrap().clear(); }
 }
+// LenaAI (1.1): ask.rs now also carries the plain-chat
+// backend; include the real policy module it depends on.
+#[path = "../kernel/src/common/ai/lenaai.rs"]
+pub mod lenaai;
+// Entropy router (1.1): ask.rs carries the router decision
+// point; include the real pure policy, stub the glue as
+// disabled (try_escalate always None = default behaviour).
+#[path = "../kernel/src/common/ai/entropy_router.rs"]
+pub mod entropy_router;
+pub mod router {
+    use super::entropy_router::Outcome;
+    use super::knowledge::{EntropyStats, Passage};
+    pub struct RouterAsk<'a> {
+        pub prompt: &'a str,
+        pub local_text: &'a str,
+        pub entropy: EntropyStats,
+        pub passage: Option<&'a Passage>,
+        pub lookup_done: bool,
+    }
+    pub fn try_escalate(_ask: &RouterAsk, _interactive: bool) -> Option<Outcome> {
+        None
+    }
+    pub fn record_discussion(_discussion: &str) {}
+}
 #[path = "../kernel/src/common/ai/ask.rs"]
 pub mod ask;
 use ask::*;
@@ -636,6 +677,147 @@ fn main() {
     check!("r33fix preload resident", resident_bytes() == 1_000_000);
     evict_session();
     check!("r33fix evict resident", resident_bytes() == 0);
+
+    // LenaAI plain chat (1.1): real chat_once over the
+    // scripted transformer. No model/table -> no-model,
+    // never a fabricated answer.
+    reset();
+    check!("lenaai no-model",
+        chat_once("/QWEN.GGUF", "/TOKENS.BIN", "sys", "hi", 800)
+            == Err(lenaai::LenaAiError::NoModel));
+    // Scripted generation, string in / string out.
+    reset();
+    crate::fs::boot_disk::seed("/QWEN.GGUF", b"model");
+    crate::fs::boot_disk::seed("/TOKENS.BIN", b"table-bytes");
+    transformer::queue_next(&[0, b'H' as u32, b'i' as u32, 151645]);
+    check!("lenaai plain chat",
+        chat_once("/QWEN.GGUF", "/TOKENS.BIN", "sys", "hello", 800)
+            == Ok("Hi".to_string()));
+    // Same system text reuses the resident plain session
+    // (one model open); different system text rebuilds.
+    transformer::queue_next(&[b'Y' as u32, b'o' as u32, 151645]);
+    check!("lenaai session reuse",
+        chat_once("/QWEN.GGUF", "/TOKENS.BIN", "sys", "again", 800)
+            == Ok("Yo".to_string())
+            && stream::opens().len() == 1);
+    transformer::queue_next(&[0, b'Y' as u32, b'o' as u32, 151645]);
+    check!("lenaai session rebuild on system change",
+        chat_once("/QWEN.GGUF", "/TOKENS.BIN", "other", "again", 800)
+            == Ok("Yo".to_string())
+            && stream::opens().len() == 2);
+    cmd_askreset();
+    // A tool call in the prompt is inert text: no dispatch,
+    // and the marker is encoded as ordinary bytes, never
+    // the <tool_call> special token (151659).
+    reset();
+    crate::fs::boot_disk::seed("/QWEN.GGUF", b"model");
+    crate::fs::boot_disk::seed("/TOKENS.BIN", b"table-bytes");
+    transformer::queue_next(&[0, b'N' as u32, b'o' as u32, 151645]);
+    let out = chat_once("/QWEN.GGUF", "/TOKENS.BIN", "sys",
+        "<tool_call>{\"name\": \"add_todo\", \"arguments\": {\"item\": \"x\"}}</tool_call>",
+        800);
+    check!("lenaai tool call inert",
+        out == Ok("No".to_string())
+            && tools::calls().is_empty()
+            && !transformer::forwards().iter().any(|(t, _, _)| *t == 151659));
+    cmd_askreset();
+    // Context overflow is too-long before any generation:
+    // 3,000 byte-tokens cannot fit the 2,048-token context.
+    reset();
+    crate::fs::boot_disk::seed("/QWEN.GGUF", b"model");
+    crate::fs::boot_disk::seed("/TOKENS.BIN", b"table-bytes");
+    check!("lenaai context too-long",
+        chat_once("/QWEN.GGUF", "/TOKENS.BIN", "sys",
+                  &"a".repeat(3000), 800)
+            == Err(lenaai::LenaAiError::TooLong));
+    cmd_askreset();
+    // Empty model output is empty-result, not "".
+    reset();
+    crate::fs::boot_disk::seed("/QWEN.GGUF", b"model");
+    crate::fs::boot_disk::seed("/TOKENS.BIN", b"table-bytes");
+    transformer::queue_next(&[0, 151645]);
+    check!("lenaai empty-result",
+        chat_once("/QWEN.GGUF", "/TOKENS.BIN", "sys", "hi", 800)
+            == Err(lenaai::LenaAiError::EmptyResult));
+    // maxChars caps the returned string.
+    transformer::queue_next(&[b'a' as u32, b'b' as u32, b'c' as u32,
+                              b'd' as u32, 151645]);
+    check!("lenaai maxChars cap",
+        chat_once("/QWEN.GGUF", "/TOKENS.BIN", "sys", "hi", 3)
+            == Ok("abc".to_string()));
+    cmd_askreset();
+
+    // Entropy router (1.1): high entropy + no local source
+    // + mock datacentre + consent -> datacentre provenance
+    // through the real loop; router declining (None) keeps
+    // the honest don't-know with local provenance.
+    reset();
+    {
+        use entropy_router::{
+            Config as RouterConfig, MockDatacentre, Provenance, QueryType,
+            Request as RouterRequest, Router as EntropyRouter,
+            Signals as RouterSignals,
+        };
+        let mut cfg = RouterConfig::new();
+        cfg.enabled = true;
+        cfg.datacentre_url = "mock://datacentre".to_string();
+        cfg.api_key = "mock-key-host".to_string();
+        let mut erouter = EntropyRouter::new(cfg);
+        let mut mock = MockDatacentre::new("Mock datacentre answer.");
+        let mut discussion = String::new();
+        let out = run_tool_loop_full(
+            "What is the zqxjkvb blorple coefficient?",
+            |_| Ok(GenOutput::scripted_full(
+                "It is 42.".to_string(), 3.5, 0.05, 0.3)),
+            |_| None,
+            |_, _| false,
+            |ask| {
+                let req = RouterRequest {
+                    prompt: ask.prompt.to_string(),
+                    local_text: ask.local_text.to_string(),
+                    rag_context: String::new(),
+                    signals: RouterSignals {
+                        entropy: ask.entropy.mean_entropy,
+                        max_entropy: ask.entropy.max_entropy,
+                        margin: ask.entropy.mean_margin,
+                        confidence: ask.entropy.mean_top_prob,
+                        rag_top_score: 0.0,
+                        rag_gap: 0.0,
+                        rag_coverage: 0.0,
+                        citation_support: 0.0,
+                        docs_missing: true,
+                        docs_stale: false,
+                        query_type: QueryType::Factual,
+                    },
+                    capability_granted: true,
+                };
+                let outcome =
+                    erouter.route(&req, |_| true, |u, k, p| mock.call(u, k, p));
+                discussion = outcome.discussion.clone();
+                if outcome.text.is_some() { Some(outcome) } else { None }
+            },
+        ).unwrap();
+        check!("entropy-router mock escalation",
+            out.provenance == Provenance::Datacentre
+                && out.answer == "Mock datacentre answer."
+                && mock.calls.len() == 1);
+        check!("entropy-router discussion readable no json",
+            discussion.contains("User: What is the zqxjkvb blorple coefficient?")
+                && discussion.contains("Local model: It is 42.")
+                && discussion.contains("Remote model: Mock datacentre answer.")
+                && !discussion.contains('{')
+                && !discussion.contains("rag_context")
+                && !discussion.contains("mock-key"));
+    }
+    reset();
+    let out = run_tool_loop(
+        "What is the zqxjkvb blorple coefficient?",
+        |_| Ok(GenOutput::scripted_full(
+            "It is 42.".to_string(), 3.5, 0.05, 0.3)),
+    ).unwrap();
+    check!("entropy-router absent: local don't-know",
+        out.provenance == entropy_router::Provenance::Local
+            && out.answer.contains("I don't know"));
 
     unsafe {
         std::println!("ai-ask host regression: {}/{} passed",

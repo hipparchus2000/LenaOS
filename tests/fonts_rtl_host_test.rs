@@ -44,6 +44,24 @@ mod fs {
         pub fn read_file(_p: &str) -> Option<Vec<u8>> {
             None
         }
+        pub fn list_dir(_p: &str) -> Option<Vec<String>> {
+            None
+        }
+        pub fn create_dir(_p: &str) -> Result<(), ()> {
+            Err(())
+        }
+        pub fn is_dir(_p: &str) -> bool {
+            false
+        }
+        pub struct Reader;
+        impl Reader {
+            pub fn size(&self) -> u64 {
+                0
+            }
+        }
+        pub fn open_reader_quiet(_p: &str) -> Option<Reader> {
+            None
+        }
     }
 }
 
@@ -52,12 +70,33 @@ pub mod arabic_forms;
 #[path = "../kernel/src/common/drivers/vesa/bidi.rs"]
 pub mod bidi;
 pub mod font_data {
-        // Only the symbols ttf.rs names; embedded data itself
-        // is exercised in-guest (platformtest).
-        pub static LATIN_B64: &str = "";
-        pub static CJK_B64: &str = "";
-        pub static ARABIC_B64: &str = "";
+    // Only the symbols ttf.rs names (25 embedded faces);
+    // embedded data itself is exercised in-guest.
+    pub static ARABIC_B64: &str = "";
+    pub static ARMENIAN_B64: &str = "";
+    pub static BENGALI_B64: &str = "";
+    pub static CJK_B64: &str = "";
+    pub static DEVANAGARI_B64: &str = "";
+    pub static EMOJI_B64: &str = "";
+    pub static GEORGIAN_B64: &str = "";
+    pub static GUJARATI_B64: &str = "";
+    pub static GURMUKHI_B64: &str = "";
     pub static HEBREW_B64: &str = "";
+    pub static KANNADA_B64: &str = "";
+    pub static LATIN_B64: &str = "";
+    pub static LATIN_BOLDITALIC_B64: &str = "";
+    pub static LATIN_BOLD_B64: &str = "";
+    pub static LATIN_ITALIC_B64: &str = "";
+    pub static MALAYALAM_B64: &str = "";
+    pub static MONO_B64: &str = "";
+    pub static ORIYA_B64: &str = "";
+    pub static SERIF_B64: &str = "";
+    pub static SERIF_BOLD_B64: &str = "";
+    pub static SERIF_ITALIC_B64: &str = "";
+    pub static SINHALA_B64: &str = "";
+    pub static TAMIL_B64: &str = "";
+    pub static TELUGU_B64: &str = "";
+    pub static THAI_B64: &str = "";
 }
 #[path = "../kernel/src/common/drivers/vesa/ttf.rs"]
 pub mod ttf;

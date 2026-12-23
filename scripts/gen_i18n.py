@@ -115,8 +115,16 @@ print(f"{len(rows)} keys -> i18n_table.rs + lang-snippet.html")
 BLOCK = re.compile(
     r"<!-- LenaOS language support:.*?\n</script>\n?", re.S)
 injected = refreshed = 0
+# settings.html is the signed Settings system webapp (1.1
+# slice B): injecting the snippet would break its manifest
+# hash, and its language IS the OS locale it sets, so the
+# per-app picker must not ride along. Re-sign after edits
+# with scripts/sign-system-webapp.py instead.
+EXCLUDE = {"settings.html"}
 for sub in ("apps", "games"):
     for f in sorted((ROOT / "system" / sub).glob("*.html")):
+        if f.name in EXCLUDE:
+            continue
         text = f.read_text()
         if BLOCK.search(text):
             new = BLOCK.sub(lambda _: snippet, text, count=1)

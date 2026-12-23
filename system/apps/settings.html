@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#34495e">
+<link rel="manifest" href="./settings.manifest.json">
+<title>Settings</title>
+<style>
+  body { font-family: sans-serif; background: #ecf0f1; color: #1c2b3a;
+         margin: 0; padding: 18px; line-height: 1.45; }
+  h1 { font-size: 28px; margin: 0 0 4px 0; }
+  h2 { font-size: 19px; margin: 0 0 10px 0; color: #34495e; }
+  .sub { color: #5d6d7e; margin: 0 0 14px 0; }
+  .card { background: #ffffff; border: 1px solid #bdc3c7; border-radius: 10px;
+          padding: 14px 16px; margin: 0 0 14px 0; max-width: 760px; }
+  .row { margin: 8px 0; }
+  label { display: inline-block; width: 230px; vertical-align: top; }
+  select, input[type="number"] { font-size: 15px; padding: 4px 6px; }
+  input[type="number"] { width: 90px; }
+  button { font-size: 15px; padding: 6px 14px; border-radius: 6px;
+           border: 1px solid #34495e; background: #34495e; color: #ffffff; }
+  pre { background: #f4f6f7; border: 1px solid #d5dbdb; border-radius: 6px;
+        padding: 8px; white-space: pre-wrap; font-size: 13px; }
+  #status { max-width: 760px; padding: 10px 14px; border-radius: 8px;
+            background: #d5f5e3; border: 1px solid #27ae60; margin: 0 0 14px 0; }
+  #status.err { background: #fadbd8; border-color: #c0392b; }
+  .note { color: #5d6d7e; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>Settings</h1>
+<p class="sub" id="who">LenaOS system settings</p>
+<div id="status">Loading…</div>
+
+<div class="card">
+  <h2>Language</h2>
+  <div class="row"><label for="locale">Language</label>
+    <select id="locale"></select></div>
+  <div class="row"><label for="layout">Keyboard layout</label>
+    <select id="layout"></select></div>
+  <p class="note">Changing the language also sets its usual keyboard
+  layout; you can change the layout separately afterwards.</p>
+</div>
+
+<div class="card">
+  <h2>Accessibility</h2>
+  <div class="row"><label for="contrast_theme">Contrast theme</label>
+    <select id="contrast_theme"></select></div>
+  <div class="row"><label for="text_scale">Text scale</label>
+    <select id="text_scale">
+      <option value="1">Normal</option>
+      <option value="2">Large</option>
+    </select></div>
+  <div class="row"><label for="screen_reader">Screen reader</label>
+    <input type="checkbox" id="screen_reader"></div>
+  <div class="row"><label for="reader_voice">Reader voice</label>
+    <select id="reader_voice">
+      <option value="formant">Formant (instant)</option>
+      <option value="piper">Piper (natural)</option>
+    </select></div>
+  <div class="row"><label for="visual_alerts">Visual alerts</label>
+    <input type="checkbox" id="visual_alerts"></div>
+  <div class="row"><label for="sticky_keys">Sticky keys</label>
+    <input type="checkbox" id="sticky_keys"></div>
+  <div class="row"><label for="magnifier_tenths">Magnifier (tenths, 10 = 1x)</label>
+    <input type="number" id="magnifier_tenths" min="0" max="100"></div>
+  <div class="row"><label for="slow_keys_ms">Slow keys (ms)</label>
+    <input type="number" id="slow_keys_ms" min="0" max="5000"></div>
+  <div class="row"><label for="dwell_ms">Dwell click (ms)</label>
+    <input type="number" id="dwell_ms" min="0" max="5000"></div>
+  <div class="row"><label for="dock_labels">Dock labels</label>
+    <input type="checkbox" id="dock_labels"></div>
+</div>
+
+<div class="card">
+  <h2>Privacy</h2>
+  <div class="row"><label for="mic_muted">Microphone muted</label>
+    <input type="checkbox" id="mic_muted"></div>
+  <div class="row"><label for="wake_armed">Wake word armed</label>
+    <input type="checkbox" id="wake_armed"></div>
+  <div class="row"><label for="ai_online">Online knowledge lookup</label>
+    <input type="checkbox" id="ai_online"></div>
+  <div class="row"><label for="screenlock_timeout_s">Screen lock after (s, 0 = off)</label>
+    <input type="number" id="screenlock_timeout_s" min="0" max="86400"></div>
+  <p class="note">Screen-lock timeout is not yet saved across reboots.</p>
+</div>
+
+<div class="card">
+  <h2>Power</h2>
+  <div class="row"><label for="power_ac_dim">AC dim after (s)</label>
+    <input type="number" id="power_ac_dim" min="0" max="86400"></div>
+  <div class="row"><label for="power_ac_off">AC display off after (s)</label>
+    <input type="number" id="power_ac_off" min="0" max="86400"></div>
+  <div class="row"><label for="power_ac_sleep">AC sleep after (s)</label>
+    <input type="number" id="power_ac_sleep" min="0" max="86400"></div>
+  <div class="row"><label for="power_bat_dim">Battery dim after (s)</label>
+    <input type="number" id="power_bat_dim" min="0" max="86400"></div>
+  <div class="row"><label for="power_bat_off">Battery display off after (s)</label>
+    <input type="number" id="power_bat_off" min="0" max="86400"></div>
+  <div class="row"><label for="power_bat_sleep">Battery sleep after (s)</label>
+    <input type="number" id="power_bat_sleep" min="0" max="86400"></div>
+  <div class="row"><label for="power_low_pct">Low battery (%)</label>
+    <input type="number" id="power_low_pct" min="0" max="100"></div>
+  <div class="row"><label for="power_critical_pct">Critical battery (%)</label>
+    <input type="number" id="power_critical_pct" min="0" max="100"></div>
+  <div class="row"><label for="power_critical_action">Critical action</label>
+    <select id="power_critical_action">
+      <option value="warn">Warn only</option>
+      <option value="sleep">Sleep</option>
+      <option value="shutdown">Shut down</option>
+    </select></div>
+  <div class="row"><label for="power_auto_sleep">Auto-sleep</label>
+    <input type="checkbox" id="power_auto_sleep"></div>
+  <pre id="power_status"></pre>
+</div>
+
+<div class="card">
+  <h2>Fonts</h2>
+  <p class="note">Your fonts folder: <span id="fonts_dir"></span>
+  Copy .ttf/.otf files there, then rescan. System fonts are read-only.</p>
+  <div class="row"><button id="fonts_rescan" type="button">Rescan fonts</button></div>
+  <pre id="fonts_list"></pre>
+</div>
+
+<div class="card">
+  <h2>Users</h2>
+  <pre id="users_list"></pre>
+  <p class="note">Accounts are managed in the native User Manager
+  (Apps launcher), deliberately not from this page.</p>
+</div>
+
+<div class="card">
+  <h2>Backup</h2>
+  <pre id="backup_status"></pre>
+  <p class="note">Create and restore backups from the terminal
+  (backup create / backup restore) or scheduled backup.</p>
+</div>
+
+<p class="note">Jobs, Bluetooth, wallpaper and face unlock are still in
+the native Settings window (Apps launcher: “Jobs &amp; more”).</p>
+
+<script>
+var S = window.lenaosSettings;
+var statusEl = document.getElementById('status');
+function show(msg, isErr) {
+  statusEl.textContent = msg;
+  statusEl.className = isErr ? 'err' : '';
+}
+function get(key) { return S.get(key); }
+function applySet(key, value) {
+  try {
+    var stored = S.set(key, String(value));
+    show(key + ' = ' + stored);
+    return stored;
+  } catch (e) {
+    show('Refused: ' + e.message, true);
+    refresh();
+    return null;
+  }
+}
+function fillSelect(id, lines, current) {
+  var el = document.getElementById(id);
+  el.innerHTML = '';
+  for (var i = 0; i < lines.length; i++) {
+    if (!lines[i]) continue;
+    var parts = lines[i].split('|');
+    var opt = document.createElement('option');
+    opt.value = parts[0];
+    opt.textContent = parts.length > 1 ? parts[1] + ' (' + parts[0] + ')' : parts[0];
+    el.appendChild(opt);
+  }
+  el.value = current;
+}
+var CHECKS = ['screen_reader', 'visual_alerts', 'sticky_keys', 'dock_labels',
+  'mic_muted', 'wake_armed', 'ai_online', 'power_auto_sleep'];
+var NUMBERS = ['magnifier_tenths', 'slow_keys_ms', 'dwell_ms',
+  'screenlock_timeout_s', 'power_ac_dim', 'power_ac_off', 'power_ac_sleep',
+  'power_bat_dim', 'power_bat_off', 'power_bat_sleep', 'power_low_pct',
+  'power_critical_pct'];
+var SELECTS = ['locale', 'layout', 'contrast_theme', 'text_scale',
+  'reader_voice', 'power_critical_action'];
+function refresh() {
+  if (!S) return;
+  document.getElementById('who').textContent =
+    'Signed in as ' + get('current_user');
+  fillSelect('locale', get('locales_list').split('\n'), get('locale'));
+  fillSelect('layout', get('layouts_list').split(','), get('layout'));
+  fillSelect('contrast_theme', get('themes_list').split('\n'),
+    get('contrast_theme'));
+  document.getElementById('text_scale').value = get('text_scale');
+  document.getElementById('reader_voice').value = get('reader_voice');
+  document.getElementById('power_critical_action').value =
+    get('power_critical_action');
+  var i, el;
+  for (i = 0; i < CHECKS.length; i++) {
+    document.getElementById(CHECKS[i]).checked = get(CHECKS[i]) === 'on';
+  }
+  for (i = 0; i < NUMBERS.length; i++) {
+    document.getElementById(NUMBERS[i]).value = get(NUMBERS[i]);
+  }
+  document.getElementById('power_status').textContent = get('power_status');
+  document.getElementById('fonts_dir').textContent = get('fonts_dir');
+  document.getElementById('fonts_list').textContent = get('fonts_list');
+  document.getElementById('users_list').textContent = get('users_list');
+  document.getElementById('backup_status').textContent = get('backup_status');
+}
+if (!S) {
+  show('Settings bridge unavailable: this page is not running as the ' +
+    'verified LenaOS Settings system webapp, so nothing here can ' +
+    'change system settings.', true);
+} else {
+  var i;
+  for (i = 0; i < SELECTS.length; i++) {
+    (function (key) {
+      document.getElementById(key).addEventListener('change', function (ev) {
+        if (applySet(key, ev.target.value) !== null && key === 'locale') {
+          refresh();
+        }
+      });
+    })(SELECTS[i]);
+  }
+  for (i = 0; i < CHECKS.length; i++) {
+    (function (key) {
+      document.getElementById(key).addEventListener('change', function (ev) {
+        applySet(key, ev.target.checked ? 'on' : 'off');
+      });
+    })(CHECKS[i]);
+  }
+  for (i = 0; i < NUMBERS.length; i++) {
+    (function (key) {
+      document.getElementById(key).addEventListener('change', function (ev) {
+        var stored = applySet(key, ev.target.value);
+        if (stored !== null) ev.target.value = stored;
+        if (key.indexOf('power_') === 0) {
+          document.getElementById('power_status').textContent =
+            get('power_status');
+        }
+      });
+    })(NUMBERS[i]);
+  }
+  document.getElementById('fonts_rescan').addEventListener('click', function () {
+    try {
+      show(S.action('fonts_rescan'));
+      document.getElementById('fonts_list').textContent = get('fonts_list');
+    } catch (e) {
+      show('Refused: ' + e.message, true);
+    }
+  });
+  refresh();
+  show('Settings loaded. Changes apply immediately and are saved.');
+}
+</script>
+</body>
+</html>

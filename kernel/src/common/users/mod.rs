@@ -214,6 +214,26 @@ fn legacy_hash_password(password: &str) -> [u8; 32] {
     hasher.finalize()
 }
 
+/// Username rules (slice-D pen test): the name becomes a
+/// home directory (`/home/<name>`) and a field in
+/// /users.txt, so it must be a single safe path component:
+/// 1-32 chars of [A-Za-z0-9._-], not "." / "..", not
+/// starting with '.' or '-' (hidden/option-shaped), not
+/// ending with '.' (FAT alias). Before, "../../etc" was a
+/// valid username and its home escaped /home.
+pub fn valid_username(username: &str) -> bool {
+    !username.is_empty()
+        && username.len() <= 32
+        && username != "."
+        && username != ".."
+        && !username.starts_with('.')
+        && !username.starts_with('-')
+        && !username.ends_with('.')
+        && username
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// User ID type
 pub type UserId = u32;
 
@@ -416,18 +436,11 @@ impl UserManager {
             return Err(UserError::UsernameExists);
         }
         
-        // Validate username
-        if username.is_empty() || username.len() > 32 {
-            return Err(UserError::InvalidUsername);
-        }
-        // ':' and newlines are field/line separators in the on-disk
-        // user database (TK2-08), so they cannot appear in a username.
-        if username.contains(':') || username.contains('\n') {
+        if !valid_username(username) {
             return Err(UserError::InvalidUsername);
         }
         
-        // Validate password
-        if password.len() < 4 {
+        if password.len() < 4 || password.len() > 256 {
             return Err(UserError::WeakPassword);
         }
         
@@ -563,6 +576,18 @@ impl UserManager {
             } else {
                 (0, 0)
             };
+            // A hand-edited /users.txt must not mint a
+            // traversal username, a duplicate username
+            // (authenticate finds the first; the second is a
+            // shadow account) or a duplicate id (silently
+            // overwriting the earlier account).
+            if !valid_username(parts[1])
+                || loaded.contains_key(&id)
+                || loaded.values().any(|u: &User| u.username == parts[1])
+            {
+                println!("[users] WARNING: skipping user line with invalid/duplicate name or id: {}", line);
+                continue;
+            }
             let groups: Vec<GroupId> = parts[7]
                 .split(',')
                 .filter(|s| !s.is_empty())
@@ -738,9 +763,20 @@ impl UserManager {
                 println!("[users] User '{}' logged out", user.username);
             }
             
-            if self.sessions.is_empty() {
-                self.current_user = None;
-                note_session(None);
+            // Session consistency (slice-D pen test): if
+            // the current user's session ended, current_user
+            // and the privilege mirrors must not keep
+            // pointing at them just because another session
+            // exists. Fall back to a remaining session.
+            if self.current_user == Some(session.user_id)
+                && !self.sessions.values().any(|s| s.user_id == session.user_id)
+            {
+                self.current_user =
+                    self.sessions.values().next().map(|s| s.user_id);
+                match self.current_user {
+                    Some(id) => note_session(self.users.get(&id)),
+                    None => note_session(None),
+                }
             }
             
             true
@@ -771,7 +807,7 @@ impl UserManager {
     
     /// Change password
     pub fn change_password(&mut self, user_id: UserId, new_password: &str) -> Result<(), UserError> {
-        if new_password.len() < 4 {
+        if new_password.len() < 4 || new_password.len() > 256 {
             return Err(UserError::WeakPassword);
         }
         
@@ -806,8 +842,18 @@ impl UserManager {
         }
         
         if let Some(user) = self.users.remove(&user_id) {
-            // End all sessions for this user
+            // End all sessions for this user, and clear the
+            // current-user/privilege mirrors if they pointed
+            // at the deleted account.
             self.sessions.retain(|_, s| s.user_id != user_id);
+            if self.current_user == Some(user_id) {
+                self.current_user =
+                    self.sessions.values().next().map(|s| s.user_id);
+                match self.current_user {
+                    Some(id) => note_session(self.users.get(&id)),
+                    None => note_session(None),
+                }
+            }
             println!("[users] Deleted user '{}'", user.username);
             self.save_to_disk();
             Ok(())
@@ -832,6 +878,18 @@ impl UserManager {
     }
 
     pub fn set_user_active(&mut self, user_id: UserId, active: bool) -> Result<(), UserError> {
+        if !active && self.current_user == Some(user_id) {
+            // Deactivating the logged-in user ends their
+            // sessions: a deactivated account must not keep
+            // a live admin/user session.
+            self.sessions.retain(|_, s| s.user_id != user_id);
+            self.current_user =
+                self.sessions.values().next().map(|s| s.user_id);
+            match self.current_user {
+                Some(id) => note_session(self.users.get(&id)),
+                None => note_session(None),
+            }
+        }
         if let Some(user) = self.users.get_mut(&user_id) {
             user.is_active = active;
             println!("[users] User '{}' {}", user.username,
@@ -916,6 +974,27 @@ pub fn current_user() -> Option<User> {
     USER_MANAGER.lock().current_user().cloned()
 }
 
+/// Verify the current session user's own password without
+/// creating a session (1.1 screenlock unlock). Runs the
+/// full `authenticate` path, so failures count towards
+/// the same 5-failure / 1-hour account lockout as login
+/// and a locked account refuses even the correct
+/// password. False when there is no session.
+pub fn verify_current_user(password: &str) -> bool {
+    let mut manager = USER_MANAGER.lock();
+    let Some(current_id) = manager.current_user else {
+        return false;
+    };
+    let Some(username) = manager
+        .users
+        .get(&current_id)
+        .map(|u| u.username.clone())
+    else {
+        return false;
+    };
+    manager.authenticate(&username, password) == Some(current_id)
+}
+
 /// Create new user (requires admin)
 pub fn create_user(username: &str, password: &str, is_admin: bool) -> Result<UserId, UserError> {
     if !session_can_administer() {
@@ -959,13 +1038,32 @@ pub fn set_user_active(user_id: UserId, active: bool) -> Result<(), UserError> {
     USER_MANAGER.lock().set_user_active(user_id, active)
 }
 
-/// Change password
+/// Change password (admin/setup session only). Slice-D
+/// pen test: this used to also allow the account owner
+/// with no old-password check, so anyone at an unlocked
+/// session (or code running as the user) could set a new
+/// password and lock the owner out. Owners use
+/// `change_own_password`, which verifies the old one.
 pub fn change_password(user_id: UserId, new_password: &str) -> Result<(), UserError> {
-    // Own password, or an admin/setup session.
-    if !session_can_administer()
-        && SESSION_USER_ID.load(Ordering::Relaxed) != user_id
-    {
-        println!("[users] BLOCKED change_password for another user");
+    if !session_can_administer() {
+        println!("[users] BLOCKED change_password by normal user");
+        return Err(UserError::PermissionDenied);
+    }
+    USER_MANAGER.lock().change_password(user_id, new_password)
+}
+
+/// Change the current session user's own password,
+/// verifying the old password first (full authenticate
+/// path, so failures count towards the account lockout).
+pub fn change_own_password(
+    old_password: &str,
+    new_password: &str,
+) -> Result<(), UserError> {
+    let user_id = SESSION_USER_ID.load(Ordering::Relaxed);
+    if !SESSION_LOGGED_IN.load(Ordering::Relaxed) || user_id == 0 {
+        return Err(UserError::NotAuthenticated);
+    }
+    if !verify_current_user(old_password) {
         return Err(UserError::PermissionDenied);
     }
     USER_MANAGER.lock().change_password(user_id, new_password)
@@ -1018,12 +1116,10 @@ pub fn replace_all_with_admin(username: &str, password: &str) -> Result<UserId, 
         println!("[users] BLOCKED replace_all_with_admin: setup not armed");
         return Err(UserError::PermissionDenied);
     }
-    if username.is_empty() || username.len() > 32
-        || username.contains(':') || username.contains('\n')
-    {
+    if !valid_username(username) {
         return Err(UserError::InvalidUsername);
     }
-    if password.len() < 4 {
+    if password.len() < 4 || password.len() > 256 {
         return Err(UserError::WeakPassword);
     }
     let mut manager = USER_MANAGER.lock();

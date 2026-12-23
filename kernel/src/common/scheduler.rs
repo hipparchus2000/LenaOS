@@ -335,6 +335,16 @@ pub struct Job {
 
 static JOBS: Mutex<Option<Vec<Job>>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Is a scheduled inference job executing right now? The
+/// LenaAI bridge checks this so an app call during a job
+/// rejects `busy` instead of contending for the one resident
+/// model session (1.1). Jobs and bridge calls both run
+/// synchronously on the main loops today, so this is a
+/// guard for re-entrancy/future async, not a queue.
+pub fn job_running() -> bool {
+    RUNNING.load(Ordering::SeqCst)
+}
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
 
 fn esc(s: &str) -> String {

@@ -1,0 +1,7 @@
+# LenaOS system webapp manifest v1
+name=Settings
+id=org.lenaos.settings
+version=1
+entry=/APPS/settings.html
+caps=settings.read,settings.write,notify
+sha256=10cf0ec888daa34ef59a17e61c2a2bbb30a908079104ac07243d0ac2e452c65a

@@ -1,0 +1,28 @@
+{
+  "name": "Composer \u2014 chord-first",
+  "short_name": "Composer",
+  "description": "Pick a chord, write a melody from its notes, plain-words transition suggestions. MIDI, WAV, PDF score.",
+  "start_url": "./composer.html",
+  "display": "standalone",
+  "background_color": "#0c0918",
+  "theme_color": "#0c0918",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%20100%20100%27%3E%3Crect%20width%3D%27100%27%20height%3D%27100%27%20rx%3D%2714%27%20fill%3D%27%2317122b%27%2F%3E%3Ccircle%20cx%3D%2734%27%20cy%3D%2774%27%20r%3D%2713%27%20fill%3D%27white%27%2F%3E%3Ccircle%20cx%3D%2776%27%20cy%3D%2766%27%20r%3D%2713%27%20fill%3D%27white%27%2F%3E%3Cpath%20d%3D%27M47%2074%20V24%20L89%2016%20V66%27%20stroke%3D%27white%27%20stroke-width%3D%277%27%20fill%3D%27none%27%2F%3E%3C%2Fsvg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%20100%20100%27%3E%3Crect%20width%3D%27100%27%20height%3D%27100%27%20rx%3D%2714%27%20fill%3D%27%2317122b%27%2F%3E%3Ccircle%20cx%3D%2734%27%20cy%3D%2774%27%20r%3D%2713%27%20fill%3D%27white%27%2F%3E%3Ccircle%20cx%3D%2776%27%20cy%3D%2766%27%20r%3D%2713%27%20fill%3D%27white%27%2F%3E%3Cpath%20d%3D%27M47%2074%20V24%20L89%2016%20V66%27%20stroke%3D%27white%27%20stroke-width%3D%277%27%20fill%3D%27none%27%2F%3E%3C%2Fsvg%3E",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": [
+    "music",
+    "entertainment"
+  ]
+}

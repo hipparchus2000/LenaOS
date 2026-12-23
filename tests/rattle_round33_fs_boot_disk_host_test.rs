@@ -557,6 +557,13 @@ fn main() {
         && is_system_path("/linux/lost+found/x"));
     check!("linux home allowed",
         !is_system_path("/linux/home/jeff/x.txt"));
+    // System fonts read-only, per-user ~/Fonts writable.
+    check!("system fonts readonly, user fonts writable",
+        is_system_path("/fonts/cjk.ttf")
+        && is_system_path("/FONTS")
+        && !write_allowed_for(WriteCaller::User, "/fonts/evil.ttf")
+        && !is_system_path("/home/jeff/Fonts/mine.ttf")
+        && write_allowed_for(WriteCaller::User, "/home/jeff/Fonts/mine.ttf"));
     // Seeded random: alias suffixes of protected names are
     // always system; random user names under /home never are.
     let mut rng = Rng(0x33BD_2026);

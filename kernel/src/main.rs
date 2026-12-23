@@ -104,6 +104,10 @@ mod platform;
 // schedules, persistence, allowlisted tool loop only.
 #[path = "common/scheduler.rs"]
 mod scheduler;
+// 1.1 SMP slice 1: CPU enumeration + per-CPU state. Enumeration
+// only at boot; AP bring-up is feature-gated (smp-ap) and manual.
+#[path = "common/smp.rs"]
+mod smp;
 // Bundle 2: notifications, wallpaper, face+PIN, voice music, SMB,
 // Drive mirror (off by default), WireGuard, podcasts, touch/OSK.
 #[path = "common/bundle2/mod.rs"]
@@ -298,6 +302,28 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
             .collect();
         platform::init_display(&modes, boot_info.display_current);
         platform::init_acpi(boot_info.rsdp_addr.map(|a| a.as_u64()).unwrap_or(0));
+        // 1.1 SMP slice 1: enumerate CPUs (x86 ACPI MADT /
+        // aarch64 known Pi cores), record per-CPU state, start
+        // nothing. The low page is a firmware-usable page below
+        // 0xA000 reserved for the future AP trampoline; it is
+        // only recorded here, never written in a default build.
+        let mut smp_low_page = 0u64;
+        for region in unsafe { boot_info.memory_map() } {
+            if region.region_type == webbos_shared::types::MemoryRegionType::Available {
+                let base = region.base.as_u64();
+                let end = base.saturating_add(region.size.as_u64());
+                // Prefer 0x8000 (conventional, clear of IVT/BDA
+                // and the 0x7C00 boot sector area).
+                if base <= 0x8000 && end >= 0x9000 {
+                    smp_low_page = 0x8000;
+                    break;
+                }
+            }
+        }
+        smp::init(
+            boot_info.rsdp_addr.map(|a| a.as_u64()).unwrap_or(0),
+            smp_low_page,
+        );
     }
 
     // Isolation slice 6: actual CR3 register wiring + boot
@@ -400,7 +426,7 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
                     println!("[isolation] live tab CR3 skipped: frame alloc failed");
                 }
             }
-            // --- VT-d tables + enable proof, rolled back pre-drivers ---
+            // --- VT-d tables + enable, per-driver leaves, fault test ---
             let dmar = platform::dmar_register_base();
             if dmar != 0 {
                 let base_virt = dmar.wrapping_add(0xFFFF_8000_0000_0000);
@@ -411,7 +437,16 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
                         // with a 0-16 GiB identity window (2 MiB
                         // leaves), permanent TE only if assignment is
                         // complete (bus 0, Aw39) and no fault appears.
+                        // Slice 13: each device gets its OWN top
+                        // table; window mappings are programmed as
+                        // real 4 KiB leaves into that tree, and the
+                        // QEMU edu DMA test device (when present)
+                        // gets a restricted tree with no identity
+                        // leaves at all, so its DMA outside the
+                        // mapped window must fault in hardware.
                         let mut inv = iso::DmaInventory::new();
+                        // QEMU edu (1234:11e8): (devfn, bar0).
+                        let mut edu: Option<(u8, u32)> = None;
                         for bus in 0..=255u8 {
                             for dev in 0..32u8 {
                                 for func in 0..8u8 {
@@ -420,7 +455,18 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
                                     let class = drivers::pci::read_config8(bus, dev, func, 0x0B);
                                     let subclass = drivers::pci::read_config8(bus, dev, func, 0x0A);
                                     let command = drivers::pci::read_config16(bus, dev, func, 0x04);
-                                    inv.add(bus, (dev << 3) | func, class, subclass, command);
+                                    let device_id = drivers::pci::read_config16(bus, dev, func, 0x02);
+                                    if bus == 0 && vendor == 0x1234
+                                        && device_id == 0x11E8
+                                    {
+                                        let bar0 = drivers::pci::read_config32(
+                                            bus, dev, func, 0x10);
+                                        edu = Some(((dev << 3) | func, bar0));
+                                        inv.add_known_dma(bus,
+                                            (dev << 3) | func, class, subclass);
+                                    } else {
+                                        inv.add(bus, (dev << 3) | func, class, subclass, command);
+                                    }
                                     let header = drivers::pci::read_config8(bus, dev, func, 0x0E);
                                     if func == 0 && header & 0x80 == 0 { break; }
                                 }
@@ -446,12 +492,50 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
                                 let top_e = iso::vtd_sl_pte(leaf_phys, true, true).unwrap_or(0);
                                 unsafe { core::ptr::write_volatile(top_ptr.add(gib), top_e) };
                             }
+                            // Program mapping leaves into a pool of
+                            // frames via the pure SlBuilder, then
+                            // copy entries back to the real frames.
+                            // Returns (frames used, software walk).
+                            let program_leaves = |
+                                pool_frames: &[(*mut u64, u64)],
+                                used: usize, iova: u64, phys: u64,
+                                pages: u64, write: bool|
+                                -> Option<(usize, Option<u64>)>
+                            {
+                                let mut pool: alloc::vec::Vec<iso::SlFrame> =
+                                    pool_frames.iter().map(|(ptr, fphys)| {
+                                        let mut f = iso::SlFrame::new(*fphys);
+                                        for i in 0..512 {
+                                            f.entries[i] = unsafe {
+                                                core::ptr::read_volatile(ptr.add(i))
+                                            };
+                                        }
+                                        f
+                                    }).collect();
+                                let mut b = iso::SlBuilder::with_used(
+                                    &mut pool, used)?;
+                                b.map_range(iova, phys, pages, write).ok()?;
+                                let used_now = b.frames_used();
+                                let walk = b.translate(iova, write);
+                                drop(b);
+                                for (idx, (ptr, _)) in
+                                    pool_frames.iter().enumerate()
+                                {
+                                    if idx < used_now {
+                                        for i in 0..512 {
+                                            unsafe {
+                                                core::ptr::write_volatile(
+                                                    ptr.add(i),
+                                                    pool[idx].entries[i]);
+                                            }
+                                        }
+                                    }
+                                }
+                                Some((used_now, walk))
+                            };
                             let mut root = iso::VtdRootTable::new();
                             let mut ctx = iso::VtdContextTable::new();
                             let mut assign = iso::DriverDomainAssignments::new();
-                            let (assigned, mappings) = if complete {
-                                inv.assign_all(3, 1, 8192, &mut assign)
-                            } else { (0, 0) };
                             // Slice 11: per-driver DMA windows,
                             // unique DID per device (was one
                             // shared identity domain, DID 4).
@@ -461,12 +545,82 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
                                 windows.allocate_all(&inv, 4, 1)
                             } else { 0 };
                             let did = 4u16;
+                            // Assignments carry each device's
+                            // own DID (slice 13 fix: assign_all
+                            // recorded DID 4 for every device,
+                            // so certify refused the per-driver
+                            // context entries and translation
+                            // never stayed on with >1 device).
+                            // Mapping counts are honest: legacy
+                            // identity trees have 8192 2 MiB
+                            // leaves, edu's restricted tree 1.
+                            let (mut assigned, mut mappings) = (0u32, 0u32);
                             if complete {
                                 for i in 0..inv.count {
                                     if let Some(d) = inv.get(i) {
                                         let dev_did = windows.get(i)
                                             .map(|w| w.did).unwrap_or(did);
-                                        let _ = ctx.set_device(d.devfn, top_phys, aw, dev_did);
+                                        if assign.assign_with_did(
+                                            d.bus, d.devfn, 3,
+                                            dev_did, 1).is_some()
+                                        {
+                                            assigned += 1;
+                                            let n = if edu.map(|e| e.0)
+                                                == Some(d.devfn)
+                                            { 1 } else { 8192 };
+                                            assign.note_mappings(
+                                                d.bus, d.devfn, n);
+                                            mappings += n;
+                                        }
+                                    }
+                                }
+                            }
+                            // Slice 13 state for the fault test.
+                            let mut edu_did = 0u16;
+                            let mut edu_iova = 0u64;
+                            let mut edu_buf: Option<(*mut u64, u64)> = None;
+                            let mut edu_sentinel: Option<(*mut u64, u64)> = None;
+                            let mut edu_top: Option<(*mut u64, u64)> = None;
+                            if complete {
+                                // Per-driver top tables: identity
+                                // entries copied, except edu whose
+                                // tree starts empty (restricted).
+                                let mut driver_tops: alloc::vec::Vec<
+                                    Option<(*mut u64, u64)>> =
+                                    alloc::vec::Vec::new();
+                                for i in 0..inv.count {
+                                    let d = inv.get(i);
+                                    let is_edu = edu.map(|e| e.0)
+                                        == d.map(|d| d.devfn);
+                                    let top = alloc_frame();
+                                    if let Some((tptr, _)) = top {
+                                        if !is_edu {
+                                            for gib in 0..16usize {
+                                                let e = unsafe {
+                                                    core::ptr::read_volatile(
+                                                        top_ptr.add(gib))
+                                                };
+                                                unsafe {
+                                                    core::ptr::write_volatile(
+                                                        tptr.add(gib), e);
+                                                }
+                                            }
+                                        } else {
+                                            edu_top = top;
+                                        }
+                                    }
+                                    driver_tops.push(top);
+                                }
+                                for i in 0..inv.count {
+                                    if let Some(d) = inv.get(i) {
+                                        let dev_did = windows.get(i)
+                                            .map(|w| w.did).unwrap_or(did);
+                                        let dev_top = driver_tops
+                                            .get(i as usize).copied()
+                                            .flatten()
+                                            .map(|t| t.1)
+                                            .unwrap_or(top_phys);
+                                        let _ = ctx.set_device(d.devfn, dev_top, aw, dev_did);
                                     }
                                 }
                                 println!("[iommu] VT-d slice11 windows={} live={} first_did={} last_did={}",
@@ -475,15 +629,134 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
                                     windows.get(nwin.saturating_sub(1))
                                         .map(|w| w.did).unwrap_or(0));
                                 // Slice 12: DMA-mapping API proof:
-                                // map phys into driver 4 window,
+                                // map phys into a driver window,
                                 // true non-identity IOVA translate.
+                                // Slice 13: program those leaves
+                                // into that driver's own tree
+                                // (splitting the identity 2 MiB
+                                // leaf, preserving its other
+                                // pages). First non-edu driver:
+                                // edu's tree stays restricted.
                                 let mut mt = iso::DmaMappingTable::new();
-                                let iova = mt.map(&windows, 4,
+                                let mut slice12_idx = 0u32;
+                                for i in 0..inv.count {
+                                    if edu.map(|e| e.0)
+                                        != inv.get(i).map(|d| d.devfn)
+                                    {
+                                        slice12_idx = i;
+                                        break;
+                                    }
+                                }
+                                let slice12_did = windows
+                                    .get(slice12_idx)
+                                    .map(|w| w.did).unwrap_or(did);
+                                let iova = mt.map(&windows, slice12_did,
                                     0x80_0000, 4, true).unwrap_or(0);
-                                println!("[iommu] slice12 dma_map did=4 iova={:#x} phys={:?} other={:?} live={}",
-                                    iova, mt.translate(4, iova + 0x1234, true),
-                                    mt.translate(5, iova, false),
+                                println!("[iommu] slice12 dma_map did={} iova={:#x} phys={:?} other={:?} live={}",
+                                    slice12_did, iova,
+                                    mt.translate(slice12_did, iova + 0x1234, true),
+                                    mt.translate(slice12_did + 1, iova, false),
                                     mt.live_count());
+                                let mut leaves_ok = false;
+                                let mut leaves_frames = 0usize;
+                                if iova != 0 {
+                                    if let Some((tptr, tphys)) =
+                                        driver_tops.get(slice12_idx as usize)
+                                            .copied().flatten()
+                                    {
+                                        // Copy the shared identity
+                                        // PD for the mapping's GiB
+                                        // so the split cannot touch
+                                        // other drivers' trees.
+                                        let gib = (iova >> 30) as usize;
+                                        if gib < 16 {
+                                            if let (Some((pd_ptr, pd_phys)),
+                                                    Some(pt_frame)) =
+                                                (alloc_frame(), alloc_frame())
+                                            {
+                                                let (shared_ptr, _) =
+                                                    leaf_frames[gib].unwrap();
+                                                for i in 0..512usize {
+                                                    let e = unsafe {
+                                                        core::ptr::read_volatile(
+                                                            shared_ptr.add(i))
+                                                    };
+                                                    unsafe {
+                                                        core::ptr::write_volatile(
+                                                            pd_ptr.add(i), e);
+                                                    }
+                                                }
+                                                let top_e = iso::vtd_sl_pte(
+                                                    pd_phys, true, true)
+                                                    .unwrap_or(0);
+                                                unsafe {
+                                                    core::ptr::write_volatile(
+                                                        tptr.add(gib), top_e);
+                                                }
+                                                if let Some((used, walk)) =
+                                                    program_leaves(
+                                                        &[(tptr, tphys),
+                                                          (pd_ptr, pd_phys),
+                                                          pt_frame],
+                                                        2, iova, 0x80_0000,
+                                                        4, true)
+                                                {
+                                                    leaves_frames = used;
+                                                    leaves_ok =
+                                                        walk == Some(0x80_0000);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Edu restricted mapping: one
+                                // buffer page in its window, no
+                                // identity leaves anywhere.
+                                let mut edu_leaves_ok = false;
+                                if let Some((edu_devfn, _)) = edu {
+                                    for i in 0..inv.count {
+                                        if inv.get(i).map(|d| d.devfn)
+                                            == Some(edu_devfn)
+                                        {
+                                            edu_did = windows.get(i)
+                                                .map(|w| w.did)
+                                                .unwrap_or(0);
+                                        }
+                                    }
+                                    edu_buf = alloc_frame();
+                                    edu_sentinel = alloc_frame();
+                                    if let (Some((_, buf_phys)),
+                                            Some((tptr, tphys))) =
+                                        (edu_buf, edu_top)
+                                    {
+                                        if edu_did != 0 {
+                                            edu_iova = mt.map(&windows,
+                                                edu_did, buf_phys, 1, true)
+                                                .unwrap_or(0);
+                                        }
+                                        if edu_iova != 0 {
+                                            if let (Some(pd_frame),
+                                                    Some(pt_frame)) =
+                                                (alloc_frame(), alloc_frame())
+                                            {
+                                                if let Some((_, walk)) =
+                                                    program_leaves(
+                                                        &[(tptr, tphys),
+                                                          pd_frame, pt_frame],
+                                                        1, edu_iova,
+                                                        buf_phys, 1, true)
+                                                {
+                                                    edu_leaves_ok =
+                                                        walk == Some(buf_phys);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                println!("[iommu] slice13 leaves did={} iova={:#x} frames={} walk_ok={} edu_did={} edu_iova={:#x} edu_restricted={} edu_walk_ok={}",
+                                    slice12_did, iova, leaves_frames,
+                                    leaves_ok, edu_did, edu_iova,
+                                    edu.is_some(), edu_leaves_ok);
                             } else {
                                 let _ = assign.assign(0, 0xF8, 3, 1);
                                 let _ = assign.note_mapping(0, 0xF8);
@@ -500,11 +773,188 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
                                 platform::dmar_include_all(), !complete) {
                                 Ok(proof) => {
                                     let enabled = unsafe { iso::vtd_enable_translation_proven(base_virt, &proof, 100_000) };
+                                    // Slice 13 live fault test via
+                                    // the QEMU edu DMA engine:
+                                    // inside-window read+write must
+                                    // succeed with the pattern
+                                    // intact; a write to the
+                                    // sentinel's identity address
+                                    // (unmapped in edu's restricted
+                                    // tree) must fault in VT-d and
+                                    // leave the sentinel untouched.
+                                    // Absent edu (real hardware):
+                                    // skipped, labelled.
+                                    let mut test_pass = true;
+                                    if enabled {
+                                        if let (Some((edu_devfn, bar0)),
+                                                Some((buf_ptr, _)),
+                                                Some((sen_ptr, sen_phys))) =
+                                            (edu, edu_buf, edu_sentinel)
+                                        {
+                                            if edu_iova != 0 {
+                                                test_pass = false;
+                                                let bar = (bar0 & !0xFu32) as u64;
+                                                if bar != 0 && bar < 0x1_0000_0000 {
+                                                    // MEM + bus-master on.
+                                                    let cmd = drivers::pci::read_config16(
+                                                        0, edu_devfn >> 3,
+                                                        edu_devfn & 7, 0x04);
+                                                    drivers::pci::write_config16(
+                                                        0, edu_devfn >> 3,
+                                                        edu_devfn & 7, 0x04,
+                                                        cmd | 0x6);
+                                                    let mmio = bar.wrapping_add(
+                                                        0xFFFF_8000_0000_0000);
+                                                    let edu_dma = |src: u64,
+                                                                   dst: u64,
+                                                                   to_ram: bool|
+                                                        -> bool
+                                                    {
+                                                        unsafe {
+                                                            core::ptr::write_volatile(
+                                                                (mmio + 0x80) as *mut u64, src);
+                                                            core::ptr::write_volatile(
+                                                                (mmio + 0x88) as *mut u64, dst);
+                                                            core::ptr::write_volatile(
+                                                                (mmio + 0x90) as *mut u64, 64);
+                                                            core::ptr::write_volatile(
+                                                                (mmio + 0x98) as *mut u64,
+                                                                if to_ram { 3 } else { 1 });
+                                                        }
+                                                        // Bounded poll:
+                                                        // edu DMA completes
+                                                        // on a device timer.
+                                                        for _ in 0..50_000_000u64 {
+                                                            let c = unsafe {
+                                                                core::ptr::read_volatile(
+                                                                    (mmio + 0x98) as *const u64)
+                                                            };
+                                                            if c & 1 == 0 {
+                                                                return true;
+                                                            }
+                                                            core::hint::spin_loop();
+                                                        }
+                                                        false
+                                                    };
+                                                    // Pattern in buffer.
+                                                    for i in 0..64usize {
+                                                        unsafe {
+                                                            core::ptr::write_volatile(
+                                                                (buf_ptr as *mut u8).add(i),
+                                                                0xA0u8.wrapping_add(i as u8));
+                                                            core::ptr::write_volatile(
+                                                                (sen_ptr as *mut u8).add(i),
+                                                                0x5Au8);
+                                                        }
+                                                    }
+                                                    // Inside: RAM -> edu
+                                                    // (device reads the
+                                                    // mapped window).
+                                                    let in_read = edu_dma(
+                                                        edu_iova, 0x4_0000, false);
+                                                    for i in 0..64usize {
+                                                        unsafe {
+                                                            core::ptr::write_volatile(
+                                                                (buf_ptr as *mut u8).add(i), 0);
+                                                        }
+                                                    }
+                                                    // Inside: edu -> RAM
+                                                    // (device writes the
+                                                    // mapped window).
+                                                    let in_write = edu_dma(
+                                                        0x4_0000, edu_iova, true);
+                                                    let mut pattern_ok = in_read && in_write;
+                                                    for i in 0..64usize {
+                                                        let v = unsafe {
+                                                            core::ptr::read_volatile(
+                                                                (buf_ptr as *const u8).add(i))
+                                                        };
+                                                        if v != 0xA0u8.wrapping_add(i as u8) {
+                                                            pattern_ok = false;
+                                                        }
+                                                    }
+                                                    let fault_before = unsafe {
+                                                        iso::vtd_read_fault(base_virt, probe.cap)
+                                                    };
+                                                    // Outside: write to
+                                                    // the sentinel via
+                                                    // its identity
+                                                    // address. Restricted
+                                                    // tree has no such
+                                                    // leaf: must fault.
+                                                    let out_done = edu_dma(
+                                                        0x4_0000, sen_phys, true);
+                                                    // Fault recording
+                                                    // may lag the DMA
+                                                    // completion signal:
+                                                    // bounded poll.
+                                                    let mut fault = unsafe {
+                                                        iso::vtd_read_fault(base_virt, probe.cap)
+                                                    };
+                                                    for _ in 0..20_000_000u64 {
+                                                        if fault.present {
+                                                            break;
+                                                        }
+                                                        core::hint::spin_loop();
+                                                        fault = unsafe {
+                                                            iso::vtd_read_fault(base_virt, probe.cap)
+                                                        };
+                                                    }
+                                                    let fsts_raw = unsafe {
+                                                        core::ptr::read_volatile(
+                                                            (base_virt + iso::vtd::FSTS) as *const u32)
+                                                    };
+                                                    let mut sentinel_ok = true;
+                                                    for i in 0..64usize {
+                                                        let v = unsafe {
+                                                            core::ptr::read_volatile(
+                                                                (sen_ptr as *const u8).add(i))
+                                                        };
+                                                        if v != 0x5A {
+                                                            sentinel_ok = false;
+                                                        }
+                                                    }
+                                                    let cleared = unsafe {
+                                                        iso::vtd_clear_faults(base_virt, probe.cap)
+                                                    };
+                                                    test_pass = pattern_ok
+                                                        && !fault_before.present
+                                                        && out_done
+                                                        && fault.present
+                                                        && fault.write
+                                                        && fault.source_id
+                                                            == edu_devfn as u16
+                                                        && fault.iova
+                                                            == sen_phys & !0xFFF
+                                                        && sentinel_ok
+                                                        && cleared;
+                                                    println!("[iommu] slice13 dma_fault_test {} inside_read={} inside_write={} pattern_ok={} fault_before={} outside_done={} fault_present={} fault_write={} fault_reason={} fault_sid={:#x} fault_iova={:#x} sentinel_ok={} faults_cleared={} sen_phys={:#x} fsts={:#x}",
+                                                        if test_pass { "PASS" } else { "FAIL" },
+                                                        in_read, in_write, pattern_ok,
+                                                        fault_before.present, out_done,
+                                                        fault.present, fault.write,
+                                                        fault.reason, fault.source_id,
+                                                        fault.iova, sentinel_ok, cleared,
+                                                        sen_phys, fsts_raw);
+                                                } else {
+                                                    println!("[iommu] slice13 dma_fault_test FAIL edu bar={:#x} unusable", bar);
+                                                }
+                                            } else {
+                                                println!("[iommu] slice13 dma_fault_test FAIL edu present but no mapping");
+                                            }
+                                        } else {
+                                            println!("[iommu] slice13 dma_fault_test SKIP no edu DMA test device (real hardware path: leaves programmed, fault test QEMU-only)");
+                                        }
+                                    }
                                     let after = iso::probe_vtd_mmio(base_virt);
                                     let fault = unsafe { iso::vtd_read_fault(base_virt, probe.cap) };
-                                    let decision = if complete && enabled {
+                                    let decision = if complete && enabled && test_pass {
                                         iso::vtd_permanent_decision(inv.count, assigned, mappings,
                                             if fault.present { 1 } else { 0 }, 16)
+                                    } else if complete && enabled {
+                                        // Deliberate-fault test failed:
+                                        // do not keep translation on.
+                                        iso::VtdPermanent::RollbackFaultStorm
                                     } else { iso::VtdPermanent::RollbackUnassigned };
                                     let mut flog = iso::DmaFaultLog::new();
                                     let faction = flog.on_fault(fault.present, fault.source_id, fault.reason,
@@ -1282,6 +1732,14 @@ fn desktop_event_loop() {
             platform::accessibility::idle_unload_poll();
             desktop::ui::poll_accessibility();
             platform::backup::tick();
+            desktop::ui::poll_power();
+            if platform::power_take_sleep_request() {
+                // Auto-sleep / critical-battery sleep: run the
+                // same S3 path as the explicit command (resume
+                // re-init lives there).
+                println!("[power] suspending by policy");
+                process_platform_command("power suspend");
+            }
             bundle2::poll();
             for (wx, wy, dy) in bundle2::touch::take_wheel() {
                 desktop::ui::handle_wheel(wx, wy, dy);
@@ -1702,10 +2160,13 @@ fn kernel_main() -> ! {
                 // login screen too, not only on the desktop.
                 scheduler::tick();
             platform::backup::tick();
+            platform::accessibility::announce_poll();
+            platform::power_poll();
                 bundle2::poll();
             }
 
             if let Some(c) = key_opt {
+                platform::power_note_activity();
                 // If login screen is visible, route input to it
                 if login_screen::is_visible() {
                     match login_screen::handle_key(c) {
@@ -2025,6 +2486,8 @@ fn run_ping(host: &str) {
 
 /// Stage 75 platform shell commands. Returns true when handled.
 fn process_platform_command(cmd_str: &str) -> bool {
+    use alloc::string::ToString;
+    use alloc::vec::Vec;
     use platform::{KeyboardLayout, Locale};
     let mut parts = cmd_str.splitn(2, ' ');
     let verb = parts.next().unwrap_or("");
@@ -2032,6 +2495,63 @@ fn process_platform_command(cmd_str: &str) -> bool {
     match verb {
         "platformtest" => {
             platform::selftest();
+            true
+        }
+        "fonts" => {
+            // fonts | fonts rescan -- per-user ~/Fonts
+            // registry plus the read-only system faces,
+            // in fallback order (user -> system).
+            use crate::drivers::vesa::ttf;
+            if rest == "rescan" {
+                match users::current_user() {
+                    Some(user) => {
+                        let scan = ttf::scan_user_fonts(&user.home_directory);
+                        println!("fonts: {} user font(s) from {} ({} rejected)",
+                            scan.loaded.len(), scan.dir, scan.rejected.len());
+                        for (name, reason) in &scan.rejected {
+                            println!("  rejected {}: {}", name, reason);
+                        }
+                    }
+                    None => println!("fonts: log in first (fonts are per-user, in ~/Fonts)"),
+                }
+            } else if rest.is_empty() || rest == "list" {
+                match ttf::user_font_dir() {
+                    Some(dir) => println!("fonts folder: {} (writable; copy .ttf/.otf in, then: fonts rescan)", dir),
+                    None => println!("fonts folder: ~/Fonts (created on login)"),
+                }
+                for font in ttf::font_inventory() {
+                    println!("  {} [{}] {} glyphs, {}, {} bytes, {}",
+                        font.family, font.source.label(), font.glyphs,
+                        if font.cff { "CFF" } else { "glyf" },
+                        font.bytes, font.path);
+                }
+                println!("system fonts are read-only (embedded + /fonts pack); user fonts win where they cover a glyph");
+            } else {
+                println!("Usage: fonts | fonts rescan");
+            }
+            true
+        }
+        "smp" => {
+            // smp | smp bringup | smp gemvtest (bringup only
+            // does anything in an smp-ap build; default build
+            // reports disabled and gemvtest runs single-core)
+            if rest == "bringup" {
+                println!("[smp] bringup outcome: {:?}", smp::bring_up_aps());
+            } else if rest == "gemvtest" {
+                let (bit_exact, workers, ap_rows, single_ms, pool_ms) =
+                    crate::ai::matmul::pool_selftest(4096, 256);
+                let (dispatches, pool_ap_rows, fallbacks) =
+                    crate::ai::matmul::pool_stats();
+                println!("[smp] gemvtest rows=4096 cols=256 iters=20 bit_exact={} workers={} ap_rows={} single_ms={} pool_ms={} online={} pool_dispatches={} pool_ap_rows={} pool_fallbacks={}",
+                    bit_exact, workers, ap_rows, single_ms, pool_ms,
+                    smp::online_count(), dispatches, pool_ap_rows,
+                    fallbacks);
+            }
+            smp::report();
+            true
+        }
+        "smptest" => {
+            smp::selftest();
             true
         }
         "fontpack" => {
@@ -2150,6 +2670,9 @@ fn process_platform_command(cmd_str: &str) -> bool {
             match rest {
                 "contrast on" => platform::set_high_contrast(true),
                 "contrast off" => platform::set_high_contrast(false),
+                r if r.starts_with("contrast ") => {
+                    platform::accessibility::handle_command(r);
+                }
                 "text 1" => {
                     platform::set_text_scale(1);
                     crate::browser::relayout();
@@ -2198,7 +2721,7 @@ fn process_platform_command(cmd_str: &str) -> bool {
                         // state: synthesise + play, report status.
                         println!("[reader] {}", crate::drivers::audio::say_text(text));
                     } else {
-                        println!("Usage: a11y contrast on|off | text 1|2 | reader on|off | voice piper|formant | next|activate|read|speak <text> | listen off|ptt|wake|now | wake phrase <words>|enrol | gguf on|off|load|unload | models | sticky|switch|visual|braille on|off | slow|dwell <ms> | magnifier 1-4 | cursor 1-3 | motion reduced|full | status|test");
+                        println!("Usage: a11y contrast on|off|normal|high-dark|high-light|inverted | queue [clear] | announce [polite|alert] <text> | text 1|2 | reader on|off | voice piper|formant | next|activate|read|speak <text> | listen off|ptt|wake|now | wake phrase <words>|enrol | gguf on|off|load|unload | models | sticky|switch|visual|braille on|off | slow|dwell <ms> | magnifier 1|1.5|2|2.5|3|3.5|4 | cursor 1-3 | motion reduced|full | status|test");
                     }
                 }
             }
@@ -2362,8 +2885,18 @@ fn process_platform_command(cmd_str: &str) -> bool {
             }
             true
         }
+        "screenlock" => {
+            // screenlock [status | lock | timeout <seconds>]
+            if let Some(user) = platform::screenlock_handle_command(rest) {
+                login_screen::show_unlock(&user);
+            }
+            true
+        }
         "power" => {
-            if rest == "suspend" {
+            if platform::power_handle_command(rest) {
+                return true;
+            }
+            if rest == "suspend" || platform::power_take_sleep_request() {
             // Stage 77 ACPI S3. On resume, interrupts are off
             // and segments are the trampoline's: reload GDT,
             // IDT/PIC, PIT, PS/2, serial, redraw, then sti.
@@ -2416,6 +2949,7 @@ fn process_platform_command(cmd_str: &str) -> bool {
                 acpi.acpi_enable,
                 acpi.sci_en
             );
+            println!("power: {}", platform::power_status_line());
             println!("power: S3 suspend via 'power suspend' (Stage 77 wake trampoline + device re-init; USB/net/audio not re-initialised on resume)");
             println!("power: thermal {}", platform::thermal_report());
             println!("power: {}", platform::bundle1::idle_report(
@@ -2462,38 +2996,108 @@ fn process_platform_command(cmd_str: &str) -> bool {
             true
         }
         "print" => {
-            let mut args = rest.split_whitespace();
-            let (Some(path), Some(ip_str)) = (args.next(), args.next()) else {
-                println!("Usage: print <path> <printer-ip> [port]");
-                return true;
+            // print <path> <ip> [port] [--copies N] [--sides KW]
+            //       [--media KW] [--mono]
+            // print attrs|jobs <ip> [port]
+            // print cancel <ip> <job-id> [port]
+            // print validate <ip> [format]
+            let args: Vec<&str> = rest.split_whitespace().collect();
+            let parse_ip = |ip_str: &str| -> Option<[u8; 4]> {
+                let mut ip = [0u8; 4];
+                let mut n = 0;
+                for part in ip_str.split('.') {
+                    if n >= 4 {
+                        return None;
+                    }
+                    ip[n] = part.parse().ok()?;
+                    n += 1;
+                }
+                if n == 4 { Some(ip) } else { None }
             };
-            let port: u16 = args.next().and_then(|p| p.parse().ok()).unwrap_or(platform::IPP_PORT);
-            let mut ip = [0u8; 4];
-            let mut ok = true;
-            for (i, part) in ip_str.split('.').enumerate() {
-                if i >= 4 {
-                    ok = false;
-                    break;
-                }
-                match part.parse::<u8>() {
-                    Ok(v) => ip[i] = v,
-                    Err(_) => ok = false,
-                }
-            }
-            if !ok {
-                println!("print: bad IP '{}'", ip_str);
-                return true;
-            }
-            match crate::fs::boot_disk::read_file(path) {
-                Some(data) => {
-                    let format = if data.starts_with(b"%PDF-") {
-                        "application/pdf"
-                    } else {
-                        "text/plain"
+            match args.first().copied() {
+                Some("attrs") | Some("jobs") => {
+                    let Some(ip) = args.get(1).and_then(|s| parse_ip(s)) else {
+                        println!("Usage: print attrs|jobs <printer-ip> [port]");
+                        return true;
                     };
-                    println!("{}", platform::print_document(ip, port, path, format, &data));
+                    let port: u16 = args.get(2).and_then(|p| p.parse().ok()).unwrap_or(platform::IPP_PORT);
+                    if args[0] == "attrs" {
+                        println!("{}", platform::ipp_printer_attributes(ip, port));
+                    } else {
+                        println!("{}", platform::ipp_get_jobs(ip, port));
+                    }
                 }
-                None => println!("print: cannot read {}", path),
+                Some("cancel") => {
+                    let (Some(ip), Some(job_id)) = (
+                        args.get(1).and_then(|s| parse_ip(s)),
+                        args.get(2).and_then(|s| s.parse::<i32>().ok()),
+                    ) else {
+                        println!("Usage: print cancel <printer-ip> <job-id> [port]");
+                        return true;
+                    };
+                    let port: u16 = args.get(3).and_then(|p| p.parse().ok()).unwrap_or(platform::IPP_PORT);
+                    println!("{}", platform::ipp_cancel_job(ip, port, job_id));
+                }
+                Some("validate") => {
+                    let Some(ip) = args.get(1).and_then(|s| parse_ip(s)) else {
+                        println!("Usage: print validate <printer-ip> [format]");
+                        return true;
+                    };
+                    let format = args.get(2).copied().unwrap_or("application/pdf");
+                    println!("{}", platform::ipp_validate_job(ip, platform::IPP_PORT, format));
+                }
+                Some(path) => {
+                    let Some(ip) = args.get(1).and_then(|s| parse_ip(s)) else {
+                        println!("Usage: print <path> <printer-ip> [port] [--copies N] [--sides KW] [--media KW] [--mono]");
+                        return true;
+                    };
+                    let mut port = platform::IPP_PORT;
+                    let mut options = platform::ipp::JobOptions::default();
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i] {
+                            "--copies" if i + 1 < args.len() => {
+                                options.copies = args[i + 1].parse().ok();
+                                i += 2;
+                            }
+                            "--sides" if i + 1 < args.len() => {
+                                options.sides = Some(args[i + 1].to_string());
+                                i += 2;
+                            }
+                            "--media" if i + 1 < args.len() => {
+                                options.media = Some(args[i + 1].to_string());
+                                i += 2;
+                            }
+                            "--mono" => {
+                                options.color_mode = Some("monochrome".to_string());
+                                i += 1;
+                            }
+                            other => {
+                                if let Ok(p) = other.parse::<u16>() {
+                                    port = p;
+                                }
+                                i += 1;
+                            }
+                        }
+                    }
+                    match crate::fs::boot_disk::read_file(path) {
+                        Some(data) => {
+                            let format = if data.starts_with(b"%PDF-") {
+                                "application/pdf"
+                            } else {
+                                "text/plain"
+                            };
+                            println!(
+                                "{}",
+                                platform::print_document_with_options(
+                                    ip, port, path, format, &data, &options
+                                )
+                            );
+                        }
+                        None => println!("print: cannot read {}", path),
+                    }
+                }
+                None => println!("Usage: print <path> <printer-ip> [port] | print attrs|jobs|cancel|validate ..."),
             }
             true
         }
@@ -2504,8 +3108,9 @@ fn process_platform_command(cmd_str: &str) -> bool {
             }
             for job in jobs {
                 println!(
-                    "  job {} {} {} {} bytes {}",
-                    job.id, job.name, job.format, job.bytes, job.state
+                    "  job {} {} {} {} bytes {}{}",
+                    job.id, job.name, job.format, job.bytes, job.state,
+                    job.printer_job_id.map(|j| alloc::format!(" (printer job-id {})", j)).unwrap_or_default()
                 );
             }
             true
@@ -2810,6 +3415,11 @@ fn process_command(cmd: &[u8]) {
     }
     if cmd_str == "maps" || cmd_str.starts_with("maps ") {
         platform::bundle1::handle_maps_command(cmd_str.strip_prefix("maps").unwrap_or("").trim());
+        return;
+    }
+    if cmd_str == "syswebapp" || cmd_str.starts_with("syswebapp ") {
+        platform::system_webapp::handle_command(
+            cmd_str.strip_prefix("syswebapp").unwrap_or("").trim());
         return;
     }
     if cmd_str == "backup" || cmd_str.starts_with("backup ") {
@@ -3231,12 +3841,12 @@ fn process_command(cmd: &[u8]) {
                     }
                 }
                 Err(crate::fs::FsError::InvalidArgument) => {
-                    println!("mkdir failed: {} (names are 8.3)", path)
+                    println!("mkdir failed: {} (invalid name)", path)
                 }
                 Err(crate::fs::FsError::AlreadyExists) => {
                     println!("mkdir: {}: File exists", path)
                 }
-                Err(e) => println!("mkdir failed: {:?} (names are 8.3)", e),
+                Err(e) => println!("mkdir failed: {:?}", e),
             }
         }
         return;
@@ -3323,6 +3933,11 @@ fn process_command(cmd: &[u8]) {
                 match users::login(username, password) {
                     Some(session_id) => {
                         println!("Logged in as {} (session {})", username, session_id);
+                        // Per-user ~/Fonts, as on desktop login.
+                        if let Some(user) = users::current_user() {
+                            crate::drivers::vesa::ttf::scan_user_fonts(
+                                &user.home_directory);
+                        }
                         // Enter the desktop, like a successful on-screen
                         // login (same pattern as the `show` command).
                         desktop::ui::show();
@@ -3434,11 +4049,13 @@ fn process_command(cmd: &[u8]) {
             println!("  bluetooth  - A2DP: bluetooth [status|scan|connect|tone|play|pause|test]");
             println!("  usb        - USB status; usb msc|msc test|bt|webcam [capture]");
             println!("  platformtest - Stage 75 platform self-test");
+            println!("  smp        - CPU enumeration/per-CPU state; smp bringup (smp-ap builds only), smp gemvtest, smptest self-test");
             println!("  wifi       - BCM43455 proving assessment (no radio claimed)");
             println!("  privacy    - Mic mute / wake-word switch: privacy [mic on|off|wake on|off]");
             println!("  sync       - CalDAV/IMAP local sync: sync caldav|imap|status");
             println!("  maps       - Offline OSM tiles: maps [info|tile <lat> <lon> <zoom>]");
             println!("  backup     - Encrypted backup: backup create|list|verify|restore|status|schedule (see docs/BACKUP.md)");
+            println!("  syswebapp  - System webapps: syswebapp status|test (Settings signed bundle)");
             println!("  permissions - App permissions: permissions [list|prompts|approve <id> once|while|always|deny|grant|revoke|clear-data|check]");
             println!("  bundle1test - Bundle 1 fixture self-test");
             bundle2::help_lines();

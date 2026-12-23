@@ -54,6 +54,11 @@ def cmd_sign(args):
     priv = ota.read_priv(args.priv)
     with open(args.catalog, "rb") as f:
         data = f.read()
+    first = next((ln.strip() for ln in data.splitlines() if ln.strip()), b"")
+    if not first.startswith(b"#version="):
+        print("WARNING: catalog has no first-line #version=N; the kernel "
+              "refuses an unversioned signed catalog once any signed "
+              "version has been seen (anti-rollback). Add #version=N.")
     r, s = ota.sign(priv, catalog_digest(data))
     with open(args.sig, "w") as f:
         f.write(r.to_bytes(32, "big").hex() + s.to_bytes(32, "big").hex() + "\n")

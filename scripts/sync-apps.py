@@ -51,8 +51,64 @@ def main():
                 if os.path.basename(f) in EXCLUDE:
                     print("excluded", sub + "/" + os.path.basename(f))
                     continue
+                if os.path.basename(f) == "settings.html":
+                    # Signed Settings system webapp (1.1 slice
+                    # B): never overwrite the bundle from the
+                    # apps repo; edit + re-sign in LenaOS.
+                    print("kept signed system webapp", sub + "/settings.html")
+                    continue
                 shutil.copy2(f, dst); n += 1
                 print("vendored", sub + "/" + os.path.basename(f))
+    # Composer lives in its own folder in the apps repo
+    # (composer/index.html + composer.js, a module script).
+    # Vendored single-file like every other app: the module
+    # is inlined so the shipped page needs no subresource
+    # fetch (a root-injected COMPOSER.HTM + COMPOSER.JS pair
+    # was permission-blocked in the guest, 22 Dec 2026).
+    comp_src = os.path.join(SRC, "composer")
+    if os.path.isdir(comp_src):
+        html = open(os.path.join(comp_src, "index.html")).read()
+        js = open(os.path.join(comp_src, "composer.js")).read()
+        assert "</script" not in js.lower(), "composer.js cannot inline"
+        tag = '<script type="module" src="./composer.js"></script>'
+        assert tag in html, "composer module tag not found"
+        # One GUID header per vendored file: drop the JS
+        # copy (same GUID as index.html) and mark the HTML
+        # header mirrored=no -- Composer is a LenaOS 1.1
+        # component, not mirrored in LenaOS/Rattle.
+        js = "\n".join(
+            line for line in js.splitlines()
+            if "LENAOS-LINK:" not in line) + "\n"
+        if "mirrored=no" not in html:
+            html = html.replace(
+                "area=chord-first-composer -->",
+                "area=chord-first-composer mirrored=no -->", 1)
+        html = html.replace(
+            tag, '<script type="module">\n' + js + "\n</script>")
+        dst = os.path.join(REPO, "system", "apps")
+        with open(os.path.join(dst, "composer.html"), "w") as f:
+            f.write(html)
+        n += 1
+        print("vendored apps/composer.html (composer.js inlined)")
+        # Manifest: start_url follows the vendored name.
+        import json
+        man = json.load(open(os.path.join(
+            comp_src, "composer.manifest.json")))
+        man["start_url"] = "./composer.html"
+        with open(os.path.join(dst, "composer.manifest.json"), "w") as f:
+            json.dump(man, f, indent=2)
+            f.write("\n")
+        n += 1
+        print("vendored apps/composer.manifest.json")
+        # Service worker: cache the single file, not the pair.
+        sw = open(os.path.join(comp_src, "composer-sw.js")).read()
+        sw = sw.replace(
+            "['./index.html', './composer.js', './composer.manifest.json']",
+            "['./composer.html', './composer.manifest.json']")
+        with open(os.path.join(dst, "composer-sw.js"), "w") as f:
+            f.write(sw)
+        n += 1
+        print("vendored apps/composer-sw.js")
     # App store: catalog + searchable page + the 10 launch apps,
     # under 8.3 names so the FAT image / kernel catalog agree.
     store_src = os.path.join(SRC, "store")

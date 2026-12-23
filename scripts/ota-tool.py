@@ -130,6 +130,57 @@ def read_pub(path):
     return (int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big"))
 
 
+# Manifest rules mirrored from the kernel verifier
+# (kernel/src/common/ota/mod.rs valid_update_path +
+# PROTECTED + duplicate/backup-collision checks, slice D):
+# the tool must not build packages the kernel refuses.
+PROTECTED = {
+    "/SETUP.TXT", "/USERS.TXT", "/OTAKEY.TXT", "/OTASTATE.TXT",
+    "/STOREKEY.TXT", "/STOREVER.TXT", "/APPKEY.TXT", "/APPPERM.TXT",
+    "/WG.TXT", "/VNC.TXT", "/SMB.TXT", "/DRIVE.TXT", "/FACEPIN.TXT",
+    "/SETTINGS.CFG", "/DISPLAY.CFG", "/BUNDLE2.TXT", "/COOKIES.TXT",
+    "/WEBSTOR.TXT", "/VAULT.IMG", "/BACKUP.BIN", "/JOBS.TXT", "/JOBS.LOG",
+}
+
+
+def backup_path(path):
+    stem, dot, ext = path.rpartition(".")
+    if dot and "/" not in ext:
+        return stem + ".BAK"
+    return path + ".BAK"
+
+
+def valid_update_path(path):
+    if not path.startswith("/") or len(path) > 64 or ".." in path:
+        return False
+    if path in PROTECTED or path.endswith(".BAK"):
+        return False
+    for comp in path[1:].split("/"):
+        name, dot, ext = comp.partition(".")
+        if not name or len(name) > 8:
+            return False
+        if not all(c.isupper() or c.isdigit() or c in "_-" for c in name):
+            return False
+        if dot and (not ext or len(ext) > 3 or
+                    not all(c.isupper() or c.isdigit() or c in "_-" for c in ext)):
+            return False
+    return True
+
+
+def check_entries(paths):
+    seen = set()
+    backups = set()
+    for path in paths:
+        if not valid_update_path(path):
+            raise ValueError(f"refusing update path {path} (not 8.3, or protected)")
+        if path in seen:
+            raise ValueError(f"duplicate entry path {path} in package")
+        seen.add(path)
+        bak = backup_path(path)
+        if bak in backups:
+            raise ValueError(f"entry {path} collides on backup slot {bak}")
+        backups.add(bak)
+
 def cmd_keygen(args):
     priv = secrets.randbelow(N - 1) + 1
     qx, qy = scalar_mul(priv)
@@ -152,6 +203,7 @@ def cmd_pack(args):
             data = f.read()
         entries.append((path, data))
         print(f"  {path}: {len(data)} bytes from {local}")
+    check_entries([path for path, _ in entries])
     out = bytearray()
     out += b"LENAOTA1"
     out += struct.pack("<II", args.version, len(entries))
@@ -180,6 +232,7 @@ def cmd_verify(args):
     signed, sig = data[:-64], data[-64:]
     pos = 16
     ok = True
+    paths = []
     for _ in range(count):
         (plen,) = struct.unpack("<H", signed[pos:pos + 2])
         pos += 2
@@ -191,11 +244,17 @@ def cmd_verify(args):
         pos += 32
         body = signed[pos:pos + size]
         pos += size
+        paths.append(path)
         good = hashlib.sha256(body).digest() == want
         ok = ok and good
         print(f"  {path}: {size} bytes, sha256 {'OK' if good else 'MISMATCH'}")
     if pos != len(signed):
         print(f"REJECTED: {len(signed) - pos} trailing bytes")
+        return 1
+    try:
+        check_entries(paths)
+    except ValueError as e:
+        print(f"REJECTED: {e}")
         return 1
     r = int.from_bytes(sig[:32], "big")
     s = int.from_bytes(sig[32:], "big")

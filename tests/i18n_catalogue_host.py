@@ -60,8 +60,10 @@ check("snippet OS-language priority", "lenaos-lang-os" in snippet)
 
 block = re.compile(r"<!-- LenaOS language support:.*?\n</script>\n?", re.S)
 for sub in ("apps", "games"):
+    # settings.html: signed Settings system webapp, excluded
+    # from the snippet by design (see scripts/gen_i18n.py).
     files = sorted(f for f in os.listdir(os.path.join(REPO, "system", sub))
-                   if f.endswith(".html"))
+                   if f.endswith(".html") and f != "settings.html")
     current = 0
     for f in files:
         text = open(os.path.join(REPO, "system", sub, f)).read()
