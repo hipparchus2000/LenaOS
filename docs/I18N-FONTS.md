@@ -40,7 +40,36 @@ support in their HTML file.*
   (64 MiB cap), takes precedence where it has a glyph;
   serial `fontpack` reports status/coverage, `fontpack load
   <path>` installs one live. The huge font is deliberately
-  not committed to the repo.
+  not committed to the repo. `/fonts` is the read-only
+  system font directory: a normal user cannot write it
+  (boot-disk write policy), and the embedded faces are
+  read-only by construction.
+- **User fonts folder:** `~/Fonts` (`/home/<user>/Fonts`),
+  created on login and scanned then, on serial `login`,
+  and on demand (Settings → Advanced → Fonts → Rescan,
+  serial `fonts` / `fonts rescan`). TTF/OTF/TTC faces
+  register by `name`-table family (typographic family
+  preferred, filename stem when a face has no name
+  table) and lead the fallback chain — user → system
+  pack → embedded subsets — so a user face wins where
+  it covers a glyph and system faces cover the rest;
+  `family_*` resolution matches named families first.
+  Settings → Advanced lists every registered face with
+  source, glyph count and path. Security caps: 32
+  faces, 32 MiB per file (size checked before the file
+  is read), 64 MiB registered total and 64 MiB of
+  distinct leaked bytes per boot (rescans reuse the
+  leaked copy by content hash); malformed files are
+  rejected individually and reported, non-font files
+  ignored, and a crafted home directory outside
+  `/home/<user>` is refused. Logout clears the
+  registry. Honest limit: small desktop-chrome text
+  keeps the AA atlas metrics, so a user font shows at
+  display sizes (≥24px) and for glyphs the atlas
+  lacks rather than restyling the whole desktop;
+  browser `font-family` names resolve through the
+  registry API but layout/render do not yet pass the
+  family through per run.
 - Honest limits: TTC packs use the first face only (copy a
   single-face .otf for a specific region's glyph variants);
   CFF2/variable and colour fonts not parsed; Type2 seac
@@ -90,6 +119,13 @@ shaping is later work, noted not faked.
   (`system/i18n/lang-snippet.html`) from it, and injects/
   refreshes that snippet in every vendored app and game.
   Edit the catalogue, regenerate, never edit generated files.
+  Per-app behaviour (selector, en→de→fr→en switch and restore,
+  manual-choice persistence across reload, desktop-language
+  following via `navigator.language`) is verified repeatably by
+  `tests/i18n_guest_apps.py` (static snippet coverage 16/16 apps
+  + 15/15 games, plus headless-Chromium legs on representative
+  vendored pages; SKIP is reported if node/chromium are absent).
+  Run it with `tests/i18n_catalogue_host.py` in the 1.1 test run.
 - **Onboarding (Beta 1.01):** first-boot setup starts like a
   normal OS — language first (flag + native-name grid,
   graphical and serial; number, code or native name, Enter
@@ -132,3 +168,12 @@ shaping is later work, noted not faked.
   long help text are likewise still English.
 - Translations are **machine-drafted**; native review welcome.
   Never ship silent MT as if native.
+- **Settings system webapp exception (1.1 slice B):**
+  `system/apps/settings.html` carries no language snippet —
+  it is a signed bundle (snippet injection would break its
+  manifest hash; `scripts/gen_i18n.py` excludes it) and its
+  language is the OS locale it exists to set. Its labels are
+  English for now, stated in docs/SETTINGS.md.
+
+## 1.1 font programme (22 Dec 2026)
+Embedded 25 faces: Noto Sans R/B/I/BI, Serif R/B/I, Mono, CJK UI+kana+Hangul KS2350, Arabic (Forms-A/B), Hebrew, Thai, Georgian, Armenian, Devanagari/Bengali/Tamil/Telugu/Kannada/Malayalam/Gujarati/Gurmukhi/Oriya/Sinhala, monochrome emoji symbols. No Liberation. Full CJK/Hangul/colour emoji via read-only /fonts pack or writable ~/Fonts. Keyboards AR/HE/JA kana/ZH pinyin IME (starter dictionary). Indic shaping is glyph coverage + dotted-circle/ZWJ codepoints; full OpenType shaping (GSUB) not yet.

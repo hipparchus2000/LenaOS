@@ -108,6 +108,9 @@ ota status
 ota verify /UPDATE.PKG
 ota apply /UPDATE.PKG [force]
 ota rollback
+ota selftest
+store verify
+store selftest
 ```
 
 Apply: verify signature + per-file SHA-256 first (nothing written
@@ -119,7 +122,38 @@ when it reaches its main loop. After 2 boots that never come up,
 the bootloader restores `kernel.bak` over `kernel.elf` and marks
 `state=rolled-back` before booting. Version must increase unless
 `force` is given. Protected paths (`SETUP.TXT`, `USERS.TXT`,
-`OTAKEY.TXT`, `OTASTATE.TXT`) can never be overwritten by a package.
+`OTAKEY.TXT`, `OTASTATE.TXT`, plus the store/app trust roots
+`STOREKEY.TXT`, `STOREVER.TXT`, `APPKEY.TXT`, `APPPERM.TXT`) can
+never be overwritten by a package; neither can a `.BAK` backup
+slot, and duplicate entry paths are refused — a validly signed
+package must not be able to clobber its own rollback copy or
+another trust domain's key.
+
+1.1: the A/B model (live files = active slot, `.BAK` siblings =
+backup slot) and its transitions are explicit pure functions in
+the kernel (`boot_decision` / `on_boot_success` / `can_apply`,
+attempt budget 2, saturating counter so a corrupt state file
+rolls back instead of overflowing), mirrored by both
+bootloaders. `verify_package_bytes` is the in-memory manifest
+verifier with the same rules as the streaming verifier.
+`ota selftest` / `store selftest` (also in `platformtest`) cover
+bad signature, tampering, truncation, protected/duplicate
+targets, the boot-counter rollback sequence, catalog
+anti-rollback and the store install gate with ephemeral keys;
+`tests/ota_store_host.py` covers the host tools the same way.
+
+App store curation signing: with `/STOREKEY.TXT` provisioned,
+`/STORE/CATALOG.TXT` must verify against `/STORE/CATALOG.SIG`
+(ECDSA P-256, separate key from OTA) or listing/install refuses.
+Always sign a catalog whose first line is `#version=N`
+(`store-sign.py` warns otherwise): the version is anti-rollback
+checked against `/STOREVER.TXT`, and once a signed version has
+been seen an unversioned signed catalog is refused as a
+downgrade bypass. Catalogs with duplicate app ids/files or a
+misplaced `#version` are refused as ambiguous even when signed.
+Install additionally requires the app file to match the
+catalog's pinned SHA-256 and explicit approval for any newly
+added dangerous permission.
 
 Streaming (Stage 76): the package is never held in heap.
 Verification is one sequential pass in 64 KiB chunks (package and

@@ -64,3 +64,58 @@ DHCP state.
 Test: `python3 tests/settings_jobs.py` (schedule parsing,
 accelerated firing, run-now/edit/delete, Settings screenshot,
 persistence across reboot, platformtest regression).
+
+## Settings system webapp (1.1 slice B)
+
+Settings is the first real **system webapp**: a read-only,
+signed, bundled page (`/APPS/settings.html` +
+`settings.manifest.txt` + `settings.manifest.sig` on the
+boot disk, `/APPS` being a protected system path). The
+dock Settings icon and the Apps launcher open it; the
+native Settings window remains for Jobs, Bluetooth,
+wallpaper and face+PIN (Apps launcher: "Jobs & more", or
+serial `launch settings`) until those move.
+
+Trust model (`kernel/src/common/platform/system_webapp.rs`):
+
+- The manifest (name/id/version/entry/caps/entry SHA-256)
+  is ECDSA P-256 signed; the public key is compiled into
+  the kernel, the private key stays off-device and out of
+  the repo (`scripts/sign-system-webapp.py` keygen/sign/
+  verify — re-sign after any edit to `settings.html`).
+- Identity is never the page's say-so: permissions
+  resolves `org.lenaos.settings` only when the loaded
+  bytes hash to the signed manifest pin at the exact
+  bundled path. A copy elsewhere or a tampered page is
+  quarantined to the sideloaded tier.
+- The JS bridge `lenaosSettings` (`get`/`set`/`action`,
+  string values, errors throw) is injected only for that
+  principal. Every call goes through the folder-model
+  capability broker: reads need `settings.read`; writes
+  need `settings.write`, an admin session, and user
+  confirmation — a real click/key activation in the page
+  within the last 10 s, so load-time or timer writes are
+  refused. There is no raw-filesystem or shell intent.
+- Keys are a fixed registry over the real backends:
+  locale, keyboard layout, contrast theme, text scale,
+  screen reader + voice, visual alerts, sticky keys,
+  magnifier, slow/dwell keys, dock labels, mic mute,
+  wake-word arming, online knowledge, screen-lock
+  timeout, the full power policy, fonts list + rescan
+  action, users list (read-only names/role/active —
+  account changes stay in the native User Manager),
+  backup status, power status. Unknown keys and
+  out-of-bound values are refused with the reason; a set
+  returns the value actually stored after normalisation.
+- Serial: `syswebapp status` (bundle verification state),
+  `syswebapp test` (registry/manifest selftest).
+
+Honest limits: page labels are English (no i18n snippet —
+see docs/I18N-FONTS.md); screen-lock timeout is not yet
+persisted across reboots; Paint is still native, the
+next system webapp candidate.
+
+Tests: `tests/settings_webapp_qemu.py` (verified bundle,
+bridge gating, activation rule, persistence host-checked,
+no bridge in other apps/root copies/tampered bundle,
+screenshot), host legs in `tests/slice_b_host_test.rs`.

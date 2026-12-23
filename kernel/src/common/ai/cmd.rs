@@ -40,6 +40,8 @@ pub fn handle_command(rest: &str) {
         Some("run") => cmd_run(rest),
         Some("tooltest") => cmd_tooltest(rest),
         Some("ask") => super::ask::cmd_ask(rest),
+        Some("lenaai") => cmd_lenaai(rest),
+        Some("router") => super::router::cmd_router(rest),
         Some("asktoy") => super::ask::cmd_asktoy(),
         Some("askreset") => super::ask::cmd_askreset(),
         Some("entropy") => super::knowledge::cmd_entropy(rest),
@@ -76,6 +78,8 @@ fn print_usage() {
     crate::println!("[ai]   ai run <model> <table> <max_new> <prompt...> - ChatML generate (greedy)");
     crate::println!("[ai]   ai tooltest <tool_call text...>     - parse+dispatch a tool call (no LLM)");
     crate::println!("[ai]   ai ask <model> <table> <prompt...>  - tool loop (KV-prefix session)");
+    crate::println!("[ai]   ai lenaai [status|test]             - LenaAI JS bridge status / policy selftest");
+    crate::println!("[ai]   ai router [status|discussion|test|on|off|...]  - entropy router test feature (disabled by default)");
     crate::println!("[ai]   ai asktoy                           - scripted tool-loop legs");
     crate::println!("[ai]   ai askreset                         - drop ask session / model cache");
     crate::println!("[ai]   ai entropy [nats]                   - show/set lookup threshold");
@@ -89,6 +93,54 @@ fn print_usage() {
     crate::println!("[ai]   ai piper <model.gguf> <text...>     - Piper VITS speech-out (formant fallback)");
     crate::println!("[ai]   ai pipervoice <model.gguf|off>      - speak ai ask answers with Piper");
     crate::println!("[ai]   ai pipertest                        - Piper phoneme/spline golden legs");
+}
+
+/// `ai lenaai [status|test]` — LenaAI JS bridge (1.1)
+/// diagnostics: model/table presence and caps, or the pure
+/// policy selftest legs (same contract as the host test).
+fn cmd_lenaai(rest: &str) {
+    use super::lenaai;
+    let arg = rest
+        .trim()
+        .strip_prefix("lenaai")
+        .unwrap_or("")
+        .trim();
+    match arg {
+        "" | "status" => {
+            let model = crate::fs::boot_disk::is_file(lenaai::MODEL_PATH);
+            let table = crate::fs::boot_disk::is_file(lenaai::TABLE_PATH);
+            crate::println!(
+                "[lenaai] bridge: capability {} model {} {} table {} {} caps prompt<={} system<={} result<={} rate {}/{}s one-at-a-time no-tools",
+                lenaai::CAPABILITY,
+                lenaai::MODEL_PATH,
+                if model { "present" } else { "absent" },
+                lenaai::TABLE_PATH,
+                if table { "present" } else { "absent" },
+                lenaai::MAX_PROMPT_CHARS,
+                lenaai::MAX_SYSTEM_CHARS,
+                lenaai::MAX_RESULT_CHARS,
+                lenaai::RATE_MAX_CALLS,
+                lenaai::RATE_WINDOW_MS / 1000,
+            );
+            if !model || !table {
+                crate::println!(
+                    "[lenaai] apps will get no-model until both files are on the disk (never a fabricated answer)"
+                );
+            }
+        }
+        "test" => {
+            let (pass, fail) = lenaai::selftest();
+            for name in &fail {
+                crate::println!("[lenaaaitest] FAIL {}", name);
+            }
+            crate::println!(
+                "[lenaaaitest] {}/{} passed",
+                pass,
+                pass + fail.len()
+            );
+        }
+        _ => crate::println!("[ai] Usage: ai lenaai [status|test]"),
+    }
 }
 
 fn parse_usize(s: &str) -> Option<usize> {

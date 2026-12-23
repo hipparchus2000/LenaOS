@@ -18,6 +18,12 @@ use super::dequant::{dequant_dot_xsums, dequant_row, row_bytes};
 use super::math::f16_to_f32;
 use super::stream::{GgufStream, StreamError};
 
+/// GEMV row partition for multi-core inference (1.1 SMP
+/// slice 1): pure, exact-cover, bit-identical results for any
+/// worker count. `gemv` below still runs all rows on the boot
+/// CPU until AP workers land; see `partition` module docs.
+pub use super::partition::{gemv_row_partition, gemv_worker_count};
+
 /// Map a dequant error string to a StreamError, keeping
 /// the round-31 non-finite rejection distinct from a
 /// genuinely unknown tensor type.
@@ -425,6 +431,110 @@ pub fn read_f32_tensor(
     Ok(())
 }
 
+// LENAOS-LINK: 69b56a5a-fcc2-46b0-bf05-5f054ccb21cf component=smp-pool area=smp mirrored=no
+/// Slice 2 inference pool: parallel GEMV over a RAM-cached
+/// tensor. Workers own disjoint row ranges (exact cover, so
+/// `y` is bit-identical to the single-core loop: same
+/// `dequant_dot_xsums` per row, same summation order).
+/// Only the cached path is shareable — a disk-streamed
+/// tensor goes through `&mut GgufStream` + FAT32, which stay
+/// boot-CPU-only. Worker count is bandwidth/work-capped
+/// (`gemv_worker_cap`); with one CPU online, a small matrix,
+/// or an uncached tensor this returns None and the caller
+/// runs the original loop unchanged. On dispatch timeout or
+/// a dequant error it also returns None: the caller
+/// recomputes single-core (job ranges are idempotent, and
+/// the context is leaked in that case so a slow AP never
+/// reads freed memory).
+struct GemvPoolCtx {
+    ty: u32,
+    base: *const u8,
+    rb: usize,
+    x: *const f32,
+    cols: usize,
+    xsums: *const f32,
+    nblocks: usize,
+    y: *mut f32,
+    error: core::sync::atomic::AtomicU32,
+}
+
+extern "C" fn gemv_pool_range(ctx: u64, start: usize, end: usize) {
+    // AP-safe: no alloc, no locks, no console. Reads shared
+    // weights/x/xsums, writes only y[start..end].
+    let c = unsafe { &*(ctx as *const GemvPoolCtx) };
+    let x = unsafe { core::slice::from_raw_parts(c.x, c.cols) };
+    let xsums = unsafe { core::slice::from_raw_parts(c.xsums, c.nblocks) };
+    for r in start..end {
+        let bytes = unsafe {
+            core::slice::from_raw_parts(c.base.add(r * c.rb), c.rb)
+        };
+        match dequant_dot_xsums(c.ty, bytes, x, xsums) {
+            Ok(v) => unsafe { *c.y.add(r) = v },
+            Err(_) => {
+                c.error.store(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+static POOL_DISPATCHES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static POOL_AP_ROWS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+static POOL_FALLBACKS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// (dispatches, rows computed by APs, fallbacks to
+/// single-core after a pooled attempt) since boot.
+pub fn pool_stats() -> (u64, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (POOL_DISPATCHES.load(Relaxed), POOL_AP_ROWS.load(Relaxed),
+     POOL_FALLBACKS.load(Relaxed))
+}
+
+fn gemv_pool(stream: &GgufStream, idx: usize, ty: u32, rb: usize,
+             rows: usize, cols: usize, x: &[f32], xsums: &[f32],
+             y: &mut [f32]) -> Option<()>
+{
+    use core::sync::atomic::Ordering::Relaxed;
+    let online = crate::smp::online_count();
+    let workers = super::partition::gemv_worker_cap(rows, cols, online);
+    if workers < 2 { return None; }
+    let total = rows.checked_mul(rb)?;
+    let bytes = stream.cached_range(idx, 0, total)?;
+    let ctx = alloc::boxed::Box::new(GemvPoolCtx {
+        ty,
+        base: bytes.as_ptr(),
+        rb,
+        x: x.as_ptr(),
+        cols,
+        xsums: xsums.as_ptr(),
+        nblocks: xsums.len(),
+        y: y.as_mut_ptr(),
+        error: core::sync::atomic::AtomicU32::new(0),
+    });
+    crate::drivers::timer::watchdog_kick();
+    // Bounded ack poll. Generous because QEMU TCG APs are
+    // slow and the spinning boot CPU competes for host CPU;
+    // a wedged AP costs one stall, then single-core
+    // recompute, and the next GEMV retries the pool.
+    let outcome = crate::smp::dispatch(
+        crate::smp::JOB_GEMV, rows, workers,
+        &*ctx as *const GemvPoolCtx as u64,
+        gemv_pool_range, 500_000_000)?;
+    if outcome.completed && ctx.error.load(Relaxed) == 0 {
+        POOL_DISPATCHES.fetch_add(1, Relaxed);
+        POOL_AP_ROWS.fetch_add(outcome.ap_rows as u64, Relaxed);
+        Some(())
+    } else {
+        // A slow AP may still read ctx / write identical y
+        // values: leak the context, recompute single-core.
+        alloc::boxed::Box::leak(ctx);
+        POOL_FALLBACKS.fetch_add(1, Relaxed);
+        None
+    }
+}
+
 /// `y = W x` for tensor `idx` (`W` is `[rows, cols]`, `x.len() ==
 /// cols`, `y.len() == rows`). Streams one row at a time; `row_buf`
 /// and `deq` are reusable scratch buffers.
@@ -467,6 +577,13 @@ pub fn gemv(
     }
     for b in 0..nblocks {
         deq[b] = sum_f32(&x[b * 32..(b + 1) * 32]);
+    }
+    // Slice 2: pooled GEMV when APs are online and the
+    // tensor is RAM-cached; None = original loop below.
+    if gemv_pool(stream, idx, ty, rb, rows, cols, x,
+                 &deq[..nblocks], y).is_some()
+    {
+        return Ok(());
     }
     if row_buf.len() < rb {
         row_buf.resize(rb, 0);
@@ -594,4 +711,87 @@ pub fn gemv_batch(
         }
     }
     Ok(())
+}
+
+/// Synthetic f32 GEMV pool self-test (`smp gemvtest`):
+/// deterministic matrix, single-core reference vs pooled
+/// dispatch, bit-exact comparison, repeated dispatches so
+/// generation/ack reuse is exercised. Returns
+/// (bit_exact, workers, ap_rows_per_dispatch, single_ms,
+/// pool_ms) over 20 iterations each. With one CPU online
+/// workers=1/ap_rows=0 and the comparison is trivially
+/// exact — the caller labels that, it is not pool evidence.
+pub fn pool_selftest(rows: usize, cols: usize)
+    -> (bool, usize, usize, u64, u64)
+{
+    struct Ctx {
+        w: *const f32,
+        cols: usize,
+        x: *const f32,
+        y: *mut f32,
+    }
+    extern "C" fn range(ctx: u64, start: usize, end: usize) {
+        let c = unsafe { &*(ctx as *const Ctx) };
+        let x = unsafe { core::slice::from_raw_parts(c.x, c.cols) };
+        for r in start..end {
+            let row = unsafe {
+                core::slice::from_raw_parts(c.w.add(r * c.cols), c.cols)
+            };
+            unsafe { *c.y.add(r) = dot(row, x) };
+        }
+    }
+    let mut seed = 0x9E37_79B9u32;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        ((seed % 2001) as f32 - 1000.0) / 256.0
+    };
+    let w: Vec<f32> = (0..rows * cols).map(|_| rnd()).collect();
+    let x: Vec<f32> = (0..cols).map(|_| rnd()).collect();
+    let mut y_ref = alloc::vec![0.0f32; rows];
+    let t0 = crate::drivers::timer::elapsed_ms();
+    for _ in 0..20 {
+        for r in 0..rows {
+            y_ref[r] = dot(&w[r * cols..(r + 1) * cols], &x);
+        }
+    }
+    let single_ms = crate::drivers::timer::elapsed_ms().saturating_sub(t0);
+    let workers = super::partition::gemv_worker_cap(
+        rows, cols, crate::smp::online_count());
+    let mut y_pool = alloc::vec![f32::NAN; rows];
+    // Boxed so a timed-out dispatch can leak it: an AP that
+    // has not started yet dereferences ctx when it wakes.
+    let ctx = alloc::boxed::Box::new(Ctx {
+        w: w.as_ptr(), cols, x: x.as_ptr(), y: y_pool.as_mut_ptr(),
+    });
+    let t0 = crate::drivers::timer::elapsed_ms();
+    let mut outcome = None;
+    for _ in 0..20 {
+        for v in y_pool.iter_mut() { *v = f32::NAN; }
+        outcome = crate::smp::dispatch(
+            crate::smp::JOB_GEMV, rows, workers.max(1),
+            &*ctx as *const Ctx as u64, range, 500_000_000);
+        match outcome {
+            Some(o) if o.completed => {}
+            _ => break,
+        }
+    }
+    let pool_ms = crate::drivers::timer::elapsed_ms().saturating_sub(t0);
+    if !outcome.map(|o| o.completed).unwrap_or(false) && workers > 1 {
+        // Timed-out dispatch: a slow AP may still read w/x
+        // and write y_pool through ctx. Leak the buffers
+        // rather than free memory an AP is touching.
+        alloc::boxed::Box::leak(ctx);
+        core::mem::forget(w);
+        core::mem::forget(x);
+        core::mem::forget(y_pool);
+        return (false, workers, 0, single_ms, pool_ms);
+    }
+    let bit_exact = outcome.map(|o| o.completed).unwrap_or(false)
+        && y_ref.iter().zip(y_pool.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+    let (workers_used, ap_rows) = outcome
+        .map(|o| (o.workers, o.ap_rows)).unwrap_or((0, 0));
+    (bit_exact, workers_used, ap_rows, single_ms, pool_ms)
 }

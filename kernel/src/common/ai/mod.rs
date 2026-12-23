@@ -31,16 +31,26 @@
 //! AI evaluation framework: `eval` (`ai eval`, docs/EVAL.md).
 //! Entropy-triggered local knowledge lookup: `knowledge`
 //! (per-token entropy; high entropy consults a local article
-//! store and regenerates grounded, with citation).
+//! store and regenerates grounded, with citation). 1.1:
+//! `lenaai` — the LenaAI JS bridge policy (string-in/
+//! string-out plain chat for apps, no tools; docs/LENAAI.md).
+//! 1.1 test feature: `entropy_router` (pure policy) +
+//! `router` (glue) — high-entropy / weak-RAG answers may
+//! ask a user-configured datacentre, disabled by default
+//! (docs/ENTROPY-ROUTER.md).
 pub mod ask;
 pub mod cmd;
+pub mod entropy_router;
 pub mod eval;
 pub mod dequant;
 pub mod gguf;
 pub mod knowledge;
+pub mod lenaai;
 pub mod math;
 pub mod matmul;
+pub mod partition;
 pub mod piper;
+pub mod router;
 pub mod stream;
 pub mod tokenizer;
 pub mod tools;

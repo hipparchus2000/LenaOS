@@ -490,3 +490,37 @@ from Hugging Face keep their own licences — see
 **LenaOS** — a lean operating system built on bare metal,
 written from scratch in Rust by LLMs (originally Kimi and
 Claude, more recently Muse).
+
+## Stream divergence from 1.1 (22 Dec 2026)
+
+The 1.0 releases stay single-threaded in both streams: LenaOS (native)
+and LenaOS/Rattle (userspace on Linux, formally proved 124/124
+components, 117/117 real) remain in lockstep there.
+
+From 1.1 the streams diverge. Multithreading/SMP and the other 1.1
+work land in **LenaOS only**, not LenaOS/Rattle. Why: Rattle targets
+x86-64 Linux userspace with sequential component contracts; proving
+concurrent code would change the single-writer assumptions behind the
+124/124 census and cost an estimated 60-160 rented server-hours
+(about EUR 25-70 excl. VAT in Finland) and 6-12 weeks elapsed to
+restore 100% for the expanded 1.1 list. New 1.1 areas still get GUIDs
+for traceability, marked **not mirrored in LenaOS/Rattle**.
+
+A Rattle-only microkernel (booting without Linux) is a long-term idea,
+not current work. Options costed 22 Dec 2026, proof compute only:
+outside the census EUR 5-15; a fully proved own kernel EUR 120-600
+and 6-18 months; contract-specification middle path EUR 20-60,
+4-10 weeks. It needs traction and income first; until then it is not
+realistic, and a proved Linux kernel from Anthropic would change the
+calculation. Two streams until a microkernel solution is possible.
+
+## Branch policy (23 Dec 2026)
+
+The 1.1 work was merged back into `master` on 23 Dec 2026 and the
+`1.1` branch deleted. All LenaOS development now happens on
+`master`. The proved 1.02 line is preserved separately on
+`release/1.02` (and tag `v1.02-beta`) at `104695e`. The merged 1.1
+work remains unproved, its new GUIDs remain `mirrored=no`, and
+re-proof is not in the pipeline (Jeff, 23 Dec 2026) — do not queue
+it. The 124/124 claim covers the 1.02/Rattle census, not the merged
+1.1 work on master.

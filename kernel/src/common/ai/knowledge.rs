@@ -144,6 +144,9 @@ pub struct EntropyStats {
     pub mean_entropy: f32,
     pub max_entropy: f32,
     pub mean_top_prob: f32,
+    /// Mean top1-top2 probability margin (1.1 entropy
+    /// router signal; 0 = coin flip between two tokens).
+    pub mean_margin: f32,
 }
 
 impl EntropyStats {
@@ -247,6 +250,51 @@ pub fn entropy_of_logits(logits: &[f32]) -> (f32, f32) {
     (h, bound_f32(1.0 / sum, 0.0, 2.0))
 }
 
+/// Top1-top2 probability margin of a logits row (1.1
+/// entropy router). Same stability rules as
+/// `entropy_of_logits`: empty / non-finite rows report 0
+/// (no margin = maximally uncertain, fail closed).
+pub fn margin_of_logits(logits: &[f32]) -> f32 {
+    if logits.is_empty() {
+        return 0.0;
+    }
+    let mut top1 = f32::NEG_INFINITY;
+    let mut top2 = f32::NEG_INFINITY;
+    for &v in logits {
+        if v.is_nan() {
+            return 0.0;
+        }
+        if v > top1 {
+            top2 = top1;
+            top1 = v;
+        } else if v > top2 {
+            top2 = v;
+        }
+    }
+    if !top1.is_finite() {
+        return 0.0;
+    }
+    let mut sum = 0.0f32;
+    for &v in logits {
+        if v.is_finite() {
+            let d = v - top1;
+            if d >= -20.0 && d <= 0.0 {
+                sum = bound_f32(sum + bound_f32(exp_f32(d), 0.0, 2.0), 0.0, 10_000_000.0);
+            }
+        }
+    }
+    if !(sum >= 0.5 && sum <= 10_000_000.0) {
+        return 0.0;
+    }
+    let p1 = bound_f32(1.0 / sum, 0.0, 1.0);
+    let p2 = if top2.is_finite() && top2 - top1 >= -20.0 {
+        bound_f32(bound_f32(exp_f32(top2 - top1), 0.0, 2.0) / sum, 0.0, 1.0)
+    } else {
+        0.0
+    };
+    bound_f32(p1 - p2, 0.0, 1.0)
+}
+
 /// Accumulates per-token entropy during generation.
 #[derive(Default)]
 pub struct EntropyAcc {
@@ -254,6 +302,7 @@ pub struct EntropyAcc {
     sum_h: f32,
     max_h: f32,
     sum_top: f32,
+    sum_margin: f32,
 }
 
 impl EntropyAcc {
@@ -262,6 +311,7 @@ impl EntropyAcc {
     }
     pub fn push_logits(&mut self, logits: &[f32]) {
         let (h, top) = entropy_of_logits(logits);
+        let margin = margin_of_logits(logits);
         self.tokens = self.tokens.saturating_add(1);
         // Round 28 fix iteration: both addends are
         // non-negative on reachable values (h is
@@ -283,6 +333,8 @@ impl EntropyAcc {
         } else {
             self.sum_top = st;
         }
+        let sm = if self.sum_margin >= 0.0 { self.sum_margin } else { 0.0 };
+        self.sum_margin = sm + bound_f32(margin, 0.0, 1.0);
     }
     pub fn finish(&self) -> EntropyStats {
         if self.tokens == 0 {
@@ -322,6 +374,11 @@ impl EntropyAcc {
             },
             max_entropy: self.max_h,
             mean_top_prob: mean_top,
+            mean_margin: bound_f32(
+                bound_f32(self.sum_margin, 0.0, 16_777_216.0) / denom,
+                0.0,
+                1.0,
+            ),
         }
     }
 }
@@ -349,6 +406,13 @@ pub struct Passage {
     /// IDF-weighted retrieval score in milliunits (see
     /// `score_article`); online hits report 1000.
     pub score: usize,
+    /// Query IDF-mass coverage in milliunits 0..1000
+    /// (1.1 entropy router RAG signal); online hits 1000.
+    pub coverage_milli: usize,
+    /// Runner-up relevant score in milliunits, same store
+    /// (0 = no runner-up); the router's RAG gap signal is
+    /// (score - runner_up) / score.
+    pub runner_up_score: usize,
 }
 
 const STOPWORDS: &[&str] = &[
@@ -658,21 +722,32 @@ fn search_text_store(store: &str, terms: &[String]) -> Option<Passage> {
         })
         .collect();
     let mut best: Option<Passage> = None;
+    let mut runner_up = 0usize;
     for ((title, source, body), (title_l, body_l)) in articles.iter().zip(lowered.iter()) {
         let (score, matched, title_match, coverage) =
             score_article(title_l, body_l, terms, &weights);
         // Passage.score is milliunits of the IDF-weighted score.
         let score_milli = score_milli(score);
-        if relevant(matched, title_match, score, coverage)
-            && best.as_ref().map_or(true, |b| score_milli > b.score)
-        {
-            best = Some(Passage {
-                title: title.clone(),
-                source: source.clone(),
-                text: excerpt(body),
-                score: score_milli,
-            });
+        if relevant(matched, title_match, score, coverage) {
+            if best.as_ref().map_or(true, |b| score_milli > b.score) {
+                if let Some(old) = &best {
+                    runner_up = runner_up.max(old.score);
+                }
+                best = Some(Passage {
+                    title: title.clone(),
+                    source: source.clone(),
+                    text: excerpt(body),
+                    score: score_milli,
+                    coverage_milli: (coverage.clamp(0.0, 1.0) * 1000.0) as usize,
+                    runner_up_score: 0,
+                });
+            } else {
+                runner_up = runner_up.max(score_milli);
+            }
         }
+    }
+    if let Some(b) = &mut best {
+        b.runner_up_score = runner_up;
     }
     best
 }
@@ -890,6 +965,7 @@ fn search_indexed_in(dir: &str, terms: &[String]) -> Option<Passage> {
         }
     }
     let mut best: Option<Passage> = None;
+    let mut runner_up = 0usize;
     for off in candidates {
         let Some((title, source, body)) = read_article_at(&mut store, off) else {
             continue;
@@ -901,16 +977,26 @@ fn search_indexed_in(dir: &str, terms: &[String]) -> Option<Passage> {
             &weights,
         );
         let score_milli = score_milli(score);
-        if relevant(matched, title_match, score, coverage)
-            && best.as_ref().map_or(true, |b| score_milli > b.score)
-        {
-            best = Some(Passage {
-                title,
-                source,
-                text: excerpt(&body),
-                score: score_milli,
-            });
+        if relevant(matched, title_match, score, coverage) {
+            if best.as_ref().map_or(true, |b| score_milli > b.score) {
+                if let Some(old) = &best {
+                    runner_up = runner_up.max(old.score);
+                }
+                best = Some(Passage {
+                    title,
+                    source,
+                    text: excerpt(&body),
+                    score: score_milli,
+                    coverage_milli: (coverage.clamp(0.0, 1.0) * 1000.0) as usize,
+                    runner_up_score: 0,
+                });
+            } else {
+                runner_up = runner_up.max(score_milli);
+            }
         }
+    }
+    if let Some(b) = &mut best {
+        b.runner_up_score = runner_up;
     }
     best
 }
@@ -1151,6 +1237,8 @@ pub fn lookup_online(query: &str) -> Option<Passage> {
         source: String::from("Wikipedia (online)"),
         text: excerpt(&extract),
         score: 1000,
+        coverage_milli: 1000,
+        runner_up_score: 0,
     })
 }
 

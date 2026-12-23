@@ -478,7 +478,9 @@ pub fn ota_boot_check() -> bool {
         return false;
     }
     let version = parse_u32(text, b"version");
-    let attempts = parse_u32(text, b"attempts") + 1;
+    // Saturating: a corrupt attempts=4294967295 must roll
+    // back, not overflow (mirrors kernel ota::boot_decision).
+    let attempts = parse_u32(text, b"attempts").saturating_add(1);
     let mut out = [0u8; 512];
     if attempts <= OTA_MAX_ATTEMPTS {
         uart_puts("[ota] Update v");

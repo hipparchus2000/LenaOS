@@ -34,7 +34,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::entropy_router::{Outcome as RouterOutcome, Provenance};
 use super::knowledge::{self, EntropyAcc, EntropyStats};
+use super::router::RouterAsk;
+use super::lenaai::{self, LenaAiError};
 use super::stream::GgufStream;
 use super::tokenizer::Tokenizer;
 use super::tools;
@@ -43,6 +46,12 @@ use super::transformer::{argmax, forward_batch, forward_logits, Model, RunState}
 const MAX_TOOL_ITERS: usize = 3;
 const MAX_GEN_TOKENS: usize = 96;
 const SESSION_MAX_POS: usize = 1024;
+/// LenaAI plain-chat session context (1.1). Larger than the
+/// tool-loop session because summarising a 4,000-char
+/// selection is ~1,000 tokens before generation starts; the
+/// KV cache doubles (1.5B: ~116 MiB), which the build budget
+/// already reserves for, streaming uncached if RAM is short.
+pub const CHAT_MAX_POS: usize = 2048;
 /// Prefill batch size. 16 was measured slower than single-token
 /// on the RAM-cached 0.5B (activation working set thrashes cache:
 /// 16 x-vectors reread per weight row); 4 keeps the disk-streamed
@@ -182,6 +191,11 @@ pub struct LoopOutcome {
     pub lookup_triggered: bool,
     /// Citation title when the answer was grounded in a passage.
     pub citation: Option<String>,
+    /// Answered locally, by the datacentre (1.1 entropy
+    /// router test feature), or local after a failed
+    /// escalation. Local unless the router actually
+    /// escalated and the datacentre answered.
+    pub provenance: Provenance,
 }
 
 /// One generation: text plus its token-entropy statistics.
@@ -199,6 +213,27 @@ impl GenOutput {
                 mean_entropy,
                 max_entropy: mean_entropy,
                 mean_top_prob: 0.0,
+                mean_margin: 0.0,
+            },
+        }
+    }
+
+    /// Scripted generation with full router signals
+    /// (entropy / margin / confidence) for asktoy legs.
+    pub fn scripted_full(
+        text: String,
+        mean_entropy: f32,
+        mean_margin: f32,
+        mean_top_prob: f32,
+    ) -> Self {
+        GenOutput {
+            text,
+            entropy: EntropyStats {
+                tokens: 1,
+                mean_entropy,
+                max_entropy: mean_entropy,
+                mean_top_prob,
+                mean_margin,
             },
         }
     }
@@ -292,17 +327,41 @@ where
 
 /// Tool loop with an injectable lookup and consent policy.
 /// Interactive `ai ask` passes console_consent; scripted legs
-/// pass grant/deny closures to prove the gate.
+/// pass grant/deny closures to prove the gate. No router:
+/// escalation is impossible through this entry point.
 pub fn run_tool_loop_with_consent<F, L, C>(
     prompt: &str,
-    mut generate: F,
-    mut lookup: L,
-    mut consent: C,
+    generate: F,
+    lookup: L,
+    consent: C,
 ) -> Result<LoopOutcome, String>
 where
     F: FnMut(Option<&str>) -> Result<GenOutput, String>,
     L: FnMut(&str) -> Option<(knowledge::Passage, knowledge::LookupSource)>,
     C: FnMut(&str, &str) -> bool,
+{
+    run_tool_loop_full(prompt, generate, lookup, consent, |_| None)
+}
+
+/// Full tool loop with the 1.1 entropy-router decision
+/// point. At the first plain (non-tool) answer, before
+/// grounded regeneration / don't-know, `router` may return
+/// a datacentre outcome; None (disabled, declined, caps,
+/// offline, confident local) keeps the existing local flow
+/// exactly. Production passes `router::try_escalate`;
+/// scripted legs pass a mock-router closure.
+pub fn run_tool_loop_full<F, L, C, R>(
+    prompt: &str,
+    mut generate: F,
+    mut lookup: L,
+    mut consent: C,
+    mut router: R,
+) -> Result<LoopOutcome, String>
+where
+    F: FnMut(Option<&str>) -> Result<GenOutput, String>,
+    L: FnMut(&str) -> Option<(knowledge::Passage, knowledge::LookupSource)>,
+    C: FnMut(&str, &str) -> bool,
+    R: FnMut(&RouterAsk) -> Option<RouterOutcome>,
 {
     let mut outcome = LoopOutcome {
         answer: String::new(),
@@ -312,6 +371,7 @@ where
         entropy: EntropyStats::default(),
         lookup_triggered: false,
         citation: None,
+        provenance: Provenance::Local,
     };
     let mut feedback: Option<String> = None;
     let mut grounded = false;
@@ -350,31 +410,54 @@ where
             // Round 33: non-finite entropy (NaN logits) used
             // to read as low entropy and present the guess;
             // it is treated as high, fail-closed.
-            if !grounded
-                && (gen.entropy.is_high()
+            if !grounded {
+                let high = gen.entropy.is_high()
                     || (gen.entropy.tokens > 0
-                        && !gen.entropy.mean_entropy.is_finite()))
-            {
-                outcome.lookup_triggered = true;
-                crate::println!(
-                    "[ai] ask entropy {:.2} nats > {:.2} threshold: local lookup",
-                    gen.entropy.mean_entropy,
-                    knowledge::threshold()
-                );
-                match lookup(prompt) {
-                    Some((passage, _src)) => {
-                        grounded = true;
-                        outcome.citation = Some(passage.title.clone());
-                        feedback = Some(knowledge::grounding_feedback(&passage));
-                        continue;
-                    }
-                    None => {
-                        // No local source and no connection:
-                        // discard the guess, say so plainly.
-                        outcome.answer = String::from(
-                            "I don't know, and I can't look it up right now (no local source and no connection).",
-                        );
+                        && !gen.entropy.mean_entropy.is_finite());
+                let mut passage = None;
+                if high {
+                    outcome.lookup_triggered = true;
+                    crate::println!(
+                        "[ai] ask entropy {:.2} nats > {:.2} threshold: local lookup",
+                        gen.entropy.mean_entropy,
+                        knowledge::threshold()
+                    );
+                    passage = lookup(prompt).map(|(p, _src)| p);
+                }
+                // 1.1 entropy router (test feature, disabled
+                // by default): local RAG has had first go;
+                // a weak/confidence-poor answer may ask the
+                // user-configured datacentre. None = every
+                // gate declined, local flow below unchanged.
+                if let Some(ro) = router(&RouterAsk {
+                    prompt,
+                    local_text: &text,
+                    entropy: gen.entropy,
+                    passage: passage.as_ref(),
+                    lookup_done: high,
+                }) {
+                    if let Some(answer) = ro.text {
+                        outcome.answer = answer;
+                        outcome.provenance = ro.provenance;
                         return Ok(outcome);
+                    }
+                }
+                if high {
+                    match passage {
+                        Some(passage) => {
+                            grounded = true;
+                            outcome.citation = Some(passage.title.clone());
+                            feedback = Some(knowledge::grounding_feedback(&passage));
+                            continue;
+                        }
+                        None => {
+                            // No local source and no connection:
+                            // discard the guess, say so plainly.
+                            outcome.answer = String::from(
+                                "I don't know, and I can't look it up right now (no local source and no connection).",
+                            );
+                            return Ok(outcome);
+                        }
                     }
                 }
             }
@@ -510,6 +593,16 @@ pub fn prefill_ids(
 struct Session {
     model_path: String,
     table_path: String,
+    /// True for a LenaAI plain-chat session (no tools system
+    /// prompt, no tool loop); false for the `ai ask` session.
+    /// The two never share a resident session: switching kind
+    /// (or plain system text) rebuilds, so an app prompt can
+    /// never ride the tools prefix and vice versa.
+    plain: bool,
+    /// System text the prefix was built from (plain sessions
+    /// only; empty for the tool-loop session, whose system
+    /// text is fixed). Part of the session identity.
+    system_key: String,
     tok: Tokenizer,
     stream: GgufStream,
     model: Model,
@@ -521,12 +614,56 @@ struct Session {
     tool_call: Option<u32>,
 }
 
+/// Does the resident session match what a caller needs?
+/// Model, table, kind and (for plain chat) system text must
+/// all match, or the session is rebuilt from scratch.
+fn session_matches(
+    s: &Session,
+    model_path: &str,
+    table_path: &str,
+    plain: bool,
+    system_key: &str,
+) -> bool {
+    s.model_path == model_path
+        && s.table_path == table_path
+        && s.plain == plain
+        && s.system_key == system_key
+}
+
 lazy_static::lazy_static! {
     static ref SESSION: spin::Mutex<Option<Session>> = spin::Mutex::new(None);
 }
 
 impl Session {
+    /// Tool-loop session for `ai ask` / Jobs (`ask_once`).
     fn build(model_path: &str, table_path: &str) -> Result<Session, String> {
+        // Prefix: system turn with the terse tools schemas.
+        // This is the ~150-token block prefilled once per
+        // session, not once per turn.
+        let system = format!(
+            "You are a helpful assistant.\n\n{}",
+            tools::TOOLS_SYSTEM_TERSE
+        );
+        Self::build_inner(model_path, table_path, &system, SESSION_MAX_POS, false)
+    }
+
+    /// Plain-chat session for LenaAI (`chat_once`): caller
+    /// system text, no tools schemas anywhere in the prefix.
+    fn build_plain(
+        model_path: &str,
+        table_path: &str,
+        system: &str,
+    ) -> Result<Session, String> {
+        Self::build_inner(model_path, table_path, system, CHAT_MAX_POS, true)
+    }
+
+    fn build_inner(
+        model_path: &str,
+        table_path: &str,
+        system: &str,
+        max_pos: usize,
+        plain: bool,
+    ) -> Result<Session, String> {
         let data = crate::fs::boot_disk::read_file(table_path)
             .ok_or_else(|| format!("cannot read token table {}", table_path))?;
         let tok = Tokenizer::load(&data).map_err(|e| format!("bad token table: {}", e))?;
@@ -544,7 +681,7 @@ impl Session {
         // 58 MiB KV cache at SESSION_MAX_POS, so caching the model
         // would have left RunState allocation to panic. If the
         // model does not fit the budget it streams from disk.
-        let model = Model::from_parsed(&stream.parsed, SESSION_MAX_POS)
+        let model = Model::from_parsed(&stream.parsed, max_pos)
             .map_err(|e| format!("model setup failed: {}", e))?;
         let free = super::stream::heap_free();
         let budget = free.saturating_sub(
@@ -569,15 +706,14 @@ impl Session {
             model.n_ff,
             model.vocab,
             model.kv_bytes(),
-            SESSION_MAX_POS
+            max_pos
         );
-        // Prefix: system turn with the terse tools schemas. This
-        // is the ~150-token block that is prefilled once per
-        // session, not once per turn.
-        let system = format!(
-            "You are a helpful assistant.\n\n{}",
-            tools::TOOLS_SYSTEM_TERSE
-        );
+        // Prefix: the system turn, prefilled once per session,
+        // not once per turn. Plain (LenaAI) sessions encode it
+        // as ordinary text: no special-token splitting, so a
+        // system string containing "<tool_call>" stays inert
+        // words. The tool-loop session's system text is ours
+        // and contains no markers either; same encoder.
         let mut ids: Vec<u32> = Vec::new();
         ids.push(im_start);
         ids.extend(tok.encode(b"system\n").map_err(String::from)?);
@@ -598,6 +734,12 @@ impl Session {
         Ok(Session {
             model_path: String::from(model_path),
             table_path: String::from(table_path),
+            plain,
+            system_key: if plain {
+                String::from(system)
+            } else {
+                String::new()
+            },
             tok,
             stream,
             model,
@@ -622,6 +764,25 @@ impl Session {
                 .map_err(String::from)?,
         );
         ids.extend(self.encode_with_specials(body)?);
+        ids.push(self.im_end);
+        ids.extend(self.tok.encode(b"\n").map_err(String::from)?);
+        Ok(ids)
+    }
+
+    /// Encode a ChatML turn as ordinary text (LenaAI plain
+    /// chat): no special-token splitting, so markers in an
+    /// app's prompt (`<tool_call>`, `<tool_response>`) are
+    /// inert words, never protocol. The turn framing tokens
+    /// are added by the kernel, not the app.
+    fn turn_ids_plain(&self, role: &str, body: &str) -> Result<Vec<u32>, String> {
+        let mut ids = Vec::new();
+        ids.push(self.im_start);
+        ids.extend(
+            self.tok
+                .encode(format!("{}\n", role).as_bytes())
+                .map_err(String::from)?,
+        );
+        ids.extend(self.tok.encode(body.as_bytes()).map_err(String::from)?);
         ids.push(self.im_end);
         ids.extend(self.tok.encode(b"\n").map_err(String::from)?);
         Ok(ids)
@@ -680,6 +841,7 @@ impl Session {
     fn generate(
         &mut self,
         mut pos: usize,
+        max_tokens: usize,
     ) -> Result<(String, usize, usize, u64, EntropyStats), String> {
         let t0 = ticks();
         let mut generated: Vec<u32> = Vec::new();
@@ -689,7 +851,7 @@ impl Session {
             // past u32::MAX used to wrap onto a real id.
             let next = u32::try_from(argmax(&self.st.logits))
                 .unwrap_or(u32::MAX);
-            if next == self.im_end || generated.len() >= MAX_GEN_TOKENS {
+            if next == self.im_end || generated.len() >= max_tokens {
                 break;
             }
             if pos >= self.model.max_pos {
@@ -760,7 +922,7 @@ impl Session {
             // KV position shared with the generator closure.
             let pos_cell = core::cell::RefCell::new(pos);
             let session = &mut *self;
-            run_tool_loop_with_consent(
+            run_tool_loop_full(
                 prompt,
                 |feedback| {
                 if let Some(fb) = feedback {
@@ -796,7 +958,8 @@ impl Session {
                     *pos_cell.borrow_mut() = new_pos;
                 }
                 let cur = *pos_cell.borrow();
-                let (text, new_pos, n, ms, entropy) = session.generate(cur)?;
+                let (text, new_pos, n, ms, entropy) =
+                    session.generate(cur, MAX_GEN_TOKENS)?;
                 *pos_cell.borrow_mut() = new_pos;
                 gen_count = gen_count.saturating_add(1);
                 crate::println!(
@@ -819,11 +982,73 @@ impl Session {
                         default_consent(name, args)
                     }
                 },
+                |ask| super::router::try_escalate(ask, interactive),
             )?
         };
         pos = self.prefix_len; // next ask reuses prefix, drops turn
         let _ = pos;
         Ok(outcome)
+    }
+
+    /// One plain chat turn (LenaAI): user text in, model text
+    /// out. Deliberately NOT the tool loop — no tools system
+    /// prompt (plain session), no todo snapshot injection, no
+    /// tool dispatch, no knowledge lookup. Whatever the model
+    /// emits is inert text returned to the calling app; it
+    /// cannot actuate anything. Caps/permission/rate are the
+    /// caller's policy (`lenaai::validate` + the JS bridge);
+    /// the token-context fit is checked here, where the real
+    /// token counts are known, and fails as `too-long`.
+    fn chat(
+        &mut self,
+        prompt: &str,
+        max_chars: usize,
+    ) -> Result<String, LenaAiError> {
+        if !self.plain {
+            // Plain chat must never run on the tools prefix.
+            return Err(LenaAiError::InferenceFailed);
+        }
+        let mut ids = self
+            .turn_ids_plain("user", prompt)
+            .map_err(|_| LenaAiError::InferenceFailed)?;
+        ids.push(self.im_start);
+        ids.extend(
+            self.tok
+                .encode(b"assistant\n")
+                .map_err(|_| LenaAiError::InferenceFailed)?,
+        );
+        let gen_tokens = lenaai::gen_token_budget(max_chars);
+        if !lenaai::context_fits(
+            self.prefix_len,
+            ids.len(),
+            gen_tokens,
+            self.model.max_pos,
+        ) {
+            return Err(LenaAiError::TooLong);
+        }
+        let t0 = ticks();
+        let pos = prefill_ids(
+            &mut self.stream,
+            &self.model,
+            &mut self.st,
+            &ids,
+            self.prefix_len,
+        )
+        .map_err(|_| LenaAiError::InferenceFailed)?;
+        let prefill_ms = ticks().saturating_sub(t0).max(1);
+        let (text, _new_pos, n, ms, _entropy) = self
+            .generate(pos, gen_tokens)
+            .map_err(|_| LenaAiError::InferenceFailed)?;
+        // Counts only, never prompt/result content: app text
+        // is the app's, and the serial log is shared.
+        crate::println!(
+            "[lenaai] chat: prompt {} tokens prefilled in {} ms, {} tokens generated in {} ms",
+            ids.len(),
+            prefill_ms,
+            n,
+            ms
+        );
+        lenaai::clean_result(&text, max_chars)
     }
 }
 
@@ -833,7 +1058,7 @@ impl Session {
 pub fn ask_once(model_path: &str, table_path: &str, prompt: &str) -> Result<String, String> {
     let mut guard = SESSION.lock();
     let need_build = match guard.as_ref() {
-        Some(s) => s.model_path != model_path || s.table_path != table_path,
+        Some(s) => !session_matches(s, model_path, table_path, false, ""),
         None => true,
     };
     if need_build {
@@ -843,11 +1068,49 @@ pub fn ask_once(model_path: &str, table_path: &str, prompt: &str) -> Result<Stri
     let session = guard.as_mut().unwrap();
     let outcome = session.ask(prompt, false)?;
     crate::println!(
-        "[ai] ask_once done: {} generation(s), {} tool call(s)",
+        "[ai] ask_once done: {} generation(s), {} tool call(s), provenance {}",
         outcome.generations,
-        outcome.tool_calls
+        outcome.tool_calls,
+        outcome.provenance.name()
     );
     Ok(outcome.answer)
+}
+
+/// One plain chat turn for the LenaAI JS bridge. String in,
+/// string out, no tools (see `Session::chat`). The resident
+/// session is shared with `ai ask`/Jobs — one model cache in
+/// RAM at a time — so alternating plain chat with the tool
+/// loop rebuilds the session (model reload + prefix prefill)
+/// on each switch. Keeping the system text constant across
+/// calls reuses the plain session. Errors are the bridge's
+/// plain reasons: absent/unreadable model or table is
+/// `no-model`, never a fabricated answer.
+pub fn chat_once(
+    model_path: &str,
+    table_path: &str,
+    system: &str,
+    prompt: &str,
+    max_chars: usize,
+) -> Result<String, LenaAiError> {
+    if !crate::fs::boot_disk::is_file(model_path)
+        || !crate::fs::boot_disk::is_file(table_path)
+    {
+        return Err(LenaAiError::NoModel);
+    }
+    let mut guard = SESSION.lock();
+    let need_build = match guard.as_ref() {
+        Some(s) => !session_matches(s, model_path, table_path, true, system),
+        None => true,
+    };
+    if need_build {
+        *guard = None; // free old RAM cache before loading new
+        *guard = Some(
+            Session::build_plain(model_path, table_path, system)
+                .map_err(|_| LenaAiError::NoModel)?,
+        );
+    }
+    let session = guard.as_mut().unwrap();
+    session.chat(prompt, max_chars)
 }
 
 /// `ai ask <model> <table> <prompt...>`: one tool-loop turn.
@@ -877,7 +1140,7 @@ pub fn cmd_ask(rest: &str) {
     let t_start = ticks();
     let mut guard = SESSION.lock();
     let need_build = match guard.as_ref() {
-        Some(s) => s.model_path != model_path || s.table_path != table_path,
+        Some(s) => !session_matches(s, model_path, table_path, false, ""),
         None => true,
     };
     if need_build {
@@ -897,12 +1160,13 @@ pub fn cmd_ask(rest: &str) {
         Ok(outcome) => {
             crate::println!("[ai] ask answer: {}", display_safe(&outcome.answer));
             crate::println!(
-                "[ai] ask done: {} generation(s), {} tool call(s), {} malformed, entropy {:.2} nats, lookup {}, total {} ms",
+                "[ai] ask done: {} generation(s), {} tool call(s), {} malformed, entropy {:.2} nats, lookup {}, provenance {}, total {} ms",
                 outcome.generations,
                 outcome.tool_calls,
                 outcome.malformed,
                 outcome.entropy.mean_entropy,
                 outcome.lookup_triggered,
+                outcome.provenance.name(),
                 ticks().saturating_sub(t_start)
             );
             // Stage 74: optional Piper voice reply (ai pipervoice).
@@ -925,7 +1189,7 @@ pub fn cmd_askreset() {
 pub fn preload(model_path: &str, table_path: &str) -> Result<(), String> {
     let mut guard = SESSION.lock();
     let need_build = match guard.as_ref() {
-        Some(s) => s.model_path != model_path || s.table_path != table_path,
+        Some(s) => !session_matches(s, model_path, table_path, false, ""),
         None => true,
     };
     if need_build {
@@ -1183,6 +1447,8 @@ pub fn cmd_asktoy() {
                     source: String::from("Wikipedia (online)"),
                     text: String::from("The blorple coefficient is 7."),
                     score: 1,
+                    coverage_milli: 1000,
+                    runner_up_score: 0,
                 },
                 knowledge::LookupSource::Online,
             ))
@@ -1197,6 +1463,90 @@ pub fn cmd_asktoy() {
             && out.answer.contains("[Blorple coefficient]"),
         &out.answer,
     );
+
+    // 14b. Entropy router (1.1 test feature): high entropy,
+    // no local source, mock datacentre configured + consent
+    // given -> datacentre answer with provenance. The mock
+    // is in-process; no network, mock key only.
+    {
+        use super::entropy_router::{
+            Config as RouterConfig, MockDatacentre, Privacy as RouterPrivacy,
+            QueryType, Request as RouterRequest, Router as EntropyRouter,
+            Signals as RouterSignals,
+        };
+        let mut cfg = RouterConfig::new();
+        cfg.enabled = true;
+        cfg.datacentre_url = String::from("mock://datacentre");
+        cfg.api_key = String::from("mock-key-asktoy");
+        cfg.privacy = RouterPrivacy::Ask;
+        let mut erouter = EntropyRouter::new(cfg);
+        let mut mock = MockDatacentre::new("The blorple coefficient is 7 (mock).");
+        let mut discussion = String::new();
+        let out = run_tool_loop_full(
+            "What is the zqxjkvb blorple coefficient?",
+            |_| {
+                Ok(GenOutput::scripted_full(
+                    String::from("It is 42."),
+                    3.5,
+                    0.05,
+                    0.3,
+                ))
+            },
+            |_| None,
+            default_consent,
+            |ask| {
+                let req = RouterRequest {
+                    prompt: String::from(ask.prompt),
+                    local_text: String::from(ask.local_text),
+                    rag_context: String::new(),
+                    signals: RouterSignals {
+                        entropy: ask.entropy.mean_entropy,
+                        max_entropy: ask.entropy.max_entropy,
+                        margin: ask.entropy.mean_margin,
+                        confidence: ask.entropy.mean_top_prob,
+                        rag_top_score: 0.0,
+                        rag_gap: 0.0,
+                        rag_coverage: 0.0,
+                        citation_support: 0.0,
+                        docs_missing: true,
+                        docs_stale: false,
+                        query_type: QueryType::Factual,
+                    },
+                    capability_granted: true,
+                };
+                let outcome =
+                    erouter.route(&req, |_| true, |u, k, p| mock.call(u, k, p));
+                discussion = outcome.discussion.clone();
+                super::router::record_discussion(&discussion);
+                if outcome.text.is_some() {
+                    Some(outcome)
+                } else {
+                    None
+                }
+            },
+        )
+        .unwrap();
+        crate::println!("{}", discussion);
+        leg(
+            "entropy-router-mock",
+            out.provenance == Provenance::Datacentre
+                && out.answer.contains("mock")
+                && mock.calls.len() == 1
+                && discussion.contains(
+                    "User: What is the zqxjkvb blorple coefficient?")
+                && discussion.contains("Local model: It is 42.")
+                && discussion.contains("Local documents: No matching")
+                && discussion.contains(
+                    "Remote model: The blorple coefficient is 7 (mock).")
+                && discussion.contains("Consent: you said yes")
+                && !discussion.contains('{')
+                && !discussion.contains('}')
+                && !discussion.contains("rag_context")
+                && !discussion.contains("local_draft")
+                && !discussion.contains("mock-key-asktoy"),
+            &out.answer,
+        );
+    }
 
     // 15-22. Agent-framework completion (Beta 1.01 slice 5a):
     // registry tools through the real dispatch. Fixture file

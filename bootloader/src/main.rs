@@ -345,6 +345,7 @@ const PT_LOAD: u32 = 1;
 /// `kernel.bak` is restored over `kernel.elf` and the state becomes
 /// `rolled-back`. Best-effort throughout: failures log and return,
 /// and the normal kernel load proceeds.
+/// Must match kernel `ota::MAX_BOOT_ATTEMPTS` (separate crate).
 const OTA_MAX_ATTEMPTS: u32 = 2;
 
 fn ota_boot_check() {
@@ -392,7 +393,9 @@ fn ota_boot_check() {
     if state != "pending" {
         return;
     }
-    attempts += 1;
+    // Saturating: a corrupt attempts=4294967295 must roll
+    // back, not overflow (mirrors kernel ota::boot_decision).
+    attempts = attempts.saturating_add(1);
 
     let write_state = |root: &mut uefi::proto::media::file::Directory,
                        state: &str,

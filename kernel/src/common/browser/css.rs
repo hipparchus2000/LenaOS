@@ -2561,7 +2561,10 @@ pub struct Cascade {
     /// document per keystroke; most elements' declarations
     /// do not change when text elsewhere does.
     decl_cache: spin::Mutex<
-        alloc::collections::BTreeMap<(u64, u64), Vec<(String, String)>>,
+        alloc::collections::BTreeMap<
+            (u64, u64),
+            alloc::sync::Arc<Vec<(String, String)>>,
+        >,
     >,
     /// False when any selector uses :has() — matching then
     /// reads descendants, which the cache key does not hash,
@@ -2571,6 +2574,16 @@ pub struct Cascade {
     /// Any adjacent/general sibling combinator in the sheet:
     /// previous siblings then join the cache key.
     has_sibling_combinators: bool,
+    /// Sheet uses positional pseudos (:nth-child, :first-of-
+    /// type, ...): sibling position then joins the cache
+    /// key. When false, identical repeated elements (grid
+    /// cells, toolbar buttons) share a cache entry instead
+    /// of every element missing on its unique path/index.
+    decl_key_needs_position: bool,
+    /// Sheet uses :hover/:active/:focus: element path then
+    /// joins the cache key (matching compares it against
+    /// the interaction-state paths, also in the key).
+    decl_key_needs_path: bool,
 }
 
 impl Cascade {
@@ -2642,11 +2655,19 @@ impl Cascade {
             decl_cache: spin::Mutex::new(alloc::collections::BTreeMap::new()),
             decl_cacheable: true,
             has_sibling_combinators: false,
+            decl_key_needs_position: false,
+            decl_key_needs_path: false,
         };
         cascade.build_index();
         // Scan once for the two shapes the declarations cache
         // key cannot cover cheaply / must include.
-        fn scan_sel(sel: &Selector, has: &mut bool, sib: &mut bool) {
+        fn scan_sel(
+            sel: &Selector,
+            has: &mut bool,
+            sib: &mut bool,
+            pos: &mut bool,
+            path: &mut bool,
+        ) {
             for comb in &sel.combinators {
                 if matches!(comb, Combinator::AdjacentSibling | Combinator::GeneralSibling) {
                     *sib = true;
@@ -2655,10 +2676,25 @@ impl Cascade {
             for comp in &sel.compounds {
                 for pseudo in &comp.pseudos {
                     match pseudo {
-                        Pseudo::Has(_) => *has = true,
+                        // :focus-within also reads descendants
+                        // (autofocus scan), like :has.
+                        Pseudo::Has(_) | Pseudo::FocusWithin => *has = true,
+                        Pseudo::FirstChild
+                        | Pseudo::LastChild
+                        | Pseudo::OnlyChild
+                        | Pseudo::NthChild(_, _)
+                        | Pseudo::NthLastChild(_, _)
+                        | Pseudo::FirstOfType
+                        | Pseudo::LastOfType
+                        | Pseudo::OnlyOfType
+                        | Pseudo::NthOfType(_, _)
+                        | Pseudo::NthLastOfType(_, _) => *pos = true,
+                        Pseudo::Hover | Pseudo::Active | Pseudo::Focus => {
+                            *path = true
+                        }
                         Pseudo::Not(sels) | Pseudo::Is(sels) | Pseudo::Where(sels) => {
                             for inner in sels {
-                                scan_sel(inner, has, sib);
+                                scan_sel(inner, has, sib, pos, path);
                             }
                         }
                         _ => {}
@@ -2667,13 +2703,22 @@ impl Cascade {
             }
         }
         let (mut has_has, mut has_sib) = (false, false);
+        let (mut needs_pos, mut needs_path) = (false, false);
         for rule in &cascade.sheet.rules {
             for sel in &rule.selectors {
-                scan_sel(sel, &mut has_has, &mut has_sib);
+                scan_sel(
+                    sel,
+                    &mut has_has,
+                    &mut has_sib,
+                    &mut needs_pos,
+                    &mut needs_path,
+                );
             }
         }
         cascade.decl_cacheable = !has_has;
         cascade.has_sibling_combinators = has_sib;
+        cascade.decl_key_needs_position = needs_pos || has_sib;
+        cascade.decl_key_needs_path = needs_path;
         cascade
     }
 
@@ -2827,7 +2872,7 @@ impl Cascade {
         ancestors: &[ElemCtx],
         ctx: &ElemCtx,
         inherited_vars: &[(String, String)],
-    ) -> Vec<(String, String)> {
+    ) -> alloc::sync::Arc<Vec<(String, String)>> {
         self.declarations_inner(ancestors, ctx, inherited_vars, None)
     }
 
@@ -2841,9 +2886,9 @@ impl Cascade {
         ctx: &ElemCtx,
         inherited_vars: &[(String, String)],
         pseudo: &str,
-    ) -> Vec<(String, String)> {
+    ) -> alloc::sync::Arc<Vec<(String, String)>> {
         if !self.has_pseudo(pseudo) {
-            return Vec::new();
+            return alloc::sync::Arc::new(Vec::new());
         }
         self.declarations_inner(ancestors, ctx, inherited_vars, Some(pseudo))
     }
@@ -2854,13 +2899,18 @@ impl Cascade {
         ctx: &ElemCtx,
         inherited_vars: &[(String, String)],
         pseudo: Option<&str>,
-    ) -> Vec<(String, String)> {
+    ) -> alloc::sync::Arc<Vec<(String, String)>> {
+        // Arc so a cache hit is a refcount bump, not a deep
+        // clone of every (property, value) String pair per
+        // element per relayout.
         if self.decl_cacheable {
             let key = self.decl_cache_key(ancestors, ctx, inherited_vars, pseudo);
             if let Some(hit) = self.decl_cache.lock().get(&key) {
                 return hit.clone();
             }
-            let out = self.declarations_compute(ancestors, ctx, inherited_vars, pseudo);
+            let out = alloc::sync::Arc::new(
+                self.declarations_compute(ancestors, ctx, inherited_vars, pseudo),
+            );
             let mut cache = self.decl_cache.lock();
             if cache.len() >= 8192 {
                 cache.clear();
@@ -2868,7 +2918,9 @@ impl Cascade {
             cache.insert(key, out.clone());
             return out;
         }
-        self.declarations_compute(ancestors, ctx, inherited_vars, pseudo)
+        alloc::sync::Arc::new(
+            self.declarations_compute(ancestors, ctx, inherited_vars, pseudo),
+        )
     }
 
     /// Double FNV-1a hash of everything `declarations_compute`
@@ -2926,13 +2978,22 @@ impl Cascade {
             mix(h, &summary);
             mix_usize(h, e.children.len());
         }
-        fn mix_ctx(h: &mut (u64, u64), c: &ElemCtx) {
+        fn mix_ctx(
+            h: &mut (u64, u64),
+            c: &ElemCtx,
+            needs_position: bool,
+            needs_path: bool,
+        ) {
             mix_elem(h, c.element);
-            mix_usize(h, c.index);
-            mix_usize(h, c.sibling_count);
-            mix_usize(h, c.type_index);
-            mix_usize(h, c.type_count);
-            mix(h, c.path.as_bytes());
+            if needs_position {
+                mix_usize(h, c.index);
+                mix_usize(h, c.sibling_count);
+                mix_usize(h, c.type_index);
+                mix_usize(h, c.type_count);
+            }
+            if needs_path {
+                mix(h, c.path.as_bytes());
+            }
         }
         let mut h = (0xcbf29ce484222325u64, 0x84222325cbf29ce4u64);
         mix(&mut h, pseudo.unwrap_or("").as_bytes());
@@ -2947,23 +3008,32 @@ impl Cascade {
             mix(&mut h, k.as_bytes());
             mix(&mut h, v.as_bytes());
         }
+        // Path only matters when an interaction state is
+        // actually set: with no hover/active/focus path,
+        // those pseudos match nothing (focus falls back to
+        // the autofocus attribute, already hashed), so
+        // identical repeated elements can share an entry.
+        let needs_path = self.decl_key_needs_path
+            && (self.state.hover_path.is_some()
+                || self.state.active_path.is_some()
+                || self.state.focus_path.is_some());
         mix(&mut h, b"<ancestors>");
         for (i, anc) in ancestors.iter().enumerate() {
-            mix_ctx(&mut h, anc);
+            mix_ctx(&mut h, anc, self.decl_key_needs_position, needs_path);
             if self.has_sibling_combinators && i > 0 {
                 let parent = ancestors[i - 1].element;
                 for sib in element_siblings(parent).iter().take(anc.index) {
-                    mix_ctx(&mut h, sib);
+                    mix_ctx(&mut h, sib, self.decl_key_needs_position, needs_path);
                 }
                 mix(&mut h, b"</sibs>");
             }
         }
         mix(&mut h, b"<ctx>");
-        mix_ctx(&mut h, ctx);
+        mix_ctx(&mut h, ctx, self.decl_key_needs_position, needs_path);
         if self.has_sibling_combinators {
             if let Some(parent) = ancestors.last() {
                 for sib in element_siblings(parent.element).iter().take(ctx.index) {
-                    mix_ctx(&mut h, sib);
+                    mix_ctx(&mut h, sib, self.decl_key_needs_position, needs_path);
                 }
             }
         }
@@ -4039,16 +4109,25 @@ pub struct LengthCtx {
 /// vmax/pt/cm/mm/in/pc/ch/ex), `calc()`, `min()`, `max()`,
 /// `clamp()`, nested. Returns None for auto/none/keywords.
 pub fn eval_length(value: &str, ctx: &LengthCtx) -> Option<f32> {
+    // No allocation: this runs ~100k times in one Composer
+    // layout (22 Dec 2026 counters), and the guest allocator
+    // makes every String here expensive. Keyword and unit
+    // compares are ASCII case-insensitive in place.
     let v = value.trim();
-    let low = v.to_ascii_lowercase();
-    if matches!(low.as_str(), "auto" | "none" | "normal" | "inherit" | "initial" | "unset" | "fit-content" | "max-content" | "min-content") {
-        return None;
+    for kw in ["auto", "none", "normal", "inherit", "initial",
+               "unset", "fit-content", "max-content", "min-content"] {
+        if v.eq_ignore_ascii_case(kw) {
+            return None;
+        }
     }
-    match low.as_str() {
-        "thin" => return Some(1.0),
-        "medium" => return Some(3.0),
-        "thick" => return Some(5.0),
-        _ => {}
+    if v.eq_ignore_ascii_case("thin") {
+        return Some(1.0);
+    }
+    if v.eq_ignore_ascii_case("medium") {
+        return Some(3.0);
+    }
+    if v.eq_ignore_ascii_case("thick") {
+        return Some(5.0);
     }
     eval_expr(v, ctx)
 }
@@ -4138,11 +4217,30 @@ fn parse_factor(b: &[u8], i: &mut usize, ctx: &LengthCtx) -> Option<f32> {
                 *i += 1;
             }
             if *i > start && b.get(*i) == Some(&b'(') {
-                let name = core::str::from_utf8(&b[start..*i]).ok()?.to_ascii_lowercase();
+                let name = core::str::from_utf8(&b[start..*i]).ok()?;
                 *i += 1; // (
-                let mut args: Vec<f32> = Vec::new();
+                // Stream the arguments (no Vec): calc/min/max/
+                // clamp fold as they parse. clamp keeps its
+                // three values; extra args still parse (and
+                // must be well-formed) but make it invalid,
+                // exactly as the collecting version did.
+                let mut n = 0usize;
+                let mut first = 0.0f32;
+                let mut second = 0.0f32;
+                let mut third = 0.0f32;
+                let mut lo = f32::INFINITY;
+                let mut hi = f32::NEG_INFINITY;
                 loop {
-                    args.push(parse_sum(b, i, ctx)?);
+                    let a = parse_sum(b, i, ctx)?;
+                    match n {
+                        0 => first = a,
+                        1 => second = a,
+                        2 => third = a,
+                        _ => {}
+                    }
+                    n += 1;
+                    lo = lo.min(a);
+                    hi = hi.max(a);
                     skip_ws_b(b, i);
                     match b.get(*i) {
                         Some(b',') => {
@@ -4155,12 +4253,20 @@ fn parse_factor(b: &[u8], i: &mut usize, ctx: &LengthCtx) -> Option<f32> {
                         _ => return None,
                     }
                 }
-                return match name.as_str() {
-                    "calc" if args.len() == 1 => Some(args[0]),
-                    "min" => args.iter().copied().reduce(f32::min),
-                    "max" => args.iter().copied().reduce(f32::max),
-                    "clamp" if args.len() == 3 => Some(args[0].max(args[1].min(args[2]))),
-                    _ => None,
+                return if name.eq_ignore_ascii_case("calc") {
+                    if n == 1 { Some(first) } else { None }
+                } else if name.eq_ignore_ascii_case("min") {
+                    Some(lo)
+                } else if name.eq_ignore_ascii_case("max") {
+                    Some(hi)
+                } else if name.eq_ignore_ascii_case("clamp") {
+                    if n == 3 {
+                        Some(first.max(second.min(third)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 };
             }
             *i = start;
@@ -4190,30 +4296,43 @@ fn parse_factor(b: &[u8], i: &mut usize, ctx: &LengthCtx) -> Option<f32> {
             while *i < b.len() && (b[*i].is_ascii_alphabetic() || b[*i] == b'%') {
                 *i += 1;
             }
-            let unit = core::str::from_utf8(&b[ustart..*i]).unwrap_or("").to_ascii_lowercase();
-            Some(match unit.as_str() {
-                "" | "px" => num,
-                "em" => num * ctx.font_size,
-                "rem" => num * ctx.root_font_size,
-                "%" => num * ctx.percent_basis / 100.0,
-                "vw" => num * ctx.viewport_width / 100.0,
-                "vh" => num * ctx.viewport_height / 100.0,
-                "vmin" => num * ctx.viewport_width.min(ctx.viewport_height) / 100.0,
-                "vmax" => num * ctx.viewport_width.max(ctx.viewport_height) / 100.0,
-                "svw" | "lvw" | "dvw" => num * ctx.viewport_width / 100.0,
-                "svh" | "lvh" | "dvh" => num * ctx.viewport_height / 100.0,
-                "pt" => num * 96.0 / 72.0,
-                "pc" => num * 16.0,
-                "cm" => num * 96.0 / 2.54,
-                "mm" => num * 96.0 / 25.4,
-                "in" => num * 96.0,
-                "q" => num * 96.0 / 101.6,
+            let unit = core::str::from_utf8(&b[ustart..*i]).unwrap_or("");
+            let is = |u: &str| unit.eq_ignore_ascii_case(u);
+            Some(if unit.is_empty() || is("px") {
+                num
+            } else if is("em") {
+                num * ctx.font_size
+            } else if is("rem") {
+                num * ctx.root_font_size
+            } else if is("%") {
+                num * ctx.percent_basis / 100.0
+            } else if is("vw") || is("svw") || is("lvw") || is("dvw") {
+                num * ctx.viewport_width / 100.0
+            } else if is("vh") || is("svh") || is("lvh") || is("dvh") {
+                num * ctx.viewport_height / 100.0
+            } else if is("vmin") {
+                num * ctx.viewport_width.min(ctx.viewport_height) / 100.0
+            } else if is("vmax") {
+                num * ctx.viewport_width.max(ctx.viewport_height) / 100.0
+            } else if is("pt") {
+                num * 96.0 / 72.0
+            } else if is("pc") {
+                num * 16.0
+            } else if is("cm") {
+                num * 96.0 / 2.54
+            } else if is("mm") {
+                num * 96.0 / 25.4
+            } else if is("in") {
+                num * 96.0
+            } else if is("q") {
+                num * 96.0 / 101.6
+            } else if is("ch") {
                 // ch is the advance of the '0' glyph in the
                 // first available font — mirror measure_text_width
                 // so ch-sized boxes line up with the text in them
                 // (a flat 0.5em made monospace/ch layouts wrap
                 // differently from their references).
-                "ch" => {
+                {
                     let atlas = crate::drivers::vesa::font_aa::aa_glyph('0');
                     let adv = if crate::drivers::vesa::ttf::use_vector(
                         '0' as u32,
@@ -4236,8 +4355,10 @@ fn parse_factor(b: &[u8], i: &mut usize, ctx: &LengthCtx) -> Option<f32> {
                     });
                     num * adv
                 }
-                "ex" => num * ctx.font_size * 0.5,
-                _ => return None,
+            } else if is("ex") {
+                num * ctx.font_size * 0.5
+            } else {
+                return None;
             })
         }
     }

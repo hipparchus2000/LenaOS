@@ -43,7 +43,20 @@ destination itself. The vault is already encrypted at rest;
 users must be recreated on a fresh device before restore.
 Models, knowledge packs and maps are re-downloadable and not
 backed up. Caps: 1024 files, 64 MiB plaintext; preflight
-refuses with the reason rather than silently skipping.
+refuses with the reason rather than silently skipping —
+including the collection caps (900 files / depth 5),
+which used to truncate the default set silently.
+Paths may be FAT long names (bounded: 192 bytes total,
+128 per component, no FAT-illegal characters or `~`
+aliases; dot-prefixed components are refused, so dotfiles
+are not backed up); before 1.1 slice B the 8.3-only rule made one
+long-named file under `/HOME` fail the whole backup. Slice B
+also taught the FAT32 write path to create LFN entries
+(`write_file`/`create_dir`, generated `~N` alias): reads
+always understood long names, but without LFN writes a
+long-named file could be backed up yet never restored
+onto a fresh disk. Rename and streaming writes remain
+8.3-only.
 
 ## Commands
 
@@ -62,7 +75,20 @@ backup schedule off
   then replaces the destination — the previous backup survives
   until the new one verifies. A same-disk destination warns
   that it does not protect against disk loss; prefer
-  `--to /data/…` (second drive) or copy the archive off-device.
+  `--to /data/…` or copy the archive off-device.
+  `/data` is the GPT data partition when the boot disk
+  has one, else a second FAT32/exFAT drive (slice B:
+  previously only the GPT partition mounted, so a
+  second-drive backup silently landed in a `DATA`
+  directory on the boot disk).
+- Restore cross-checks the manifest against the archive
+  entries (every entry listed once, category/size/SHA-256
+  matching, nothing unlisted or ghost-listed) before
+  writing; legacy archives without a manifest still
+  restore. An unknown `--category` is refused by name
+  (it used to select only the manifest and report
+  "restore complete: 0 file(s)"). Read-back verification
+  failure rolls back, like write failure.
 - Restore is selective by category, supports `--dry-run`
   (new/overwrite/unchanged), creates parent directories
   recursively, snapshots overwritten files for rollback on any
@@ -90,4 +116,10 @@ Tests: backup fixtures in `bundle1test`, plus
 `tests/backup_restore.py` QEMU 16/16 (create/list/verify,
 wrong passphrase, protected-path refusal, delete + selective
 restore, dry-run, status, schedule on/off) and Bundle 1
-QEMU 22/22 (16 Dec 2026).
+QEMU 22/22 (16 Dec 2026). Real-disk proof (1.1 slice B):
+`tests/backup_real_disk.py` — create to a second drive,
+discard the boot image entirely, restore onto a brand-new
+image under a different admin user, guest + host-side
+SHA-256 verification, wrong-passphrase/bogus-category/
+bit-flipped/truncated refusals with sentinel files
+untouched. Host legs: `tests/slice_b_host_test.rs`.
