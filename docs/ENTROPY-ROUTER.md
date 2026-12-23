@@ -4,7 +4,7 @@
 Jeff, 23 Dec 2026: "just add it to 1.1"; corrected
 13:55 the same day, not master, 1.1. All new components
 are `mirrored=no` (1.1-only, unproved; the 124/124 claim
-does not cover them). Master untouched.
+does not cover them). Merged into master 23 Dec 2026; all development now on master, release/1.02 preserved separately.
 
 ## What it is
 

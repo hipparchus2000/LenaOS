@@ -4,7 +4,7 @@
 Jeff sequence 23 Dec 2026 (piranha done, LenaAI next,
 Composer after), from `lenaai-js-bridge-spec.md`. All new
 components are `mirrored=no` (1.1-only, unproved; the
-124/124 claim does not cover them). Master untouched.
+124/124 claim does not cover them). Merged into master 23 Dec 2026; all development now on master, release/1.02 preserved separately.
 
 ## The API (v1, deliberately tiny)
 
