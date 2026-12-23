@@ -1663,39 +1663,12 @@ const BACKUP_CHUNK: usize = 64 * 1024;
 const BACKUP_MAGIC: &[u8; 8] = b"LENABAK1";
 const BACKUP_VERIFIER: &[u8] = b"lenaos-backup-verifier-v1";
 
-/// Paths a backup may contain / a restore may write. User
-/// data and settings yes; trust roots, credentials, kernel
-/// and the vault image itself no — restoring those from an
-/// archive would be a privilege-escalation path, and the
-/// vault is already encrypted at rest.
+/// Paths a backup may contain / a restore may write.
+/// The rule lives in platform::backup::path_allowed (1.1
+/// slice B: FAT long names bounded, category allowlist);
+/// this wrapper keeps the bundle1 call sites unchanged.
 pub fn backup_path_allowed(path: &str) -> bool {
-    // Category allowlist (platform::backup): settings, schedules,
-    // sync, installed apps, app data, user files, synthetic
-    // manifest/grants, and secret files (gated by --secrets at
-    // create/restore time). Everything else — kernel, boot/EFI,
-    // trust roots, users/setup, device key, vault, store catalog,
-    // anti-rollback state — is refused.
-    if !path.starts_with('/') || path.len() > 96 || path.contains("..") || path.contains('\\') {
-        return false;
-    }
-    if super::backup::category_of(path).is_none() {
-        return false;
-    }
-    // 8.3 components, same rule as OTA paths.
-    path.get(1..).unwrap_or("").split('/').all(|comp| {
-        let (name, ext) = match comp.split_once('.') {
-            Some((n, e)) => (n, Some(e)),
-            None => (comp, None),
-        };
-        !name.is_empty()
-            && name.len() <= 8
-            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            && ext.map_or(true, |e| {
-                !e.is_empty()
-                    && e.len() <= 3
-                    && e.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            })
-    })
+    super::backup::path_allowed(path)
 }
 
 fn backup_nonce(index: u64) -> [u8; 24] {

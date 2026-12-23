@@ -132,7 +132,7 @@ pub fn drives_report() -> alloc::vec::Vec<alloc::string::String> {
         if MOUNTED_FS.lock().is_some() { "boot disk (FAT32/exFAT)" } else { "not mounted" }
     ));
     if data_mounted() {
-        out.push(alloc::string::String::from("/data    data partition (FAT32/exFAT)"));
+        out.push(alloc::string::String::from("/data    data partition / second drive (FAT32/exFAT)"));
     }
     if let Some(MountedFs::Ext4(fs)) = LINUX_FS.lock().clone() {
         out.push(format!(
@@ -346,6 +346,54 @@ fn mount_volume(
     }
 }
 
+
+/// 1.1 slice B: a second FAT32/exFAT drive mounts at
+/// /data when the boot disk has no GPT data partition.
+/// Docs/BACKUP.md always promised `--to /data/...` as
+/// the second-drive backup destination, but only a GPT
+/// data partition on the boot disk ever mounted there —
+/// a backup to a real second drive silently landed in
+/// a DATA directory on the boot disk and died with it.
+/// ext4 volumes are skipped (they belong to /linux via
+/// mount_second_drive); the boot device itself is never
+/// rescanned.
+fn try_mount_second_drive_data() {
+    if data_mounted() {
+        return;
+    }
+    let count = crate::storage::device_count();
+    for idx in 1..count {
+        let disk = crate::storage::boot_disk::device_disk(idx);
+        if disk.block_count() < 4096 {
+            continue;
+        }
+        // GPT: first non-ESP partition; superfloppy: whole.
+        let parts = gpt_partitions(&disk);
+        let candidates: Vec<(u64, u64)> = if parts.is_empty() {
+            alloc::vec![(0, disk.block_count())]
+        } else {
+            parts
+                .iter()
+                .filter(|p| !p.2)
+                .map(|p| (p.0, p.1))
+                .collect()
+        };
+        for (first, sectors) in candidates {
+            if sectors < 4096 || probe_ext4(&disk, first) {
+                continue;
+            }
+            if let Some(fs) = mount_volume(&disk, first, sectors, "/data") {
+                println!(
+                    "[boot_disk] second drive (device {}) mounted at /data",
+                    idx
+                );
+                *DATA_FS.lock() = Some(fs);
+                return;
+            }
+        }
+    }
+}
+
 /// Mount the boot disk. Call once, after storage::init().
 /// GPT disk (Stage 75 installer): the ESP mounts at / and
 /// the first other partition (Stage 76 exFAT data partition)
@@ -372,6 +420,7 @@ pub fn mount_boot_disk() -> bool {
                 *MOUNTED_FS.lock() = Some(fs);
                 *DATA_FS.lock() = None;
                 *BOOT_PARTITIONS.lock() = alloc::vec![(0, 0)];
+                try_mount_second_drive_data();
                 true
             }
             None => false,
@@ -413,6 +462,9 @@ pub fn mount_boot_disk() -> bool {
         }
     }
     *BOOT_PARTITIONS.lock() = records;
+    if !data_mounted() {
+        try_mount_second_drive_data();
+    }
     true
 }
 
@@ -651,7 +703,11 @@ fn is_system_normalized(p: &str) -> bool {
     } else {
         p
     };
-    for dir in ["/EFI", "/BOOT", "/SYSTEM", "/APPS", "/GAMES", "/STORE", "/SYNC", "/KNOWLEDGE", "/KNOWLEDG"] {
+    // /FONTS is the read-only system font directory
+    // (the boot-time font pack); users install fonts
+    // in their own ~/Fonts instead, which stays
+    // writable under /home.
+    for dir in ["/EFI", "/BOOT", "/SYSTEM", "/APPS", "/GAMES", "/STORE", "/SYNC", "/KNOWLEDGE", "/KNOWLEDG", "/FONTS"] {
         if p == dir || p.starts_with(&alloc::format!("{}/", dir)) {
             return true;
         }

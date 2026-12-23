@@ -10,9 +10,24 @@
 //! bounded (clipboard cap, spool cap, parse caps) and fails closed.
 
 pub mod accessibility;
+pub mod accessibility11;
+pub mod ipp;
+pub mod power_policy;
+/// 1.1: screenlock decision layer (idle timeout, lock
+/// owner, unlock outcomes); glue below, prompt in
+/// login_screen, input gating in desktop::ui.
+pub mod screenlock;
+pub mod sync_manifest;
+/// 1.1 slice B: real system webapps (Settings first) —
+/// signed bundled manifest verification + broker-gated
+/// settings registry behind the JS bridge.
+pub mod system_webapp;
 pub mod appstore;
 pub mod backup;
 pub mod bluetooth;
+/// 1.1: H4 framing, L2CAP reassembly, HIDP, A2DP/SBC
+/// receive framing (protocol level; see docs/WIRELESS-1.1.md).
+pub mod bt_wire;
 pub mod bundle1;
 pub mod sbc;
 pub mod i18n;
@@ -171,6 +186,10 @@ impl Locale {
             Locale::EsEs => KeyboardLayout::Es,
             Locale::DeDe => KeyboardLayout::De,
             Locale::FrFr => KeyboardLayout::Fr,
+            Locale::ArEg => KeyboardLayout::Ar,
+            Locale::HeIl => KeyboardLayout::He,
+            Locale::ZhCn => KeyboardLayout::Zh,
+            Locale::JaJp => KeyboardLayout::Ja,
             _ => KeyboardLayout::Us,
         }
     }
@@ -178,13 +197,14 @@ impl Locale {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyboardLayout {
-    Uk, Us, Es, De, Fr,
+    Uk, Us, Es, De, Fr, Ar, He, Zh, Ja,
 }
 
 impl KeyboardLayout {
-    pub const ALL: [KeyboardLayout; 5] = [
+    pub const ALL: [KeyboardLayout; 9] = [
         KeyboardLayout::Uk, KeyboardLayout::Us, KeyboardLayout::Es,
-        KeyboardLayout::De, KeyboardLayout::Fr,
+        KeyboardLayout::De, KeyboardLayout::Fr, KeyboardLayout::Ar,
+        KeyboardLayout::He, KeyboardLayout::Zh, KeyboardLayout::Ja,
     ];
     pub fn index(self) -> u32 {
         KeyboardLayout::ALL.iter().position(|l| *l == self).unwrap_or(0) as u32
@@ -193,25 +213,31 @@ impl KeyboardLayout {
         KeyboardLayout::ALL.get(i as usize).copied().unwrap_or(KeyboardLayout::Uk)
     }
     pub fn next(self) -> KeyboardLayout {
-        KeyboardLayout::from_index((self.index() % 5 + 1) % 5)
+        KeyboardLayout::from_index((self.index() + 1) % 9)
     }
     pub fn name(self) -> &'static str {
         match self {
             KeyboardLayout::Uk => "UK", KeyboardLayout::Us => "US",
             KeyboardLayout::Es => "ES", KeyboardLayout::De => "DE",
-            KeyboardLayout::Fr => "FR",
+            KeyboardLayout::Fr => "FR", KeyboardLayout::Ar => "AR",
+            KeyboardLayout::He => "HE", KeyboardLayout::Zh => "ZH",
+            KeyboardLayout::Ja => "JA",
         }
     }
     pub fn from_name(s: &str) -> Option<Self> {
         match s.to_ascii_uppercase().as_str() {
             "UK" => Some(KeyboardLayout::Uk), "US" => Some(KeyboardLayout::Us),
             "ES" => Some(KeyboardLayout::Es), "DE" => Some(KeyboardLayout::De),
-            "FR" => Some(KeyboardLayout::Fr), _ => None,
+            "FR" => Some(KeyboardLayout::Fr), "AR" => Some(KeyboardLayout::Ar),
+            "HE" => Some(KeyboardLayout::He), "ZH" => Some(KeyboardLayout::Zh),
+            "JA" => Some(KeyboardLayout::Ja), _ => None,
         }
     }
 }
 
-static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
+/// 1.1: contrast theme (accessibility11::ContrastTheme index);
+/// the pre-1.1 boolean is `theme != Normal`.
+static CONTRAST_THEME: AtomicU32 = AtomicU32::new(0);
 static SCREEN_READER: AtomicBool = AtomicBool::new(false);
 /// Stage 77: reader voice — 0 formant (default, instant),
 /// 1 Piper (natural voice; model now cached across
@@ -234,13 +260,35 @@ pub fn set_dock_labels(on: bool) {
     save_settings();
 }
 
+pub fn contrast_theme() -> accessibility11::ContrastTheme {
+    accessibility11::ContrastTheme::ALL
+        .get(CONTRAST_THEME.load(Ordering::Relaxed) as usize)
+        .copied()
+        .unwrap_or(accessibility11::ContrastTheme::Normal)
+}
+pub fn set_contrast_theme(theme: accessibility11::ContrastTheme) {
+    let idx = accessibility11::ContrastTheme::ALL
+        .iter()
+        .position(|t| *t == theme)
+        .unwrap_or(0) as u32;
+    CONTRAST_THEME.store(idx, Ordering::Relaxed);
+    println!("[a11y] contrast theme {} ({})", theme.name(), theme.label());
+    save_settings();
+}
+pub fn cycle_contrast_theme() -> accessibility11::ContrastTheme {
+    let next = contrast_theme().next();
+    set_contrast_theme(next);
+    next
+}
 pub fn high_contrast() -> bool {
-    HIGH_CONTRAST.load(Ordering::Relaxed)
+    contrast_theme().is_high_contrast()
 }
 pub fn set_high_contrast(on: bool) {
-    HIGH_CONTRAST.store(on, Ordering::Relaxed);
-    println!("[a11y] high contrast {}", if on { "on" } else { "off" });
-    save_settings();
+    set_contrast_theme(if on {
+        accessibility11::ContrastTheme::HighDark
+    } else {
+        accessibility11::ContrastTheme::Normal
+    });
 }
 /// Larger-text multiplier for UI text that opts in (menu bar,
 /// Notepad, Terminal, dock labels). 1 = normal, 2 = large.
@@ -338,8 +386,9 @@ pub(crate) fn save_settings() {
         return;
     }
     let text = format!(
-        "contrast={}\ntext_scale={}\nlocale={}\nlayout={}\nreader={}\nreader_voice={}\nstore_url={}\nmic_muted={}\nwake_armed={}\ndock_labels={}\nai_online={}\n{}",
+        "contrast={}\ncontrast_theme={}\ntext_scale={}\nlocale={}\nlayout={}\nreader={}\nreader_voice={}\nstore_url={}\nmic_muted={}\nwake_armed={}\ndock_labels={}\nai_online={}\n{}",
         if high_contrast() { "on" } else { "off" },
+        contrast_theme().name(),
         text_scale(),
         locale().name(),
         keyboard_layout().name(),
@@ -350,12 +399,22 @@ pub(crate) fn save_settings() {
         if bundle1::wake_armed() { "on" } else { "off" },
         if dock_labels() { "on" } else { "off" },
         if crate::ai::knowledge::online_enabled() { "on" } else { "off" },
-        accessibility::settings_lines()
+        accessibility::settings_lines(),
     );
+    let text = format!("{}{}", text, power_settings_lines());
+    // Entropy router (1.1 test feature): non-secret config
+    // only — the API key is RAM-only and never persisted.
+    let text = format!("{}{}", text, crate::ai::router::settings_lines());
     let _sys = crate::fs::boot_disk::as_caller(
         crate::fs::boot_disk::WriteCaller::System,
     );
     let _ = crate::fs::boot_disk::write_file("/settings.cfg", text.as_bytes());
+}
+
+/// Persist settings now (system-webapp registry legs
+/// whose backend setter does not save by itself).
+pub fn save_settings_pub() {
+    save_settings();
 }
 
 /// Load /settings.cfg once the boot disk is mounted.
@@ -364,7 +423,15 @@ pub fn load_settings() {
         let text = String::from_utf8_lossy(&data);
         for line in text.lines() {
             match line.split_once('=') {
-                Some(("contrast", "on")) => HIGH_CONTRAST.store(true, Ordering::Relaxed),
+                Some(("contrast", "on")) => CONTRAST_THEME.store(1, Ordering::Relaxed),
+                Some(("contrast_theme", v)) => {
+                    if let Some(t) = accessibility11::ContrastTheme::from_name(v) {
+                        CONTRAST_THEME.store(
+                            accessibility11::ContrastTheme::ALL.iter().position(|x| *x == t).unwrap_or(0) as u32,
+                            Ordering::Relaxed,
+                        );
+                    }
+                }
                 Some(("text_scale", v)) => {
                     TEXT_SCALE.store(v.parse().unwrap_or(1), Ordering::Relaxed)
                 }
@@ -392,7 +459,11 @@ pub fn load_settings() {
                     crate::ai::knowledge::set_online_enabled(v == "on")
                 }
                 Some((k, v)) => {
-                    accessibility::load_setting(k, v);
+                    if !power_load_setting(k, v)
+                        && !crate::ai::router::load_setting(k, v)
+                    {
+                        accessibility::load_setting(k, v);
+                    }
                 }
                 _ => {}
             }
@@ -471,11 +542,83 @@ pub fn layout_char(scancode: u8, shift: bool, ascii: u8) -> char {
             (0x1A, false) => { DEAD_KEY.store('^' as u32, Ordering::Relaxed); '\0' }
             _ => base,
         },
+        KeyboardLayout::Ar => arabic_key(base, shift),
+        KeyboardLayout::He => hebrew_key(base, shift),
+        KeyboardLayout::Ja => kana_key(base, shift),
+        KeyboardLayout::Zh => return pinyin_ime(base, shift),
     };
     if ch == '\0' {
         return '\0';
     }
     apply_dead(ch)
+}
+
+
+// Arabic (101-key) / Hebrew / Japanese kana physical layouts:
+// US QWERTY position -> script char. Shift gives hamza variants /
+// final forms are automatic in shaping / small kana + dakuten row.
+fn arabic_key(base: char, shift: bool) -> char {
+    let row = if shift { "ًٌٍَُِّْٰٕٓٔ" } else { "" };
+    let _ = row;
+    match base.to_ascii_lowercase() {
+        'q' => 'ض','w' => 'ص','e' => 'ث','r' => 'ق','t' => 'ف','y' => 'غ','u' => 'ع','i' => 'ه','o' => 'خ','p' => 'ح',
+        'a' => 'ش','s' => 'س','d' => 'ي','f' => 'ب','g' => 'ل','h' => 'ا','j' => 'ت','k' => 'ن','l' => 'م',
+        'z' => 'ئ','x' => 'ء','c' => 'ؤ','v' => 'ر','b' => 'ل','n' => 'ى','m' => 'ة',
+        '[' => 'ج',']' => 'د',';' => 'ك','\'' => 'ط',',' => 'و','.' => 'ز','/' => 'ظ','`' => 'ذ',
+        _ => base,
+    }
+}
+fn hebrew_key(base: char, _shift: bool) -> char {
+    match base.to_ascii_lowercase() {
+        'q' => '/','w' => '\'','e' => 'ק','r' => 'ר','t' => 'א','y' => 'ט','u' => 'ו','i' => 'ן','o' => 'ם','p' => 'פ',
+        'a' => 'ש','s' => 'ד','d' => 'ג','f' => 'כ','g' => 'ע','h' => 'י','j' => 'ח','k' => 'ל','l' => 'ך',';' => 'ף',
+        'z' => 'ז','x' => 'ס','c' => 'ב','v' => 'ה','b' => 'נ','n' => 'מ','m' => 'צ',',' => 'ת','.' => 'ץ','/' => '.',
+        _ => base,
+    }
+}
+fn kana_key(base: char, shift: bool) -> char {
+    if shift { return match base.to_ascii_lowercase() {
+        'q'|'w'|'e'|'r'|'t'|'y'|'u'|'i'|'o'|'p' => 'ぁ','a' => 'ぃ','s' => 'ぅ','d' => 'ぇ','f' => 'ぉ','g' => 'ゃ','h' => 'ゅ','j' => 'ょ','k' => 'っ','l' => 'ゎ', _ => base }; }
+    match base.to_ascii_lowercase() {
+        'q' => 'た','w' => 'て','e' => 'い','r' => 'す','t' => 'か','y' => 'ん','u' => 'な','i' => 'に','o' => 'ら','p' => 'せ',
+        'a' => 'ち','s' => 'と','d' => 'し','f' => 'は','g' => 'き','h' => 'く','j' => 'ま','k' => 'の','l' => 'り',';' => 'れ',
+        'z' => 'つ','x' => 'さ','c' => 'そ','v' => 'ひ','b' => 'こ','n' => 'み','m' => 'も',',' => 'ね','.' => 'る','/' => 'め',
+        _ => base,
+    }
+}
+// Bounded pinyin IME: type syllable, Space commits the common
+// character, digits 1-9 pick alternates for a few syllables,
+// Backspace edits, Enter commits raw latin. Dictionary is a
+// starter set; full IME table is a /fonts-style pack follow-up.
+static PINYIN: Mutex<String> = Mutex::new(String::new());
+pub fn pinyin_buffer() -> String { PINYIN.lock().clone() }
+fn pinyin_candidates(syl: &str) -> &'static str {
+    match syl {
+        "ni" => "你尼泥", "hao" => "好号", "wo" => "我握", "men" => "们门", "zhong" => "中种重",
+        "wen" => "文问", "ren" => "人任", "da" => "大打", "xiao" => "小笑", "shui" => "水睡",
+        "tian" => "天田", "di" => "地第", "ri" => "日", "yue" => "月越", "shan" => "山闪",
+        "hai" => "海还", "jia" => "家加", "guo" => "国过", "ai" => "爱", "xie" => "谢写",
+        "zai" => "在再", "jian" => "见建", "lai" => "来", "qu" => "去取", "kan" => "看",
+        "ting" => "听", "shuo" => "说", "du" => "读都", "xue" => "学雪", "sheng" => "生声",
+        "lao" => "老", "shi" => "是时十", "peng" => "朋", "you" => "友有又", "ma" => "吗妈马",
+        _ => "",
+    }
+}
+fn pinyin_ime(base: char, _shift: bool) -> char {
+    let mut buf = PINYIN.lock();
+    if base.is_ascii_alphabetic() && buf.len() < 12 {
+        buf.push(base.to_ascii_lowercase()); return '\0';
+    }
+    if base == '\u{8}' { buf.pop(); return '\0'; }
+    if !buf.is_empty() {
+        let cands = pinyin_candidates(&buf);
+        let pick = if base.is_ascii_digit() { base as usize - '1' as usize } else { 0 };
+        let ch = cands.chars().nth(pick).or_else(|| cands.chars().next());
+        buf.clear();
+        if let Some(c) = ch { return c; }
+        return base;
+    }
+    base
 }
 
 // ---- locale formatting (date / number / currency) ----
@@ -1013,14 +1156,444 @@ pub fn thermal_report() -> String {
     }
 }
 
-// ============================ printing ============================
-// IPP (RFC 8011) Print-Job over HTTP/1.1 to port 631: build the
-// request, spool it (bounded queue), send it, parse the IPP
-// response status. Document formats: text/plain and
-// application/pdf (the PDF module's output path). No driver
-// model / PPD — IPP Everywhere printers take PDF directly.
 
-pub const IPP_PORT: u16 = 631;
+// ====================== power policy (1.1) ======================
+// Decision layer is power_policy.rs; here is the global
+// manager, activity clock, settings persistence and command
+// surface. Actuation: dim/display-off are framebuffer
+// overlays in desktop::ui; sleep-due announces and (only
+// with auto-sleep explicitly on) asks the shell to suspend —
+// S3 resume re-init is main-loop work, so policy never calls
+// acpi_suspend() itself. Battery % is an input until an AML
+// _BST / fuel-gauge driver exists.
+
+use power_policy::{Action as PowerAction, PowerManager, PowerSource, PowerState};
+
+static POWER: Mutex<PowerManager> = Mutex::new(PowerManager::default_const());
+static LAST_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
+static BATTERY_PCT: AtomicU32 = AtomicU32::new(u32::MAX); // MAX = unknown
+static POWER_SOURCE: AtomicU32 = AtomicU32::new(0); // 0 unknown, 1 AC, 2 battery
+static POWER_INHIBIT_COUNT: AtomicU32 = AtomicU32::new(0);
+static SLEEP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn power_note_activity() {
+    LAST_ACTIVITY_MS.store(crate::drivers::timer::elapsed_ms(), Ordering::Relaxed);
+    let actions = POWER.lock().activity();
+    for a in actions {
+        println!("[power] {}", a.describe());
+    }
+}
+
+pub fn power_state() -> PowerState {
+    POWER.lock().state
+}
+
+pub fn power_status_line() -> String {
+    let pm = POWER.lock();
+    let pct = BATTERY_PCT.load(Ordering::Relaxed);
+    format!(
+        "state {}, idle {}s, source {}, battery {}, inhibit {}; {}",
+        pm.state.name(),
+        crate::drivers::timer::elapsed_ms()
+            .saturating_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed))
+            / 1000,
+        match POWER_SOURCE.load(Ordering::Relaxed) {
+            1 => "AC",
+            2 => "battery",
+            _ => "unknown (AC profile)",
+        },
+        if pct == u32::MAX {
+            String::from("unknown (no gauge driver; 'power battery <pct>')")
+        } else {
+            format!("{}%", pct)
+        },
+        if pm.inhibited || POWER_INHIBIT_COUNT.load(Ordering::Relaxed) > 0 {
+            "on"
+        } else {
+            "off"
+        },
+        pm.policy.describe()
+    )
+}
+
+/// Current power policy (Settings webapp registry).
+pub fn power_policy_snapshot() -> power_policy::Policy {
+    POWER.lock().policy
+}
+
+/// Apply a whole power policy: normalised, persisted,
+/// logged. The serial `power set` legs share the same
+/// normalisation; this is the registry-shaped door.
+pub fn power_policy_apply(policy: power_policy::Policy) {
+    {
+        let mut pm = POWER.lock();
+        pm.policy = policy.normalised();
+    }
+    save_settings();
+    println!("[power] policy applied: {}", power_status_line());
+}
+
+/// RAII inhibit: backup/print/inference hold the machine
+/// awake for their duration.
+pub struct PowerInhibitGuard;
+pub fn power_inhibit_guard() -> PowerInhibitGuard {
+    POWER_INHIBIT_COUNT.fetch_add(1, Ordering::Relaxed);
+    PowerInhibitGuard
+}
+impl Drop for PowerInhibitGuard {
+    fn drop(&mut self) {
+        POWER_INHIBIT_COUNT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// True once when auto-sleep policy has requested suspend;
+/// the shell/main loop performs it (S3 resume re-init).
+pub fn power_take_sleep_request() -> bool {
+    SLEEP_REQUESTED.swap(false, Ordering::Relaxed)
+}
+
+/// Per-tick policy poll (desktop loop). Returns true when
+/// the visible state changed and the desktop should redraw
+/// (dim/blank overlay).
+pub fn power_poll() -> bool {
+    let now = crate::drivers::timer::elapsed_ms();
+    let last = LAST_ACTIVITY_MS.load(Ordering::Relaxed);
+    if last == 0 {
+        LAST_ACTIVITY_MS.store(now, Ordering::Relaxed);
+        return false;
+    }
+    let idle_s = now.saturating_sub(last) / 1000;
+    let source = match POWER_SOURCE.load(Ordering::Relaxed) {
+        1 => PowerSource::Ac,
+        2 => PowerSource::Battery,
+        _ => PowerSource::Unknown,
+    };
+    let pct_raw = BATTERY_PCT.load(Ordering::Relaxed);
+    let pct = if pct_raw == u32::MAX { None } else { Some(pct_raw.min(100) as u8) };
+    let actions = {
+        let mut pm = POWER.lock();
+        let was_inhibited = pm.inhibited;
+        pm.inhibited = was_inhibited || POWER_INHIBIT_COUNT.load(Ordering::Relaxed) > 0;
+        let actions = pm.tick(idle_s, source, pct);
+        pm.inhibited = was_inhibited;
+        actions
+    };
+    let mut redraw = false;
+    for action in actions {
+        println!("[power] {}", action.describe());
+        match action {
+            PowerAction::DimDisplay
+            | PowerAction::UndimDisplay
+            | PowerAction::DisplayOff
+            | PowerAction::DisplayOn => redraw = true,
+            PowerAction::SleepDue { auto } => {
+                redraw = true;
+                accessibility::announce(
+                    "Power",
+                    if auto {
+                        "Sleeping now (auto-sleep)"
+                    } else {
+                        "Sleep is due; auto-sleep is off"
+                    },
+                );
+                if auto {
+                    SLEEP_REQUESTED.store(true, Ordering::Relaxed);
+                }
+            }
+            PowerAction::WarnLowBattery { pct } => {
+                accessibility::announce("Power", &format!("Battery low, {} percent", pct));
+            }
+            PowerAction::CriticalBattery { pct, action } => {
+                accessibility::announce(
+                    "Power",
+                    &format!("Battery critical, {} percent", pct),
+                );
+                match action {
+                    power_policy::CriticalAction::Sleep => {
+                        SLEEP_REQUESTED.store(true, Ordering::Relaxed);
+                    }
+                    power_policy::CriticalAction::Shutdown => {
+                        println!("[power] critical battery: shutdown requested by policy");
+                        accessibility::announce("Power", "Shutting down: battery critical");
+                        acpi_shutdown();
+                    }
+                    power_policy::CriticalAction::WarnOnly => {}
+                }
+            }
+            PowerAction::BatteryRecovered { .. } => {}
+        }
+    }
+    redraw
+}
+
+fn power_settings_lines() -> String {
+    let pm = POWER.lock();
+    let p = pm.policy;
+    format!(
+        "power_ac_dim={}\npower_ac_off={}\npower_ac_sleep={}\npower_bat_dim={}\npower_bat_off={}\npower_bat_sleep={}\npower_low_pct={}\npower_critical_pct={}\npower_critical_action={}\npower_auto_sleep={}\n",
+        p.ac.dim_s, p.ac.display_off_s, p.ac.sleep_s,
+        p.battery.dim_s, p.battery.display_off_s, p.battery.sleep_s,
+        p.battery_low_pct, p.battery_critical_pct,
+        p.critical_action.name(),
+        if p.auto_sleep { "on" } else { "off" },
+    )
+}
+
+fn power_load_setting(key: &str, value: &str) -> bool {
+    let mut pm = POWER.lock();
+    let num = value.parse::<u32>().unwrap_or(0);
+    match key {
+        "power_ac_dim" => pm.policy.ac.dim_s = num,
+        "power_ac_off" => pm.policy.ac.display_off_s = num,
+        "power_ac_sleep" => pm.policy.ac.sleep_s = num,
+        "power_bat_dim" => pm.policy.battery.dim_s = num,
+        "power_bat_off" => pm.policy.battery.display_off_s = num,
+        "power_bat_sleep" => pm.policy.battery.sleep_s = num,
+        "power_low_pct" => pm.policy.battery_low_pct = num.min(100) as u8,
+        "power_critical_pct" => pm.policy.battery_critical_pct = num.min(100) as u8,
+        "power_critical_action" => {
+            if let Some(a) = power_policy::CriticalAction::from_name(value) {
+                pm.policy.critical_action = a;
+            }
+        }
+        "power_auto_sleep" => pm.policy.auto_sleep = value == "on",
+        _ => return false,
+    }
+    pm.policy = pm.policy.normalised();
+    true
+}
+
+/// `power <rest>` policy legs; returns false for the ACPI
+/// readout / suspend legs main.rs owns.
+pub fn power_handle_command(rest: &str) -> bool {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    match parts.first().copied() {
+        Some("policy") | Some("status") => {
+            println!("power: {}", power_status_line());
+            true
+        }
+        Some("set") if parts.len() >= 3 => {
+            // power set dim|off|sleep <seconds> [ac|battery]
+            // power set low|critical <pct> | critical-action warn|sleep|shutdown
+            // power set auto-sleep on|off
+            let mut pm = POWER.lock();
+            match (parts[1], parts[2]) {
+                ("auto-sleep", v) => pm.policy.auto_sleep = v == "on",
+                ("critical-action", v) => {
+                    match power_policy::CriticalAction::from_name(v) {
+                        Some(a) => pm.policy.critical_action = a,
+                        None => {
+                            println!("power: critical-action warn|sleep|shutdown");
+                            return true;
+                        }
+                    }
+                }
+                ("low", v) => pm.policy.battery_low_pct = v.parse().unwrap_or(20),
+                ("critical", v) => pm.policy.battery_critical_pct = v.parse().unwrap_or(7),
+                (leg, v) => {
+                    let secs: u32 = match v.parse() {
+                        Ok(n) => n,
+                        Err(_) => {
+                            println!("power: seconds must be a number (0 = never)");
+                            return true;
+                        }
+                    };
+                    let battery = parts.get(3).copied() == Some("battery");
+                    let t = if battery { &mut pm.policy.battery } else { &mut pm.policy.ac };
+                    match leg {
+                        "dim" => t.dim_s = secs,
+                        "off" => t.display_off_s = secs,
+                        "sleep" => t.sleep_s = secs,
+                        _ => {
+                            println!("Usage: power set dim|off|sleep <sec> [ac|battery]");
+                            return true;
+                        }
+                    }
+                }
+            }
+            pm.policy = pm.policy.normalised();
+            drop(pm);
+            save_settings();
+            println!("power: {}", power_status_line());
+            true
+        }
+        Some("battery") if parts.len() >= 2 => {
+            // power battery <pct> [ac|battery] — gauge input
+            // until an AML/fuel-gauge driver exists.
+            match parts[1].parse::<u32>() {
+                Ok(pct) if pct <= 100 => {
+                    BATTERY_PCT.store(pct, Ordering::Relaxed);
+                    POWER_SOURCE.store(
+                        if parts.get(2).copied() == Some("ac") { 1 } else { 2 },
+                        Ordering::Relaxed,
+                    );
+                    println!("power: battery {}% ({})", pct,
+                        if parts.get(2).copied() == Some("ac") { "AC/charging" } else { "discharging" });
+                    power_poll();
+                }
+                _ => println!("Usage: power battery <0-100> [ac|battery]"),
+            }
+            true
+        }
+        Some("inhibit") => {
+            let on = parts.get(1).copied() == Some("on");
+            POWER.lock().inhibited = on;
+            println!("power: inhibit {}", if on { "on (idle sleep held)" } else { "off" });
+            true
+        }
+        Some("activity") => {
+            power_note_activity();
+            println!("power: activity noted, {}", power_status_line());
+            true
+        }
+        Some("test") => {
+            let (pass, fail) = power_policy::selftest();
+            println!("[powertest] {}/{} passed", pass, pass + fail);
+            true
+        }
+        _ => false,
+    }
+}
+
+// ====================== screenlock (1.1) ======================
+// Decision layer is screenlock.rs; here is the global
+// state and actuation glue. The unlock prompt is the
+// login screen in unlock mode (login_screen::show_unlock);
+// desktop input/redraw gating is in desktop::ui. Idle time
+// shares the power policy activity clock, so any input
+// that counts as activity for dim/sleep also defers the
+// lock. The timeout defaults off and is not persisted
+// yet (slice 1; see screenlock.rs honest limits).
+
+static SCREENLOCK: Mutex<screenlock::ScreenLock> =
+    Mutex::new(screenlock::ScreenLock::new());
+
+pub fn screenlock_is_locked() -> bool {
+    SCREENLOCK.lock().is_locked()
+}
+
+/// Idle-lock timeout seconds (0 = off). Not persisted
+/// yet (screenlock slice 1 limit).
+pub fn screenlock_timeout_s() -> u32 {
+    SCREENLOCK.lock().timeout_s()
+}
+
+pub fn screenlock_set_timeout_s(secs: u32) -> bool {
+    let ok = SCREENLOCK.lock().set_timeout_s(secs);
+    if ok {
+        println!("[screenlock] timeout {}s", secs);
+    }
+    ok
+}
+
+/// Engage the lock for the current session user. Returns
+/// the username when this call engaged it (caller shows
+/// the unlock prompt), None when there is no session or
+/// the screen was already locked.
+pub fn screenlock_lock_now() -> Option<String> {
+    let user = crate::users::current_user()?;
+    let now = crate::drivers::timer::elapsed_ms();
+    if SCREENLOCK.lock().lock(&user.username, now) {
+        println!("[screenlock] locked for {}", user.username);
+        Some(user.username)
+    } else {
+        None
+    }
+}
+
+/// Per-tick idle poll (desktop loop, beside power_poll).
+/// Returns the username when the idle timeout engaged
+/// the lock on this tick, so the caller can show the
+/// unlock prompt exactly once.
+pub fn screenlock_poll() -> Option<String> {
+    let now = crate::drivers::timer::elapsed_ms();
+    let last = LAST_ACTIVITY_MS.load(Ordering::Relaxed);
+    if last == 0 {
+        return None;
+    }
+    let idle_ms = now.saturating_sub(last);
+    let has_session = crate::users::current_user().is_some();
+    if SCREENLOCK.lock().due(idle_ms, has_session) {
+        println!("[screenlock] idle timeout reached");
+        return screenlock_lock_now();
+    }
+    None
+}
+
+/// Verify an unlock attempt against the locked user's
+/// password (users lockout applies). True only when a
+/// lock was in force and is now cleared; on success the
+/// activity clock restarts so the idle timeout does not
+/// immediately re-lock.
+pub fn screenlock_try_unlock(password: &str) -> bool {
+    if !screenlock_is_locked() {
+        return false;
+    }
+    let verified = crate::users::verify_current_user(password);
+    let outcome = SCREENLOCK.lock().attempt_unlock(verified);
+    if outcome == screenlock::UnlockOutcome::Unlocked {
+        LAST_ACTIVITY_MS.store(
+            crate::drivers::timer::elapsed_ms(),
+            Ordering::Relaxed,
+        );
+        println!("[screenlock] unlocked");
+        true
+    } else {
+        println!("[screenlock] unlock refused");
+        false
+    }
+}
+
+fn screenlock_status_line() -> String {
+    let now = crate::drivers::timer::elapsed_ms();
+    let idle_ms = now.saturating_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed));
+    SCREENLOCK.lock().status_line(now, idle_ms)
+}
+
+/// `screenlock <rest>`; returns Some(username) when the
+/// command engaged the lock and the caller must show the
+/// unlock prompt.
+pub fn screenlock_handle_command(rest: &str) -> Option<String> {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    match parts.first().copied() {
+        Some("lock") => match screenlock_lock_now() {
+            Some(user) => return Some(user),
+            None => println!(
+                "screenlock: nothing to lock (no session, or already locked)"
+            ),
+        },
+        Some("timeout") if parts.len() >= 2 => {
+            match parts[1].parse::<u32>() {
+                Ok(secs) if SCREENLOCK.lock().set_timeout_s(secs) => {
+                    println!("screenlock: {}", screenlock_status_line());
+                }
+                _ => println!(
+                    "Usage: screenlock timeout <0=off | {}-{} seconds>",
+                    screenlock::MIN_TIMEOUT_S,
+                    screenlock::MAX_TIMEOUT_S
+                ),
+            }
+        }
+        Some("status") | None => {
+            println!("screenlock: {}", screenlock_status_line());
+        }
+        _ => println!(
+            "Usage: screenlock [status | lock | timeout <seconds>] (Ctrl+Alt+L locks from the desktop)"
+        ),
+    }
+    None
+}
+
+// ============================ printing ============================
+// IPP (RFC 8010/8011) over HTTP/1.1 to port 631. The wire
+// logic is `ipp.rs` (1.1: typed attributes, job options,
+// Get-Printer-Attributes / Get-Jobs / Cancel-Job /
+// Validate-Job, chunked HTTP responses); this section is the
+// spool + socket exchange. Document formats: text/plain and
+// application/pdf. No driver model / PPD, no mDNS discovery,
+// no ipps/TLS yet — stated wherever printing surfaces.
+
+pub const IPP_PORT: u16 = ipp::IPP_PORT;
 const SPOOL_MAX_JOBS: usize = 8;
 const SPOOL_MAX_BYTES: usize = 4 * 1024 * 1024;
 
@@ -1031,90 +1604,175 @@ pub struct PrintJob {
     pub format: String,
     pub bytes: usize,
     pub state: &'static str, // queued / sent / failed
+    /// Printer-assigned job-id, once the printer answers.
+    pub printer_job_id: Option<i32>,
 }
 
 static SPOOL: Mutex<Vec<PrintJob>> = Mutex::new(Vec::new());
 static NEXT_JOB_ID: AtomicU32 = AtomicU32::new(1);
+static NEXT_IPP_REQUEST_ID: AtomicU32 = AtomicU32::new(1);
 
 pub fn spool_jobs() -> Vec<PrintJob> {
     SPOOL.lock().clone()
 }
 
-fn ipp_attr(out: &mut Vec<u8>, value_tag: u8, name: &str, value: &[u8]) {
-    // Round 9 (Rattle merge): IPP lengths are u16; truncate the
-    // payload to fit instead of wrapping the length field.
-    let name = &name.as_bytes()[..name.len().min(65535)];
-    let value = &value[..value.len().min(65535)];
-    out.push(value_tag);
-    out.extend_from_slice(&(name.len() as u16).to_be_bytes());
-    out.extend_from_slice(name);
-    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
-    out.extend_from_slice(value);
+fn ipp_uri(ip: [u8; 4], port: u16) -> String {
+    format!("ipp://{}.{}.{}.{}:{}/ipp/print", ip[0], ip[1], ip[2], ip[3], port)
 }
 
-/// Build an IPP Print-Job request body (version 1.1, op 0x0002).
+/// Legacy builder kept for existing callers/tests; delegates
+/// to the 1.1 client with default job options.
 pub fn ipp_print_job_request(
     printer_uri: &str,
     job_name: &str,
     format: &str,
     document: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&[0x01, 0x01]); // IPP 1.1
-    out.extend_from_slice(&0x0002u16.to_be_bytes()); // Print-Job
-    out.extend_from_slice(&1u32.to_be_bytes()); // request-id
-    out.push(0x01); // operation-attributes-tag
-    ipp_attr(&mut out, 0x47, "attributes-charset", b"utf-8");
-ipp_attr(&mut out, 0x48, "attributes-natural-language", b"en");
-    ipp_attr(&mut out, 0x45, "printer-uri", printer_uri.as_bytes());
-    ipp_attr(&mut out, 0x42, "job-name", job_name.as_bytes());
-ipp_attr(&mut out, 0x49, "document-format", format.as_bytes());
-    out.push(0x03); // end-of-attributes
-    out.extend_from_slice(document);
-    out
+    ipp::print_job_request(
+        printer_uri,
+        job_name,
+        format,
+        document,
+        &ipp::JobOptions::default(),
+        1,
+    )
 }
 
-/// Parse an IPP response: returns (status-code, job-id if present).
+/// Legacy parser: (status-code, job-id). Full attribute
+/// access is `ipp::parse_message`.
 pub fn ipp_parse_response(body: &[u8]) -> Result<(u16, Option<i32>), &'static str> {
-    if body.len() < 8 {
-        return Err("ipp: short response");
+    let msg = ipp::parse_message(body)?;
+    Ok((msg.code, msg.job_id()))
+}
+
+/// One IPP exchange: POST the request body, parse the HTTP
+/// wrapper (content-length or chunked) and the IPP message.
+/// Bounded read (256 KiB, 5 s) — a printer that never answers
+/// fails plainly, never hangs the desktop.
+pub fn ipp_exchange(ip: [u8; 4], port: u16, body: &[u8]) -> Result<ipp::Message, String> {
+    let host = format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+    let request = ipp::build_http_request(&host, port, "/ipp/print", body);
+    use crate::net::socket::{self, SocketDomain, SocketProtocol, SocketType};
+    use crate::net::{Ipv4Address, Port};
+    let fd = socket::socket(SocketDomain::Inet, SocketType::Stream, SocketProtocol::Tcp)
+        .map_err(|_| "socket failed".to_string())?;
+    let done = (|| {
+        socket::connect(fd, Ipv4Address::new(ip), Port::new(port))
+            .map_err(|_| format!("connect to {}:{} failed", host, port))?;
+        socket::send(fd, &request, 0).map_err(|_| "send failed".to_string())?;
+        let mut resp = Vec::new();
+        let deadline = crate::drivers::timer::elapsed_ms() + 5000;
+        let mut buf = [0u8; 4096];
+        while crate::drivers::timer::elapsed_ms() < deadline && resp.len() < 256 * 1024 {
+            match socket::recv(fd, &mut buf, 0) {
+                Ok(n) if n > 0 => {
+                    resp.extend_from_slice(&buf[..n]);
+                    // Stop early once a complete IPP message
+                    // is in hand (printers hold connections).
+                    if let Ok((_, body)) = ipp::parse_http_response(&resp) {
+                        if ipp::parse_message(&body).is_ok() {
+                            break;
+                        }
+                    }
+                }
+                _ => { crate::net::poll(); }
+            }
+        }
+        let (http_status, body) =
+            ipp::parse_http_response(&resp).map_err(|e| e.to_string())?;
+        if http_status != 200 {
+            return Err(format!("printer HTTP {}", http_status));
+        }
+        ipp::parse_message(&body).map_err(|e| e.to_string())
+    })();
+    let _ = socket::close(fd);
+    done
+}
+
+fn ipp_status_line(msg: &ipp::Message) -> String {
+    format!(
+        "IPP {} ({:#06x}){}",
+        ipp::status_name(msg.code),
+        msg.code,
+        msg.job_id()
+            .map(|j| format!(", job-id {}", j))
+            .unwrap_or_default()
+    )
+}
+
+/// Get-Printer-Attributes: the useful subset, one per line.
+pub fn ipp_printer_attributes(ip: [u8; 4], port: u16) -> String {
+    let req = ipp::get_printer_attributes_request(
+        &ipp_uri(ip, port),
+        &[
+            "printer-name",
+            "printer-state",
+            "printer-state-reasons",
+            "printer-is-accepting-jobs",
+            "document-format-supported",
+            "media-supported",
+            "sides-supported",
+            "print-color-mode-supported",
+            "printer-resolution-default",
+            "queued-job-count",
+        ],
+        NEXT_IPP_REQUEST_ID.fetch_add(1, Ordering::Relaxed) as i32,
+    );
+    match ipp_exchange(ip, port, &req) {
+        Ok(msg) => {
+            let mut out = ipp_status_line(&msg);
+            for line in msg.describe_lines(24) {
+                out.push_str(&format!("\n  {}", line));
+            }
+            out
+        }
+        Err(e) => format!("print attrs failed: {}", e),
     }
-    let status = u16::from_be_bytes([body[2], body[3]]);
-    let mut pos = 8usize;
-    let mut job_id = None;
-    while pos < body.len() {
-        let tag = body[pos];
-        pos += 1;
-        if tag == 0x03 {
-            break; // end of attributes
-        }
-        if tag < 0x10 {
-            continue; // delimiter tag (group)
-        }
-        // value-tag, name-length, name, value-length, value.
-        // Additional values have name-length 0.
-        if pos + 2 > body.len() {
-            return Err("ipp: truncated attribute");
-        }
-        let name_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
-        pos += 2;
-        if pos + name_len + 2 > body.len() {
-            return Err("ipp: truncated attribute name");
-        }
-        let name = &body[pos..pos + name_len];
-        pos += name_len;
-        let value_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
-        pos += 2;
-        if pos + value_len > body.len() {
-            return Err("ipp: truncated attribute value");
-        }
-        let value = &body[pos..pos + value_len];
-        if name == b"job-id" && value_len == 4 {
-            job_id = Some(i32::from_be_bytes(value.try_into().unwrap()));
-        }
-        pos += value_len;
+}
+
+pub fn ipp_cancel_job(ip: [u8; 4], port: u16, job_id: i32) -> String {
+    let req = ipp::job_request(
+        ipp::op::CANCEL_JOB,
+        &ipp_uri(ip, port),
+        job_id,
+        NEXT_IPP_REQUEST_ID.fetch_add(1, Ordering::Relaxed) as i32,
+    );
+    match ipp_exchange(ip, port, &req) {
+        Ok(msg) => format!("cancel job {}: {}", job_id, ipp_status_line(&msg)),
+        Err(e) => format!("cancel job {} failed: {}", job_id, e),
     }
-    Ok((status, job_id))
+}
+
+pub fn ipp_validate_job(ip: [u8; 4], port: u16, format: &str) -> String {
+    let req = ipp::validate_job_request(
+        &ipp_uri(ip, port),
+        format,
+        &ipp::JobOptions::default(),
+        NEXT_IPP_REQUEST_ID.fetch_add(1, Ordering::Relaxed) as i32,
+    );
+    match ipp_exchange(ip, port, &req) {
+        Ok(msg) => format!("validate {}: {}", format, ipp_status_line(&msg)),
+        Err(e) => format!("validate {} failed: {}", format, e),
+    }
+}
+
+pub fn ipp_get_jobs(ip: [u8; 4], port: u16) -> String {
+    let req = ipp::get_jobs_request(
+        &ipp_uri(ip, port),
+        "not-completed",
+        16,
+        NEXT_IPP_REQUEST_ID.fetch_add(1, Ordering::Relaxed) as i32,
+    );
+    match ipp_exchange(ip, port, &req) {
+        Ok(msg) => {
+            let mut out = ipp_status_line(&msg);
+            for line in msg.describe_lines(32) {
+                out.push_str(&format!("\n  {}", line));
+            }
+            out
+        }
+        Err(e) => format!("print jobs failed: {}", e),
+    }
 }
 
 /// Spool + send one job to an IPP printer at `ip:port`.
@@ -1125,6 +1783,17 @@ pub fn print_document(
     name: &str,
     format: &str,
     document: &[u8],
+) -> String {
+    print_document_with_options(ip, port, name, format, document, &ipp::JobOptions::default())
+}
+
+pub fn print_document_with_options(
+    ip: [u8; 4],
+    port: u16,
+    name: &str,
+    format: &str,
+    document: &[u8],
+    options: &ipp::JobOptions,
 ) -> String {
     if document.len() > SPOOL_MAX_BYTES {
         return format!("print: document too large ({} bytes, cap {})", document.len(), SPOOL_MAX_BYTES);
@@ -1141,77 +1810,43 @@ pub fn print_document(
             format: format.to_string(),
             bytes: document.len(),
             state: "queued",
+            printer_job_id: None,
         });
     }
-    let uri = format!(
-        "ipp://{}.{}.{}.{}:{}/ipp/print",
-        ip[0], ip[1], ip[2], ip[3], port
+    // Printing inhibits idle sleep for the exchange.
+    let _inhibit = power_inhibit_guard();
+    let body = ipp::print_job_request(
+        &ipp_uri(ip, port),
+        name,
+        format,
+        document,
+        options,
+        NEXT_IPP_REQUEST_ID.fetch_add(1, Ordering::Relaxed) as i32,
     );
-    let body = ipp_print_job_request(&uri, name, format, document);
-    let mut request = format!(
-        "POST /ipp/print HTTP/1.1\r\nHost: {}.{}.{}.{}:{}\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        ip[0], ip[1], ip[2], ip[3], port, body.len()
-    )
-    .into_bytes();
-    request.extend_from_slice(&body);
-
-    use crate::net::socket::{self, SocketDomain, SocketProtocol, SocketType};
-    use crate::net::{Ipv4Address, Port};
-    let result: Result<String, String> = (|| {
-        let fd = socket::socket(SocketDomain::Inet, SocketType::Stream, SocketProtocol::Tcp)
-            .map_err(|_| "socket failed".to_string())?;
-        let done = (|| {
-            socket::connect(fd, Ipv4Address::new(ip), Port::new(port))
-                .map_err(|_| "connect failed".to_string())?;
-            socket::send(fd, &request, 0).map_err(|_| "send failed".to_string())?;
-            // Read until close or a bounded wait (printer may hold
-            // the connection; IPP response is small).
-            let mut resp = Vec::new();
-            let deadline = crate::drivers::timer::elapsed_ms() + 5000;
-            let mut buf = [0u8; 2048];
-            while crate::drivers::timer::elapsed_ms() < deadline && resp.len() < 64 * 1024 {
-                match socket::recv(fd, &mut buf, 0) {
-                    Ok(n) if n > 0 => {
-                        resp.extend_from_slice(&buf[..n]);
-                        if resp.windows(4).any(|w| w == b"\r\n\r\n") && resp.len() > 64 {
-                            // Headers + some body: try parse; if the
-                            // IPP body is complete we can stop early.
-                            if let Some(split) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
-                                if ipp_parse_response(&resp[split + 4..]).is_ok() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        crate::net::poll();
-                    }
-                }
-            }
-            let split = resp
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .ok_or("no HTTP response".to_string())?;
-            let (status, job_id) =
-                ipp_parse_response(&resp[split + 4..]).map_err(|e| e.to_string())?;
-            Ok(format!(
-                "IPP status {:#06x}{}",
-                status,
-                job_id.map(|j| format!(", job-id {}", j)).unwrap_or_default()
-            ))
-        })();
-        let _ = socket::close(fd);
-        done
-    })();
-
-    let (state, line) = match &result {
-        Ok(s) => ("sent", format!("print job {} sent: {}", id, s)),
-        Err(e) => ("failed", format!("print job {} failed: {}", id, e)),
+    let result = ipp_exchange(ip, port, &body);
+    let (state, line, printer_job_id) = match &result {
+        Ok(msg) if ipp::is_success(msg.code) => (
+            "sent",
+            format!("print job {} sent: {}", id, ipp_status_line(msg)),
+            msg.job_id(),
+        ),
+        Ok(msg) => (
+            "failed",
+            format!("print job {} refused: {}", id, ipp_status_line(msg)),
+            msg.job_id(),
+        ),
+        Err(e) => ("failed", format!("print job {} failed: {}", id, e), None),
     };
     if let Some(job) = SPOOL.lock().iter_mut().find(|j| j.id == id) {
         job.state = state;
+        job.printer_job_id = printer_job_id;
     }
     println!("[print] {}", line);
+    if state == "sent" {
+        accessibility::announce_polite("Print", &line);
+    } else {
+        accessibility::announce("Print", &line);
+    }
     line
 }
 
@@ -1365,7 +2000,8 @@ pub fn selftest() {
         && format_int(-1234567) == "-1,234,567");
     check("locale next wrap", Locale::HeIl.next() == Locale::EnGb
         && Locale::EnGb.next() == Locale::EnUs);
-    check("layout next wrap", KeyboardLayout::Fr.next() == KeyboardLayout::Uk
+    check("layout next wrap", KeyboardLayout::Ja.next() == KeyboardLayout::Uk
+        && KeyboardLayout::Fr.next() == KeyboardLayout::Ar
         && KeyboardLayout::Uk.next() == KeyboardLayout::Us);
     check("acpi offsets checked",
         u32_at(&[1, 2, 3, 4], 0) == 0x04030201
@@ -1561,11 +2197,25 @@ pub fn selftest() {
         && u16::from_le_bytes([big_frame[5], big_frame[6]]) == 65531
         && matches!(l2cap_parse(&big_frame),
             Ok((0x0040, L2CAP_CID_ATT, p)) if p.len() == 65531));
-    let mut attr = Vec::new();
-    ipp_attr(&mut attr, 0x42, "x", &alloc::vec![b'v'; 70000]);
-    check("ipp attr oversized truncates",
-        attr.len() == 1 + 2 + 1 + 2 + 65535
-        && u16::from_be_bytes([attr[4], attr[5]]) == 65535);
+    // 1.1 services cores (host-tested in
+    // tests/services11_host_test.rs; same selftests in-guest).
+    let (p, f) = accessibility11::selftest();
+    check("a11y11 queue/theme/magnifier", f == 0 && p >= 5);
+    let (p, f) = ipp::selftest();
+    check("ipp client core", f == 0 && p >= 5);
+    let (p, f) = sync_manifest::selftest();
+    check("sync manifest diff", f == 0 && p >= 4);
+    let (p, f) = power_policy::selftest();
+    check("power policy", f == 0 && p >= 8);
+
+    // 1.1 wireless protocol cores (host-tested in
+    // tests/wireless_host_test.rs + pentest11; no radio).
+    let (p, f) = bt_wire::selftest();
+    check("bt wire framing/hidp/a2dp", f == 0 && p >= 5);
+    let (p, f) = crate::net::drivers::ieee80211::selftest();
+    check("ieee80211 frame/rsn/scan/eapol", f == 0 && p >= 5);
+    let (p, f) = crate::net::drivers::ar9271::selftest();
+    check("ar9271 identify/probe/htc", f == 0 && p >= 5);
 
     // Submodule self-tests report their own lines.
     let (p, f) = pdf::selftest();
@@ -1581,6 +2231,13 @@ pub fn selftest() {
     pass += p;
     fail += f;
     let (p, f) = permissions::selftest();
+    pass += p;
+    fail += f;
+    // 1.1: signed updates/rollback + store curation signing.
+    let (p, f) = appstore::selftest();
+    pass += p;
+    fail += f;
+    let (p, f) = crate::ota::selftest();
     pass += p;
     fail += f;
 

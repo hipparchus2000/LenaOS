@@ -1412,6 +1412,15 @@ impl BtStack {
         self.devices.iter().find(|d| &d.addr == addr)
     }
 
+    /// HID-class device (keyboard/mouse): pairing must be
+    /// MITM-protected (bt_wire::pairing_decision), never
+    /// auto-confirmed Just Works.
+    fn is_hid(&self, addr: &BdAddr) -> bool {
+        self.known(addr)
+            .map(|d| super::bt_wire::is_hid_class(d.class))
+            .unwrap_or(false)
+    }
+
     /// True while a pairing/connection this stack initiated
     /// to `addr` is in progress — the only state in which
     /// Just Works confirmation / legacy PIN replies are
@@ -1609,11 +1618,21 @@ impl BtStack {
                 if self.pairing_initiated(&addr)
                     || self.known(&addr).map(|d| d.link_key.is_some()).unwrap_or(false)
                 {
-                    // NoInputNoOutput, no OOB, MITM not
-                    // required: Just Works for a pairing we
-                    // initiated (or a known paired device).
                     let mut p = addr.to_vec();
-                    p.extend_from_slice(&[0x03, 0x00, 0x00]);
+                    if self.is_hid(&addr) {
+                        // KeyboardDisplay, no OOB, MITM
+                        // required + dedicated bonding: a HID
+                        // pairing must be MITM-protected
+                        // (slice-D pen test: Just Works HID
+                        // is a keystroke-injection hole).
+                        p.extend_from_slice(&[0x04, 0x00, 0x03]);
+                    } else {
+                        // NoInputNoOutput, no OOB, MITM not
+                        // required: Just Works for a pairing
+                        // we initiated (or a known paired
+                        // device), e.g. a speaker.
+                        p.extend_from_slice(&[0x03, 0x00, 0x00]);
+                    }
                     let _ = t.send_command(&hci_command(HCI_CMD_IO_CAPABILITY_REPLY, &p));
                 } else {
                     let _ = t.send_command(&hci_command(
@@ -1623,7 +1642,22 @@ impl BtStack {
                 }
             }
             BtEvent::UserConfirmationRequest { addr, value } => {
-                if self.pairing_initiated(&addr) {
+                if self.is_hid(&addr) {
+                    // Never auto-confirm a HID pairing: the
+                    // numeric value must be compared by the
+                    // user, and that confirmation UI does not
+                    // exist yet — fail closed rather than
+                    // pair a possible impersonator.
+                    println!(
+                        "[bt] HID numeric comparison {} for {} — declined (user confirmation UI not yet wired; refusing auto-confirm)",
+                        value,
+                        fmt_addr(&addr)
+                    );
+                    let _ = t.send_command(&hci_command(
+                        HCI_CMD_USER_CONFIRMATION_NEG_REPLY,
+                        &addr,
+                    ));
+                } else if self.pairing_initiated(&addr) {
                     println!(
                         "[bt] numeric comparison {} for {} (auto-confirm, Just Works, initiated pairing)",
                         value,

@@ -323,12 +323,18 @@ pub fn alert_flash_active() -> bool {
 /// notifications. Logged always (`[reader-announce]` is the
 /// testable record), spoken when the reader is on, mirrored
 /// to braille when enabled, flashed when visual alerts are on.
-pub fn announce(kind: &str, text: &str) {
-    let line = format!("{}: {}", kind, text);
+/// 1.1 announcement queue (accessibility11): polite items
+/// wait, assertive (the classic `announce`) evicts stale
+/// polite items and speaks now, alert clears everything.
+static ANNOUNCE_QUEUE: Mutex<super::accessibility11::AnnounceQueue> =
+    Mutex::new(super::accessibility11::AnnounceQueue::empty_const());
+static LAST_POLITE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn deliver_announcement(line: &str) {
     println!("[reader-announce] {}", line);
     {
         let mut log = ANNOUNCE_LOG.lock();
-        log.push(line.clone());
+        log.push(line.to_string());
         if log.len() > 32 {
             log.remove(0);
         }
@@ -338,9 +344,98 @@ pub fn announce(kind: &str, text: &str) {
     }
     if !super::screen_reader() {
         // speak() mirrors to braille itself when the reader is on.
-        braille_send(&line);
+        braille_send(line);
     }
-    super::speak(&line);
+    super::speak(line);
+}
+
+/// One reader announcement: window titles, dialogs, menus.
+/// Assertive: spoken now, stale polite backlog evicted.
+pub fn announce(kind: &str, text: &str) {
+    use super::accessibility11::Priority;
+    let ready = {
+        let mut q = ANNOUNCE_QUEUE.lock();
+        q.push(kind, text, Priority::Assertive);
+        // Drain assertive/alert items immediately, in order.
+        let mut ready = Vec::new();
+        while matches!(
+            q.peek().map(|a| a.priority),
+            Some(Priority::Assertive) | Some(Priority::Alert)
+        ) {
+            ready.push(q.pop_next().unwrap().spoken());
+        }
+        ready
+    };
+    for line in ready {
+        deliver_announcement(&line);
+    }
+}
+
+/// Polite announcement (notifications, print/backup status):
+/// queued, coalesced if repeated, spoken by
+/// `announce_poll` when the reader is not mid-utterance.
+pub fn announce_polite(kind: &str, text: &str) {
+    use super::accessibility11::Priority;
+    let outcome = ANNOUNCE_QUEUE.lock().push(kind, text, Priority::Polite);
+    // Log the sanitised/capped form the queue holds, never
+    // the raw caller string (log forging via window title).
+    println!(
+        "[reader-queue] polite {:?}: {}: {}",
+        outcome,
+        super::accessibility11::sanitize_announce(
+            kind,
+            super::accessibility11::ANNOUNCE_KIND_CAP
+        ),
+        super::accessibility11::sanitize_announce(
+            text,
+            super::accessibility11::ANNOUNCE_TEXT_CAP
+        )
+    );
+}
+
+/// Alert announcement: clears the queue, speaks now.
+pub fn announce_alert(kind: &str, text: &str) {
+    use super::accessibility11::Priority;
+    let line = {
+        let mut q = ANNOUNCE_QUEUE.lock();
+        q.push(kind, text, Priority::Alert);
+        q.pop_next().map(|a| a.spoken())
+    };
+    if let Some(line) = line {
+        deliver_announcement(&line);
+    }
+}
+
+/// Drain one polite announcement (desktop-loop poll). With
+/// the reader on, at most one per 900 ms so utterances do
+/// not talk over each other; with it off, drain freely
+/// (log/braille only).
+pub fn announce_poll() {
+    let now = crate::drivers::timer::elapsed_ms();
+    if super::screen_reader()
+        && now.saturating_sub(LAST_POLITE_MS.load(Ordering::Relaxed)) < 900
+        && LAST_POLITE_MS.load(Ordering::Relaxed) != 0
+    {
+        return;
+    }
+    let next = ANNOUNCE_QUEUE.lock().pop_next();
+    if let Some(ann) = next {
+        LAST_POLITE_MS.store(now, Ordering::Relaxed);
+        deliver_announcement(&ann.spoken());
+    }
+}
+
+pub fn announce_queue_len() -> usize {
+    ANNOUNCE_QUEUE.lock().len()
+}
+
+pub fn announce_queue_snapshot() -> Vec<String> {
+    ANNOUNCE_QUEUE
+        .lock()
+        .snapshot()
+        .iter()
+        .map(|a| format!("[{:?}] {}", a.priority, a.spoken()))
+        .collect()
 }
 
 pub fn announce_log() -> Vec<String> {
@@ -431,7 +526,12 @@ pub fn braille_translate(text: &str) -> Vec<u8> {
             cells.push(braille_cell(ch).unwrap_or(0));
             continue;
         }
-        if ch != ',' && ch != '.' {
+        if in_number && ('a'..='j').contains(&ch.to_ascii_lowercase()) {
+            // Letter sign (dots 5-6): without it "1b" reads
+            // as "12" — a-j cells double as digits.
+            cells.push(0x30);
+            in_number = false;
+        } else if ch != ',' && ch != '.' {
             in_number = false;
         }
         if ch.is_ascii_uppercase() {
@@ -499,7 +599,7 @@ static SLOW_KEYS_MS: AtomicU32 = AtomicU32::new(0);
 static DWELL_MS: AtomicU32 = AtomicU32::new(0);
 static SWITCH_ACCESS: AtomicBool = AtomicBool::new(false);
 static SWITCH_SCAN_MS: AtomicU32 = AtomicU32::new(1200);
-static MAGNIFIER: AtomicU32 = AtomicU32::new(1); // 1 off, 2..4 lens
+static MAGNIFIER_TENTHS: AtomicU32 = AtomicU32::new(10); // 10=1.0x off .. 40=4.0x, half steps
 static CURSOR_SIZE: AtomicU32 = AtomicU32::new(1); // 1..3
 static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
 
@@ -529,11 +629,31 @@ pub fn set_switch_access(on: bool) {
     super::save_settings();
 }
 pub fn switch_scan_ms() -> u32 { SWITCH_SCAN_MS.load(Ordering::Relaxed) }
-pub fn magnifier() -> u32 { MAGNIFIER.load(Ordering::Relaxed).clamp(1, 4) }
+/// Legacy integer factor (floor); prefer tenths.
+pub fn magnifier() -> u32 { (magnifier_tenths() / 10).max(1) }
+pub fn magnifier_tenths() -> u32 {
+    super::accessibility11::clamp_magnifier_tenths(
+        MAGNIFIER_TENTHS.load(Ordering::Relaxed),
+    )
+}
+pub fn magnifier_label() -> String {
+    super::accessibility11::magnifier_label(magnifier_tenths())
+}
 pub fn set_magnifier(factor: u32) {
-    MAGNIFIER.store(factor.clamp(1, 4), Ordering::Relaxed);
-    println!("[a11y] magnifier {}x (1 = off)", magnifier());
+    set_magnifier_tenths(factor.clamp(1, 4) * 10);
+}
+pub fn set_magnifier_tenths(tenths: u32) {
+    MAGNIFIER_TENTHS.store(
+        super::accessibility11::clamp_magnifier_tenths(tenths),
+        Ordering::Relaxed,
+    );
+    println!("[a11y] magnifier {} (1x = off)", magnifier_label());
     super::save_settings();
+}
+pub fn cycle_magnifier() -> u32 {
+    let next = super::accessibility11::next_magnifier_tenths(magnifier_tenths());
+    set_magnifier_tenths(next);
+    next
 }
 pub fn cursor_size() -> u32 { CURSOR_SIZE.load(Ordering::Relaxed).clamp(1, 3) }
 pub fn set_cursor_size(size: u32) {
@@ -682,7 +802,7 @@ impl Scanner {
 /// Extra `/settings.cfg` lines (appended by platform::save_settings).
 pub fn settings_lines() -> String {
     format!(
-        "listen_mode={}\nwake_phrase={}\nlisten_consent={}\ngguf_autoload={}\nidle_unload_min={}\nsticky_keys={}\nslow_keys_ms={}\ndwell_ms={}\nswitch_access={}\nmagnifier={}\ncursor_size={}\nvisual_alerts={}\nreduced_motion={}\nbraille={}\n",
+        "listen_mode={}\nwake_phrase={}\nlisten_consent={}\ngguf_autoload={}\nidle_unload_min={}\nsticky_keys={}\nslow_keys_ms={}\ndwell_ms={}\nswitch_access={}\nmagnifier={}\nmagnifier_tenths={}\ncursor_size={}\nvisual_alerts={}\nreduced_motion={}\nbraille={}\n",
         listen_mode().name(),
         wake_phrase(),
         if LISTEN_CONSENT.load(Ordering::Relaxed) { "on" } else { "off" },
@@ -693,6 +813,7 @@ pub fn settings_lines() -> String {
         dwell_ms(),
         if switch_access() { "on" } else { "off" },
         magnifier(),
+        magnifier_tenths(),
         cursor_size(),
         if visual_alerts() { "on" } else { "off" },
         if reduced_motion() { "on" } else { "off" },
@@ -746,7 +867,18 @@ pub fn load_setting(key: &str, value: &str) -> bool {
         }
         "switch_access" => { SWITCH_ACCESS.store(value == "on", Ordering::Relaxed); true }
         "magnifier" => {
-            if let Ok(v) = value.parse::<u32>() { MAGNIFIER.store(v.clamp(1, 4), Ordering::Relaxed); }
+            if let Ok(v) = value.parse::<u32>() {
+                MAGNIFIER_TENTHS.store(v.clamp(1, 4) * 10, Ordering::Relaxed);
+            }
+            true
+        }
+        "magnifier_tenths" => {
+            if let Ok(v) = value.parse::<u32>() {
+                MAGNIFIER_TENTHS.store(
+                    super::accessibility11::clamp_magnifier_tenths(v),
+                    Ordering::Relaxed,
+                );
+            }
             true
         }
         "cursor_size" => {
@@ -763,7 +895,7 @@ pub fn load_setting(key: &str, value: &str) -> bool {
 pub fn status_report() -> String {
     let (windows, detections, errors) = wake_stats();
     format!(
-        "listen {} ({}), wake phrase {:?}, wake windows {} detections {} capture errors {}; {}; sticky {} slow {}ms dwell {}ms switch {} magnifier {}x cursor {} visual-alerts {} reduced-motion {}; {}",
+        "listen {} ({}), wake phrase {:?}, wake windows {} detections {} capture errors {}; {}; sticky {} slow {}ms dwell {}ms switch {} magnifier {} cursor {} queue {} visual-alerts {} reduced-motion {}; {}",
         listen_mode().name(),
         listen_indicator(),
         wake_phrase(),
@@ -775,8 +907,9 @@ pub fn status_report() -> String {
         slow_keys_ms(),
         dwell_ms(),
         if switch_access() { "on" } else { "off" },
-        magnifier(),
+        magnifier_label(),
         cursor_size(),
+        announce_queue_len(),
         if visual_alerts() { "on" } else { "off" },
         if reduced_motion() { "on" } else { "off" },
         braille_status(),
@@ -805,6 +938,14 @@ pub fn selftest() {
             && cells.contains(&BRAILLE_NUMBER)
             && braille_unicode(&cells).chars().count() == cells.len(),
         format!("{} cells {}", cells.len(), braille_unicode(&cells)),
+    );
+    // "1b" must not read as "12": letter sign before a-j
+    // after a number.
+    leg(
+        "braille-letter-sign",
+        braille_translate("1b") == alloc::vec![BRAILLE_NUMBER, 0x01, 0x30, 0x03]
+            && braille_translate("12") == alloc::vec![BRAILLE_NUMBER, 0x01, 0x03],
+        format!("{:02x?}", braille_translate("1b")),
     );
     leg(
         "braille-unknown-blank",
@@ -868,6 +1009,8 @@ pub fn selftest() {
         listen_indicator(),
     );
 
+    let (p, f) = super::accessibility11::selftest();
+    leg("queue-theme-magnifier-11", f == 0, format!("{}/{} core checks", p, p + f));
     println!("[a11ytest] {}/{} passed", pass, total);
 }
 
@@ -950,9 +1093,33 @@ pub fn handle_command(rest: &str) -> bool {
             Some(on) => set_switch_access(on),
             None => println!("a11y switch {}", if switch_access() { "on" } else { "off" }),
         },
-        "magnifier" => match arg.parse::<u32>() {
-            Ok(f) => set_magnifier(f),
-            Err(_) => println!("a11y magnifier {}x (a11y magnifier 1|2|3|4)", magnifier()),
+        "magnifier" => match super::accessibility11::parse_magnifier(arg) {
+            Some(t) => set_magnifier_tenths(t),
+            None => println!(
+                "a11y magnifier {} (a11y magnifier 1|1.5|2|2.5|3|3.5|4)",
+                magnifier_label()
+            ),
+        },
+        "queue" => {
+            if arg == "clear" {
+                let n = ANNOUNCE_QUEUE.lock().clear();
+                println!("a11y queue: cleared {} announcement(s)", n);
+            } else {
+                let items = announce_queue_snapshot();
+                if items.is_empty() {
+                    println!("a11y queue: empty");
+                }
+                for line in items {
+                    println!("a11y queue: {}", line);
+                }
+            }
+        }
+        "contrast" => match super::accessibility11::ContrastTheme::from_name(arg) {
+            Some(theme) => super::set_contrast_theme(theme),
+            None => println!(
+                "a11y contrast {} (a11y contrast normal|high-dark|high-light|inverted)",
+                super::contrast_theme().name()
+            ),
         },
         "cursor" => match arg.parse::<u32>() {
             Ok(s) => set_cursor_size(s),
@@ -981,6 +1148,10 @@ pub fn handle_command(rest: &str) -> bool {
                 for line in announce_log() {
                     println!("a11y announce: {}", line);
                 }
+            } else if let Some(text) = arg.strip_prefix("polite ") {
+                announce_polite("Test", text);
+            } else if let Some(text) = arg.strip_prefix("alert ") {
+                announce_alert("Test", text);
             } else {
                 announce("Test", arg);
             }

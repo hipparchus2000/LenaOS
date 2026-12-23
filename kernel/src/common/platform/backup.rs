@@ -56,7 +56,7 @@ pub fn category_of(path: &str) -> Option<&'static str> {
             return Some("settings")
         }
         "/JOBS.TXT" | "/JOBS.LOG" => return Some("schedules"),
-        "/SYNC/CAL.TXT" | "/SYNC/MAIL.TXT" => return Some("sync"),
+        "/SYNC/CAL.TXT" | "/SYNC/MAIL.TXT" | "/SYNC/MANIFEST.TXT" => return Some("sync"),
         "/WEBSTOR.TXT" => return Some("appdata"),
         "/TODO.TXT" | "/NOTE.TXT" => return Some("userfiles"),
         _ => {}
@@ -73,25 +73,197 @@ pub fn category_of(path: &str) -> Option<&'static str> {
     None
 }
 
-fn collect_recursive(root: &str, out: &mut Vec<String>, depth: u32) {
-    if depth > 5 || out.len() >= 900 {
-        return;
+/// Categories a selective restore may name. Anything else is
+/// refused by name (1.1 slice B: `--category bogus` used to
+/// select only the manifest and report "restore complete:
+/// 0 file(s)" — a silent no-op dressed as success).
+pub const CATEGORIES: &[&str] = &[
+    "settings", "schedules", "sync", "apps", "appdata",
+    "userfiles", "grants", "secrets",
+];
+
+pub fn valid_category(name: &str) -> bool {
+    CATEGORIES.contains(&name)
+}
+
+/// Stable executor category code (isolation::BackupEntry).
+pub fn category_code(name: &str) -> u8 {
+    match name {
+        "settings" => 1,
+        "schedules" => 2,
+        "sync" => 3,
+        "apps" => 4,
+        "appdata" => 5,
+        "userfiles" => 6,
+        "grants" => 7,
+        "secrets" => 8,
+        "manifest" => 9,
+        _ => 0,
     }
+}
+
+/// Paths a backup may contain / a restore may write. User
+/// data and settings yes; trust roots, credentials, kernel
+/// and the vault image itself no — restoring those from an
+/// archive would be a privilege-escalation path, and the
+/// vault is already encrypted at rest.
+///
+/// 1.1 slice B: components may be FAT long names. The old
+/// rule demanded 8.3 components, so one long-named file
+/// under /HOME (or a username over 8 chars, or an app-data
+/// folder named for its app id) made the *whole* default
+/// backup fail in backup_create. LFN is bounded instead:
+/// total <= 192 bytes, component <= 128 bytes, no FAT-
+/// illegal characters, no `~` (8.3 alias smuggling, same
+/// rule as permissions::canonical_path), no dot/space
+/// component edges (FAT aliases), no `.`/`..`/empty
+/// components, and the category allowlist still decides.
+pub const BACKUP_PATH_MAX: usize = 192;
+pub const BACKUP_COMPONENT_MAX: usize = 128;
+
+pub fn path_allowed(path: &str) -> bool {
+    if !path.starts_with('/')
+        || path.len() < 2
+        || path.len() > BACKUP_PATH_MAX
+        || path.contains('\\')
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    if category_of(path).is_none() {
+        return false;
+    }
+    path[1..].split('/').all(|comp| {
+        !comp.is_empty()
+            && comp.len() <= BACKUP_COMPONENT_MAX
+            && comp != "."
+            && comp != ".."
+            && !comp.starts_with('.')
+            && !comp.starts_with(' ')
+            && !comp.ends_with('.')
+            && !comp.ends_with(' ')
+            && !comp.bytes().all(|b| b == b'.')
+            && comp.bytes().all(|b| {
+                !matches!(b, b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|' | b'~')
+            })
+    })
+}
+
+/// Cross-check the synthetic manifest against the archive
+/// entries (1.1 slice B). The container AEAD + per-file
+/// SHA-256 already prove the bytes are what was written;
+/// this proves the manifest a user reads with `backup
+/// list` describes exactly those bytes — every non-manifest
+/// entry listed once with matching category/size/SHA-256,
+/// every listing present, nothing unlisted. Legacy
+/// archives without a manifest still pass (documented).
+pub fn verify_manifest(files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    let Some((_, body)) = files.iter().find(|(p, _)| p == MANIFEST_PATH) else {
+        return Ok(());
+    };
+    let text = core::str::from_utf8(body)
+        .map_err(|_| String::from("backup manifest is not UTF-8"))?;
+    let mut listed: Vec<(String, String, u64, String)> = Vec::new();
+    for line in text.lines() {
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with("created=")
+            || line.starts_with("secrets=")
+            || line.starts_with("vault=")
+            || line.starts_with("users=")
+        {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() != 4 {
+            return Err(format!("backup manifest line malformed: {}", line));
+        }
+        let (cat, path, size, sha) = (parts[0], parts[1], parts[2], parts[3]);
+        if category_of(path) != Some(cat) {
+            return Err(format!(
+                "backup manifest category mismatch for {}",
+                path
+            ));
+        }
+        let size: u64 = size
+            .parse()
+            .map_err(|_| format!("backup manifest size malformed for {}", path))?;
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("backup manifest hash malformed for {}", path));
+        }
+        if listed.iter().any(|(_, p, _, _)| p.eq_ignore_ascii_case(path)) {
+            return Err(format!("backup manifest lists {} twice", path));
+        }
+        listed.push((
+            cat.to_string(),
+            path.to_string(),
+            size,
+            sha.to_ascii_lowercase(),
+        ));
+    }
+    for (path, data) in files {
+        if path == MANIFEST_PATH {
+            continue;
+        }
+        let Some((_, _, size, sha)) = listed
+            .iter()
+            .find(|(_, p, _, _)| p.eq_ignore_ascii_case(path))
+        else {
+            return Err(format!(
+                "backup entry {} is not in the manifest — refusing",
+                path
+            ));
+        };
+        if *size != data.len() as u64 {
+            return Err(format!("backup manifest size mismatch for {}", path));
+        }
+        if hex(&crate::crypto::sha256::hash(data)) != *sha {
+            return Err(format!("backup manifest hash mismatch for {}", path));
+        }
+    }
+    for (_, path, _, _) in &listed {
+        if !files.iter().any(|(p, _)| p.eq_ignore_ascii_case(path)) {
+            return Err(format!(
+                "backup manifest lists {} but the archive lacks it — refusing",
+                path
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Returns true when the walk hit a cap (depth or file
+/// count) and may have left files behind. Slice B: the
+/// caps used to truncate silently, so a "successful"
+/// backup could omit user files; create() now refuses
+/// with the reason (docs/BACKUP.md preflight rule).
+fn collect_recursive(root: &str, out: &mut Vec<String>, depth: u32) -> bool {
+    if depth > 5 {
+        // Only a truncation if something actually lives here.
+        return crate::fs::boot_disk::list_dir(root)
+            .is_some_and(|n| !n.is_empty());
+    }
+    let mut truncated = false;
     if let Some(names) = crate::fs::boot_disk::list_dir(root) {
         let mut names = names;
         names.sort();
         for name in names {
+            if out.len() >= 900 {
+                truncated = true;
+                break;
+            }
             let child = format!("{}/{}", root.trim_end_matches('/'), name);
             if crate::fs::boot_disk::is_dir(&child) {
-                collect_recursive(&child, out, depth + 1);
+                truncated |= collect_recursive(&child, out, depth + 1);
             } else if crate::fs::boot_disk::is_file(&child) {
                 out.push(child);
             }
         }
     }
+    truncated
 }
 
-fn default_paths(include_secrets: bool) -> Vec<String> {
+fn default_paths(include_secrets: bool) -> (Vec<String>, bool) {
     let mut paths: Vec<String> = Vec::new();
     for p in [
         "/settings.cfg",
@@ -112,9 +284,9 @@ fn default_paths(include_secrets: bool) -> Vec<String> {
         }
     }
     // Installed app code, verified against the registry on restore.
-    collect_recursive("/APPS/ADDED", &mut paths, 0);
-    collect_recursive("/APPDATA", &mut paths, 0);
-    collect_recursive("/HOME", &mut paths, 0);
+    let mut truncated = collect_recursive("/APPS/ADDED", &mut paths, 0);
+    truncated |= collect_recursive("/APPDATA", &mut paths, 0);
+    truncated |= collect_recursive("/HOME", &mut paths, 0);
     if include_secrets {
         for p in SECRET_FILES {
             if crate::fs::boot_disk::is_file(p) {
@@ -124,7 +296,7 @@ fn default_paths(include_secrets: bool) -> Vec<String> {
     }
     paths.sort_by_key(|p| p.to_ascii_uppercase());
     paths.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    paths
+    (paths, truncated)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -211,6 +383,117 @@ pub fn status_summary() -> Vec<String> {
     out.push(String::from(
         "Secrets opt-in (--secrets). Vault, users and device key never included.",
     ));
+    // 1.1: last computed manifest diff (cached by
+    // `backup diff`; computing it hashes every file, so the
+    // Settings draw path never does it per frame).
+    let cached = DIFF_CACHE.lock().clone();
+    if !cached.is_empty() {
+        out.push(format!("Since last manifest: {}", cached));
+    } else {
+        out.push(String::from(
+            "Sync diff: run 'backup diff' (serial) to compare against the saved manifest.",
+        ));
+    }
+    out
+}
+
+// ==================== 1.1 manifest diff / sync ====================
+// Engine is sync_manifest.rs; here is the disk side: build
+// the current manifest from the default backup set, compare
+// with the saved one at /SYNC/MANIFEST.TXT, and plan a
+// three-way sync against a remote manifest file. The saved
+// manifest itself is excluded from the diff (it would
+// otherwise change itself every time).
+
+pub const SYNC_MANIFEST_PATH: &str = "/SYNC/MANIFEST.TXT";
+static DIFF_CACHE: Mutex<String> = Mutex::new(String::new());
+
+pub fn current_manifest() -> super::sync_manifest::Manifest {
+    let mut entries = Vec::new();
+    for path in default_paths(false).0 {
+        if path.eq_ignore_ascii_case(SYNC_MANIFEST_PATH) {
+            continue;
+        }
+        let Some(cat) = category_of(&path) else { continue };
+        if let Some(data) = crate::fs::boot_disk::read_file(&path) {
+            entries.push(super::sync_manifest::Entry {
+                category: cat.to_string(),
+                path,
+                size: data.len() as u64,
+                hash: hex(&crate::crypto::sha256::hash(&data)),
+            });
+        }
+    }
+    super::sync_manifest::Manifest::from_entries(entries)
+}
+
+fn saved_manifest() -> Option<super::sync_manifest::Manifest> {
+    let data = crate::fs::boot_disk::read_file(SYNC_MANIFEST_PATH)?;
+    super::sync_manifest::Manifest::parse(&String::from_utf8_lossy(&data)).ok()
+}
+
+/// Diff current vs saved manifest; caches the summary for
+/// Settings. Returns printable lines.
+pub fn diff_lines(save: bool) -> Vec<String> {
+    let current = current_manifest();
+    let saved = saved_manifest().unwrap_or_default();
+    let d = super::sync_manifest::diff(&saved, &current);
+    let mut out = alloc::vec![format!(
+        "backup diff vs {}: {}",
+        SYNC_MANIFEST_PATH,
+        d.summary()
+    )];
+    out.extend(d.lines(40));
+    if d.lines(usize::MAX).len() > 40 {
+        out.push(String::from("... (truncated; full list via backup manifest)"));
+    }
+    *DIFF_CACHE.lock() = d.summary();
+    if save {
+        ensure_parents(SYNC_MANIFEST_PATH);
+        let ok = permissions::with_system_broker(|| {
+            crate::fs::boot_disk::write_file(
+                SYNC_MANIFEST_PATH,
+                current.serialise().as_bytes(),
+            )
+        });
+        out.push(if ok {
+            format!("saved {} ({} entries) as the new sync base", SYNC_MANIFEST_PATH, current.entries.len())
+        } else {
+            format!("could not write {}", SYNC_MANIFEST_PATH)
+        });
+        if ok {
+            *DIFF_CACHE.lock() = String::from("0 added, 0 changed, 0 deleted, 0 renamed (just saved)");
+        }
+    }
+    out
+}
+
+/// Three-way sync plan: base = saved manifest, local =
+/// current, remote = a manifest file (e.g. copied from
+/// another machine). Plan only — applying transfers is the
+/// transport's job (Drive mirror / SMB / USB), and conflicts
+/// are never auto-resolved.
+pub fn sync_plan_lines(remote_path: &str) -> Vec<String> {
+    let Some(data) = crate::fs::boot_disk::read_file(remote_path) else {
+        return alloc::vec![format!("backup sync-plan: no {} on disk", remote_path)];
+    };
+    let remote = match super::sync_manifest::Manifest::parse(&String::from_utf8_lossy(&data)) {
+        Ok(m) => m,
+        Err(e) => return alloc::vec![format!("backup sync-plan: {}", e)],
+    };
+    let base = saved_manifest().unwrap_or_default();
+    let local = current_manifest();
+    let actions = super::sync_manifest::three_way(&base, &local, &remote);
+    let mut out = alloc::vec![format!(
+        "sync plan (base {} entries, local {}, remote {}): {}",
+        base.entries.len(),
+        local.entries.len(),
+        remote.entries.len(),
+        super::sync_manifest::sync_summary(&actions)
+    )];
+    for a in actions.iter().filter(|a| !matches!(a, super::sync_manifest::SyncAction::Unchanged(_))).take(40) {
+        out.push(a.describe());
+    }
     out
 }
 
@@ -222,7 +505,13 @@ struct CreateOpts {
 
 fn create(passphrase: &str, opts: &CreateOpts) -> Result<String, String> {
     let mut wanted = if opts.explicit.is_empty() {
-        default_paths(opts.include_secrets)
+        let (paths, truncated) = default_paths(opts.include_secrets);
+        if truncated {
+            return Err(String::from(
+                "backup set exceeds the collection caps (900 files / depth 5) —                  refusing rather than silently omitting files; back up a subset by path",
+            ));
+        }
+        paths
     } else {
         opts.explicit.clone()
     };
@@ -258,6 +547,12 @@ fn create(passphrase: &str, opts: &CreateOpts) -> Result<String, String> {
                 if opts.include_secrets { ", secrets" } else { "; secrets need --secrets" }
             ));
         };
+        if !path_allowed(path) {
+            return Err(format!(
+                "path not allowed in backup: {} (name too long or FAT-illegal characters)",
+                path
+            ));
+        }
         if cat == "secrets" && !opts.include_secrets {
             return Err(format!("{} is a secret file — pass --secrets to include it", path));
         }
@@ -360,9 +655,21 @@ fn restore(
     dry_run: bool,
     include_secrets: bool,
 ) -> Result<String, String> {
+    if let Some(want) = category {
+        if !valid_category(want) {
+            return Err(format!(
+                "unknown backup category '{}' (want one of: {})",
+                want,
+                CATEGORIES.join(", ")
+            ));
+        }
+    }
     let data = crate::fs::boot_disk::read_file(archive)
         .ok_or_else(|| format!("no {} on disk", archive))?;
     let files = backup_open(passphrase, &data)?;
+    // Manifest must describe exactly these entries before
+    // anything is selected or written (slice B).
+    verify_manifest(&files)?;
     let mut selected: Vec<(String, Vec<u8>)> = Vec::new();
     for (path, body) in &files {
         // Round 30: unknown paths were 'legacy' and
@@ -406,10 +713,11 @@ fn restore(
             for b in path.bytes().chain(body.iter().copied()) {
                 h ^= b as u64; h = h.wrapping_mul(0x100000001b3);
             }
+            let cat = category_of(path).unwrap_or("");
             crate::process::isolation::BackupEntry {
                 path_hash: h, size: body.len() as u64, hash64: h,
-                secret: category_of(path) == Some("secrets"),
-                category: 0 }
+                secret: cat == "secrets",
+                category: category_code(cat) }
         }).collect();
     let checksum =
         crate::process::isolation::backup_manifest_checksum(&entries);
@@ -435,6 +743,26 @@ fn restore(
     }
 
     if let Some(ex) = executor.as_mut() { let _ = ex.snapshot_done(); }
+    // One rollback path for both failure legs (slice B:
+    // read-back failure used to return with the restored
+    // files left in place).
+    let rollback_all = |rollback: &[(String, Option<Vec<u8>>)]| {
+        for (p, old) in rollback {
+            match old {
+                Some(old) => {
+                    ensure_parents(p);
+                    let _ = permissions::with_system_broker(|| {
+                        crate::fs::boot_disk::write_file(p, old)
+                    });
+                }
+                None => {
+                    let _ = permissions::with_system_broker(|| {
+                        crate::fs::boot_disk::delete_file(p)
+                    });
+                }
+            }
+        }
+    };
     let mut written = 0usize;
     let mut grants_msg = String::new();
     let mut grants_body: Option<Vec<u8>> = None;
@@ -455,22 +783,7 @@ fn restore(
             if let Some(ex) = executor.as_mut() { let _ = ex.applied_file(true); }
             println!("[backup] restored {} ({} bytes)", path, body.len());
         } else {
-            // Roll back to the pre-restore state.
-            for (p, old) in &rollback {
-                match old {
-                    Some(old) => {
-                        ensure_parents(p);
-                        let _ = permissions::with_system_broker(|| {
-                            crate::fs::boot_disk::write_file(p, old)
-                        });
-                    }
-                    None => {
-                        let _ = permissions::with_system_broker(|| {
-                            crate::fs::boot_disk::delete_file(p)
-                        });
-                    }
-                }
-            }
+            rollback_all(&rollback);
             return Err(format!(
                 "FAILED writing {} — rolled back to pre-restore state",
                 path
@@ -484,7 +797,13 @@ fn restore(
         }
         match crate::fs::boot_disk::read_file(path) {
             Some(now) if now == *body => {}
-            _ => return Err(format!("read-back verification failed for {}", path)),
+            _ => {
+                rollback_all(&rollback);
+                return Err(format!(
+                    "read-back verification failed for {} — rolled back to pre-restore state",
+                    path
+                ));
+            }
         }
     }
     if let Some(ex) = executor.as_mut() {
@@ -675,7 +994,9 @@ pub fn handle_command(rest: &str) {
         Some("list") if parts.len() >= 2 => {
             let path = parts.get(2).copied().unwrap_or("/BACKUP.BIN");
             match crate::fs::boot_disk::read_file(path) {
-                Some(data) => match backup_open(parts[1], &data) {
+                Some(data) => match backup_open(parts[1], &data)
+                    .and_then(|f| verify_manifest(&f).map(|()| f))
+                {
                     Ok(files) => {
                         for (p, d) in &files {
                             println!(
@@ -696,7 +1017,9 @@ pub fn handle_command(rest: &str) {
         Some("verify") if parts.len() >= 2 => {
             let path = parts.get(2).copied().unwrap_or("/BACKUP.BIN");
             match crate::fs::boot_disk::read_file(path) {
-                Some(data) => match backup_open(parts[1], &data) {
+                Some(data) => match backup_open(parts[1], &data)
+                    .and_then(|f| verify_manifest(&f).map(|()| f))
+                {
                     Ok(files) => println!(
                         "[backup] {} verified: {} file(s), all hashes OK",
                         path,
@@ -736,6 +1059,38 @@ pub fn handle_command(rest: &str) {
             match restore(parts[1], archive, category, dry_run, include_secrets) {
                 Ok(msg) => println!("[backup] {}", msg),
                 Err(e) => println!("[backup] restore refused: {}", e),
+            }
+        }
+        Some("manifest") => {
+            // backup manifest [--save]
+            let current = current_manifest();
+            for e in &current.entries {
+                println!("[backup] {}|{}|{}|{}", e.category, e.path, e.size, &e.hash[..16]);
+            }
+            println!("[backup] {} file(s), {} bytes", current.entries.len(), current.total_bytes());
+            if parts.get(1).copied() == Some("--save") {
+                for line in diff_lines(true) {
+                    println!("[backup] {}", line);
+                }
+            }
+        }
+        Some("diff") => {
+            let save = parts.iter().any(|p| *p == "--save");
+            // Diffing hashes the backup set: hold idle sleep.
+            let _inhibit = super::power_inhibit_guard();
+            for line in diff_lines(save) {
+                println!("[backup] {}", line);
+            }
+            super::accessibility::announce_polite("Backup", "Diff complete");
+        }
+        Some("sync-plan") => {
+            match parts.get(1) {
+                Some(path) => {
+                    for line in sync_plan_lines(path) {
+                        println!("[backup] {}", line);
+                    }
+                }
+                None => println!("Usage: backup sync-plan <remote-manifest-path>"),
             }
         }
         Some("status") => {
@@ -815,6 +1170,7 @@ pub fn handle_command(rest: &str) {
             println!("       backup list|verify <passphrase> [archive]");
             println!("       backup restore <passphrase> [archive] [--category settings|schedules|sync|apps|appdata|userfiles|grants|secrets] [--dry-run] [--secrets]");
             println!("       backup status");
+            println!("       backup manifest [--save] | backup diff [--save] | backup sync-plan <remote-manifest>");
             println!("       backup schedule daily HH:MM <passphrase> [--to /data] [--keep N] | backup schedule off");
         }
     }

@@ -1629,7 +1629,12 @@ pub fn vtd_rtaddr(root_phys: u64) -> Option<u64> {
     if root_phys == 0 || root_phys & !CR3_ADDR_MASK != 0 { None } else { Some(root_phys) }
 }
 pub fn vtd_ccmd_global_invalidate() -> u64 { vtd::CCMD_ICC | vtd::CCMD_GLOBAL }
-pub fn vtd_fault_pending(fsts: u32) -> bool { fsts & 0xFF != 0 }
+/// FSTS primary-fault pending is PPF (bit 1; PFO overflow is
+/// bit 0, APF 2, PRO 3, IQE 4, ICE 5, ITE 6, FRI bits 15:8).
+/// Slice C first wrote bit 7 here and the live QEMU fault
+/// test caught it: fault recorded, PPF set, pending read
+/// false, translation rolled back. Spec layout above.
+pub fn vtd_fault_pending(fsts: u32) -> bool { fsts & (1 << 1) != 0 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DmarInfo {
@@ -2730,6 +2735,47 @@ impl DriverDomainAssignments {
         }
         None
     }
+    /// Assign with an explicit per-driver DID (slice 11/13:
+    /// each device has its own window/DID, so the assignment
+    /// must carry that DID or certify rightly refuses the
+    /// context entry). DID 0 and a DID already owned by
+    /// another device are refused: two devices sharing a DID
+    /// would share IOTLB entries and window identity.
+    pub fn assign_with_did(&mut self, bus: u8, devfn: u8,
+                           domain: i32, did: u16,
+                           generation: u32) -> Option<u16> {
+        if domain < 0 || domain as usize >= MAX_DOMAINS || did == 0 {
+            return None;
+        }
+        if self.devices.iter().any(|d| d.used
+            && ((d.bus == bus && d.devfn == devfn)
+                || d.domain_id == did))
+        {
+            return None;
+        }
+        for d in self.devices.iter_mut() {
+            if !d.used {
+                *d = DriverDevice { used: true, bus, devfn, domain,
+                                    domain_id: did, generation,
+                                    mappings: 0 };
+                return Some(did);
+            }
+        }
+        None
+    }
+    /// Record `count` second-level mappings at once (identity
+    /// windows install thousands of leaves; a per-leaf loop
+    /// in the caller would be caller-bounded work).
+    pub fn note_mappings(&mut self, bus: u8, devfn: u8,
+                         count: u32) -> bool {
+        for d in self.devices.iter_mut() {
+            if d.used && d.bus == bus && d.devfn == devfn {
+                d.mappings = d.mappings.saturating_add(count);
+                return true;
+            }
+        }
+        false
+    }
     /// Record a second-level mapping installed for this device.
     pub fn note_mapping(&mut self, bus: u8, devfn: u8) -> bool {
         for d in self.devices.iter_mut() {
@@ -2951,9 +2997,14 @@ pub unsafe fn vtd_enable_translation_proven(
 // Slice 8 runtime helpers: pick second-level width from CAP.SAGAW,
 // decode fault records, and disable translation (rollback /
 // pre-driver boot proof). FRCD records start at CAP.FRO << 4;
-// each is 16 B: low = fault address info (F bit63, T bit62,
-// AT bits 61..60, reason bits 47..40, SID bits 15..0), high =
-// faulting IOVA. FSTS bits 0..7 = fault record index pending.
+// each is 16 B (VT-d spec, Fault Recording Register): low =
+// FI, the page-aligned faulting IOVA; high = F bit63, T bit62
+// (1 = read, 0 = write), AT bits 61..60, PASID bits 59..40,
+// fault reason FR bits 39..32, SID bits 15..0. FSTS PPF bit1
+// = primary fault pending, FRI bits 15..8 = first record.
+// (Slice C fixed this decode: the qwords were swapped and
+// the write flag inverted, so a real fault decoded as
+// present=false with iova = the high qword.)
 pub fn vtd_aw_from_cap(cap: u64) -> Option<VtdAddressWidth> {
     let sagaw = (cap >> 8) & 0x1F;
     // Prefer 39-bit (3 levels, QEMU intel-iommu), then 48/30/57.
@@ -2976,15 +3027,16 @@ pub struct VtdFaultRecord {
 }
 pub fn decode_vtd_fault_record(lo: u64, hi: u64) -> VtdFaultRecord {
     VtdFaultRecord {
-        present: lo >> 63 != 0,
-        write: (lo >> 62) & 1 != 0,
-        reason: ((lo >> 40) & 0xFF) as u8,
-        source_id: (lo & 0xFFFF) as u16,
-        iova: hi,
+        present: hi >> 63 != 0,
+        // T: 1 = read request, 0 = write request.
+        write: (hi >> 62) & 1 == 0,
+        reason: ((hi >> 32) & 0xFF) as u8,
+        source_id: (hi & 0xFFFF) as u16,
+        iova: lo & !0xFFF,
     }
 }
-/// FSTS: PPF bit7, PFO bit6, APF bit5, IQE bit4, ICE bit3,
-/// ITE bit2, PRO bit1, FRI bits 15..8 (first pending record).
+/// FSTS: PFO bit0, PPF bit1, APF bit2, PRO bit3, IQE bit4,
+/// ICE bit5, ITE bit6, FRI bits 15..8 (first pending record).
 pub fn vtd_fault_record_index(fsts: u32) -> u32 { (fsts >> 8) & 0xFF }
 
 /// Clear TE and poll TES low (bounded). Used to roll back the
@@ -3029,6 +3081,42 @@ pub unsafe fn vtd_read_fault(base_virt: u64, cap: u64) -> VtdFaultRecord {
     }
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
     { let _ = (base_virt, cap); VtdFaultRecord::default() }
+}
+
+/// Clear every fault record (write 1 to each FRCD F bit, the
+/// RW1C field in the high qword) and the FSTS fault bits
+/// (PPF/PFO/APF/IQE/ICE/ITE/PRO are RW1C), then report
+/// whether FSTS shows no primary fault pending. Used after
+/// the slice-13 deliberate-fault test so the expected fault
+/// does not poison the permanent-enable decision, and by
+/// fault handling after a domain is isolated. Bounded by
+/// CAP.NFR. Host stub refuses.
+///
+/// # Safety
+/// base_virt must be the mapped VT-d register block.
+pub unsafe fn vtd_clear_faults(base_virt: u64, cap: u64) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    {
+        if base_virt == 0 { return false; }
+        let n = vtd_num_fault_records(cap).min(256);
+        for i in 0..n {
+            let off = base_virt + vtd_fault_record_offset(cap)
+                + i as u64 * 16 + 8;
+            let hi = core::ptr::read_volatile(off as *const u64);
+            if hi >> 63 != 0 {
+                core::ptr::write_volatile(off as *mut u64, 1u64 << 63);
+            }
+        }
+        // RW1C fault bits 6..0 (PFO..ITE); FRI (15:8) is
+        // read-only. PPF clears with the FRCD F bits above.
+        core::ptr::write_volatile(
+            (base_virt + vtd::FSTS) as *mut u32, 0x7F);
+        let fsts = core::ptr::read_volatile(
+            (base_virt + vtd::FSTS) as *const u32);
+        !vtd_fault_pending(fsts)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    { let _ = (base_virt, cap); false }
 }
 
 // ---- Slice 9: per-tab runtime switching + permanent VT-d ----
@@ -3186,6 +3274,24 @@ impl DmaInventory {
             bus_master: command & 0x4 != 0 };
         // i < MAX here, so count == i (live_len clamp) and
         // this is exactly i + 1 with no cast.
+        self.count = self.count.saturating_add(1); true
+    }
+    /// Add a device the caller has positively identified as a
+    /// DMA master by vendor/device id, bypassing the class
+    /// heuristic (QEMU's edu test device is class 0x00, which
+    /// `pci_is_dma_capable` rightly refuses in general).
+    /// Duplicate/capacity rules are identical to `add`.
+    pub fn add_known_dma(&mut self, bus: u8, devfn: u8,
+                         class: u8, subclass: u8) -> bool {
+        let i = self.live_len();
+        if self.devices[..i].iter()
+            .any(|d| d.bus == bus && d.devfn == devfn) { return false; }
+        if i >= MAX_DMA_DEVICES {
+            self.overflow = self.overflow.saturating_add(1);
+            return false;
+        }
+        self.devices[i] = DmaDevice { bus, devfn, class, subclass,
+            bus_master: true };
         self.count = self.count.saturating_add(1); true
     }
     pub fn get(&self, i: u32) -> Option<DmaDevice> {
@@ -3557,6 +3663,295 @@ impl DmaMappingTable {
     }
 }
 
+// ---- Slice 13: per-mapping second-level leaf programming ----
+// LENAOS-LINK: 9a47210f-b2f0-497e-9fa3-6f2780a79d73 component=dma-windows area=dma mirrored=no
+// Slices 11/12 gave each driver a DID, an IOVA window and a
+// mapping table, but the hardware second-level tables were
+// still one shared identity tree: a device could DMA to any
+// identity address regardless of its window. This slice is
+// the missing mechanism: a pure builder that programs real
+// 4 KiB second-level leaves for a driver's mappings into
+// that driver's own table tree (Aw39, 3 levels: top -> PD ->
+// PT, the QEMU intel-iommu / common PC shape).
+//
+// The builder works on a caller-owned pool of frames. Frame
+// 0 is the top table (contents caller-supplied: zeroed for a
+// restricted driver, identity entries for a legacy driver).
+// Frames `1..used` may be preloaded live tables (e.g. a copy
+// of the shared identity PD for the GiB being overridden);
+// allocation claims frames from `used` upward and zeroes
+// them. The caller copies pool entries into the real frames
+// the phys addresses name (kernel) or inspects them directly
+// (host tests). Software `translate` walks pool-resident
+// tables only: an entry pointing outside the pool (a shared
+// identity PD) is real for hardware but not walkable here,
+// and translate says so by returning None.
+//
+// Mapping over a 2 MiB identity leaf splits it: the new PT
+// is filled with identity 4 KiB leaves carrying the old
+// leaf's permissions, then the mapped pages override. Every
+// other page of that 2 MiB keeps translating exactly as
+// before, so programming a window mapping into a legacy
+// identity tree cannot break the driver's existing DMA.
+// Overlap policy lives in DmaMappingTable; map_range here
+// replaces leaves (programming semantics) and is atomic
+// with respect to pool exhaustion: it preflights the frames
+// needed and mutates nothing if the pool is short.
+pub const SL_MAX_MAP_PAGES: u64 = 1 << 16; // 256 MiB, max window
+pub const SL_IOVA_LIMIT: u64 = 1 << 39; // Aw39
+
+#[derive(Debug, Clone, Copy)]
+pub struct SlFrame {
+    pub phys: u64,
+    pub entries: [u64; 512],
+}
+impl SlFrame {
+    pub const fn new(phys: u64) -> Self {
+        Self { phys, entries: [0; 512] }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlError {
+    BadAddress,
+    PoolExhausted,
+    /// A table entry points at a frame outside the pool, so
+    /// the builder cannot safely modify/walk through it.
+    ExternalTable,
+}
+
+fn sl_phys_ok(phys: u64) -> bool {
+    phys != 0 && phys & 0xFFF == 0 && phys & !CR3_ADDR_MASK == 0
+}
+
+pub struct SlBuilder<'a> {
+    frames: &'a mut [SlFrame],
+    used: usize,
+}
+
+impl<'a> SlBuilder<'a> {
+    /// Builder over `frames` with only frame 0 (top) live.
+    pub fn new(frames: &'a mut [SlFrame]) -> Option<Self> {
+        Self::with_used(frames, 1)
+    }
+    /// Builder with `frames[..used]` already live tables
+    /// (top first). Refuses an empty/oversized `used`, a bad
+    /// top phys, or duplicate frame phys addresses (a walk
+    /// finding the wrong frame would corrupt another table).
+    pub fn with_used(frames: &'a mut [SlFrame], used: usize)
+        -> Option<Self>
+    {
+        if used == 0 || used > frames.len() { return None; }
+        if !sl_phys_ok(frames[0].phys) { return None; }
+        for i in 0..frames.len() {
+            if !sl_phys_ok(frames[i].phys) { return None; }
+            for j in i + 1..frames.len() {
+                if frames[i].phys == frames[j].phys { return None; }
+            }
+        }
+        Some(Self { frames, used })
+    }
+    pub fn top_phys(&self) -> u64 { self.frames[0].phys }
+    pub fn frames_used(&self) -> usize { self.used }
+
+    fn find(&self, phys: u64) -> Option<usize> {
+        self.frames[..self.used].iter().position(|f| f.phys == phys)
+    }
+    fn alloc(&mut self) -> Option<usize> {
+        if self.used >= self.frames.len() { return None; }
+        let i = self.used;
+        self.used += 1;
+        self.frames[i].entries = [0; 512];
+        Some(i)
+    }
+    /// Install a PD frame pointer in the top table (identity
+    /// GiB entries). `gib` is the top index (IOVA >> 30).
+    pub fn set_top_entry(&mut self, gib: usize, pd_phys: u64)
+        -> Result<(), SlError>
+    {
+        if gib >= 512 || !sl_phys_ok(pd_phys) {
+            return Err(SlError::BadAddress);
+        }
+        self.frames[0].entries[gib] =
+            vtd_sl_pte(pd_phys, true, true).ok_or(SlError::BadAddress)?;
+        Ok(())
+    }
+
+    /// Frames a map_range would need, without mutating.
+    /// Walks 2 MiB spans (distinct PD/PT per span), so the
+    /// count is exact for sequential ranges.
+    fn frames_needed(&self, iova: u64, pages: u64)
+        -> Result<usize, SlError>
+    {
+        let mut needed = 0usize;
+        let mut pos = iova;
+        let end = iova + pages * 4096;
+        // GiB whose missing PD is already counted: spans are
+        // sequential, so one PD serves every span in its GiB
+        // (counting it per span overstates the need and
+        // refuses maps the pool could actually hold).
+        let mut pd_counted_gib: Option<u64> = None;
+        while pos < end {
+            let top_e = self.frames[0].entries[(pos >> 30) as usize];
+            if top_e & 1 == 0 {
+                if pd_counted_gib != Some(pos >> 30) {
+                    needed += 1; // PD, once per GiB
+                    pd_counted_gib = Some(pos >> 30);
+                }
+                needed += 1; // PT, once per 2 MiB span
+            } else {
+                let pd = self.find(top_e & CR3_ADDR_MASK)
+                    .ok_or(SlError::ExternalTable)?;
+                let pd_e = self.frames[pd].entries
+                    [((pos >> 21) & 0x1FF) as usize];
+                if pd_e & 1 == 0 || pd_e & (1 << 7) != 0 {
+                    needed += 1; // PT (fresh or split)
+                } else if self.find(pd_e & CR3_ADDR_MASK).is_none() {
+                    return Err(SlError::ExternalTable);
+                }
+            }
+            // Advance to the next 2 MiB boundary (or end).
+            pos = ((pos >> 21) + 1) << 21;
+            if pos > end && end % (1 << 21) != 0 {
+                // Last partial span already counted.
+                break;
+            }
+        }
+        Ok(needed)
+    }
+
+    /// Program 4 KiB leaves mapping `iova..iova+pages*4K` to
+    /// `phys..`, read always, write iff `write`. Atomic on
+    /// pool exhaustion (preflighted); replaces existing
+    /// leaves. Refuses unaligned/zero/oversized ranges and
+    /// IOVAs at or beyond the Aw39 limit.
+    pub fn map_range(&mut self, iova: u64, phys: u64,
+                     pages: u64, write: bool) -> Result<(), SlError>
+    {
+        if pages == 0 || pages > SL_MAX_MAP_PAGES
+            || iova & 0xFFF != 0 || phys & 0xFFF != 0 || phys == 0
+        {
+            return Err(SlError::BadAddress);
+        }
+        let size = pages * 4096;
+        let iova_end = iova.checked_add(size).ok_or(SlError::BadAddress)?;
+        if iova_end > SL_IOVA_LIMIT { return Err(SlError::BadAddress); }
+        let phys_end = phys.checked_add(size).ok_or(SlError::BadAddress)?;
+        if phys_end - 1 & !CR3_ADDR_MASK & !0xFFF != 0 {
+            return Err(SlError::BadAddress);
+        }
+        let needed = self.frames_needed(iova, pages)?;
+        if self.used + needed > self.frames.len() {
+            return Err(SlError::PoolExhausted);
+        }
+        for p in 0..pages {
+            let va = iova + p * 4096;
+            let pa = phys + p * 4096;
+            // Top -> PD (allocate if absent).
+            let top_i = (va >> 30) as usize;
+            let top_e = self.frames[0].entries[top_i];
+            let pd = if top_e & 1 == 0 {
+                let i = self.alloc().ok_or(SlError::PoolExhausted)?;
+                let e = vtd_sl_pte(self.frames[i].phys, true, true)
+                    .ok_or(SlError::BadAddress)?;
+                self.frames[0].entries[top_i] = e;
+                i
+            } else {
+                self.find(top_e & CR3_ADDR_MASK)
+                    .ok_or(SlError::ExternalTable)?
+            };
+            // PD -> PT (allocate; split a 2 MiB leaf by
+            // filling identity sub-leaves first).
+            let pd_i = ((va >> 21) & 0x1FF) as usize;
+            let pd_e = self.frames[pd].entries[pd_i];
+            let pt = if pd_e & 1 != 0 && pd_e & (1 << 7) == 0 {
+                self.find(pd_e & CR3_ADDR_MASK)
+                    .ok_or(SlError::ExternalTable)?
+            } else {
+                let i = self.alloc().ok_or(SlError::PoolExhausted)?;
+                if pd_e & 1 != 0 {
+                    // Split: preserve identity + permissions
+                    // for every sub-page of the 2 MiB leaf.
+                    let base = pd_e & CR3_ADDR_MASK & !0x1F_FFFF;
+                    let (r, w) = (pd_e & 1 != 0, pd_e & 2 != 0);
+                    for s in 0..512u64 {
+                        self.frames[i].entries[s as usize] =
+                            vtd_sl_pte(base + s * 4096, r, w)
+                                .unwrap_or(0);
+                    }
+                }
+                let e = vtd_sl_pte(self.frames[i].phys, true, true)
+                    .ok_or(SlError::BadAddress)?;
+                self.frames[pd].entries[pd_i] = e;
+                i
+            };
+            let pt_i = ((va >> 12) & 0x1FF) as usize;
+            self.frames[pt].entries[pt_i] =
+                vtd_sl_pte(pa, true, write).ok_or(SlError::BadAddress)?;
+        }
+        Ok(())
+    }
+
+    /// Clear 4 KiB leaves in `iova..iova+pages*4K`; returns
+    /// how many present leaves were cleared. A 2 MiB leaf is
+    /// never cleared by this call (split it via map_range
+    /// first) and pool-external tables are left alone.
+    pub fn unmap_range(&mut self, iova: u64, pages: u64) -> u32 {
+        if pages == 0 || pages > SL_MAX_MAP_PAGES || iova & 0xFFF != 0 {
+            return 0;
+        }
+        let mut cleared = 0u32;
+        for p in 0..pages {
+            let va = match iova.checked_add(p * 4096) {
+                Some(v) if v < SL_IOVA_LIMIT => v,
+                _ => break,
+            };
+            let top_e = self.frames[0].entries[(va >> 30) as usize];
+            if top_e & 1 == 0 { continue; }
+            let Some(pd) = self.find(top_e & CR3_ADDR_MASK) else {
+                continue;
+            };
+            let pd_e = self.frames[pd].entries
+                [((va >> 21) & 0x1FF) as usize];
+            if pd_e & 1 == 0 || pd_e & (1 << 7) != 0 { continue; }
+            let Some(pt) = self.find(pd_e & CR3_ADDR_MASK) else {
+                continue;
+            };
+            let pt_i = ((va >> 12) & 0x1FF) as usize;
+            if self.frames[pt].entries[pt_i] & 1 != 0 {
+                self.frames[pt].entries[pt_i] = 0;
+                cleared += 1;
+            }
+        }
+        cleared
+    }
+
+    /// Software walk of pool-resident tables: the phys a DMA
+    /// to `iova` would reach, or None if it would fault
+    /// (absent entry, permission, or pool-external table).
+    pub fn translate(&self, iova: u64, write: bool) -> Option<u64> {
+        if iova >= SL_IOVA_LIMIT { return None; }
+        let top_e = self.frames[0].entries[(iova >> 30) as usize];
+        if top_e & 1 == 0 { return None; }
+        let pd = self.find(top_e & CR3_ADDR_MASK)?;
+        let pd_e = self.frames[pd].entries
+            [((iova >> 21) & 0x1FF) as usize];
+        if pd_e & 1 == 0 { return None; }
+        if write && pd_e & 2 == 0 { return None; }
+        if pd_e & (1 << 7) != 0 {
+            // 2 MiB leaf.
+            let base = pd_e & CR3_ADDR_MASK & !0x1F_FFFF;
+            return Some(base + (iova & 0x1F_FFFF));
+        }
+        let pt = self.find(pd_e & CR3_ADDR_MASK)?;
+        let pt_e = self.frames[pt].entries
+            [((iova >> 12) & 0x1FF) as usize];
+        if pt_e & 1 == 0 { return None; }
+        if write && pt_e & 2 == 0 { return None; }
+        Some((pt_e & CR3_ADDR_MASK) + (iova & 0xFFF))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3891,7 +4286,8 @@ mod tests {
         assert_eq!(vtd_rtaddr(0x30_0000), Some(0x30_0000));
         assert_eq!(vtd_rtaddr(0x1234), None);
         assert_eq!(vtd_ccmd_global_invalidate() >> 61, 0b101);
-        assert!(vtd_fault_pending(1));
+        assert!(vtd_fault_pending(1 << 1));
+        assert!(!vtd_fault_pending(1));
         assert!(!vtd_fault_pending(0));
         // Synthetic DMAR: 48-byte header + one DRHD.
         let mut b = [0u8; 48 + 16];
@@ -4169,9 +4565,17 @@ mod tests {
         let cap = 0xd200_8c22_2602_06u64;
         assert_eq!(vtd_aw_from_cap(cap), Some(VtdAddressWidth::Aw39));
         assert_eq!(vtd_aw_from_cap(0), None);
-        let lo = (1u64<<63)|(1u64<<62)|(5u64<<40)|0x0018;
-        let r = decode_vtd_fault_record(lo, 0xDEAD_0000);
+        // Spec layout: lo = FI (faulting IOVA page), hi =
+        // F|T|FR|SID; T=0 is a write fault. (Slice C: this
+        // test previously encoded the swapped layout.)
+        let hi = (1u64<<63)|(5u64<<32)|0x0018;
+        let r = decode_vtd_fault_record(0xDEAD_0000, hi);
         assert!(r.present && r.write && r.reason==5 && r.source_id==0x18 && r.iova==0xDEAD_0000);
+        let hi = (1u64<<63)|(1u64<<62)|(6u64<<32)|0x00F8;
+        let r = decode_vtd_fault_record(0x1_0000_0000, hi);
+        assert!(r.present && !r.write && r.reason==6 && r.source_id==0xF8);
+        assert!(vtd_fault_pending(1 << 1) && !vtd_fault_pending(1) && !vtd_fault_pending(3 << 8));
+        assert!(!unsafe { vtd_clear_faults(0xFED9_0000, cap) });
         assert_eq!(vtd_fault_record_index(0x300), 3);
         assert!(!unsafe { vtd_disable_translation(0xFED9_0000, 10) });
         assert!(!unsafe { vtd_read_fault(0xFED9_0000, cap) }.present);
@@ -4298,5 +4702,31 @@ mod tests {
         assert_eq!(mt.translate(4, iova, false), None);
         assert_eq!(mt.revoke_driver(4), 1);
         assert_eq!(mt.live_count(), 0);
+    }
+    #[test]
+    fn slice13_sl_leaf_programming() {
+        // Restricted tree: only the mapped window translates.
+        let mut pool: [SlFrame; 8] = core::array::from_fn(
+            |i| SlFrame::new(0x10_0000 + (i as u64) * 0x1000));
+        let mut b = SlBuilder::new(&mut pool).unwrap();
+        b.map_range(0x1_0000_0000, 0x80_0000, 1, true).unwrap();
+        assert_eq!(b.translate(0x1_0000_0000, true), Some(0x80_0000));
+        assert_eq!(b.translate(0x80_0000, true), None); // identity faults
+        assert_eq!(b.translate(0x1_0000_1000, false), None);
+        assert_eq!(b.frames_used(), 3);
+        assert_eq!(b.unmap_range(0x1_0000_0000, 1), 1);
+        assert_eq!(b.translate(0x1_0000_0000, false), None);
+        // Pool exhaustion is atomic.
+        let mut small: [SlFrame; 2] = core::array::from_fn(
+            |i| SlFrame::new(0x20_0000 + (i as u64) * 0x1000));
+        let mut b = SlBuilder::new(&mut small).unwrap();
+        assert_eq!(b.map_range(0x1_0000_0000, 0x80_0000, 1, true),
+                   Err(SlError::PoolExhausted));
+        assert_eq!(b.frames_used(), 1);
+        assert_eq!(b.translate(0x1_0000_0000, false), None);
+        // Boundaries.
+        assert!(b.map_range(1 << 39, 0x80_0000, 1, true).is_err());
+        assert!(b.map_range(0x1000, 0, 1, true).is_err());
+        assert!(b.map_range(0x1000, 0x80_0000, 0, true).is_err());
     }
 }

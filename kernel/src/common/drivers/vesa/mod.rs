@@ -10,6 +10,7 @@ use lazy_static::lazy_static;
 
 pub mod arabic_forms;
 pub mod bidi;
+pub mod damage;
 pub mod font_aa;
 pub mod font_data;
 pub mod ttf;
@@ -128,6 +129,35 @@ pub struct VesaDriver {
     backbuffer: Option<Vec<u32>>,
     /// True while a frame is being drawn into the backbuffer.
     in_frame: bool,
+    /// Damage tracking (1.1, damage.rs): shadow copy of
+    /// the last presented frame. `present()` diffs the
+    /// backbuffer against it and copies only damaged
+    /// rects to the visible framebuffer; direct writes
+    /// between presents are noted in `external_damage`.
+    /// `None` until allocated beside the backbuffer in
+    /// `begin_frame()`; allocation failure degrades to
+    /// the old always-full present, never to wrong
+    /// pixels.
+    shadow: Option<Vec<u32>>,
+    /// Shadow equals the visible framebuffer outside
+    /// `external_damage` rects. False at boot, after a
+    /// mode change, and until the first present syncs it.
+    shadow_valid: bool,
+    /// Noted direct-to-framebuffer damage since the last
+    /// present (cursor restore, login field repaints).
+    external_damage: damage::DamageSet,
+    /// Present work areas, reused so steady-state
+    /// presents do not allocate.
+    damage_scratch: damage::DamageSet,
+    damage_open: Vec<damage::Rect>,
+    damage_next_open: Vec<damage::Rect>,
+    damage_runs: Vec<(u32, u32)>,
+    /// Depth of a direct-draw primitive that already
+    /// noted its whole rect, so its per-pixel set_pixel
+    /// calls do not note 1px rects as well.
+    direct_depth: u32,
+    present_counters: damage::PresentCounters,
+    shadow_fail_logged: bool,
 }
 
 unsafe impl Send for VesaDriver {}
@@ -153,6 +183,16 @@ impl VesaDriver {
             fb_virt_addr: core::ptr::null_mut(),
             backbuffer: None,
             in_frame: false,
+            shadow: None,
+            shadow_valid: false,
+            external_damage: damage::DamageSet::new(damage::MAX_EXTERNAL_RECTS),
+            damage_scratch: damage::DamageSet::new(damage::MAX_DAMAGE_RECTS),
+            damage_open: Vec::new(),
+            damage_next_open: Vec::new(),
+            damage_runs: Vec::new(),
+            direct_depth: 0,
+            present_counters: damage::PresentCounters::ZERO,
+            shadow_fail_logged: false,
         }
     }
 
@@ -165,8 +205,18 @@ impl VesaDriver {
         if !self.initialized {
             return false;
         }
+        let n = (self.info.width as usize).saturating_mul(self.info.height as usize);
+        // Mode change since allocation: a wrong-size
+        // backbuffer/shadow would make present copy out
+        // of bounds, so drop both and reallocate.
+        if matches!(&self.backbuffer, Some(buf) if buf.len() != n) {
+            self.backbuffer = None;
+        }
+        if matches!(&self.shadow, Some(buf) if buf.len() != n) {
+            self.shadow = None;
+            self.shadow_valid = false;
+        }
         if self.backbuffer.is_none() {
-            let n = (self.info.width as usize).saturating_mul(self.info.height as usize);
             // try_reserve_exact: on OOM this returns Err instead of
             // aborting, so a full heap degrades to direct drawing.
             let mut buf: Vec<u32> = Vec::new();
@@ -179,44 +229,140 @@ impl VesaDriver {
             self.backbuffer = Some(buf);
             println!("[vesa] backbuffer allocated: {}x{} ({} KB)", self.info.width, self.info.height, n * 4 / 1024);
         }
+        // Damage shadow beside the backbuffer (1.1).
+        // Failure is not fatal: present stays full-copy
+        // until a later frame's allocation succeeds.
+        if self.shadow.is_none() && n > 0 {
+            let mut buf: Vec<u32> = Vec::new();
+            if buf.try_reserve_exact(n).is_err() {
+                self.present_counters.shadow_alloc_failures =
+                    self.present_counters.shadow_alloc_failures.saturating_add(1);
+                if !self.shadow_fail_logged {
+                    self.shadow_fail_logged = true;
+                    println!("[vesa] begin_frame: damage shadow alloc failed ({} pixels), full present", n);
+                }
+            } else {
+                buf.resize(n, 0);
+                self.shadow = Some(buf);
+                self.shadow_valid = false;
+                println!("[vesa] damage shadow allocated: {}x{} ({} KB)", self.info.width, self.info.height, n * 4 / 1024);
+            }
+        }
         self.in_frame = true;
         true
     }
 
-    /// Flip the backbuffer to the visible framebuffer in one bulk copy
-    /// (TK-02). No-op when no frame is in progress.
-    pub fn present(&mut self) {
+    /// Note that the visible framebuffer was written
+    /// directly (outside a frame) inside (x, y, w, h),
+    /// so the next present copies that region from the
+    /// backbuffer even where the diff against the shadow
+    /// sees no change. The driver's own direct-draw
+    /// primitives note themselves; this is for callers
+    /// that scribble by other means. Clipped to screen.
+    pub fn damage_rect(&mut self, x: i32, y: i32, w: u32, h: u32) {
+        self.note_damage(x as i64, y as i64, w as i64, h as i64);
+    }
+
+    /// Note full-screen direct damage: next present is
+    /// a full copy and re-syncs the shadow.
+    pub fn damage_full(&mut self) {
+        self.external_damage.add_full();
+        self.present_counters.external_full_noted =
+            self.present_counters.external_full_noted.saturating_add(1);
+    }
+
+    fn note_damage(&mut self, x: i64, y: i64, w: i64, h: i64) {
+        if let Some(rect) = damage::Rect::clipped(x, y, w, h, self.info.width, self.info.height) {
+            self.external_damage.add(rect);
+            self.present_counters.external_noted =
+                self.present_counters.external_noted.saturating_add(1);
+        }
+    }
+
+    /// Cumulative damage-present counters (pixels copied
+    /// vs full-frame baseline is the measured saving).
+    pub fn present_counters(&self) -> damage::PresentCounters {
+        self.present_counters
+    }
+
+    /// Flip the backbuffer to the visible framebuffer
+    /// (TK-02), copying only damaged rects when the
+    /// damage shadow is valid (1.1, damage.rs): diff
+    /// against the last presented frame union noted
+    /// direct-write damage, full copy as fallback (no
+    /// shadow, first present, mode change, or damage
+    /// covering most of the screen). No-op when no frame
+    /// is in progress. Returns what was copied, for the
+    /// desktop [frame] log.
+    pub fn present(&mut self) -> damage::PresentStats {
         if !self.in_frame {
-            return;
+            return damage::PresentStats::NONE;
         }
         self.in_frame = false;
-        let (Some(buf), width, height, pitch) = (
-            self.backbuffer.as_ref(),
-            self.info.width as usize,
-            self.info.height as usize,
-            self.info.pitch as usize,
-        ) else {
-            return;
-        };
         if self.info.bytes_per_pixel != 4 {
-            return;
+            return damage::PresentStats::NONE;
         }
-        unsafe {
-            let dst = self.fb_virt_addr as *mut u32;
-            let dst_pitch_u32 = pitch / 4;
-            if dst_pitch_u32 == width {
-                // Contiguous framebuffer: one bulk copy for the frame.
-                core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, width * height);
-            } else {
-                for row in 0..height {
-                    core::ptr::copy_nonoverlapping(
-                        buf.as_ptr().add(row * width),
-                        dst.add(row * dst_pitch_u32),
-                        width,
-                    );
-                }
-            }
+        let (width, height) = (self.info.width, self.info.height);
+        let n = (width as usize).saturating_mul(height as usize);
+        let pitch_u32 = (self.info.pitch / 4) as usize;
+        if n == 0 || pitch_u32 < width as usize
+            || !matches!(&self.backbuffer, Some(buf) if buf.len() == n)
+        {
+            // Nothing safe to copy; force the next
+            // present full rather than trust the shadow.
+            self.shadow_valid = false;
+            return damage::PresentStats::NONE;
         }
+        if self.shadow.is_none() || !self.shadow_valid {
+            self.external_damage.add_full();
+        }
+        let Self {
+            backbuffer,
+            shadow,
+            external_damage,
+            damage_scratch,
+            damage_open,
+            damage_next_open,
+            damage_runs,
+            present_counters,
+            shadow_valid,
+            fb_virt_addr,
+            ..
+        } = self;
+        let back = match backbuffer.as_ref() {
+            Some(buf) => buf,
+            None => return damage::PresentStats::NONE,
+        };
+        // SAFETY: fb_virt_addr is the mapped framebuffer
+        // from init_with_pitch; pitch_u32 >= width and
+        // the mapping covers pitch*height bytes, as the
+        // old bulk copy already assumed. No other code
+        // writes the framebuffer while the driver lock
+        // is held (all access goes through this driver).
+        let fb = unsafe {
+            core::slice::from_raw_parts_mut(
+                *fb_virt_addr as *mut u32,
+                pitch_u32.saturating_mul(height as usize),
+            )
+        };
+        let stats = damage::apply_present(
+            back,
+            shadow.as_deref_mut(),
+            fb,
+            pitch_u32,
+            width,
+            height,
+            external_damage,
+            damage_scratch,
+            damage_open,
+            damage_next_open,
+            damage_runs,
+            present_counters,
+        );
+        if matches!(shadow.as_ref(), Some(buf) if buf.len() == n) {
+            *shadow_valid = true;
+        }
+        stats
     }
 
     /// Fill a rectangle with a 50%-blended black shadow (TK-02). The
@@ -266,6 +412,10 @@ impl VesaDriver {
                 return;
             }
         }
+        if !self.in_frame {
+            self.note_damage(x as i64, y as i64, w as i64, h as i64);
+            self.direct_depth += 1;
+        }
         for py in y0..y1 {
             for px in x0..x1 {
                 let dst = self.get_pixel(px as u32, py as u32);
@@ -274,6 +424,9 @@ impl VesaDriver {
                 let b = (dst & 0xFF) >> 1;
                 self.set_pixel(px as u32, py as u32, 0xFF000000 | (r << 16) | (g << 8) | b);
             }
+        }
+        if !self.in_frame {
+            self.direct_depth -= 1;
         }
     }
     
@@ -421,6 +574,14 @@ impl VesaDriver {
         // Clear framebuffer to black
         self.clear(0);
         
+        // Damage state: shadow no longer describes the
+        // visible frame; next present is full and
+        // re-syncs it (wrong-size buffers are dropped in
+        // begin_frame).
+        self.in_frame = false;
+        self.shadow_valid = false;
+        self.external_damage.add_full();
+
         self.initialized = true;
         println!("[vesa] Initialization complete");
     }
@@ -453,6 +614,9 @@ impl VesaDriver {
             }
         }
 
+        // Direct clear: whole visible frame now differs
+        // from the shadow.
+        self.damage_full();
         let count = (self.info.pitch * self.info.height) as usize / self.info.bytes_per_pixel as usize;
 
         unsafe {
@@ -481,6 +645,14 @@ impl VesaDriver {
             }
         }
 
+        // Writing the visible framebuffer directly:
+        // note damage so the next present restores this
+        // pixel from the backbuffer. Enclosing direct
+        // primitives note their whole rect instead
+        // (direct_depth).
+        if self.direct_depth == 0 {
+            self.note_damage(x as i64, y as i64, 1, 1);
+        }
         // Use checked arithmetic to prevent overflow
         let y_offset = match (y as usize).checked_mul(self.info.pitch as usize) {
             Some(v) => v,
@@ -663,10 +835,17 @@ impl VesaDriver {
             }
         }
 
+        if !self.in_frame {
+            self.note_damage(x as i64, y as i64, w as i64, h as i64);
+            self.direct_depth += 1;
+        }
         for py in y0..y1 {
             for px in x0..x1 {
                 self.set_pixel(px, py, color);
             }
+        }
+        if !self.in_frame {
+            self.direct_depth -= 1;
         }
     }
     /// Draw horizontal line
@@ -674,12 +853,10 @@ impl VesaDriver {
         if y < 0 || y >= self.info.height as i32 {
             return;
         }
-        let x0 = x.clamp(0, self.info.width as i32) as u32;
-        let x1 = (x.saturating_add(w as i32)).clamp(0, self.info.width as i32) as u32;
-
-        for px in x0..x1 {
-            self.set_pixel(px, y as u32, color);
-        }
+        // Speedup slice 1: one row fill via fill_rect
+        // (backbuffer slice fill in-frame) instead of
+        // per-pixel set_pixel + colour conversion.
+        self.fill_rect(x, y, w, 1, color);
     }
     
     /// Draw vertical line
@@ -689,9 +866,30 @@ impl VesaDriver {
         }
         let y0 = y.clamp(0, self.info.height as i32) as u32;
         let y1 = (y.saturating_add(h as i32)).clamp(0, self.info.height as i32) as u32;
-
+        // Speedup slice 1: convert colour once, write
+        // the backbuffer column directly in-frame.
+        if self.in_frame && self.info.bytes_per_pixel == 4 {
+            let pixel = self.color_to_pixel(color);
+            if let Some(buf) = self.backbuffer.as_mut() {
+                let stride = self.info.width as usize;
+                for py in y0..y1 {
+                    let idx = py as usize * stride + x as usize;
+                    if idx < buf.len() {
+                        buf[idx] = pixel;
+                    }
+                }
+                return;
+            }
+        }
+        if !self.in_frame {
+            self.note_damage(x as i64, y as i64, 1, h as i64);
+            self.direct_depth += 1;
+        }
         for py in y0..y1 {
             self.set_pixel(x as u32, py, color);
+        }
+        if !self.in_frame {
+            self.direct_depth -= 1;
         }
     }
     
@@ -1066,6 +1264,10 @@ impl VesaDriver {
             return;
         }
         
+        if !self.in_frame {
+            self.note_damage(x as i64, y as i64, w as i64, h as i64);
+            self.direct_depth += 1;
+        }
         for row in 0..h {
             for col in 0..w {
                 let src_idx = (row * w + col) as usize;
@@ -1073,6 +1275,9 @@ impl VesaDriver {
                     self.set_pixel(x + col, y + row, buffer[src_idx]);
                 }
             }
+        }
+        if !self.in_frame {
+            self.direct_depth -= 1;
         }
     }
 
@@ -1126,6 +1331,10 @@ impl VesaDriver {
                 return;
             }
         }
+        if !self.in_frame {
+            self.note_damage(dx as i64, dy as i64, w as i64, h as i64);
+            self.direct_depth += 1;
+        }
         for row in 0..h {
             for col in 0..w {
                 let src_idx = (row * src_w + col) as usize;
@@ -1137,6 +1346,9 @@ impl VesaDriver {
                     }
                 }
             }
+        }
+        if !self.in_frame {
+            self.direct_depth -= 1;
         }
     }
 
@@ -1176,6 +1388,10 @@ impl VesaDriver {
                 return;
             }
         }
+        if !self.in_frame {
+            self.note_damage(dx as i64, dy as i64, dst_w as i64, dst_h as i64);
+            self.direct_depth += 1;
+        }
         for row in 0..dst_h {
             for col in 0..dst_w {
                 let sx = (col * src_w) / dst_w;
@@ -1189,6 +1405,9 @@ impl VesaDriver {
                     }
                 }
             }
+        }
+        if !self.in_frame {
+            self.direct_depth -= 1;
         }
     }
 
@@ -1500,6 +1719,13 @@ pub fn print_info() {
         println!("  Pitch: {} bytes", info.pitch);
         println!("  Physical address: 0x{:016x}", info.phys_addr);
         println!("  Size: {} KB", info.size / 1024);
+        let c = driver.present_counters();
+        println!("  Damage present: {} presents ({} full, {} rect, {} empty), copied {} of {} px baseline, external noted {} ({} full), shadow {} alloc failures {}",
+            c.presents, c.full_presents, c.rect_presents, c.empty_presents,
+            c.pixels_copied, c.pixels_baseline, c.external_noted,
+            c.external_full_noted,
+            if driver.shadow.is_some() { "allocated" } else { "none" },
+            c.shadow_alloc_failures);
     } else {
         println!("VESA driver not initialized");
     }

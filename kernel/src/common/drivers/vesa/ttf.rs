@@ -22,6 +22,13 @@
 //! precedence where it has a glyph. That is the route to full
 //! CJK coverage without committing a ~19 MB font to the repo:
 //! e.g. NotoSansCJK-Regular.ttc copied to /fonts/cjk.ttc.
+//! /fonts is the read-only system font directory (normal
+//! users cannot write it); the writable per-user folder is
+//! ~/Fonts, scanned on login and from Settings: its
+//! TTF/OTF/TTC faces register by `name`-table family and
+//! sit first in the fallback chain (user -> system pack
+//! -> embedded subsets), under count/size/total caps
+//! with malformed files rejected individually.
 //! Honest limits: TTC uses the first face only (copy a
 //! single-face .otf for a specific region's glyph variants);
 //! CFF2/variable fonts and colour fonts (COLR/CBDT) are not
@@ -41,6 +48,7 @@
 //! capped; CFF DICT offsets are validated. See the
 //! core comment below.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 // Round 32 prove-prep + bug fixes (both sides, LenaOS
@@ -439,6 +447,54 @@ fn table_ok(data_len: usize, off: usize, min_len: usize) -> bool {
     off > 0 && off <= data_len.saturating_sub(min_len)
 }
 
+/// Sanitise a decoded font name for display/registry
+/// use: trim, drop control characters and path
+/// separators, cap at 128 chars. None when empty.
+fn clean_font_name(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in raw.trim().chars() {
+        if out.chars().count() >= 128 {
+            break;
+        }
+        if c.is_control() || c == '/' || c == '\\' {
+            continue;
+        }
+        out.push(c);
+    }
+    let out = String::from(out.trim());
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn decode_utf16be_name(raw: &[u8]) -> Option<String> {
+    let mut units: Vec<u16> = Vec::new();
+    let mut i = 0usize;
+    while i.saturating_add(1) < raw.len() && units.len() < 256 {
+        units.push(be16(raw, i));
+        i = i.saturating_add(2);
+    }
+    // Lossy: lone surrogates become U+FFFD, which
+    // clean_font_name keeps -- a mangled name is still
+    // shown rather than silently dropped.
+    let text: String = char::decode_utf16(units.into_iter())
+        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect();
+    clean_font_name(&text)
+}
+
+fn decode_mac_name(raw: &[u8]) -> Option<String> {
+    // MacRoman high half is not Latin-1; mapping bytes
+    // >= 0x80 as Latin-1 is an approximation that only
+    // affects display of legacy Mac-only records (every
+    // modern font also ships a Unicode record, which
+    // outscores this one).
+    let text: String = raw.iter().take(256).map(|&b| b as char).collect();
+    clean_font_name(&text)
+}
+
 #[derive(Clone)]
 pub struct Face<'a> {
     data: &'a [u8],
@@ -450,6 +506,10 @@ pub struct Face<'a> {
     glyf: usize,
     loca: usize,
     hmtx: usize,
+    /// `name` table (offset, length); (0, 0) when absent
+    /// or malformed -- a bad name table never rejects an
+    /// otherwise usable face, it just has no family name.
+    name: (usize, usize),
     cff: Option<Cff>,
 }
 
@@ -548,6 +608,7 @@ impl<'a> Face<'a> {
         }
         let (mut head, mut hhea, mut maxp, mut cmap, mut glyf, mut loca, mut hmtx, mut cff_off) =
             (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut name = (0usize, 0usize);
         let mut _ti = 0usize;
         while _ti < num_tables {
             let rec = base
@@ -581,6 +642,16 @@ impl<'a> Face<'a> {
                 Some(b"loca") => loca = off,
                 Some(b"hmtx") => hmtx = off,
                 Some(b"CFF ") => cff_off = off,
+                Some(b"name") => {
+                    let len = be32(data, rec.saturating_add(12)) as usize;
+                    // Only trust a name table wholly inside
+                    // the file; anything else is ignored.
+                    if off > 0 && table_ok(data.len(), off, len.min(6))
+                        && off.saturating_add(len) <= data.len()
+                    {
+                        name = (off, len);
+                    }
+                }
                 _ => {}
             }
             _ti = _ti.saturating_add(1);
@@ -683,6 +754,7 @@ impl<'a> Face<'a> {
             glyf,
             loca,
             hmtx,
+            name,
             cff,
         })
     }
@@ -784,6 +856,78 @@ impl<'a> Face<'a> {
 
     pub fn has_glyph(&self, cp: u32) -> bool {
         self.glyph_id(cp) != 0
+    }
+
+    /// One `name`-table string by name ID (1 = family,
+    /// 16 = typographic family, 4 = full name), or None.
+    /// Bounded throughout: at most 512 records scanned,
+    /// strings capped at 128 chars, control characters
+    /// and path separators stripped, so a crafted font
+    /// cannot smuggle terminal escapes or a fake path
+    /// into Settings/serial listings. Unicode (platform
+    /// 0/3, UTF-16BE) records win over Mac (platform 1)
+    /// ones; English records win within a platform.
+    pub fn name_id(&self, want: u16) -> Option<String> {
+        let (off, len) = self.name;
+        if off == 0 || len < 6 {
+            return None;
+        }
+        let d = self.data;
+        let count = (be16(d, off.saturating_add(2)) as usize).min(512);
+        let storage = off.saturating_add(be16(d, off.saturating_add(4)) as usize);
+        let table_end = off.saturating_add(len);
+        let mut best: Option<(u8, String)> = None;
+        let mut i = 0usize;
+        while i < count {
+            let rec = off.saturating_add(6).saturating_add(i.saturating_mul(12));
+            i = i.saturating_add(1);
+            if rec.saturating_add(12) > table_end {
+                break;
+            }
+            let platform = be16(d, rec);
+            let encoding = be16(d, rec.saturating_add(2));
+            let language = be16(d, rec.saturating_add(4));
+            let name_id = be16(d, rec.saturating_add(6));
+            let slen = be16(d, rec.saturating_add(8)) as usize;
+            let soff = storage.saturating_add(be16(d, rec.saturating_add(10)) as usize);
+            if name_id != want || slen == 0 || slen > 1024 {
+                continue;
+            }
+            if soff < off || soff.saturating_add(slen) > table_end {
+                continue;
+            }
+            let raw = d.get(soff..soff.saturating_add(slen))?;
+            // Score: Unicode English > Unicode > Mac English > Mac.
+            let (score, text) = match platform {
+                0 | 3 => {
+                    let _ = encoding;
+                    let s = if language == 0x0409 { 4 } else { 3 };
+                    (s, decode_utf16be_name(raw))
+                }
+                1 => {
+                    let s = if language == 0 { 2 } else { 1 };
+                    (s, decode_mac_name(raw))
+                }
+                _ => continue,
+            };
+            if let Some(text) = text {
+                if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+                    best = Some((score, text));
+                }
+            }
+        }
+        best.map(|(_, t)| t)
+    }
+
+    /// Registered family name: typographic family (16)
+    /// when present, else legacy family (1).
+    pub fn family_name(&self) -> Option<String> {
+        self.name_id(16).or_else(|| self.name_id(1))
+    }
+
+    /// Full face name (name ID 4), e.g. "DejaVu Sans Bold".
+    pub fn full_name(&self) -> Option<String> {
+        self.name_id(4)
     }
 
     fn advance_units(&self, gid: u32) -> f32 {
@@ -2370,10 +2514,11 @@ fn b64_decode(s: &str) -> Vec<u8> {
 use super::font_data;
 
 use spin::Mutex;
-static LATIN: Mutex<Option<&'static [u8]>> = Mutex::new(None);
-static CJK: Mutex<Option<&'static [u8]>> = Mutex::new(None);
-static ARABIC: Mutex<Option<&'static [u8]>> = Mutex::new(None);
-static HEBREW: Mutex<Option<&'static [u8]>> = Mutex::new(None);
+pub const EMBEDDED_FACE_COUNT: u8 = 25;
+static EMBEDDED: [Mutex<Option<&'static [u8]>>; 25] = [const { Mutex::new(None) }; 25];
+pub fn embedded_face_name(which: u8) -> &'static str {
+    ["Noto Sans","Noto Sans Bold","Noto Sans Italic","Noto Sans Bold Italic","Noto Serif","Noto Serif Bold","Noto Serif Italic","Noto Sans Mono","Noto Sans CJK","Noto Sans Arabic","Noto Sans Hebrew","Noto Sans Thai","Noto Sans Georgian","Noto Sans Armenian","Noto Sans Devanagari","Noto Sans Bengali","Noto Sans Tamil","Noto Sans Telugu","Noto Sans Kannada","Noto Sans Malayalam","Noto Sans Gujarati","Noto Sans Gurmukhi","Noto Sans Oriya","Noto Sans Sinhala","Emoji symbols"].get(which as usize).copied().unwrap_or("system")
+}
 /// User font pack (full CJK etc.), loaded from disk at boot.
 static PACK: Mutex<Option<&'static [u8]>> = Mutex::new(None);
 static PACK_GEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -2385,33 +2530,391 @@ pub fn pack_generation() -> u32 {
 }
 
 fn face_data(which: u8) -> Option<&'static [u8]> {
-    let (slot, b64) = match which {
-        0 => (&LATIN, font_data::LATIN_B64),
-        1 => (&CJK, font_data::CJK_B64),
-        2 => (&ARABIC, font_data::ARABIC_B64),
-        _ => (&HEBREW, font_data::HEBREW_B64),
-    };
+    let b64 = [font_data::LATIN_B64,font_data::LATIN_BOLD_B64,font_data::LATIN_ITALIC_B64,font_data::LATIN_BOLDITALIC_B64,font_data::SERIF_B64,font_data::SERIF_BOLD_B64,font_data::SERIF_ITALIC_B64,font_data::MONO_B64,font_data::CJK_B64,font_data::ARABIC_B64,font_data::HEBREW_B64,font_data::THAI_B64,font_data::GEORGIAN_B64,font_data::ARMENIAN_B64,font_data::DEVANAGARI_B64,font_data::BENGALI_B64,font_data::TAMIL_B64,font_data::TELUGU_B64,font_data::KANNADA_B64,font_data::MALAYALAM_B64,font_data::GUJARATI_B64,font_data::GURMUKHI_B64,font_data::ORIYA_B64,font_data::SINHALA_B64,font_data::EMOJI_B64].get(which as usize).copied()?;
+    let slot = EMBEDDED.get(which as usize)?;
     let mut guard = slot.lock();
     if guard.is_none() {
         let compressed = b64_decode(b64);
-        let raw = crate::browser::image::unzlib(&compressed, 4 * 1024 * 1024).ok()?;
-        // Leak once: embedded faces live for the whole boot,
-        // and cloning 100KB per glyph OOMed the browser heap.
+        let raw = crate::browser::image::unzlib(&compressed, 8 * 1024 * 1024).ok()?;
         *guard = Some(alloc::boxed::Box::leak(raw.into_boxed_slice()));
     }
     *guard
 }
 
-/// All faces in lookup order: installed pack first (it is the
-/// user's full-coverage choice), then embedded subsets.
-fn all_face_data() -> [Option<&'static [u8]>; 5] {
-    [
-        *PACK.lock(),
-        face_data(0),
-        face_data(1),
-        face_data(2),
-        face_data(3),
-    ]
+/// Where a registered face came from. Lookup order is
+/// User, then SystemPack, then Embedded: a font the
+/// user dropped in ~/Fonts wins over the read-only
+/// system faces for every glyph it covers, and the
+/// system faces cover whatever it lacks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FontSource {
+    User,
+    SystemPack,
+    Embedded,
+}
+
+impl FontSource {
+    pub fn label(&self) -> &'static str {
+        match self {
+            FontSource::User => "user",
+            FontSource::SystemPack => "system pack",
+            FontSource::Embedded => "system",
+        }
+    }
+}
+
+/// One registered face, for Settings/serial listings.
+#[derive(Clone, Debug)]
+pub struct FontInfo {
+    pub family: String,
+    pub path: String,
+    pub glyphs: u32,
+    pub cff: bool,
+    pub bytes: usize,
+    pub source: FontSource,
+}
+
+struct UserFont {
+    info: FontInfo,
+    data: &'static [u8],
+}
+
+/// Security caps for ~/Fonts (a folder any user can
+/// write must not be able to exhaust kernel memory):
+/// at most 32 faces, 32 MiB per file (a full CJK TTC
+/// is ~19 MiB), 64 MiB registered in total, and
+/// 64 MiB of distinct leaked bytes over the whole
+/// boot -- rescanning unchanged files reuses the
+/// leaked copy (matched by content hash), so the
+/// Rescan button cannot leak without bound.
+pub const MAX_USER_FONTS: usize = 32;
+pub const MAX_USER_FONT_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_USER_FONTS_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LEAKED_USER_FONT_BYTES: usize = 64 * 1024 * 1024;
+
+static USER_FONTS: Mutex<Vec<UserFont>> = Mutex::new(Vec::new());
+static USER_FONT_DIR: Mutex<Option<String>> = Mutex::new(None);
+/// (content hash, length, leaked bytes) for every
+/// distinct user font loaded this boot.
+static LEAKED_USER_FONTS: Mutex<Vec<(u64, usize, &'static [u8])>> =
+    Mutex::new(Vec::new());
+
+fn font_content_hash(data: &[u8]) -> u64 {
+    // FNV-1a 64: identity check for leak reuse only,
+    // not a security boundary (length must also match,
+    // and the bytes are re-parsed before registration).
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// The Fonts directory for a home directory, or None
+/// when `home` is not a plausible per-user home. The
+/// home comes from /users.txt, so it is not trusted:
+/// it must be /home/<something> with no `.`/`..`
+/// components, backslashes or control characters --
+/// a crafted home must not point the font loader
+/// (which creates the directory) at /system or /.
+pub fn user_fonts_dir(home: &str) -> Option<String> {
+    let home = home.trim_end_matches('/');
+    if home.len() < 7 || home.len() > 128 || !home.starts_with('/') {
+        return None;
+    }
+    let mut parts = home.split('/').skip(1);
+    let first = parts.next()?;
+    if !first.eq_ignore_ascii_case("home") {
+        return None;
+    }
+    let mut any = false;
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".."
+            || part.chars().any(|c| c.is_control() || c == '\\')
+        {
+            return None;
+        }
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    Some(alloc::format!("{}/Fonts", home))
+}
+
+/// Create ~/Fonts (and the home directory itself)
+/// when missing. Returns the directory path when it
+/// exists as a directory afterwards. Writes go
+/// through the normal boot-disk policy: a normal
+/// user's own home is writable, /fonts is not.
+pub fn ensure_user_fonts_dir(home: &str) -> Option<String> {
+    let dir = user_fonts_dir(home)?;
+    let home = home.trim_end_matches('/');
+    // Best effort: create_dir errors when the
+    // directory already exists, which is the norm.
+    let _ = crate::fs::boot_disk::create_dir("/home");
+    let _ = crate::fs::boot_disk::create_dir(home);
+    let _ = crate::fs::boot_disk::create_dir(&dir);
+    if crate::fs::boot_disk::is_dir(&dir) {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+/// Outcome of one ~/Fonts scan.
+pub struct UserFontScan {
+    pub dir: String,
+    pub loaded: Vec<FontInfo>,
+    /// (file name, reason) for every font file that
+    /// was rejected: malformed, oversize, over a cap.
+    pub rejected: Vec<(String, &'static str)>,
+}
+
+fn has_font_extension(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".ttf") || lower.ends_with(".otf")
+        || lower.ends_with(".ttc")
+}
+
+fn file_stem(name: &str) -> String {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => String::from(&name[..dot]),
+        _ => String::from(name),
+    }
+}
+
+/// Scan ~/Fonts and (re)register its TTF/OTF/TTC
+/// faces, replacing the previous user registry.
+/// Called on login and from Settings > Advanced >
+/// Rescan. Malformed and oversize files are
+/// rejected individually -- one bad font never
+/// hides the rest -- and non-font files are
+/// ignored. The size cap is checked from the
+/// directory entry size before the file is read,
+/// so a multi-GB file is never loaded to find out.
+pub fn scan_user_fonts(home: &str) -> UserFontScan {
+    let mut scan = UserFontScan {
+        dir: String::new(),
+        loaded: Vec::new(),
+        rejected: Vec::new(),
+    };
+    let Some(dir) = ensure_user_fonts_dir(home) else {
+        crate::println!("[fonts] no usable Fonts folder for home {:?}", home);
+        clear_user_fonts();
+        return scan;
+    };
+    scan.dir = dir.clone();
+    let mut names: Vec<String> = crate::fs::boot_disk::list_dir(&dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|n| has_font_extension(n))
+        .collect();
+    // Deterministic registration order (filename),
+    // so family resolution and the count cap do not
+    // depend on directory iteration order.
+    names.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    let mut fonts: Vec<UserFont> = Vec::new();
+    let mut total: usize = 0;
+    for name in names {
+        if name.contains('/') || name.contains('\\')
+            || name.chars().any(|c| c.is_control())
+        {
+            scan.rejected.push((name, "invalid file name"));
+            continue;
+        }
+        if fonts.len() >= MAX_USER_FONTS {
+            scan.rejected.push((name, "over 32-font cap"));
+            continue;
+        }
+        let path = alloc::format!("{}/{}", dir, name);
+        let size = match crate::fs::boot_disk::open_reader_quiet(&path) {
+            Some(reader) => reader.size(),
+            None => {
+                scan.rejected.push((name, "unreadable"));
+                continue;
+            }
+        };
+        if size == 0 || size > MAX_USER_FONT_BYTES as u64 {
+            scan.rejected.push((name, "over 32 MiB per-font cap"));
+            continue;
+        }
+        if total.saturating_add(size as usize) > MAX_USER_FONTS_TOTAL_BYTES {
+            scan.rejected.push((name, "over 64 MiB total cap"));
+            continue;
+        }
+        let Some(data) = crate::fs::boot_disk::read_file(&path) else {
+            scan.rejected.push((name, "unreadable"));
+            continue;
+        };
+        if data.len() > MAX_USER_FONT_BYTES {
+            scan.rejected.push((name, "over 32 MiB per-font cap"));
+            continue;
+        }
+        let Some(face) = Face::parse(&data) else {
+            scan.rejected.push((name, "not a glyf/CFF sfnt face"));
+            continue;
+        };
+        let family = face.family_name()
+            .unwrap_or_else(|| file_stem(&name));
+        let info = FontInfo {
+            family,
+            path: path.clone(),
+            glyphs: face.num_glyphs,
+            cff: face.cff.is_some(),
+            bytes: data.len(),
+            source: FontSource::User,
+        };
+        // Leak once per distinct content; rescans of
+        // an unchanged file reuse the same bytes.
+        let hash = font_content_hash(&data);
+        let leaked: &'static [u8] = {
+            let mut cache = LEAKED_USER_FONTS.lock();
+            if let Some((_, _, bytes)) = cache.iter()
+                .find(|(h, l, _)| *h == hash && *l == data.len())
+            {
+                *bytes
+            } else {
+                let leaked_total: usize =
+                    cache.iter().map(|(_, l, _)| *l).sum();
+                if leaked_total.saturating_add(data.len())
+                    > MAX_LEAKED_USER_FONT_BYTES
+                {
+                    scan.rejected.push((name, "over font memory cap"));
+                    continue;
+                }
+                let bytes: &'static [u8] =
+                    alloc::boxed::Box::leak(data.into_boxed_slice());
+                cache.push((hash, bytes.len(), bytes));
+                bytes
+            }
+        };
+        total = total.saturating_add(info.bytes);
+        scan.loaded.push(info.clone());
+        fonts.push(UserFont { info, data: leaked });
+    }
+    for (name, reason) in &scan.rejected {
+        crate::println!("[fonts] {}/{} rejected: {}", dir, name, reason);
+    }
+    crate::println!(
+        "[fonts] {} user font(s) registered from {} ({} rejected)",
+        fonts.len(), dir, scan.rejected.len());
+    *USER_FONTS.lock() = fonts;
+    *USER_FONT_DIR.lock() = Some(dir);
+    PACK_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    scan
+}
+
+/// Drop the user registry (logout): the next user's
+/// fonts must not leak into this session, and the
+/// login screen renders with system faces only.
+/// Leaked bytes stay leaked (bounded by the cap
+/// above) but become unreachable.
+pub fn clear_user_fonts() {
+    let had = !USER_FONTS.lock().is_empty();
+    USER_FONTS.lock().clear();
+    *USER_FONT_DIR.lock() = None;
+    if had {
+        PACK_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Registered user fonts, in registration order.
+pub fn user_fonts() -> Vec<FontInfo> {
+    USER_FONTS.lock().iter().map(|f| f.info.clone()).collect()
+}
+
+/// The ~/Fonts directory of the current session.
+pub fn user_font_dir() -> Option<String> {
+    USER_FONT_DIR.lock().clone()
+}
+
+/// Every registered face in fallback order: user
+/// fonts, the /fonts system pack, then the embedded
+/// read-only system subsets. Cached against the
+/// generation counter so Settings can list fonts
+/// every frame without re-parsing the pack.
+pub fn font_inventory() -> Vec<FontInfo> {
+    static CACHE: Mutex<Option<(u32, Vec<FontInfo>)>> = Mutex::new(None);
+    let gen = pack_generation();
+    if let Some((cached_gen, infos)) = CACHE.lock().as_ref() {
+        if *cached_gen == gen {
+            return infos.clone();
+        }
+    }
+    let mut infos = user_fonts();
+    if let Some(data) = *PACK.lock() {
+        if let Some(face) = cached_face(data) {
+            infos.push(FontInfo {
+                family: face.family_name()
+                    .unwrap_or_else(|| String::from("System font pack")),
+                path: String::from("/fonts (pack)"),
+                glyphs: face.num_glyphs,
+                cff: face.cff.is_some(),
+                bytes: data.len(),
+                source: FontSource::SystemPack,
+            });
+        }
+    }
+    for (which, label) in [
+        (0u8, "Noto Sans"),
+        (1, "Noto Sans CJK"),
+        (2, "Noto Sans Arabic"),
+        (3, "Noto Sans Hebrew"),
+    ] {
+        if let Some(data) = face_data(which) {
+            if let Some(face) = cached_face(data) {
+                infos.push(FontInfo {
+                    family: face.family_name()
+                        .unwrap_or_else(|| String::from(label)),
+                    path: String::from("embedded (read-only)"),
+                    glyphs: face.num_glyphs,
+                    cff: face.cff.is_some(),
+                    bytes: data.len(),
+                    source: FontSource::Embedded,
+                });
+            }
+        }
+    }
+    *CACHE.lock() = Some((gen, infos.clone()));
+    infos
+}
+
+/// All faces in fallback order: user ~/Fonts faces
+/// first, then the installed system pack, then the
+/// embedded subsets.
+/// Walk the fallback chain without allocating: layout calls
+/// this per glyph (measure at >=24px or atlas-missing), and
+/// building a 25-entry Vec plus 25 slot locks per glyph was
+/// measurable churn. `f` returns Some to stop early — the
+/// common Latin case stops at the first embedded face and
+/// never touches the other 24 slots.
+fn for_each_face_data<T>(
+    mut f: impl FnMut(&'static [u8]) -> Option<T>,
+) -> Option<T> {
+    // Copy user face pointers out first (usually none), so
+    // the registry lock is not held across f.
+    let user: Vec<&'static [u8]> =
+        USER_FONTS.lock().iter().map(|u| u.data).collect();
+    for data in user {
+        if let Some(v) = f(data) {
+            return Some(v);
+        }
+    }
+    if let Some(pack) = *PACK.lock() {
+        if let Some(v) = f(pack) {
+            return Some(v);
+        }
+    }
+    for which in 0..EMBEDDED_FACE_COUNT {
+        if let Some(data) = face_data(which) {
+            if let Some(v) = f(data) {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 /// Parsed-face cache keyed by data identity: re-parsing a
@@ -2429,10 +2932,18 @@ fn cached_face(data: &'static [u8]) -> Option<Face<'static>> {
     }
     let face = Face::parse(data)?;
     let mut cache = CACHE.lock();
-    if cache.len() >= 8 {
-        cache.clear();
+    // Cap must cover the whole fallback chain (25 embedded
+    // + pack + up to 32 user faces): at the old cap of 8
+    // with clear-all eviction, any glyph covered late in
+    // the chain (or not at all) re-parsed every face on
+    // every lookup — cache thrash in the layout hot path.
+    // Evict oldest-first instead of clearing.
+    while cache.len() >= 64 {
+        cache.remove(0);
     }
-    cache.push((key.0, key.1, face.clone()));
+    if !cache.iter().any(|(p, l, _)| (*p, *l) == key) {
+        cache.push((key.0, key.1, face.clone()));
+    }
     Some(face)
 }
 
@@ -2456,8 +2967,11 @@ pub fn install_font_pack(data: Vec<u8>) -> Result<u32, &'static str> {
 }
 
 /// Font-pack paths tried at boot, in order. FAT 8.3-safe
-/// names under /fonts (create the directory on the boot disk
-/// and copy e.g. NotoSansCJK-Regular.ttc to /fonts/cjk.ttc).
+/// names under /fonts, the read-only system font
+/// directory (a normal user cannot write there; the
+/// writable per-user folder is ~/Fonts). Copy e.g.
+/// NotoSansCJK-Regular.ttc to /fonts/cjk.ttc on the
+/// boot disk from another machine, or use ~/Fonts.
 pub const FONT_PACK_PATHS: [&str; 6] = [
     "/fonts/cjk.otf",
     "/fonts/cjk.ttf",
@@ -2471,6 +2985,16 @@ pub const FONT_PACK_PATHS: [&str; 6] = [
 /// Returns (path, glyphs, cff) when one installed.
 pub fn load_font_pack_from_disk() -> Option<(&'static str, u32, bool)> {
     for path in FONT_PACK_PATHS {
+        // Size-check before reading, like ~/Fonts: a
+        // stray multi-GB file at a pack path must not
+        // be loaded whole just to be rejected.
+        let oversize = crate::fs::boot_disk::open_reader_quiet(path)
+            .map(|r| r.size() > 64 * 1024 * 1024)
+            .unwrap_or(false);
+        if oversize {
+            crate::println!("[fonts] {} rejected: over 64 MiB cap", path);
+            continue;
+        }
         if let Some(data) = crate::fs::boot_disk::read_file(path) {
             let cff = is_cff(&data);
             match install_font_pack(data) {
@@ -2493,46 +3017,165 @@ pub fn font_pack_status() -> Option<(u32, bool)> {
     Face::parse(data).map(|f| (f.num_glyphs, f.cff.is_some()))
 }
 
-/// True if an embedded face (or the installed pack) covers `cp`.
+/// True if any registered face (user, pack, embedded)
+/// covers `cp`. Name kept from the embedded-only era;
+/// the fallback chain is now user -> system.
 pub fn embedded_has(cp: u32) -> bool {
-    for data in all_face_data().into_iter().flatten() {
-        if let Some(face) = cached_face(data) {
-            if face.has_glyph(cp) {
-                return true;
-            }
-        }
-    }
-    false
+    for_each_face_data(|data| {
+        cached_face(data).filter(|face| face.has_glyph(cp)).map(|_| ())
+    })
+    .is_some()
 }
 
-/// Advance in px from embedded faces / pack, if covered.
+/// Advance in px from the first face in the fallback
+/// chain (user -> pack -> embedded) covering `cp`.
 pub fn embedded_advance(cp: u32, px: f32) -> Option<f32> {
-    for data in all_face_data().into_iter().flatten() {
-        if let Some(face) = cached_face(data) {
-            if let Some(a) = face.advance_px(cp, px) {
-                return Some(a);
-            }
-        }
-    }
-    None
+    for_each_face_data(|data| {
+        cached_face(data).and_then(|face| face.advance_px(cp, px))
+    })
 }
 
-/// Rasterise from pack / embedded faces (Latin/Greek/Cyrillic,
-/// CJK subset, Arabic, Hebrew).
+/// Rasterise from the first face in the fallback
+/// chain (user -> pack -> embedded) covering `cp`.
 pub fn embedded_rasterise(cp: u32, px: f32) -> Option<GlyphBitmap> {
-    for data in all_face_data().into_iter().flatten() {
+    for_each_face_data(|data| {
+        let face = cached_face(data)?;
+        if face.has_glyph(cp) {
+            // First covering face wins even if rasterise
+            // itself fails, as before: wrap in Some so the
+            // walk stops here.
+            Some(face.rasterise(cp, px))
+        } else {
+            None
+        }
+    })
+    .flatten()
+}
+
+fn normalize_family(name: &str) -> String {
+    name.trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_generic_family(name: &str) -> bool {
+    matches!(name,
+        "serif" | "sans-serif" | "monospace" | "cursive"
+        | "fantasy" | "system-ui" | "ui-serif"
+        | "ui-sans-serif" | "ui-monospace" | "ui-rounded"
+        | "emoji" | "math" | "fangsong")
+}
+
+/// Faces whose registered family matches one name,
+/// user faces first, then pack/embedded. Generic
+/// families match the system faces only.
+fn faces_for_family(name: &str) -> Vec<&'static [u8]> {
+    let want = normalize_family(name);
+    if want.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<&'static [u8]> = Vec::new();
+    for font in USER_FONTS.lock().iter() {
+        if normalize_family(&font.info.family) == want {
+            out.push(font.data);
+        }
+    }
+    if is_generic_family(&want) {
+        if let Some(pack) = *PACK.lock() {
+            out.push(pack);
+        }
+        for which in 0..EMBEDDED_FACE_COUNT {
+            if let Some(data) = face_data(which) {
+                out.push(data);
+            }
+        }
+        return out;
+    }
+    let mut system: Vec<&'static [u8]> = Vec::new();
+    if let Some(pack) = *PACK.lock() {
+        system.push(pack);
+    }
+    for which in 0..EMBEDDED_FACE_COUNT {
+        if let Some(data) = face_data(which) {
+            system.push(data);
+        }
+    }
+    for data in system {
         if let Some(face) = cached_face(data) {
-            if face.has_glyph(cp) {
-                return face.rasterise(cp, px);
+            if face.family_name()
+                .map(|f| normalize_family(&f) == want)
+                .unwrap_or(false)
+            {
+                out.push(data);
             }
         }
     }
-    None
+    out
+}
+
+/// True when a CSS-style family list ("Foo, sans-serif")
+/// resolves to a registered face (user or system).
+pub fn family_available(family_list: &str) -> bool {
+    family_list.split(',')
+        .any(|name| !faces_for_family(name).is_empty())
+}
+
+/// Family-aware coverage: the named families in list
+/// order first (user faces before system faces of
+/// the same family), then the whole user -> system
+/// fallback chain for glyphs none of them cover.
+pub fn family_has(family_list: &str, cp: u32) -> bool {
+    for name in family_list.split(',') {
+        for data in faces_for_family(name) {
+            if let Some(face) = cached_face(data) {
+                if face.has_glyph(cp) {
+                    return true;
+                }
+            }
+        }
+    }
+    embedded_has(cp)
+}
+
+/// Family-aware advance; see `family_has`.
+pub fn family_advance(family_list: &str, cp: u32, px: f32) -> Option<f32> {
+    for name in family_list.split(',') {
+        for data in faces_for_family(name) {
+            if let Some(face) = cached_face(data) {
+                if let Some(a) = face.advance_px(cp, px) {
+                    return Some(a);
+                }
+            }
+        }
+    }
+    embedded_advance(cp, px)
+}
+
+/// Family-aware rasterise; see `family_has`.
+pub fn family_rasterise(
+    family_list: &str,
+    cp: u32,
+    px: f32,
+) -> Option<GlyphBitmap> {
+    for name in family_list.split(',') {
+        for data in faces_for_family(name) {
+            if let Some(face) = cached_face(data) {
+                if face.has_glyph(cp) {
+                    return face.rasterise(cp, px);
+                }
+            }
+        }
+    }
+    embedded_rasterise(cp, px)
 }
 
 /// Use the vector path for large text (atlas bilinear gets
-/// blocky) and for glyphs the atlas lacks but embedded faces
-/// cover. Small common text keeps the crisp atlas metrics.
+/// blocky) and for glyphs the atlas lacks but a
+/// registered face covers. Small common text keeps
+/// the crisp atlas metrics, so installing a user
+/// font does not restyle desktop chrome; it wins
+/// at display sizes and for uncovered glyphs.
 pub fn use_vector(cp: u32, px: f32, atlas_has: bool) -> bool {
     if px >= 24.0 {
         return embedded_has(cp);

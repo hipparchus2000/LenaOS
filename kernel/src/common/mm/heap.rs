@@ -75,11 +75,30 @@ const MIN_BLOCK: usize = 32;
 /// 768 MiB (Pi). Same bucketing as the TLSF histogram.
 const BUCKETS: usize = 26;
 /// One table entry per this many window bytes. An entry
-/// is 12 bytes (three u32 arrays), so the table prefix
-/// is window/32 ≈ 3.1% of the window.
-const BYTES_PER_ENTRY: usize = 384;
+/// is 20 bytes (five u32 arrays: sizes, bases, users,
+/// free sizes, free bases), so the table prefix is
+/// window/25.6 ≈ 3.9% of the window.
+const BYTES_PER_ENTRY: usize = 512;
 /// Allocated flag in the size array (sizes < 2^31).
 const ALLOCATED: u32 = 1 << 31;
+/// Free-block index (22 Dec 2026, 1.1 only, not
+/// mirrored in LenaOS/Rattle — unproved, re-proof not
+/// in the pipeline): guest
+/// measurement showed JsContext creation alone doing
+/// 84k allocs / 59k frees against a table growing to
+/// 26k entries, 2.07e9 alloc-scan + 1.38e9
+/// dealloc-scan entries, 75 s guest before CSS.
+/// Best-fit and dealloc were both O(count) per op.
+/// Two accelerations, both preserving the exact
+/// best-fit choice (smallest free block that fits,
+/// lowest base on ties): a free-block index — two
+/// more prefix arrays (free sizes, free bases) kept
+/// sorted by (size, base), binary-searched on alloc
+/// and maintained on split/coalesce — and dealloc
+/// binary-searching the base-sorted table for the
+/// containing block. Index insert/delete shifts
+/// O(free blocks), not O(table). Main-table
+/// split/coalesce shifts remain O(count) memmove.
 
 pub struct Heap {
     origin: *mut u8,
@@ -94,9 +113,21 @@ pub struct Heap {
     alloc_count: u64,
     alloc_bytes: u64,
     free_count: u64,
+    /// Speedup instrumentation (22 Dec 2026): table
+    /// entries examined by alloc/dealloc searches and
+    /// entries shifted by split/coalesce, cumulative.
+    /// Incremented once per op by the scan/shift
+    /// length, saturating like churn. Bounds the
+    /// O(count) hot paths with real numbers before
+    /// any algorithm change is proposed.
+    alloc_scan_entries: u64,
+    dealloc_scan_entries: u64,
+    shift_entries: u64,
     /// Table capacity (entries) and live entry count.
     cap: usize,
     count: usize,
+    /// Live entries in the free-block index arrays.
+    free_index_count: usize,
 }
 
 // SAFETY: Heap is only accessed under the allocator
@@ -116,17 +147,21 @@ impl Heap {
             alloc_count: 0,
             alloc_bytes: 0,
             free_count: 0,
+            alloc_scan_entries: 0,
+            dealloc_scan_entries: 0,
+            shift_entries: 0,
             cap: 0,
             count: 0,
+            free_index_count: 0,
         }
     }
 
     /// Table arrays in the window prefix, in order:
-    /// (sizes|ALLOCATED, base offsets, user offsets),
-    /// offsets relative to `start`. Only called when
-    /// `cap > 0`.
-    fn arrays(&self) -> (&[u32], &[u32], &[u32]) {
-        // SAFETY: init reserved cap*12 bytes at the
+    /// (sizes|ALLOCATED, base offsets, user offsets,
+    /// free sizes, free bases), offsets relative to
+    /// `start`. Only called when `cap > 0`.
+    fn arrays(&self) -> (&[u32], &[u32], &[u32], &[u32], &[u32]) {
+        // SAFETY: init reserved cap*20 bytes at the
         // 16-aligned window base exclusively for the
         // table; entries [0, count) are initialised, the
         // rest written before read (insert shifts within
@@ -134,27 +169,31 @@ impl Heap {
         unsafe {
             let base = self
                 .origin
-                .byte_add(self.start - self.origin_addr - self.cap * 12)
+                .byte_add(self.start - self.origin_addr - self.cap * 20)
                 as *const u32;
             (
                 core::slice::from_raw_parts(base, self.cap),
                 core::slice::from_raw_parts(base.add(self.cap), self.cap),
                 core::slice::from_raw_parts(base.add(2 * self.cap), self.cap),
+                core::slice::from_raw_parts(base.add(3 * self.cap), self.cap),
+                core::slice::from_raw_parts(base.add(4 * self.cap), self.cap),
             )
         }
     }
 
-    fn arrays_mut(&mut self) -> (&mut [u32], &mut [u32], &mut [u32]) {
+    fn arrays_mut(&mut self) -> (&mut [u32], &mut [u32], &mut [u32], &mut [u32], &mut [u32]) {
         // SAFETY: as arrays(); exclusive via &mut self.
         unsafe {
             let base = self
                 .origin
-                .byte_add(self.start - self.origin_addr - self.cap * 12)
+                .byte_add(self.start - self.origin_addr - self.cap * 20)
                 as *mut u32;
             (
                 core::slice::from_raw_parts_mut(base, self.cap),
                 core::slice::from_raw_parts_mut(base.add(self.cap), self.cap),
                 core::slice::from_raw_parts_mut(base.add(2 * self.cap), self.cap),
+                core::slice::from_raw_parts_mut(base.add(3 * self.cap), self.cap),
+                core::slice::from_raw_parts_mut(base.add(4 * self.cap), self.cap),
             )
         }
     }
@@ -178,6 +217,10 @@ impl Heap {
         self.alloc_count = 0;
         self.alloc_bytes = 0;
         self.free_count = 0;
+        self.alloc_scan_entries = 0;
+        self.dealloc_scan_entries = 0;
+        self.shift_entries = 0;
+        self.free_index_count = 0;
         self.count = 0;
         if end < win + MIN_BLOCK {
             self.start = win;
@@ -188,28 +231,30 @@ impl Heap {
         }
         let window = end - win;
         let cap = (window / BYTES_PER_ENTRY) & !3;
-        if cap < 8 || window < cap * 12 + MIN_BLOCK {
+        if cap < 8 || window < cap * 20 + MIN_BLOCK {
             self.start = win;
             self.end = win;
             self.total = 0;
             self.cap = 0;
             return;
         }
-        // arrays() locates the table as start - cap*12, so
-        // keep prefix == cap*12 exactly (cap*12 is a
-        // multiple of 12; round cap down to a multiple of
-        // 4 so cap*12 is 16-aligned and start stays
-        // 16-aligned).
+        // arrays() locates the table as start - cap*20, so
+        // keep prefix == cap*20 exactly (cap rounded down
+        // to a multiple of 4 so cap*20 is 16-aligned and
+        // start stays 16-aligned).
         self.cap = cap;
-        self.start = win + cap * 12;
+        self.start = win + cap * 20;
         self.end = end;
         self.total = end - self.start;
         self.count = 1;
         let total = self.total as u32;
-        let (sizes, bases, users) = self.arrays_mut();
+        self.free_index_count = 1;
+        let (sizes, bases, users, fsizes, fbases) = self.arrays_mut();
         sizes[0] = total;
         bases[0] = 0;
         users[0] = 0;
+        fsizes[0] = total;
+        fbases[0] = 0;
     }
 
     pub fn used(&self) -> usize {
@@ -225,13 +270,29 @@ impl Heap {
         (self.alloc_count, self.alloc_bytes, self.free_count)
     }
 
+    /// (live table entries, table capacity): bounds
+    /// every O(count) scan in this file.
+    pub fn table(&self) -> (usize, usize) {
+        (self.count, self.cap)
+    }
+
+    /// (alloc scan, dealloc scan, shift) cumulative
+    /// table entries; see field docs.
+    pub fn scan_stats(&self) -> (u64, u64, u64) {
+        (
+            self.alloc_scan_entries,
+            self.dealloc_scan_entries,
+            self.shift_entries,
+        )
+    }
+
     /// Size of the largest contiguous free block — the
     /// honest "can a big allocation succeed" number.
     pub fn largest_free(&self) -> usize {
         if self.count == 0 {
             return 0;
         }
-        let (sizes, _, _) = self.arrays();
+        let (sizes, _, _, _, _) = self.arrays();
         let mut best = 0u32;
         for i in 0..self.count {
             let s = sizes[i];
@@ -240,6 +301,105 @@ impl Heap {
             }
         }
         best as usize
+    }
+
+    /// Binary search the base-sorted table for the entry
+    /// whose base offset is exactly `base`. Returns the
+    /// index and the number of entries examined.
+    fn index_of_base(&self, base: u32) -> (Option<usize>, u64) {
+        let (_, bases, _, _, _) = self.arrays();
+        let (mut lo, mut hi) = (0usize, self.count);
+        let mut examined = 0u64;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            examined += 1;
+            if bases[mid] < base {
+                lo = mid + 1;
+            } else if bases[mid] > base {
+                hi = mid;
+            } else {
+                return (Some(mid), examined);
+            }
+        }
+        (None, examined)
+    }
+
+    /// Binary search for the entry containing offset
+    /// `off` (rightmost base <= off; blocks tile, so
+    /// that entry contains it iff off < total).
+    fn containing(&self, off: u32) -> (Option<usize>, u64) {
+        let (_, bases, _, _, _) = self.arrays();
+        let (mut lo, mut hi) = (0usize, self.count);
+        let mut examined = 0u64;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            examined += 1;
+            if bases[mid] <= off {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            (None, examined)
+        } else {
+            (Some(lo - 1), examined)
+        }
+    }
+
+    /// Lower bound in the free index for (size, base):
+    /// first entry >= the pair. Returns position and
+    /// probes examined.
+    fn free_lower_bound(&self, size: u32, base: u32) -> (usize, u64) {
+        let (_, _, _, fsizes, fbases) = self.arrays();
+        let (mut lo, mut hi) = (0usize, self.free_index_count);
+        let mut examined = 0u64;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            examined += 1;
+            if (fsizes[mid], fbases[mid]) < (size, base) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo, examined)
+    }
+
+    /// Insert a free block into the sorted index.
+    /// Index capacity is the table capacity and free
+    /// blocks are a subset of table entries, so it
+    /// cannot overflow while count <= cap.
+    fn free_insert(&mut self, size: u32, base: u32) -> u64 {
+        let (pos, examined) = self.free_lower_bound(size, base);
+        let n = self.free_index_count;
+        let (_, _, _, fsizes, fbases) = self.arrays_mut();
+        fsizes.copy_within(pos..n, pos + 1);
+        fbases.copy_within(pos..n, pos + 1);
+        fsizes[pos] = size;
+        fbases[pos] = base;
+        self.free_index_count += 1;
+        examined + (n - pos) as u64
+    }
+
+    /// Remove the free block (size, base) from the
+    /// index. It must be present (every free block is
+    /// indexed); a missing entry is a no-op rather
+    /// than corruption, and validate() catches it.
+    fn free_remove(&mut self, size: u32, base: u32) -> u64 {
+        let (pos, examined) = self.free_lower_bound(size, base);
+        let n = self.free_index_count;
+        if pos >= n {
+            return examined;
+        }
+        let (_, _, _, fsizes, fbases) = self.arrays_mut();
+        if fsizes[pos] != size || fbases[pos] != base {
+            return examined;
+        }
+        fsizes.copy_within(pos + 1..n, pos);
+        fbases.copy_within(pos + 1..n, pos);
+        self.free_index_count -= 1;
+        examined + (n - pos - 1) as u64
     }
 
     /// Allocate `size` bytes with `align` alignment (the
@@ -270,24 +430,31 @@ impl Heap {
         if need > self.total {
             return core::ptr::null_mut();
         }
-        // Best fit over the packed size array.
+        // Best fit via the sorted free index: first
+        // entry with size >= need is the smallest fit,
+        // lowest base on ties — the old scan's choice.
         let need32 = need as u32;
-        let mut best: Option<usize> = None;
-        let mut best_size = u32::MAX;
-        {
-            let (sizes, _, _) = self.arrays();
-            for i in 0..self.count {
-                let s = sizes[i];
-                if s & ALLOCATED == 0 && s >= need32 && s < best_size {
-                    best = Some(i);
-                    best_size = s;
-                    if s == need32 {
-                        break;
-                    }
-                }
-            }
+        let (fpos, mut scanned) = self.free_lower_bound(need32, 0);
+        if fpos >= self.free_index_count {
+            self.alloc_scan_entries =
+                self.alloc_scan_entries.saturating_add(scanned);
+            return core::ptr::null_mut();
         }
-        let Some(i) = best else {
+        let (best_size, best_base) = {
+            let (_, _, _, fsizes, fbases) = self.arrays();
+            (fsizes[fpos], fbases[fpos])
+        };
+        scanned += self.free_remove(best_size, best_base);
+        let (idx, examined) = self.index_of_base(best_base);
+        scanned += examined;
+        self.alloc_scan_entries =
+            self.alloc_scan_entries.saturating_add(scanned);
+        let Some(i) = idx else {
+            // Index/table disagreement: validate() would
+            // catch it; fail the alloc rather than hand
+            // out a wrong block. The free entry is
+            // already removed, so reinsert it.
+            self.free_insert(best_size, best_base);
             return core::ptr::null_mut();
         };
         let block_size = best_size as usize;
@@ -296,7 +463,10 @@ impl Heap {
         let alloc_size = if block_size - need >= MIN_BLOCK && self.count < self.cap {
             // Split: remainder stays free, inserted after.
             let count = self.count;
-            let (sizes, bases, users) = self.arrays_mut();
+            self.shift_entries = self
+                .shift_entries
+                .saturating_add((count - (i + 1)) as u64);
+            let (sizes, bases, users, _, _) = self.arrays_mut();
             sizes.copy_within(i + 1..count, i + 2);
             bases.copy_within(i + 1..count, i + 2);
             users.copy_within(i + 1..count, i + 2);
@@ -309,7 +479,7 @@ impl Heap {
             block_size
         };
         let user = (block_base + align - 1) & !(align - 1);
-        let (sizes, _, users) = self.arrays_mut();
+        let (sizes, _, users, _, _) = self.arrays_mut();
         sizes[i] = alloc_size as u32 | ALLOCATED;
         users[i] = (user - start) as u32;
         self.used += alloc_size;
@@ -320,6 +490,15 @@ impl Heap {
         self.alloc_bytes = self
             .alloc_bytes
             .saturating_add(alloc_size as u64);
+        if alloc_size == need && block_size > need {
+            // Split remainder is a fresh free block.
+            let work = self.free_insert(
+                (block_size - need) as u32,
+                (block_base + need - start) as u32,
+            );
+            self.alloc_scan_entries =
+                self.alloc_scan_entries.saturating_add(work);
+        }
         self.origin.byte_add(user - self.origin_addr)
     }
 
@@ -345,7 +524,10 @@ impl Heap {
     /// the dealloc search requires allocated).
     fn coalesce_pair(&mut self, j: usize, merged: (u32, u32, u32)) {
         let count = self.count;
-        let (sizes, bases, users) = self.arrays_mut();
+        self.shift_entries = self
+            .shift_entries
+            .saturating_add(count.saturating_sub(j + 2) as u64);
+        let (sizes, bases, users, _, _) = self.arrays_mut();
         bases[j] = merged.0;
         sizes[j] = merged.1;
         users[j] = merged.2;
@@ -371,24 +553,27 @@ impl Heap {
             return;
         }
         let user_off = (user - self.start) as u32;
-        let mut found: Option<usize> = None;
-        {
-            let (sizes, _, users) = self.arrays();
-            for i in 0..self.count {
-                if sizes[i] & ALLOCATED != 0 && users[i] == user_off {
-                    found = Some(i);
-                    break;
-                }
-            }
-        }
-        let Some(mut i) = found else {
+        // Binary search the containing block (table is
+        // base-sorted and tiling); identical result to
+        // the old linear search for an allocated entry
+        // carrying this user pointer.
+        let (containing, scanned) = self.containing(user_off);
+        self.dealloc_scan_entries =
+            self.dealloc_scan_entries.saturating_add(scanned);
+        let Some(mut i) = containing else {
             return;
         };
+        {
+            let (sizes, _, users, _, _) = self.arrays();
+            if sizes[i] & ALLOCATED == 0 || users[i] != user_off {
+                return;
+            }
+        }
         let size = (self.arrays().0[i] & !ALLOCATED) as usize;
         self.used -= size;
         self.free_count = self.free_count.saturating_add(1);
         {
-            let (sizes, _, users) = self.arrays_mut();
+            let (sizes, _, users, _, _) = self.arrays_mut();
             sizes[i] &= !ALLOCATED;
             users[i] = 0;
         }
@@ -397,27 +582,44 @@ impl Heap {
         // 2^31-16 on a valid heap, so never saturates.
         // The write + remove is coalesce_pair (tlsf67
         // mirror).
+        let mut index_work = 0u64;
         if i + 1 < self.count && self.arrays().0[i + 1] & ALLOCATED == 0 {
-            let merged = {
-                let (sizes, bases, _) = self.arrays();
-                (bases[i], sizes[i].saturating_add(sizes[i + 1]), 0)
+            let (merged, nsize, nbase) = {
+                let (sizes, bases, _, _, _) = self.arrays();
+                (
+                    (bases[i], sizes[i].saturating_add(sizes[i + 1]), 0),
+                    sizes[i + 1],
+                    bases[i + 1],
+                )
             };
+            index_work += self.free_remove(nsize, nbase);
             self.coalesce_pair(i, merged);
         }
         // Coalesce with the previous physical block.
         if i > 0 && self.arrays().0[i - 1] & ALLOCATED == 0 {
-            let merged = {
-                let (sizes, bases, _) = self.arrays();
+            let (merged, psize, pbase) = {
+                let (sizes, bases, _, _, _) = self.arrays();
                 (
+                    (
+                        bases[i - 1],
+                        sizes[i - 1].saturating_add(sizes[i]),
+                        0,
+                    ),
+                    sizes[i - 1],
                     bases[i - 1],
-                    sizes[i - 1].saturating_add(sizes[i]),
-                    0,
                 )
             };
+            index_work += self.free_remove(psize, pbase);
             self.coalesce_pair(i - 1, merged);
             i -= 1;
         }
-        let _ = i;
+        let (fsize, fbase) = {
+            let (sizes, bases, _, _, _) = self.arrays();
+            (sizes[i], bases[i])
+        };
+        index_work += self.free_insert(fsize, fbase);
+        self.dealloc_scan_entries =
+            self.dealloc_scan_entries.saturating_add(index_work);
     }
 
     /// Live blocks by size class (power-of-two upper
@@ -428,7 +630,7 @@ impl Heap {
         if self.count == 0 {
             return out;
         }
-        let (sizes, _, _) = self.arrays();
+        let (sizes, _, _, _, _) = self.arrays();
         for i in 0..self.count {
             let s = sizes[i];
             if s & ALLOCATED != 0 {
@@ -477,7 +679,7 @@ impl Heap {
         {
             return Err("window accounting broken");
         }
-        let (sizes, bases, users) = self.arrays();
+        let (sizes, bases, users, _, _) = self.arrays();
         let mut addr = 0usize; // offset from start
         let mut used_sum = 0usize;
         let mut prev_free = false;
@@ -512,6 +714,27 @@ impl Heap {
         }
         if used_sum != self.used {
             return Err("used does not match allocated blocks");
+        }
+        // Free index: sorted by (size, base), one entry
+        // per free block, each naming a real free block
+        // of that size.
+        let (_, _, _, fsizes, fbases) = self.arrays();
+        let free_blocks = (0..self.count)
+            .filter(|&i| sizes[i] & ALLOCATED == 0)
+            .count();
+        if self.free_index_count != free_blocks {
+            return Err("free index count mismatch");
+        }
+        for j in 0..self.free_index_count {
+            if j > 0
+                && (fsizes[j - 1], fbases[j - 1]) >= (fsizes[j], fbases[j])
+            {
+                return Err("free index not sorted");
+            }
+            match self.index_of_base(fbases[j]).0 {
+                Some(i) if sizes[i] == fsizes[j] => {}
+                _ => return Err("free index entry not a free block"),
+            }
         }
         Ok(())
     }

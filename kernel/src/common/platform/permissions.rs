@@ -308,6 +308,11 @@ pub fn normalize_capability(cap: &str) -> String {
         "location" => "location.coarse".to_string(),
         "clipboard" => "clipboard.write".to_string(),
         "network" | "internet" => "network.web".to_string(),
+        // LenaAI (1.1): manifests declare `ai`; the broker
+        // capability is `ai.local` (dangerous: store apps
+        // prompt just in time, web/sideloaded never hold it
+        // through the bridge — see ai::lenaai).
+        "ai" => "ai.local".to_string(),
         other => other.to_string(),
     }
 }
@@ -472,6 +477,9 @@ pub fn describe_capability(cap: &str) -> String {
         "mail.send" => "send email as you".into(),
         "home.control" => "request home-control actions".into(),
         "ai.local" => "use the local AI model".into(),
+        "ai.escalate" => {
+            "ask a datacentre you configured when local AI is unsure (test feature)".into()
+        }
         other => other.replace('.', " "),
     }
 }
@@ -497,14 +505,33 @@ const OFFICE_CAPS: &[&str] = &[
     "share",
 ];
 const GAME_CAPS: &[&str] = &["storage.private", "audio.playback"];
+/// LenaAI (1.1): Writer (summarise/rewrite selection) and
+/// Spreadsheet (explain formula) are the first proof apps, so
+/// only they are pre-granted `ai.local`. The rest of the
+/// office suite is not — least privilege until a real use
+/// lands there.
+const WRITER_CAPS: &[&str] = &[
+    "storage.private",
+    "storage.cache",
+    "documents.read_library",
+    "documents.add",
+    "documents.modify",
+    "downloads.add",
+    "clipboard.read",
+    "clipboard.write",
+    "print",
+    "share",
+    "ai.local",
+];
+const SHEET_CAPS: &[&str] = WRITER_CAPS;
 
 fn first_party_for_file(file: &str) -> Option<FirstParty> {
     let f = file.to_ascii_uppercase();
     let (id, name, caps): (&str, &str, &[&str]) = match f.as_str() {
         "RICHTEXT-EDITOR.HTML" | "RICHTEXT.HTM" | "WRITE.HTM" | "WRITER.HTML" => {
-            ("org.lenaos.writer", "Writer", OFFICE_CAPS)
+            ("org.lenaos.writer", "Writer", WRITER_CAPS)
         }
-        "SHEET.HTML" | "SHEET.HTM" => ("org.lenaos.spreadsheet", "Spreadsheet", OFFICE_CAPS),
+        "SHEET.HTML" | "SHEET.HTM" => ("org.lenaos.spreadsheet", "Spreadsheet", SHEET_CAPS),
         "SLIDES.HTML" | "SLIDES.HTM" => ("org.lenaos.slides", "Slides", OFFICE_CAPS),
         "DRAW.HTML" | "DRAW.HTM" => ("org.lenaos.draw", "Draw", OFFICE_CAPS),
         "MATH.HTML" | "MATH.HTM" => ("org.lenaos.math", "Math", OFFICE_CAPS),
@@ -573,6 +600,27 @@ fn first_party_for_file(file: &str) -> Option<FirstParty> {
                 "clipboard.write",
             ],
         ),
+        "COMPOSER.HTML" | "COMPOSER.HTM" => (
+            "org.lenaos.composer",
+            "Composer",
+            &[
+                "storage.private",
+                "storage.cache",
+                "audio.playback",
+                "downloads.add",
+                "clipboard.write",
+                "share",
+            ],
+        ),
+        // Settings system webapp (1.1 slice B): identity is
+        // granted in principal_for_url_with_hash only for
+        // the signed-manifest hash at the exact system
+        // path; this row just names the caps.
+        "SETTINGS.HTML" => (
+            "org.lenaos.settings",
+            "Settings",
+            &["settings.read", "settings.write", "notifications"],
+        ),
         "COMPANION.HTML" => (
             "org.lenaos.companion",
             "Companion",
@@ -621,7 +669,7 @@ pub fn first_party_apps() -> Vec<Principal> {
         "richtext-editor.html", "sheet.html", "slides.html", "draw.html",
         "math.html", "base.html", "calc.html", "calendar.html", "notes.html",
         "weather.html", "clock.html", "photos.html", "music.html",
-        "email.html", "store.htm",
+        "email.html", "composer.html", "store.htm",
     ];
     let mut out = Vec::new();
     for f in files {
@@ -828,26 +876,68 @@ fn is_secret_path(path: &str) -> bool {
     let Some(p) = canonical_path(path) else {
         return true;
     };
-    matches!(
-        p.to_ascii_uppercase().as_str(),
-        "/KERNEL.ELF"
-            | "/SETTINGS.CFG"
-            | "/USERS.TXT"
-            | "/JOBS.TXT"
-            | "/JOBS.LOG"
-            | "/WEBSTOR.TXT"
-            | "/COOKIES.TXT"
-            | "/APPPERM.TXT"
-            | "/APPKEY.TXT"
-            | "/STOREKEY.TXT"
-            | "/STOREVER.TXT"
-            | "/OTAKEY.TXT"
-            | "/SETUP.TXT"
-            | "/VAULT.IMG"
-            | "/BACKUP.BIN"
-            | "/KNOWLEDG.LKB"
-            | "/KNOWLEDG.IDX"
-    )
+    is_secret_canonical(&p)
+}
+
+/// Root-level system files no app may read, write, delete
+/// or be prompted for — credentials, trust roots, config
+/// and state. Slice-D pen test: this list missed the
+/// bundle-2 credential files (/WG.TXT WireGuard keys,
+/// /VNC.TXT DES key, /SMB.TXT, /DRIVE.TXT, /FACEPIN.TXT),
+/// so an app could prompt for — or claim as its own
+/// source and read — another service's keys. Keep in step
+/// with boot_disk::is_system_path's SYSTEM_FILES.
+const SECRET_ROOT_FILES: &[&str] = &[
+    "/KERNEL.ELF",
+    "/KERNEL.BAK",
+    "/SETTINGS.CFG",
+    "/DISPLAY.CFG",
+    "/BUNDLE2.TXT",
+    "/USERS.TXT",
+    "/JOBS.TXT",
+    "/JOBS.LOG",
+    "/WEBSTOR.TXT",
+    "/COOKIES.TXT",
+    "/APPPERM.TXT",
+    "/APPKEY.TXT",
+    "/STOREKEY.TXT",
+    "/STOREVER.TXT",
+    "/OTAKEY.TXT",
+    "/OTASTATE.TXT",
+    "/SETUP.TXT",
+    "/VAULT.IMG",
+    "/BACKUP.BIN",
+    "/BACKUP.TXT",
+    "/BACKUP.TMP",
+    "/KNOWLEDG.LKB",
+    "/KNOWLEDG.IDX",
+    "/KNOWLEDG.CFG",
+    "/WG.TXT",
+    "/VNC.TXT",
+    "/SMB.TXT",
+    "/DRIVE.TXT",
+    "/FACEPIN.TXT",
+    "/NOTIFY.TXT",
+    "/PODCAST.TXT",
+    "/HANGLOG.TXT",
+    "/MANIFEST.TXT",
+    "/TOKENS.BIN",
+];
+
+fn is_secret_canonical(p: &str) -> bool {
+    let upper = p.to_ascii_uppercase();
+    if SECRET_ROOT_FILES.contains(&upper.as_str()) {
+        return true;
+    }
+    // Root-level executables / model weights / disk images
+    // are system files (mirrors boot_disk policy): an app
+    // must not prompt its way into /QWEN.GGUF or a root
+    // .IMG/.ELF/.EFI either.
+    let rest = upper.strip_prefix('/').unwrap_or(&upper);
+    !rest.contains('/')
+        && [".EFI", ".GGUF", ".ELF", ".IMG"]
+            .iter()
+            .any(|ext| rest.ends_with(ext))
 }
 
 pub fn is_protected_path(path: &str) -> bool {
@@ -864,26 +954,7 @@ pub fn is_protected_path(path: &str) -> bool {
             return true;
         }
     }
-    matches!(
-        upper.as_str(),
-        "/KERNEL.ELF"
-            | "/SETTINGS.CFG"
-            | "/USERS.TXT"
-            | "/JOBS.TXT"
-            | "/JOBS.LOG"
-            | "/WEBSTOR.TXT"
-            | "/COOKIES.TXT"
-            | "/APPPERM.TXT"
-            | "/APPKEY.TXT"
-            | "/STOREKEY.TXT"
-            | "/STOREVER.TXT"
-            | "/OTAKEY.TXT"
-            | "/SETUP.TXT"
-            | "/VAULT.IMG"
-            | "/BACKUP.BIN"
-            | "/KNOWLEDG.LKB"
-            | "/KNOWLEDG.IDX"
-    )
+    is_secret_canonical(&p)
 }
 
 struct InstalledEntry {
@@ -1011,6 +1082,48 @@ pub fn principal_for_url_with_hash(url: &str, code_hash: &str) -> Principal {
             || path_under(&upper, "/GAMES")
             || path_under(&upper, "/STORE")
             || root_level;
+        // Settings system webapp: a page named settings.html
+        // is Settings only at the exact bundled path with
+        // the signed manifest's code hash. A copy elsewhere
+        // (root, Downloads) or a tampered bundle page is
+        // sideloaded, never first-party (slice B).
+        if file.eq_ignore_ascii_case("settings.html") {
+            let exact_path = upper == "/APPS/SETTINGS.HTML";
+            if exact_path
+                && super::system_webapp::is_verified_settings_code(code_hash)
+            {
+                return Principal {
+                    user,
+                    app_id: String::from(super::system_webapp::SETTINGS_ID),
+                    name: String::from("Settings"),
+                    tier: Tier::FirstParty,
+                    signer: "lenaos-system-webapp".to_string(),
+                    code_hash: code_hash.to_string(),
+                    declared: alloc::vec![
+                        "settings.read".to_string(),
+                        "settings.write".to_string(),
+                        "notifications".to_string(),
+                    ],
+                    source_url: url.to_string(),
+                    source_path: canon,
+                };
+            }
+            println!(
+                "[permissions] settings.html at {} hash unverified — quarantined to sideloaded",
+                sanitize_log(&canon)
+            );
+            return Principal {
+                user,
+                app_id: format!("doc-{}", hash12(&upper)),
+                name: file,
+                tier: Tier::Sideloaded,
+                signer: "unsigned".to_string(),
+                code_hash: code_hash.to_string(),
+                declared: alloc::vec!["storage.private".to_string()],
+                source_url: url.to_string(),
+                source_path: canon,
+            };
+        }
         if system_location {
             if let Some(fp) = first_party_for_file(&file) {
                 return Principal {
@@ -2844,6 +2957,29 @@ pub fn selftest() -> (u32, u32) {
     check("dangerous classification", is_dangerous("photos.read_library")
         && !is_dangerous("storage.private"));
 
+    // LenaAI (1.1): `ai` normalises to the dangerous
+    // `ai.local`; only Writer/Spreadsheet are pre-granted.
+    // Other first-party apps, sideloaded pages and web pages
+    // cannot hold it (the bridge also refuses web/sideloaded
+    // tiers outright, without a prompt).
+    let sheet = principal_for_url("file:///APPS/sheet.html");
+    let slides = principal_for_url("file:///APPS/slides.html");
+    let clock = principal_for_url("file:///APPS/clock.html");
+    check("ai capability normalised",
+          normalize_capability("ai") == "ai.local"
+              && is_dangerous("ai.local"));
+    check("writer ai.local pre-granted", writer.can("ai.local"));
+    check("spreadsheet ai.local pre-granted", sheet.can("ai.local"));
+    check("slides ai.local not granted", !slides.can("ai.local"));
+    check("clock ai.local not granted", !clock.can("ai.local"));
+    check("web ai.local not granted", !web.can("ai.local"));
+    // Entropy router (1.1): ai.escalate is dangerous and
+    // pre-granted to nobody, Writer included.
+    check("ai.escalate dangerous", is_dangerous("ai.escalate"));
+    check("writer ai.escalate not granted", !writer.can("ai.escalate"));
+    check("sheet ai.escalate not granted", !sheet.can("ai.escalate"));
+    check("web ai.escalate not granted", !web.can("ai.escalate"));
+
     // Sandbox prompt (Jeff, 17 Dec 2026): reaching outside the
     // app's own folder prompts for that one file instead of
     // silently blocking; protected paths, other apps' private
@@ -2916,6 +3052,34 @@ pub fn selftest() -> (u32, u32) {
         check_file_read(&prompt_app, "/ONCE.TXT").is_ok()
             && grant_mode(&prompt_app, "file.read:/once.txt").is_none()
             && check_file_read(&prompt_app, "/ONCE.TXT").is_ok(),
+    );
+
+    // Slice-D pen test: bundle-2 credential files and
+    // root system extensions are secret/protected — no
+    // read, no write, no prompt, own-source claim or not.
+    let cred_at = pending_prompts().len();
+    for path in [
+        "/WG.TXT", "/VNC.TXT", "/SMB.TXT", "/DRIVE.TXT", "/FACEPIN.TXT",
+        "/OTASTATE.TXT", "/QWEN.GGUF", "/KERNEL.BAK", "/vault.img",
+        "/WG.TXT ", "/./WG.TXT", "/APPDATA/../WG.TXT",
+    ] {
+        check(
+            "credential file never app-readable",
+            check_file_read(&prompt_app, path).is_err(),
+        );
+        check(
+            "credential file never app-writable",
+            check_file_write(&prompt_app, path, false).is_err(),
+        );
+    }
+    check(
+        "credential files never prompt",
+        pending_prompts().len() == cred_at,
+    );
+    let wg_source = principal_for_url("file:///WG.TXT");
+    check(
+        "own-source claim does not unlock secret",
+        check_file_read(&wg_source, "/WG.TXT").is_err(),
     );
 
     PROMPTS

@@ -94,6 +94,12 @@ pub struct LoginScreen {
     /// Beta 1.01: Ctrl-A selected the whole focused field;
     /// typing / Backspace / paste replaces it.
     selected_all: bool,
+    /// 1.1 screenlock: Some(username) while this screen is
+    /// the unlock prompt for a locked session. The username
+    /// is fixed (Tab never focuses it) and Enter verifies
+    /// that user's password only — no new session, windows
+    /// and session survive unlock.
+    unlock_user: Option<String>,
 }
 
 /// Focusable fields
@@ -117,6 +123,7 @@ impl LoginScreen {
             login_failed: false,
             lockout_secs: 0,
             selected_all: false,
+            unlock_user: None,
         }
     }
     
@@ -130,6 +137,22 @@ impl LoginScreen {
         self.cursor_position = 0;
         self.login_failed = false;
         self.selected_all = false;
+        self.unlock_user = None;
+        self.draw();
+    }
+
+    /// Show as the screenlock unlock prompt for `username`:
+    /// username prefilled and fixed, focus on the password.
+    pub fn show_unlock(&mut self, username: &str) {
+        println!("[login_screen] Showing unlock prompt for {}", username);
+        self.visible = true;
+        self.username = String::from(username);
+        self.password.clear();
+        self.focused_field = Field::Password;
+        self.cursor_position = 0;
+        self.login_failed = false;
+        self.selected_all = false;
+        self.unlock_user = Some(String::from(username));
         self.draw();
     }
     
@@ -202,7 +225,7 @@ impl LoginScreen {
         driver.draw_rect(rect_x, rect_y, rect_w, rect_h, palette::INPUT_BORDER);
 
         // Draw title
-        let title = "LenaOS Login";
+        let title = if self.unlock_user.is_some() { "LenaOS Locked" } else { "LenaOS Login" };
         let title_x = rect_x + 20;
         let title_y = rect_y + 30;
         driver.draw_text_prop(title, title_x, title_y, palette::TEXT_PRIMARY, 2);
@@ -511,6 +534,9 @@ impl LoginScreen {
                 self.focused_field = match self.focused_field {
                     Field::Username => Field::Password,
                     Field::Password => Field::Button,
+                    // Unlock prompt: username is fixed, so
+                    // Tab wraps to the password, never to it.
+                    Field::Button if self.unlock_user.is_some() => Field::Password,
                     Field::Button => Field::Username,
                 };
                 self.redraw_fields(); // Only redraw fields, not entire screen
@@ -665,8 +691,19 @@ impl LoginScreen {
 
         println!("[login_screen] Attempting login for user: {}", username);
 
-        if desktop::login(&username, &password) {
+        // Screenlock unlock: verify the locked user's own
+        // password; the session and windows are untouched.
+        // A username mismatch cannot occur (field fixed),
+        // but fail closed if it ever does.
+        let ok = if let Some(locked) = &self.unlock_user {
+            username == *locked
+                && crate::platform::screenlock_try_unlock(&password)
+        } else {
+            desktop::login(&username, &password)
+        };
+        if ok {
             println!("[login_screen] Login successful!");
+            self.unlock_user = None;
             self.hide();
             LoginAction::LoginSuccess
         } else {
@@ -700,6 +737,11 @@ lazy_static! {
 /// Show the login screen
 pub fn show() {
     LOGIN_SCREEN.lock().show();
+}
+
+/// Show the screenlock unlock prompt for `username`.
+pub fn show_unlock(username: &str) {
+    LOGIN_SCREEN.lock().show_unlock(username);
 }
 
 /// Hide the login screen

@@ -1462,10 +1462,221 @@ impl Fat32Fs {
         Err(FsError::InvalidFilesystem)
     }
 
+
+    /// 1.1 slice B: LFN write support. Reads always
+    /// understood long names (host-created images ship
+    /// settings.html etc.), but writes were 8.3-only, so
+    /// a backup containing a long-named user file could
+    /// be created yet never restored onto a fresh disk
+    /// (write_file refused the name and restore rolled
+    /// back). New files/dirs with a non-8.3 name now get
+    /// proper LFN entries plus a generated ~N short
+    /// alias; overwriting an existing LFN file keeps its
+    /// alias and LFN entries.
+    fn valid_lfn(name: &str) -> bool {
+        if name.is_empty() || name == "." || name == ".." {
+            return false;
+        }
+        if name.ends_with('.') || name.ends_with(' ') {
+            return false;
+        }
+        let units = name.encode_utf16().count();
+        if units == 0 || units > 255 {
+            return false;
+        }
+        name.chars().all(|c| {
+            (c as u32) >= 0x20
+                && !matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\\' | '/')
+        })
+    }
+
+    /// Generated 8.3 alias for an LFN, collision-checked
+    /// against the parent directory's raw short names.
+    fn lfn_alias(&self, parent_cluster: u32, name: &str) -> FsResult<[u8; 11]> {
+        if !Self::valid_lfn(name) {
+            return Err(FsError::InvalidArgument);
+        }
+        let (stem, ext) = match name.rfind('.') {
+            Some(dot) if dot > 0 => (&name[..dot], &name[dot + 1..]),
+            _ => (name, ""),
+        };
+        let clean = |t: &str| -> String {
+            t.chars()
+                .filter(|c| Self::is_83_char(*c) && *c != '~')
+                .map(|c| c.to_ascii_uppercase())
+                .collect()
+        };
+        let mut stem_clean = clean(stem);
+        if stem_clean.is_empty() {
+            stem_clean = String::from("FILE");
+        }
+        let ext_clean = clean(ext);
+        let taken: Vec<[u8; 11]> = self
+            .scan_dir_entries(parent_cluster)?
+            .into_iter()
+            .map(|(_, e, _, _)| e.name)
+            .collect();
+        for n in 1..10000u32 {
+            let suffix = alloc::format!("~{}", n);
+            let keep = 8usize.saturating_sub(suffix.len());
+            let mut out = [b' '; 11];
+            let head: String = stem_clean.chars().take(keep).collect();
+            out[..head.len()].copy_from_slice(head.as_bytes());
+            out[head.len()..head.len() + suffix.len()]
+                .copy_from_slice(suffix.as_bytes());
+            let ext_head: String = ext_clean.chars().take(3).collect();
+            out[8..8 + ext_head.len()].copy_from_slice(ext_head.as_bytes());
+            if !taken.contains(&out) {
+                return Ok(out);
+            }
+        }
+        Err(FsError::NoSpace)
+    }
+
+    fn lfn_entry_count(name: &str) -> usize {
+        // UTF-16 units + NUL terminator, 13 per entry.
+        (name.encode_utf16().count() + 1).div_ceil(13)
+    }
+
+    /// Write LFN entries for `name` into consecutive
+    /// slots (last chunk first, 0x40 on the first slot),
+    /// checksummed against the short alias.
+    fn write_lfn_entries(
+        &self,
+        slots: &[(u32, usize)],
+        name: &str,
+        disk_name: &[u8; 11],
+    ) -> FsResult<()> {
+        let mut units: Vec<u16> = name.encode_utf16().collect();
+        units.push(0);
+        while units.len() % 13 != 0 {
+            units.push(0xFFFF);
+        }
+        let chunks = units.len() / 13;
+        if slots.len() != chunks {
+            return Err(FsError::InvalidArgument);
+        }
+        let checksum = Self::lfn_checksum(disk_name);
+        for (slot_i, &(dir_cluster, index)) in slots.iter().enumerate() {
+            let chunk = chunks - 1 - slot_i;
+            let part = &units[chunk * 13..chunk * 13 + 13];
+            let mut name1 = [0u16; 5];
+            name1.copy_from_slice(&part[0..5]);
+            let mut name2 = [0u16; 6];
+            name2.copy_from_slice(&part[5..11]);
+            let mut name3 = [0u16; 2];
+            name3.copy_from_slice(&part[11..13]);
+            let entry = LfnEntry {
+                order: (chunk + 1) as u8 | if slot_i == 0 { 0x40 } else { 0 },
+                name1,
+                attrs: ATTR_LFN,
+                entry_type: 0,
+                checksum,
+                name2,
+                reserved: 0,
+                name3,
+            };
+            // Reuse write_dir_entry's slot writer via a
+            // byte-identical DirEntry view.
+            let as_dir: &DirEntry =
+                unsafe { &*(&entry as *const LfnEntry as *const DirEntry) };
+            self.write_dir_entry(dir_cluster, index, as_dir)?;
+        }
+        Ok(())
+    }
+
+    /// Find `count` consecutive free slots within one
+    /// directory cluster, extending the chain with a
+    /// zeroed cluster when no cluster has a long enough
+    /// run. (LFN sets here never straddle a cluster:
+    /// backup components are <=128 bytes = 11 slots,
+    /// under the 16 slots of even a 512-byte cluster.)
+    fn find_free_dir_slots(
+        &self,
+        mut dir_cluster: u32,
+        count: usize,
+    ) -> FsResult<Vec<(u32, usize)>> {
+        if count == 0 {
+            return Err(FsError::InvalidArgument);
+        }
+        if !self.valid_cluster(dir_cluster)
+            || self.fat_entry(dir_cluster) == Some(FAT_ENTRY_FREE)
+        {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let bound = self.fat.lock().len() + 2;
+        let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
+        let slots_per = cluster_data.len() / 32;
+        if count > slots_per {
+            return Err(FsError::InvalidArgument);
+        }
+        for _step in 0..bound {
+            self.read_cluster(dir_cluster, &mut cluster_data)?;
+            // A slot is free if deleted, or end-of-dir with
+            // only end-of-dir slots after it.
+            let mut run_start = 0usize;
+            let mut run_len = 0usize;
+            for i in 0..slots_per {
+                let b = cluster_data[i * 32];
+                let free = b == 0xE5
+                    || (b == 0x00
+                        && (i..slots_per).all(|j| cluster_data[j * 32] == 0x00));
+                if free {
+                    if run_len == 0 {
+                        run_start = i;
+                    }
+                    run_len += 1;
+                    if run_len >= count {
+                        return Ok((0..count)
+                            .map(|k| (dir_cluster, run_start + k))
+                            .collect());
+                    }
+                } else {
+                    run_len = 0;
+                }
+            }
+            match self.next_cluster(dir_cluster) {
+                Some(next) => dir_cluster = next,
+                None => {
+                    let new = self.alloc_cluster()?;
+                    if new == dir_cluster || new == self.root_cluster {
+                        let _ = self.free_chain(new);
+                        return Err(FsError::InvalidFilesystem);
+                    }
+                    let zero = vec![0u8; self.bytes_per_cluster as usize];
+                    if let Err(e) = self.write_cluster(new, &zero) {
+                        let _ = self.free_chain(new);
+                        return Err(e);
+                    }
+                    if let Err(e) = self.set_fat_entry(dir_cluster, new) {
+                        let _ = self.free_chain(new);
+                        return Err(e);
+                    }
+                    return Ok((0..count).map(|k| (new, k)).collect());
+                }
+            }
+        }
+        Err(FsError::InvalidFilesystem)
+    }
+
+    /// Mark raw slots deleted (LFN creation rollback).
+    fn mark_slots_deleted(&self, slots: &[(u32, usize)]) {
+        for &(dir_cluster, index) in slots {
+            let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
+            if self.read_cluster(dir_cluster, &mut cluster_data).is_ok() {
+                let off = index.saturating_mul(32);
+                if off < cluster_data.len() {
+                    cluster_data[off] = 0xE5;
+                    let _ = self.write_cluster(dir_cluster, &cluster_data);
+                }
+            }
+        }
+    }
+
     /// Convert a filename to its on-disk 8.3 form (uppercase,
-    /// space-padded). Writes only support 8.3 names (no LFN entries
-    /// are created); anything that does not fit is rejected rather
-    /// than silently mangled.
+    /// space-padded). Names that do not fit get LFN entries
+    /// plus a generated alias (see lfn_alias); this helper
+    /// still rejects them rather than silently mangling.
     fn to_83_name(name: &str) -> FsResult<[u8; 11]> {
         // Round 34: a valid 8.3 name is at most 12 chars;
         // refuse absurd lengths without scanning them all.
@@ -1585,7 +1796,8 @@ impl Fat32Fs {
     }
 
     /// Create or overwrite a whole file by path (root-level or in a
-    /// subdirectory). 8.3 names only. The new chain is allocated
+    /// subdirectory). Long names get LFN entries (slice B).
+    /// The new chain is allocated
     /// before the old file is touched, so a full disk fails
     /// without disturbing the old file. Round 34: writing
     /// over a directory is refused (it used to convert the
@@ -1598,7 +1810,6 @@ impl Fat32Fs {
             return Err(FsError::InvalidArgument);
         }
         let (parent_cluster, name) = self.split_parent(path)?;
-        let disk_name = Self::to_83_name(&name)?;
         let existing = match self.find_entry_loc(parent_cluster, &name) {
             Ok(loc) => {
                 if loc.2.attrs & ATTR_DIRECTORY != 0 {
@@ -1608,6 +1819,19 @@ impl Fat32Fs {
             }
             Err(FsError::NotFound) => None,
             Err(e) => return Err(e),
+        };
+        // Existing file keeps its on-disk alias (and LFN);
+        // a new 8.3 name writes plain; a new long name
+        // gets LFN entries + a generated alias.
+        let (disk_name, lfn_slots_needed) = match &existing {
+            Some((_, _, old)) => (old.name, 0),
+            None => match Self::to_83_name(&name) {
+                Ok(d) => (d, 0),
+                Err(_) => (
+                    self.lfn_alias(parent_cluster, &name)?,
+                    Self::lfn_entry_count(&name),
+                ),
+            },
         };
 
         let bpc = self.bytes_per_cluster as usize;
@@ -1693,10 +1917,13 @@ impl Fat32Fs {
                     return Err(e);
                 }
                 let _ = self.device.flush();
-                // Round 34: writes are 8.3-only; clear any
-                // stale LFN so the file lists under its
-                // written name, not its old long name.
-                let _ = self.mark_lfn_deleted(parent_cluster, dir_cluster, index);
+                // Writing under an 8.3 name clears any stale
+                // LFN so the file lists under its written
+                // name; writing under its long name keeps
+                // the LFN entries (alias unchanged above).
+                if Self::to_83_name(&name).is_ok() {
+                    let _ = self.mark_lfn_deleted(parent_cluster, dir_cluster, index);
+                }
                 if old_start != 0 {
                     // Never free the new chain or the parent
                     // directory if the old entry aliased them.
@@ -1708,13 +1935,27 @@ impl Fat32Fs {
                 }
             }
             None => {
-                let (dir_cluster, index) = match self.find_free_dir_slot(parent_cluster) {
+                let slots = match self
+                    .find_free_dir_slots(parent_cluster, lfn_slots_needed + 1)
+                {
                     Ok(v) => v,
                     Err(e) => {
                         self.rollback_chain(&chain);
                         return Err(e);
                     }
                 };
+                if lfn_slots_needed > 0 {
+                    if let Err(e) = self.write_lfn_entries(
+                        &slots[..lfn_slots_needed],
+                        &name,
+                        &disk_name,
+                    ) {
+                        self.mark_slots_deleted(&slots);
+                        self.rollback_chain(&chain);
+                        return Err(e);
+                    }
+                }
+                let (dir_cluster, index) = slots[lfn_slots_needed];
                 let entry = DirEntry {
                     name: disk_name,
                     attrs: ATTR_ARCHIVE,
@@ -1730,6 +1971,7 @@ impl Fat32Fs {
                     size: data.len() as u32,
                 };
                 if let Err(e) = self.write_dir_entry(dir_cluster, index, &entry) {
+                    self.mark_slots_deleted(&slots);
                     self.rollback_chain(&chain);
                     return Err(e);
                 }
@@ -1856,7 +2098,8 @@ impl Fat32Fs {
         Ok(())
     }
 
-    /// Create a directory by path (8.3 name). Allocates one cluster,
+    /// Create a directory by path (long names get LFN
+    /// entries, slice B). Allocates one cluster,
     /// writes the conventional "." / ".." entries into it, and adds a
     /// directory entry in the parent. Fails if it already exists.
     pub fn create_dir(&self, path: &str) -> FsResult<()> {
@@ -1880,7 +2123,13 @@ impl Fat32Fs {
         if self.find_entry_loc(parent_cluster, name).is_ok() {
             return Err(FsError::AlreadyExists);
         }
-        let disk_name = Self::to_83_name(name)?;
+        let (disk_name, lfn_slots_needed) = match Self::to_83_name(name) {
+            Ok(d) => (d, 0),
+            Err(_) => (
+                self.lfn_alias(parent_cluster, name)?,
+                Self::lfn_entry_count(name),
+            ),
+        };
         let start = self.alloc_cluster()?;
         if start == parent_cluster || start == self.root_cluster {
             let _ = self.free_chain(start);
@@ -1934,13 +2183,25 @@ impl Fat32Fs {
             let _ = self.free_chain(start);
             return Err(e);
         }
-        let (dir_cluster, index) = match self.find_free_dir_slot(parent_cluster) {
+        let slots = match self
+            .find_free_dir_slots(parent_cluster, lfn_slots_needed + 1)
+        {
             Ok(v) => v,
             Err(e) => {
                 let _ = self.free_chain(start);
                 return Err(e);
             }
         };
+        if lfn_slots_needed > 0 {
+            if let Err(e) =
+                self.write_lfn_entries(&slots[..lfn_slots_needed], name, &disk_name)
+            {
+                self.mark_slots_deleted(&slots);
+                let _ = self.free_chain(start);
+                return Err(e);
+            }
+        }
+        let (dir_cluster, index) = slots[lfn_slots_needed];
         let entry = DirEntry {
             name: disk_name,
             attrs: ATTR_DIRECTORY,
@@ -1956,6 +2217,7 @@ impl Fat32Fs {
             size: 0,
         };
         if let Err(e) = self.write_dir_entry(dir_cluster, index, &entry) {
+            self.mark_slots_deleted(&slots);
             let _ = self.free_chain(start);
             return Err(e);
         }
