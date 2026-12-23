@@ -2,7 +2,7 @@
 
 **[LenaOS Team showcase — everything playable in the browser](https://hipparchus2000.github.io/)**
 
-**Support:** [LenaOS Team on Patreon](https://www.patreon.com/c/LenaOSTeam) — tiers £5, £15 and £100 a month.
+**Support LenaOS Team:** [Ko-fi — one-off £1](https://ko-fi.com/lenaosteam) · [Patreon — £5, £15 or £100 a month](https://www.patreon.com/c/LenaOSTeam)
 
 **⬇ [Download LenaOS](https://github.com/hipparchus2000/LenaOS/releases)** — latest: [v1.01-beta](https://github.com/hipparchus2000/LenaOS/releases/tag/v1.01-beta) (x86_64 and Pi 3/4/5 images, QEMU bundles, SHA256SUMS)
 
