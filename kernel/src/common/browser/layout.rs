@@ -100,7 +100,11 @@ pub struct LayoutBox {
     pub box_type: BoxType,
     pub children: Vec<LayoutBox>,
     pub text: Option<String>,
-    pub styles: LayoutStyles,
+    /// Boxed: LayoutStyles is ~1.9 KB and LayoutBox was
+    /// 3208 B; every Vec<LayoutBox> growth, drain and
+    /// clone_box_deep copied that per box (slice A,
+    /// 22 Dec 2026). Deref keeps field access unchanged.
+    pub styles: alloc::boxed::Box<LayoutStyles>,
     /// Path of the DOM element this box renders (click hit-testing);
     /// text boxes carry their parent element's path.
     pub dom_path: Option<String>,
@@ -276,7 +280,12 @@ pub struct CollapsedBorder {
 }
 
 impl LayoutBox {
-    fn new(tag: &str, box_type: BoxType, styles: LayoutStyles, dom_path: &str) -> Self {
+    fn new(
+        tag: &str,
+        box_type: BoxType,
+        styles: alloc::boxed::Box<LayoutStyles>,
+        dom_path: &str,
+    ) -> Self {
         Self {
             x: 0.0,
             y: 0.0,
@@ -1367,6 +1376,7 @@ pub struct Ctx {
 }
 
 fn eval(value: &str, basis: f32, font_size: f32, ctx: &Ctx) -> Option<f32> {
+    counter_bump(8);
     css::eval_length(
         value,
         &LengthCtx {
@@ -1382,6 +1392,67 @@ fn eval(value: &str, basis: f32, font_size: f32, ctx: &Ctx) -> Option<f32> {
 /// Perform layout on document. Re-cascades styles from the current
 /// DOM every call (JS-created/re-classed elements, inline styles,
 /// el.style overrides all honoured).
+/// Layout work counters (speedup instrumentation):
+/// [build_layout_tree calls, calculate_layout calls,
+/// measure_text_width cache misses, miss bytes,
+/// natural_width inner calls, min_content inner calls,
+/// natural_content_width calls, measure_text_width calls,
+/// eval() length evaluations, apply_declaration calls].
+/// Drained by the browser [timers] serial log every 5 s;
+/// layout() also logs one [layout] line with the per-call
+/// deltas when a single layout takes >= 250 guest ms, so
+/// a slow page (Composer/LenaWord, 22 Dec 2026) names the
+/// repeated work instead of only timing out.
+pub static LAYOUT_COUNTERS: [core::sync::atomic::AtomicU64; 10] = [
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+];
+
+fn counter_bump(idx: usize) {
+    LAYOUT_COUNTERS[idx].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Per-tag call counts [calc, natural, minc, natcontent]
+/// for the tags that dominate app pages, so a slow layout
+/// names the repeated subtree (toolbar buttons vs grid
+/// cells) instead of only a total. Index 23 = other/text.
+pub const TAG_COUNTER_NAMES: [&str; 24] = [
+    "div", "span", "button", "select", "option", "input",
+    "label", "section", "main", "body", "html", "p",
+    "h1", "h2", "a", "li", "ul", "table", "td", "tr",
+    "img", "svg", "details", "other",
+];
+pub static TAG_COUNTERS: [core::sync::atomic::AtomicU64; 96] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 96];
+
+fn tag_bump(tag: &str, kind: usize) {
+    let idx = TAG_COUNTER_NAMES
+        .iter()
+        .position(|n| *n == tag)
+        .unwrap_or(23);
+    TAG_COUNTERS[idx * 4 + kind]
+        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// ASCII-lowercase without allocating when the value is
+/// already lowercase (the common case for declaration
+/// values; apply_declaration runs thousands of times per
+/// layout and the guest allocator is the bottleneck).
+fn lower_cow(v: &str) -> alloc::borrow::Cow<'_, str> {
+    if v.bytes().any(|b| b.is_ascii_uppercase()) {
+        alloc::borrow::Cow::Owned(v.to_ascii_lowercase())
+    } else {
+        alloc::borrow::Cow::Borrowed(v)
+    }
+}
 pub fn layout(
     document: &Document,
     viewport_width: u32,
@@ -1389,6 +1460,10 @@ pub fn layout(
 ) -> Result<LayoutTree, BrowserError> {
     let vw = viewport_width as f32;
     let vh = viewport_height as f32;
+    let t0_ms = crate::drivers::timer::elapsed_ms();
+    let counters0: [u64; 10] = core::array::from_fn(|i| {
+        LAYOUT_COUNTERS[i].load(core::sync::atomic::Ordering::Relaxed)
+    });
     let cascade = Cascade::cached_from_document(document, vw, vh);
     let mut root_styles = LayoutStyles::default();
     root_styles.font_size *= crate::platform::text_scale() as f32;
@@ -1505,6 +1580,18 @@ pub fn layout(
     root_box.y = root_box.margin.top;
     let (root_x, root_y) = (root_box.x, root_box.y);
     fix_safe_static_positions(&mut root_box, root_x, root_y, (0.0, 0.0, vw, vh), (0.0, 0.0, vw, vh));
+    let ms = crate::drivers::timer::elapsed_ms().saturating_sub(t0_ms);
+    if ms >= 250 {
+        let d: [u64; 10] = core::array::from_fn(|i| {
+            LAYOUT_COUNTERS[i]
+                .load(core::sync::atomic::Ordering::Relaxed)
+                .saturating_sub(counters0[i])
+        });
+        println!(
+            "[layout] ms={} build={} calc={} natural={} minc={} natcontent={} measure_calls={} measure_miss={} eval={} decl={}",
+            ms, d[0], d[1], d[4], d[5], d[6], d[7], d[2], d[8], d[9]
+        );
+    }
     Ok(LayoutTree { root: root_box, viewport_width: vw, viewport_height: vh })
 }
 
@@ -1637,18 +1724,42 @@ fn build_layout_tree<'a>(
     in_link: bool,
     images: &FetchedImages,
 ) -> LayoutBox {
+    LAYOUT_COUNTERS[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let decls = cascade.declarations_for(ancestors, &ctx_elem, vars);
     // Custom properties declared here inherit to children.
     let vars_mark = vars.len();
-    for (prop, value) in &decls {
+    for (prop, value) in decls.iter() {
         if prop.starts_with("--") {
             vars.push((prop.clone(), value.clone()));
         }
     }
     let mut styles = compute_styles(element, inherited, &decls, ctx);
+    // Closed <details>: only its first <summary> child is
+    // rendered; every other child is suppressed whatever
+    // display the author gave it (the details content box
+    // is not generated while closed — author `display:flex`
+    // on Composer's export menu must not resurrect it, the
+    // overlap seen in the 1.1 slice-A guest shot). Clicking
+    // the summary toggles `open` (browser/mod.rs).
+    if let Some(parent) = ancestors.last() {
+        let p = parent.element;
+        if p.tag == "details" && p.get_attr("open").is_none() {
+            let first_summary = p.children.iter().find_map(|c| match c {
+                Node::Element(e) if e.tag == "summary" => Some(e),
+                _ => None,
+            });
+            let is_first_summary = first_summary
+                .map(|s| core::ptr::eq(s, element))
+                .unwrap_or(false);
+            if !is_first_summary {
+                styles.display = BoxType::None;
+            }
+        }
+    }
     resolve_bg_images(&mut styles, images);
     let box_type = styles.display;
-    let mut layout_box = LayoutBox::new(&element.tag, box_type, styles, dom_path);
+    let mut layout_box = LayoutBox::new(
+        &element.tag, box_type, alloc::boxed::Box::new(styles), dom_path);
     layout_box.attrs = element.attributes.clone();
     // Script-set scroll offsets ride in computed_styles under
     // private keys (the cascade ignores unknown properties).
@@ -1823,15 +1934,28 @@ fn build_layout_tree<'a>(
                 let child_ctx_copy = child_ctx;
                 elem_index += 1;
                 // MathML script children render smaller.
-                let mut child_inherited = layout_box.styles.clone();
-                if matches!(element.tag.as_str(), "msup" | "msub" | "msubsup" | "mroot")
-                    && elem_index > 1
-                {
-                    child_inherited.font_size *= 0.72;
-                }
+                // Only then is a cloned inherited style
+                // needed; otherwise borrow the parent's
+                // (LayoutStyles carries ~50 String/Vec
+                // fields and this ran per element).
+                let math_shrink = matches!(
+                    element.tag.as_str(),
+                    "msup" | "msub" | "msubsup" | "mroot")
+                    && elem_index > 1;
+                let shrunk;
+                let child_inherited: &LayoutStyles = if math_shrink {
+                    shrunk = {
+                        let mut c = layout_box.styles.clone();
+                        c.font_size *= 0.72;
+                        c
+                    };
+                    &shrunk
+                } else {
+                    &layout_box.styles
+                };
                 let mut child_box = build_layout_tree(
                     elem,
-                    &child_inherited,
+                    child_inherited,
                     &child_path,
                     cascade,
                     ancestors,
@@ -1927,7 +2051,7 @@ fn build_layout_tree<'a>(
                         ancestors, &child_ctx_copy, vars, "marker");
                     let mut marker_styles =
                         LayoutStyles::inherited_from(&child_box.styles);
-                    for (prop, val) in &marker_decls {
+                    for (prop, val) in marker_decls.iter() {
                         apply_declaration(
                             &mut marker_styles, prop, val,
                             &child_box.styles, ctx);
@@ -2002,7 +2126,7 @@ fn build_layout_tree<'a>(
                         BoxType::Grid | BoxType::InlineGrid
                             | BoxType::Flex | BoxType::InlineFlex
                     ) {
-                        Vec::new()
+                        alloc::sync::Arc::new(Vec::new())
                     } else {
                         cascade.declarations_for_pseudo(
                             ancestors, &child_ctx_copy, vars, "first-letter")
@@ -2020,10 +2144,11 @@ fn build_layout_tree<'a>(
                     child_box.box_type,
                     BoxType::Block | BoxType::InlineBlock
                 ) {
-                    child_box.first_line_decls =
-                        cascade.declarations_for_pseudo(
+                    child_box.first_line_decls = (*cascade
+                        .declarations_for_pseudo(
                             ancestors, &child_ctx_copy, vars,
-                            "first-line");
+                            "first-line"))
+                    .clone();
                 }
                 // Flatten plain inline elements into the parent so
                 // their text participates in line breaking (styles
@@ -2072,6 +2197,13 @@ fn build_layout_tree<'a>(
             }
             Node::Text(text) => {
                 if text.is_empty() {
+                    continue;
+                }
+                // Direct text of a closed <details> is part of
+                // the suppressed content, like element children.
+                if element.tag == "details"
+                    && element.get_attr("open").is_none()
+                {
                     continue;
                 }
                 let mut text_styles = layout_box.styles.clone();
@@ -2812,7 +2944,8 @@ fn pseudo_box(
         styles.display = BoxType::Block;
     }
     let box_type = styles.display;
-    let mut b = LayoutBox::new("::before", box_type, styles, dom_path);
+    let mut b = LayoutBox::new(
+        "::before", box_type, alloc::boxed::Box::new(styles), dom_path);
     b.is_link = in_link;
     if !text.is_empty() {
         let mut text_styles = b.styles.clone();
@@ -3520,7 +3653,7 @@ fn build_svg<'a>(
         attrs: element.attributes.clone(),
         children: Vec::new(),
         text: String::new(),
-        styles: decls,
+        styles: (*decls).clone(),
     };
     let elem_children: Vec<&Element> = element
         .children
@@ -4723,8 +4856,9 @@ fn apply_declaration(
     inherited: &LayoutStyles,
     ctx: &Ctx,
 ) {
+    counter_bump(9);
     let v = val.trim();
-    let low = v.to_ascii_lowercase();
+    let low = lower_cow(v);
     if low == "inherit" {
         // Copy the parent's computed value for the properties
         // we store; naturally-inherited properties already have
@@ -5083,7 +5217,7 @@ fn apply_declaration(
             // earlier-cascade display in place (e.g.
             // display:caption does not turn <head> into a
             // block box; it stays display:none).
-            let valid = matches!(low.as_str(),
+            let valid = matches!(&*low,
                 "none" | "inline" | "block" | "inline-block"
                 | "flex" | "inline-flex" | "grid" | "inline-grid"
                 | "grid-lanes" | "inline-grid-lanes"
@@ -5113,10 +5247,10 @@ fn apply_declaration(
             styles.table_caption = false;
             styles.table_section = false;
             styles.display_contents = false;
-            styles.webkit_box = matches!(low.as_str(), "-webkit-box" | "-webkit-inline-box");
+            styles.webkit_box = matches!(&*low, "-webkit-box" | "-webkit-inline-box");
             styles.list_item = low.split_whitespace().any(|t| t == "list-item");
             styles.grid_lanes = low.contains("grid-lanes");
-            styles.display = match low.as_str() {
+            styles.display = match &*low {
                 "none" => BoxType::None,
                 "inline" => BoxType::Inline,
                 "inline-block" => BoxType::InlineBlock,
@@ -5148,7 +5282,7 @@ fn apply_declaration(
             };
         }
         "position" => {
-            styles.position = match low.as_str() {
+            styles.position = match &*low {
                 "relative" => Position::Relative,
                 "absolute" => Position::Absolute,
                 "fixed" => Position::Fixed,
@@ -5178,14 +5312,14 @@ fn apply_declaration(
         "border-right-width" => styles.border_width[1] = String::from(v),
         "border-bottom-width" => styles.border_width[2] = String::from(v),
         "border-left-width" => styles.border_width[3] = String::from(v),
-        "border-top-color" => styles.border_color[0] = if matches!(low.as_str(), "currentcolor" | "initial") { None } else { parse_color(v).or(styles.border_color[0]) },
-        "border-right-color" => styles.border_color[1] = if matches!(low.as_str(), "currentcolor" | "initial") { None } else { parse_color(v).or(styles.border_color[1]) },
-        "border-bottom-color" => styles.border_color[2] = if matches!(low.as_str(), "currentcolor" | "initial") { None } else { parse_color(v).or(styles.border_color[2]) },
-        "border-left-color" => styles.border_color[3] = if matches!(low.as_str(), "currentcolor" | "initial") { None } else { parse_color(v).or(styles.border_color[3]) },
-        "border-top-style" => styles.border_style[0] = low.clone(),
-        "border-right-style" => styles.border_style[1] = low.clone(),
-        "border-bottom-style" => styles.border_style[2] = low.clone(),
-        "border-left-style" => styles.border_style[3] = low.clone(),
+        "border-top-color" => styles.border_color[0] = if matches!(&*low, "currentcolor" | "initial") { None } else { parse_color(v).or(styles.border_color[0]) },
+        "border-right-color" => styles.border_color[1] = if matches!(&*low, "currentcolor" | "initial") { None } else { parse_color(v).or(styles.border_color[1]) },
+        "border-bottom-color" => styles.border_color[2] = if matches!(&*low, "currentcolor" | "initial") { None } else { parse_color(v).or(styles.border_color[2]) },
+        "border-left-color" => styles.border_color[3] = if matches!(&*low, "currentcolor" | "initial") { None } else { parse_color(v).or(styles.border_color[3]) },
+        "border-top-style" => styles.border_style[0] = String::from(&*low),
+        "border-right-style" => styles.border_style[1] = String::from(&*low),
+        "border-bottom-style" => styles.border_style[2] = String::from(&*low),
+        "border-left-style" => styles.border_style[3] = String::from(&*low),
         // Logical properties, mapped through writing-mode and
         // direction (horizontal-tb: inline=horizontal,
         // block=vertical; vertical modes swap the axes).
@@ -5255,10 +5389,10 @@ fn apply_declaration(
                 styles.padding[side] = String::from(v);
             } else if prop.starts_with("border-") {
                 if prop.ends_with("-style") {
-                    styles.border_style[side] = low.clone();
+                    styles.border_style[side] = String::from(&*low);
                 } else if prop.ends_with("-color") {
                     styles.border_color[side] =
-                        if matches!(low.as_str(), "currentcolor" | "initial") {
+                        if matches!(&*low, "currentcolor" | "initial") {
                             None
                         } else {
                             parse_color(v).or(styles.border_color[side])
@@ -5371,7 +5505,7 @@ fn apply_declaration(
         }
         "font-size" => {
             let scale = crate::platform::text_scale() as f32;
-            let size = match low.as_str() {
+            let size = match &*low {
                 "xx-small" => Some(9.0),
                 "x-small" => Some(10.0),
                 "small" => Some(13.0),
@@ -5394,7 +5528,7 @@ fn apply_declaration(
             }
         }
         "font-weight" => {
-            styles.font_weight = match low.as_str() {
+            styles.font_weight = match &*low {
                 "bold" | "bolder" | "600" | "700" | "800" | "900" => FontWeight::Bold,
                 _ => FontWeight::Normal,
             };
@@ -5417,7 +5551,7 @@ fn apply_declaration(
             }
         }
         "white-space" => {
-            styles.white_space = match low.as_str() {
+            styles.white_space = match &*low {
                 "nowrap" => WhiteSpace::Nowrap,
                 "pre" => WhiteSpace::Pre,
                 "pre-wrap" | "break-spaces" => WhiteSpace::PreWrap,
@@ -5455,7 +5589,7 @@ fn apply_declaration(
         "overflow-x" => styles.overflow_x = parse_overflow(&low),
         "overflow-y" => styles.overflow_y = parse_overflow(&low),
         "flex-direction" => {
-            styles.flex_direction = match low.as_str() {
+            styles.flex_direction = match &*low {
                 "row-reverse" => FlexDirection::RowReverse,
                 "column" => FlexDirection::Column,
                 "column-reverse" => FlexDirection::ColumnReverse,
@@ -5499,7 +5633,7 @@ fn apply_declaration(
             }
         }
         "-webkit-box-pack" => {
-            styles.justify_content = match low.as_str() {
+            styles.justify_content = match &*low {
                 "end" => Justify::FlexEnd,
                 "center" => Justify::Center,
                 "justify" => Justify::SpaceBetween,
@@ -5507,7 +5641,7 @@ fn apply_declaration(
             };
         }
         "-webkit-box-align" => {
-            styles.align_items = match low.as_str() {
+            styles.align_items = match &*low {
                 "start" => Align::FlexStart,
                 "end" => Align::FlexEnd,
                 "center" => Align::Center,
@@ -5523,7 +5657,7 @@ fn apply_declaration(
             }
         }
         "writing-mode" => {
-            styles.writing_mode = match low.as_str() {
+            styles.writing_mode = match &*low {
                 "vertical-rl" => WritingMode::VerticalRl,
                 "vertical-lr" => WritingMode::VerticalLr,
                 "sideways-rl" => WritingMode::SidewaysRl,
@@ -5564,7 +5698,7 @@ fn apply_declaration(
         "column-fill" => styles.column_fill_auto = low == "auto",
         "column-span" => styles.column_span_all = low == "all",
         "column-rule-width" => styles.column_rule_width = opt_len(v),
-        "column-rule-style" => styles.column_rule_style = low.clone(),
+        "column-rule-style" => styles.column_rule_style = String::from(&*low),
         "column-rule-color" => {
             styles.column_rule_color = parse_color(v).or(styles.column_rule_color);
         }
@@ -5587,13 +5721,13 @@ fn apply_declaration(
         }
         "break-inside" | "page-break-inside" => {
             styles.break_inside_avoid =
-                matches!(low.as_str(), "avoid" | "avoid-page" | "avoid-column");
+                matches!(&*low, "avoid" | "avoid-page" | "avoid-column");
         }
         "break-before" | "page-break-before" => {
-            styles.break_before = low.clone();
+            styles.break_before = String::from(&*low);
         }
         "break-after" | "page-break-after" => {
-            styles.break_after = low.clone();
+            styles.break_after = String::from(&*low);
         }
         "quotes" => {
             if low == "none" {
@@ -5643,7 +5777,7 @@ fn apply_declaration(
             styles.justify_content_baseline = parse_content_baseline(&low);
         }
         "baseline-source" => {
-            styles.baseline_source_last = match low.as_str() {
+            styles.baseline_source_last = match &*low {
                 "first" => Some(false),
                 "last" => Some(true),
                 _ => None,
@@ -5971,7 +6105,7 @@ fn apply_declaration(
             styles.text_strike = low.contains("line-through");
         }
         "vertical-align" => {
-            styles.vertical_align = match low.as_str() {
+            styles.vertical_align = match &*low {
                 "top" => VerticalAlign::Top,
                 "middle" => VerticalAlign::Middle,
                 "bottom" => VerticalAlign::Bottom,
@@ -5992,9 +6126,9 @@ fn apply_declaration(
             };
         }
         "text-align-last" => {
-            styles.text_align_last = match low.as_str() {
+            styles.text_align_last = match &*low {
                 "auto" | "initial" | "unset" => None,
-                _ => Some(low.clone()),
+                _ => Some(String::from(&*low)),
             };
         }
         "text-indent" => {
@@ -6012,7 +6146,7 @@ fn apply_declaration(
             // direction to a physical side (vertical modes:
             // block-start/end are the horizontal sides).
             let rtl = styles.direction_rtl;
-            styles.float = match low.as_str() {
+            styles.float = match &*low {
                 "left" => Float::Left,
                 "right" => Float::Right,
                 "inline-start" => {
@@ -6045,7 +6179,7 @@ fn apply_declaration(
             };
         }
         "clear" => {
-            styles.clear = match low.as_str() {
+            styles.clear = match &*low {
                 "inline-start" => {
                     if styles.direction_rtl && !styles.is_vertical() {
                         String::from("right")
@@ -6060,13 +6194,13 @@ fn apply_declaration(
                         String::from("right")
                     }
                 }
-                "both" | "left" | "right" => low.clone(),
+                "both" | "left" | "right" => String::from(&*low),
                 _ => String::new(),
             };
         }
         "list-style-type" => {
             styles.list_style_none = low == "none";
-            styles.list_style_type = low.clone();
+            styles.list_style_type = String::from(&*low);
         }
         "list-style-position" => {
             styles.list_style_inside = low == "inside";
@@ -6398,6 +6532,51 @@ fn parse_shadow(v: &str) -> Option<Shadow> {
 /// (`font_size * 0.6` px, 8 advance units) stays the reference.
 /// The renderer uses exactly this sum.
 pub fn measure_text_width(text: &str, font_size: f32) -> f32 {
+    counter_bump(7);
+    // Width cache (speedup plan slice 2): layout re-measures
+    // the same words on every relayout and several times per
+    // layout (intrinsic sizing, line breaking, justification).
+    // The uncached path shapes Arabic into a fresh String and
+    // does an atlas binary search plus, at >=24px or for
+    // atlas-missing glyphs, a font-fallback walk per char.
+    // Width is a pure function of (text, font_size, font
+    // registry generation): pack/user-font changes bump
+    // pack_generation, which is in the key. Double FNV-1a
+    // key like the cascade decl cache; bounded, clear-all.
+    fn mix(h: &mut (u64, u64), bytes: &[u8]) {
+        for &b in bytes {
+            h.0 ^= b as u64;
+            h.0 = h.0.wrapping_mul(0x100000001b3);
+            h.1 = h.1.wrapping_mul(0x100000001b3) ^ (b as u64).rotate_left(23);
+        }
+    }
+    let mut h = (0xcbf29ce484222325u64, 0x84222325cbf29ce4u64);
+    mix(&mut h, text.as_bytes());
+    let key = (
+        h.0,
+        h.1,
+        text.len() as u32,
+        font_size.to_bits(),
+        crate::drivers::vesa::ttf::pack_generation(),
+    );
+    static CACHE: spin::Mutex<
+        alloc::collections::BTreeMap<(u64, u64, u32, u32, u32), f32>,
+    > = spin::Mutex::new(alloc::collections::BTreeMap::new());
+    if let Some(w) = CACHE.lock().get(&key) {
+        return *w;
+    }
+    let width = measure_text_width_uncached(text, font_size);
+    let mut cache = CACHE.lock();
+    if cache.len() >= 4096 {
+        cache.clear();
+    }
+    cache.insert(key, width);
+    width
+}
+
+fn measure_text_width_uncached(text: &str, font_size: f32) -> f32 {
+    LAYOUT_COUNTERS[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    LAYOUT_COUNTERS[3].fetch_add(text.len() as u64, core::sync::atomic::Ordering::Relaxed);
     // Natural proportional advances from the AA atlas (Noto Sans);
     // fallback to the old 8x8-derived units for other glyphs.
     // Arabic shaped first: presentation-form advances (and
@@ -6423,16 +6602,16 @@ pub fn measure_text_width(text: &str, font_size: f32) -> f32 {
 /// (the ch unit), in layout and in the renderer alike.
 pub fn is_monospace_family(font_family: &str) -> bool {
     font_family.split(',').next().map(|first| {
-        let name = first.trim().trim_matches(|c| c == '"' || c == '\'')
-            .to_ascii_lowercase();
-        matches!(
-            name.as_str(),
-            "monospace" | "ui-monospace" | "courier" | "courier new"
-                | "menlo" | "consolas" | "dejavu sans mono"
-                | "liberation mono" | "noto sans mono" | "sf mono"
-                | "roboto mono" | "source code pro" | "fira code"
-                | "jetbrains mono" | "ibm plex mono"
-        )
+        let name = first.trim().trim_matches(|c| c == '"' || c == '\'');
+        [
+            "monospace", "ui-monospace", "courier", "courier new",
+            "menlo", "consolas", "dejavu sans mono",
+            "liberation mono", "noto sans mono", "sf mono",
+            "roboto mono", "source code pro", "fira code",
+            "jetbrains mono", "ibm plex mono",
+        ]
+        .iter()
+        .any(|m| name.eq_ignore_ascii_case(m))
     }).unwrap_or(false)
 }
 
@@ -6514,13 +6693,13 @@ fn resolve_edges(b: &mut LayoutBox, containing_width: f32, ctx: &Ctx) {
         let _ = b;
         (Edge { top: vals[0], right: vals[1], bottom: vals[2], left: vals[3] }, autos)
     };
-    let (margin, autos) = edge(&b.styles.margin.clone(), true, b);
+    let (margin, autos) = edge(&b.styles.margin, true, b);
     b.margin = margin;
     b.margin_auto_left = autos[3];
     b.margin_auto_right = autos[1];
     b.margin_auto_top = autos[0];
     b.margin_auto_bottom = autos[2];
-    b.padding = edge(&b.styles.padding.clone(), false, b).0;
+    b.padding = edge(&b.styles.padding, false, b).0;
     // Tables under the collapsing-borders model have no padding.
     if is_table_box(b) && b.styles.border_collapse {
         b.padding = Edge::new();
@@ -6528,7 +6707,7 @@ fn resolve_edges(b: &mut LayoutBox, containing_width: f32, ctx: &Ctx) {
     // Border widths count only when the style is not none/hidden
     // (an author `border: 1px solid` sets both; width alone with
     // no style paints nothing in CSS).
-    let mut border = edge(&b.styles.border_width.clone(), false, b).0;
+    let mut border = edge(&b.styles.border_width, false, b).0;
     let widths = [border.top, border.right, border.bottom, border.left];
     let mut out = [0.0f32; 4];
     for i in 0..4 {
@@ -6611,8 +6790,8 @@ enum SizingKw {
 }
 
 fn sizing_keyword(raw: &str) -> Option<SizingKw> {
-    let low = raw.trim().to_ascii_lowercase();
-    match low.as_str() {
+    let low = lower_cow(raw.trim());
+    match &*low {
         "max-content" => Some(SizingKw::MaxContent),
         "min-content" => Some(SizingKw::MinContent),
         "fit-content" => Some(SizingKw::FitContent(None)),
@@ -7604,6 +7783,8 @@ fn natural_width_hb_inner(
     ignore_width: bool,
     ctx: &Ctx,
 ) -> f32 {
+    counter_bump(4);
+    tag_bump(&b.tag, 1);
     if !ignore_width {
     if let Some(raw) = &b.styles.width {
         match sizing_keyword(raw) {
@@ -7903,6 +8084,8 @@ fn min_content_width_inner(
     ignore_width: bool,
     ctx: &Ctx,
 ) -> f32 {
+    counter_bump(5);
+    tag_bump(&b.tag, 2);
     // A replaced box with a percentage max-width has a
     // zero min-content contribution even with a definite
     // width: the percentage resolves against the
@@ -8741,8 +8924,7 @@ fn flex_base_and_specified_w(
     // base size is the min-content size, not max-content.
     let content_base = if min { content_min } else { content_max };
     if let Some(raw) = &item.styles.flex_basis {
-        let low = raw.trim().to_ascii_lowercase();
-        if low == "content" {
+        if raw.trim().eq_ignore_ascii_case("content") {
             return (content_base, definite_width_value(item, container_w, ctx));
         }
         if let Some(kw) = sizing_keyword(raw) {
@@ -8771,7 +8953,7 @@ fn flex_base_and_specified_w(
             };
             return (base, definite_width_value(item, container_w, ctx));
         }
-        if low != "auto" {
+        if !raw.trim().eq_ignore_ascii_case("auto") {
             if raw.contains('%') && container_w.is_none() {
                 // Indefinite percentage basis behaves as content.
                 return (content_base, definite_width_value(item, container_w, ctx));
@@ -8900,8 +9082,7 @@ fn flex_base_and_specified_h(
 ) -> (f32, Option<f32>) {
     let content_base = if min { content_min } else { content_max };
     if let Some(raw) = &item.styles.flex_basis {
-        let low = raw.trim().to_ascii_lowercase();
-        if low == "content" {
+        if raw.trim().eq_ignore_ascii_case("content") {
             return (content_base, definite_height_value(item, container_h, ctx));
         }
         if let Some(kw) = sizing_keyword(raw) {
@@ -8930,7 +9111,7 @@ fn flex_base_and_specified_h(
             };
             return (base, definite_height_value(item, container_h, ctx));
         }
-        if low != "auto" {
+        if !raw.trim().eq_ignore_ascii_case("auto") {
             if raw.contains('%') && container_h.is_none() {
                 return (content_base, definite_height_value(item, container_h, ctx));
             }
@@ -8993,6 +9174,8 @@ fn natural_content_width_hb(
     forced_h: Option<f32>,
     ctx: &Ctx,
  ) -> f32 {
+    counter_bump(6);
+    tag_bump(&b.tag, 3);
     if b.text.is_some() && b.styles.is_vertical() {
         return b.styles.line_height(ctx);
     }
@@ -9501,7 +9684,18 @@ fn gap_value(raw: &Option<String>, b: &LayoutBox, basis: f32, ctx: &Ctx) -> f32 
         .max(0.0)
 }
 
-fn collapse_ws(text: &str) -> String {
+fn collapse_ws(text: &str) -> alloc::borrow::Cow<'_, str> {
+    // Borrow when already collapsed (single ASCII spaces,
+    // none leading/trailing): intrinsic sizing calls this
+    // per text box per pass, and most atoms are one word.
+    let b = text.as_bytes();
+    let already = !b.first().is_some_and(|c| is_css_space(*c as char))
+        && !b.last().is_some_and(|c| is_css_space(*c as char))
+        && !text.chars().any(|c| is_css_space(c) && c != ' ')
+        && !text.contains("  ");
+    if already {
+        return alloc::borrow::Cow::Borrowed(text);
+    }
     let mut out = String::new();
     let mut last_space = true;
     for ch in text.chars() {
@@ -9515,7 +9709,7 @@ fn collapse_ws(text: &str) -> String {
             last_space = false;
         }
     }
-    String::from(out.trim_matches(' '))
+    alloc::borrow::Cow::Owned(String::from(out.trim_matches(' ')))
 }
 
 fn control_natural_width(b: &LayoutBox, control: &Control, ctx: &Ctx) -> f32 {
@@ -10349,6 +10543,8 @@ fn calculate_layout(
     abs_pos: (f32, f32),
     inherited_floats: &[FloatBox],
 ) {
+    LAYOUT_COUNTERS[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    tag_bump(&b.tag, 0);
     if b.box_type == BoxType::None {
         b.width = 0.0;
         b.height = 0.0;
@@ -15806,6 +16002,71 @@ fn child_margin_top_estimate(child: &LayoutBox, containing_width: f32, ctx: &Ctx
 /// atoms (pre), or leave whole (nowrap). Idempotent: word atoms
 /// contain no spaces; pre lines contain no '\n'.
 fn split_text_children(b: &mut LayoutBox) {
+    // Idempotent fast path: layout passes re-split the same
+    // container many times (flex/grid/table trials), and
+    // re-splitting word atoms cloned the full styles of
+    // every atom again (slice A counters: LenaWord body
+    // calc 4621x). If every text child is already an atom
+    // this function would emit unchanged, and no two
+    // collapsible space atoms are adjacent, it is identity.
+    let atom_ok = |child: &LayoutBox| -> bool {
+        let Some(text) = &child.text else { return true };
+        if child.tag == "textarea" {
+            return true;
+        }
+        if text.is_empty() {
+            return false;
+        }
+        match child.styles.white_space {
+            WhiteSpace::Pre | WhiteSpace::PreWrap => {
+                !text.contains('\n')
+            }
+            WhiteSpace::PreLine => {
+                !text.contains('\n') && &*collapse_ws(text) == text.as_str()
+            }
+            WhiteSpace::Normal | WhiteSpace::Nowrap => {
+                if child.styles.break_word
+                    && child.styles.white_space == WhiteSpace::Normal
+                {
+                    text.chars().count() <= 1
+                } else if text == " " {
+                    true
+                } else if text.chars().any(is_css_space) {
+                    false
+                } else {
+                    // A hyphen with an alphanumeric before it
+                    // and more word after is a break
+                    // opportunity the split would emit.
+                    let mut prev: Option<char> = None;
+                    let mut it = text.chars().peekable();
+                    let mut break_opp = false;
+                    while let Some(c) = it.next() {
+                        if c == '-'
+                            && prev.map(|p| p.is_alphanumeric())
+                                .unwrap_or(false)
+                            && it.peek().is_some()
+                        {
+                            break_opp = true;
+                            break;
+                        }
+                        prev = Some(c);
+                    }
+                    !break_opp
+                }
+            }
+        }
+    };
+    let space_atom = |c: &LayoutBox| {
+        c.text.as_deref() == Some(" ")
+            && matches!(c.styles.white_space,
+                WhiteSpace::Normal | WhiteSpace::Nowrap)
+    };
+    if b.children.iter().all(atom_ok)
+        && !b.children.windows(2)
+            .any(|w| space_atom(&w[0]) && space_atom(&w[1]))
+    {
+        return;
+    }
     let mut out: Vec<LayoutBox> = Vec::with_capacity(b.children.len());
     for child in b.children.drain(..) {
         if child.text.is_none() || child.tag == "textarea" {
@@ -15823,7 +16084,7 @@ fn split_text_children(b: &mut LayoutBox) {
                     if !line.is_empty() {
                         let mut atom = clone_text_box(&child, line);
                         if child.styles.white_space == WhiteSpace::PreLine {
-                            atom.text = Some(collapse_ws(line));
+                            atom.text = Some(collapse_ws(line).into_owned());
                         }
                         out.push(atom);
                     }
@@ -20058,8 +20319,7 @@ fn flex_basis_size(
     ctx: &Ctx,
 ) -> f32 {
     if let Some(raw) = &child.styles.flex_basis {
-        let low = raw.trim().to_ascii_lowercase();
-        if low == "content" {
+        if raw.trim().eq_ignore_ascii_case("content") {
             return flex_content_main(
                 child, container, row, false, container_main, content_w, content_h_def, ctx,
             );
@@ -20069,7 +20329,7 @@ fn flex_basis_size(
                 child, container, row, &kw, container_main, content_w, content_h_def, ctx,
             );
         }
-        if low != "auto" {
+        if !raw.trim().eq_ignore_ascii_case("auto") {
             // Percentage basis against an indefinite container
             // main size behaves as content (specified main
             // size ignored).
@@ -20140,7 +20400,7 @@ fn flex_main_definite(
         if low == "content" || sizing_keyword(raw).is_some() {
             return false;
         }
-        if low != "auto" {
+        if !raw.trim().eq_ignore_ascii_case("auto") {
             return !(raw.contains('%') && !container_main.is_finite());
         }
     }
@@ -20493,7 +20753,7 @@ fn merge_text_items(b: &mut LayoutBox) {
         {
             if let Some(atom) = c.children.first_mut() {
                 if let Some(t) = &atom.text {
-                    atom.text = Some(collapse_ws(t));
+                    atom.text = Some(collapse_ws(t).into_owned());
                 }
             }
         }
@@ -33699,8 +33959,8 @@ fn table_placement(
 }
 
 struct ColInfo {
-    styles: LayoutStyles,
-    group: Option<(usize, LayoutStyles)>,
+    styles: alloc::boxed::Box<LayoutStyles>,
+    group: Option<(usize, alloc::boxed::Box<LayoutStyles>)>,
     collapsed: bool,
 }
 
