@@ -240,5 +240,122 @@ fn main() {
     check!(std::mem::align_of::<smp::PerCpu>() >= 64, "per-cpu aligned");
     check!(smp::state_name(smp::STATE_ONLINE) == "online", "state names");
 
+    // ---------- dispatch interface (simulated secondaries) ----------
+    // Real host threads run the exact secondary service
+    // step; dispatch/shootdown/inbox/affinity are exercised
+    // concurrently, not just planned. This is simulation
+    // evidence for the protocol, not F64 hardware evidence.
+    check!(smp::install_shaped(4, 0), "install shaped 4");
+    check!(!smp::install_shaped(4, 0), "second install refused");
+    check!(smp::cpu_count() == 4 && smp::online_count() == 1,
+           "boot online, secondaries parked");
+    check!(smp::online_mask() == 0b0001, "online mask boot only");
+    check!(!smp::release_allowed(1, smp::F64_WIRED_HARTS),
+           "release gated at wired=1");
+    smp::init_mailboxes();
+    for cpu in 1..4 {
+        let mb = smp::mailbox(cpu).unwrap();
+        check!(mb.try_claim().is_none(), "parked mailbox does not claim");
+        // Simulate release+claim+online as f64_secondary_entry does.
+        let gen = mb.prepare_release(0x1000, cpu as u64, 0x2_0000)
+            .expect("prepare release");
+        check!(mb.try_claim() == Some((0x1000, cpu as u64, 0x2_0000, gen)),
+               "mailbox claim fields");
+        check!(mb.acked(gen), "mailbox ack generation");
+        smp::per_cpu(cpu).unwrap().state
+            .store(smp::STATE_ONLINE, std::sync::atomic::Ordering::SeqCst);
+    }
+    check!(smp::online_mask() == 0b1111, "all simulated online");
+    // Affinity + scheduler stub.
+    check!(smp::affinity_sanitise(0) == 0b1111, "affinity 0=any online");
+    check!(smp::affinity_sanitise(0b1010) == 0b1010, "affinity subset");
+    check!(smp::affinity_allows(2, 0b0100) && !smp::affinity_allows(2, 0b0010),
+           "affinity allows");
+    smp::note_runnable(0, 3); smp::note_runnable(1, 1);
+    smp::note_runnable(2, 1); smp::note_runnable(3, -5);
+    check!(smp::sched_pick_cpu(0) == Some(3), "pick least loaded");
+    check!(smp::sched_pick_cpu(0b0110) == Some(1), "pick within affinity");
+    check!(smp::legacy_affinity_mask(0) == 0
+           && smp::legacy_affinity_mask(1) == 1, "legacy affinity mask");
+    // PLIC plan + gated contexts.
+    let plan = smp::plic_affinity_plan(smp::PLIC_DEVICE_SOURCES, 0,
+                                       smp::PLIC_ACCEL_SOURCES, 2);
+    check!(plan.enable[0] == smp::PLIC_DEVICE_SOURCES
+           && plan.enable[2] == smp::PLIC_ACCEL_SOURCES
+           && plan.dropped == 0, "plic plan pin+submitter");
+    check!(smp::plic_gated_mask(1) == 0, "plic ctx0 plan not gated");
+    // IPI inbox post/peek/drain via service step.
+    check!(smp::post_ipi(1, smp::IPI_RESCHEDULE | smp::IPI_CALL),
+           "post ipi");
+    check!(smp::ipi_peek(1) == smp::IPI_RESCHEDULE | smp::IPI_CALL,
+           "ipi peek coalesced");
+    check!(!smp::post_ipi(99, smp::IPI_CALL), "post ipi bad cpu refused");
+    check!(!smp::idle_allowed(1, true), "idle gate: inbox pending");
+    let serviced = smp::service_cpu_once(1, &smp::NullBackend);
+    check!(serviced.kinds == smp::IPI_RESCHEDULE | smp::IPI_CALL
+           && smp::ipi_peek(1) == 0, "service drains inbox");
+    check!(smp::idle_allowed(1, true) && !smp::idle_allowed(1, false),
+           "idle gate: wake line required");
+
+    // Concurrent dispatch + shootdown over thread secondaries.
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AOrd};
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static FLUSHES: AtomicU64 = AtomicU64::new(0);
+    struct CountingBackend;
+    impl smp::DispatchBackend for CountingBackend {
+        fn wake(&self, _cpu: usize, _kinds: u64) -> bool { true }
+        fn flush_tlb_local(&self) { FLUSHES.fetch_add(1, AOrd::Relaxed); }
+        fn idle(&self, _cpu: usize) { std::hint::spin_loop(); }
+    }
+    let mut handles = Vec::new();
+    for cpu in 1..4usize {
+        handles.push(std::thread::spawn(move || {
+            while !STOP.load(AOrd::Relaxed) {
+                smp::service_cpu_once(cpu, &CountingBackend);
+                std::hint::spin_loop();
+            }
+        }));
+    }
+    // Job: write each row index into a shared buffer.
+    static mut BUF: [usize; 4096] = [0; 4096];
+    extern "C" fn fill(ctx: u64, start: usize, end: usize) {
+        let buf = ctx as *mut usize;
+        for i in start..end {
+            unsafe { *buf.add(i) = i + 1; }
+        }
+    }
+    let outcome = smp::dispatch_affinity(
+        smp::JOB_GENERIC, 4096, 4, 0b1111,
+        std::ptr::addr_of_mut!(BUF) as u64, fill, 50_000_000,
+        &CountingBackend).expect("dispatch outcome");
+    check!(outcome.completed && outcome.workers == 4
+           && outcome.cpus_mask == 0b1111 && outcome.ap_rows > 0,
+           format!("dispatch affinity outcome {outcome:?}"));
+    check!((0..4096).all(|i| unsafe { BUF[i] } == i + 1),
+           "dispatch exact cover writes");
+    // Affinity-restricted dispatch uses only cpu0+cpu2.
+    let outcome = smp::dispatch_affinity(
+        smp::JOB_GENERIC, 100, 4, 0b0101,
+        std::ptr::addr_of_mut!(BUF) as u64, fill, 50_000_000,
+        &CountingBackend).expect("restricted dispatch");
+    check!(outcome.completed && outcome.cpus_mask == 0b0101,
+           format!("restricted cpus {outcome:?}"));
+    // Shootdown: all secondaries ack the generation.
+    let so = smp::tlb_shootdown(0, 0, &CountingBackend, 50_000_000);
+    check!(so.completed && so.missing_mask == 0
+           && so.target_mask == 0b1110, format!("shootdown {so:?}"));
+    check!(FLUSHES.load(AOrd::Relaxed) >= 4, "shootdown flushes local+remote");
+    // Shootdown to a CPU with no service thread times out
+    // honestly and names it missing (cpu3 thread stopped
+    // first would race; use a fresh generation vs mask of
+    // a parked-shaped cpu is not online, so instead verify
+    // timeout path with zero-spin bound on a live target
+    // is either complete or missing-named, never silent).
+    let so2 = smp::tlb_shootdown(0b0010, 0, &CountingBackend, 1);
+    check!(so2.completed || so2.missing_mask == 0b0010,
+           format!("shootdown bounded outcome {so2:?}"));
+    STOP.store(true, AOrd::Relaxed);
+    for h in handles { let _ = h.join(); }
+
     println!("smp_host_test: {} checks passed", unsafe { CHECKS });
 }
