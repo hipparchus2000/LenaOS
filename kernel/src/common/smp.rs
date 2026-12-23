@@ -118,6 +118,26 @@ pub struct PerCpu {
     pub job_start: AtomicUsize,
     pub job_end: AtomicUsize,
     pub job_ack: AtomicU64,
+    /// Dispatch slice: last job generation this CPU serviced
+    /// (its own write only; job_ack is the published copy).
+    pub job_seen: AtomicU64,
+    /// IPI inbox kinds pending for this CPU (bits = IPI_*,
+    /// same numbering as F64 BSP ipi_kind). Senders fetch_or
+    /// (Release) then wake via the backend; owner drains.
+    pub ipi_inbox: AtomicU64,
+    pub ipi_received: AtomicU64,
+    /// Last shootdown generation this CPU flushed+acked.
+    pub shootdown_ack: AtomicU64,
+    /// Scheduler affinity this CPU accepts (bitmask; all-ones
+    /// = any). Stub policy field: dispatch honours it,
+    /// the thread scheduler does not migrate yet.
+    pub affinity_mask: AtomicU32,
+    /// Runnable-queue length stub counter (scheduler bumps
+    /// via note_runnable; pick uses it as load proxy).
+    pub runq_len: AtomicU32,
+    /// Current task id stub (0 = none/idle).
+    pub current_task: AtomicU32,
+    pub idle_waits: AtomicU64,
 }
 
 impl PerCpu {
@@ -135,6 +155,14 @@ impl PerCpu {
             job_start: AtomicUsize::new(0),
             job_end: AtomicUsize::new(0),
             job_ack: AtomicU64::new(0),
+            job_seen: AtomicU64::new(0),
+            ipi_inbox: AtomicU64::new(0),
+            ipi_received: AtomicU64::new(0),
+            shootdown_ack: AtomicU64::new(0),
+            affinity_mask: AtomicU32::new(u32::MAX),
+            runq_len: AtomicU32::new(0),
+            current_task: AtomicU32::new(0),
+            idle_waits: AtomicU64::new(0),
         }
     }
 }
@@ -153,6 +181,12 @@ pub const SOURCE_NONE: u32 = 0;
 pub const SOURCE_MADT: u32 = 1;
 pub const SOURCE_AARCH64_KNOWN: u32 = 2;
 pub const SOURCE_SINGLE: u32 = 3;
+pub const SOURCE_F64_KNOWN: u32 = 4;
+/// F64 SoC map shapes 4 harts; only hart 0 is wired to a
+/// core in golden/emulator/RTL today (F64 docs/LENAOS-SMP.md).
+/// Shaped != wired: enumeration records 4, release is gated.
+pub const F64_SHAPED_HARTS: usize = 4;
+pub const F64_WIRED_HARTS: usize = 1;
 static SOURCE: AtomicU32 = AtomicU32::new(SOURCE_NONE);
 
 pub fn cpu_count() -> usize {
@@ -183,6 +217,7 @@ pub fn source_name() -> &'static str {
         SOURCE_MADT => "ACPI MADT",
         SOURCE_AARCH64_KNOWN => "aarch64 known cores (Pi, no ACPI)",
         SOURCE_SINGLE => "single CPU (no enumeration source)",
+        SOURCE_F64_KNOWN => "F64 shaped harts (4 shaped, 1 wired, rest parked)",
         _ => "not initialised",
     }
 }
@@ -399,6 +434,23 @@ fn install(cpus: &[MadtCpu], boot_hw_id: Option<u32>, ap_state: u32, source: u32
     true
 }
 
+/// Install `n` shaped CPUs (hw_id = index), boot Online,
+/// rest Parked. Used by F64/aarch64 enumeration shape and
+/// by the host test's simulated secondaries. Refused if
+/// enumeration already installed.
+pub fn install_shaped(n: usize, boot: usize) -> bool {
+    let n = n.min(MAX_CPUS);
+    if n == 0 || boot >= n { return false; }
+    let mut cpus = [MadtCpu { uid: 0, hw_id: 0, enabled: true,
+                              online_capable: false }; MAX_CPUS];
+    for (i, c) in cpus[..n].iter_mut().enumerate() {
+        c.uid = i as u32;
+        c.hw_id = i as u32;
+    }
+    install(&cpus[..n], Some(boot as u32), STATE_PARKED,
+            SOURCE_F64_KNOWN)
+}
+
 fn install_single(boot_hw_id: u32) {
     install(
         &[MadtCpu { uid: 0, hw_id: boot_hw_id, enabled: true, online_capable: false }],
@@ -424,7 +476,13 @@ pub fn init(rsdp_addr: u64, low_page: u64) {
         let _ = rsdp_addr;
         init_aarch64();
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(target_arch = "riscv64")]
+    {
+        let _ = rsdp_addr;
+        init_f64();
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64",
+                  target_arch = "riscv64")))]
     {
         let _ = rsdp_addr;
         install_single(0);
@@ -570,6 +628,33 @@ fn init_aarch64() {
     install(&cpus, Some(boot_aff.min(3)), STATE_PARKED, SOURCE_AARCH64_KNOWN);
 }
 
+/// F64 (riscv64-shaped interim target): record the 4 shaped
+/// harts, boot hart Online, secondaries Parked. hw_id is the
+/// hartid (identity map, hart index == hartid by the SoC
+/// map). Nothing is released here: release needs wired
+/// harts + LenaOS-owned stacks/mailboxes (dispatch slice,
+/// docs/F64-SMP-DISPATCH.md) and stays manual/gated.
+#[cfg(target_arch = "riscv64")]
+fn init_f64() {
+    #[cfg(target_os = "none")]
+    let boot = f64_bsp::csr::hartid() as u32;
+    #[cfg(not(target_os = "none"))]
+    let boot = 0u32;
+    if boot as usize >= F64_SHAPED_HARTS {
+        log!("[smp] f64 hartid {} out of shaped map; single CPU", boot);
+        install_single(boot);
+        return;
+    }
+    let cpus: [MadtCpu; F64_SHAPED_HARTS] =
+        core::array::from_fn(|i| MadtCpu {
+            uid: i as u32, hw_id: i as u32,
+            enabled: true, online_capable: false,
+        });
+    log!("[smp] f64: boot hart {}, {} shaped / {} wired; secondaries parked, release gated",
+         boot, F64_SHAPED_HARTS, F64_WIRED_HARTS);
+    install(&cpus, Some(boot), STATE_PARKED, SOURCE_F64_KNOWN);
+}
+
 // ============================ report ============================
 
 pub fn report() {
@@ -593,6 +678,11 @@ pub fn report() {
             c.gemv_rows_done.load(Ordering::Relaxed),
         );
     }
+    log!("[smp] dispatch: online_mask={:#x} ipi_kinds={:#x} shootdown_gen={} plic_plan_ctx0={:#x} gated_ctx_mask={:#x}",
+         online_mask(), IPI_ALL, shootdown_generation(),
+         plic_affinity_plan(PLIC_DEVICE_SOURCES, boot_cpu_index().unwrap_or(0),
+                            PLIC_ACCEL_SOURCES, boot_cpu_index().unwrap_or(0)).enable[0],
+         plic_gated_mask(F64_WIRED_HARTS));
     if online_count() <= 1 && cpu_count() > 1 {
         log!("[smp] APs not started (bring-up is feature-gated off, manual `smp bringup`; online APs run GEMV pool jobs, `smp gemvtest`)");
     }
@@ -613,6 +703,9 @@ pub enum BringUpOutcome {
     NoAps,
     NoTrampolinePage,
     UnsupportedArch,
+    /// Shaped harts exist but are not wired / release gate
+    /// refused; mailbox slots prepared, no msip rung.
+    Gated { parked: usize },
     /// (started, failed) counts for this call.
     Attempted { started: usize, failed: usize },
 }
@@ -638,45 +731,7 @@ pub fn bring_up_aps() -> BringUpOutcome {
 /// locking audit. Never returns.
 #[cfg(target_os = "none")]
 extern "C" fn ap_entry(cpu_index: u32) -> ! {
-    let slot = &PER_CPU[(cpu_index as usize).min(MAX_CPUS - 1)];
-    slot.state.store(STATE_ONLINE, Ordering::SeqCst);
-    let mut seen_generation = slot.job_generation.load(Ordering::Relaxed);
-    let mut spins: u64 = 0;
-    loop {
-        let generation = slot.job_generation.load(Ordering::Acquire);
-        if generation != seen_generation {
-            seen_generation = generation;
-            // Slice 2: execute the published job range. The
-            // descriptor (fn/ctx/kind + this slot's range)
-            // was written before the release-store of
-            // job_generation, so the acquire-load above makes
-            // it visible. The job fn must be AP-safe: no
-            // allocator, no console, no locks, bounded stack
-            // (GEMV row ranges qualify; see dispatch()).
-            let f = JOB_FN.load(Ordering::Acquire);
-            let ctx = JOB_CTX.load(Ordering::Relaxed);
-            let kind = JOB_KIND.load(Ordering::Relaxed);
-            let start = slot.job_start.load(Ordering::Relaxed);
-            let end = slot.job_end.load(Ordering::Relaxed);
-            if f != 0 && end > start {
-                let job: JobFn = unsafe {
-                    core::mem::transmute::<u64, JobFn>(f)
-                };
-                job(ctx, start, end);
-                if kind == JOB_GEMV {
-                    slot.gemv_rows_done.fetch_add(
-                        (end - start) as u64, Ordering::Relaxed);
-                }
-            }
-            slot.jobs_done.fetch_add(1, Ordering::Relaxed);
-            slot.job_ack.store(generation, Ordering::Release);
-        }
-        spins += 1;
-        if spins % 1_000_000 == 0 {
-            slot.heartbeat.fetch_add(1, Ordering::Relaxed);
-        }
-        core::hint::spin_loop();
-    }
+    secondary_loop(cpu_index as usize, &NullBackend)
 }
 
 // Trampoline layout inside its 4 KiB low page. The 16-bit stub
@@ -804,7 +859,11 @@ pub fn build_trampoline(
 
 #[cfg(feature = "smp-ap")]
 fn bring_up_aps_enabled() -> BringUpOutcome {
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "riscv64")]
+    {
+        bring_up_f64()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
     {
         log!("[smp] AP bring-up not implemented for this arch yet (aarch64: PSCI CPU_ON / Pi spin-table release is slice 2)");
         BringUpOutcome::UnsupportedArch
@@ -1044,6 +1103,8 @@ pub struct DispatchOutcome {
     /// the caller must recompute (idempotent jobs only).
     pub completed: bool,
     pub generation: u64,
+    /// CPUs that took a range (bit i = cpu i).
+    pub cpus_mask: u32,
 }
 
 /// Run `f` over `rows` split across the boot CPU and up to
@@ -1058,14 +1119,37 @@ pub fn dispatch(kind: u32, rows: usize, max_workers: usize,
                 ctx: u64, f: JobFn, timeout_spins: u64)
     -> Option<DispatchOutcome>
 {
-    // Online CPUs, boot CPU first (it takes range 0).
+    dispatch_affinity(kind, rows, max_workers, 0, ctx, f,
+                      timeout_spins, &NullBackend)
+}
+
+/// Affinity-aware dispatch: only online CPUs in
+/// `affinity_mask` (0 = any) take ranges; the boot CPU
+/// takes range 0 when eligible, else the lowest eligible
+/// CPU runs range 0 on the caller's thread (caller is
+/// assumed able to run any range; affinity restricts AP
+/// assignment, it cannot move the caller). Each AP range
+/// is published then woken via `backend` (IPI_JOB_WAKE);
+/// a backend that cannot wake (x86 polling today) returns
+/// false and the AP's poll/service loop still sees the
+/// generation — wake is latency, never correctness.
+pub fn dispatch_affinity(kind: u32, rows: usize, max_workers: usize,
+                affinity_mask: u32, ctx: u64, f: JobFn,
+                timeout_spins: u64, backend: &dyn DispatchBackend)
+    -> Option<DispatchOutcome>
+{
     let boot = boot_cpu_index()?;
+    let eligible = affinity_sanitise(affinity_mask);
+    // Caller CPU first (range 0), then eligible online APs
+    // whose per-CPU affinity accepts this dispatch.
     let mut cpus = [0usize; MAX_CPUS];
     let mut online = 0usize;
     cpus[online] = boot;
     online += 1;
     for i in 0..cpu_count() {
-        if i != boot
+        if i != boot && eligible & (1u32 << i) != 0
+            && PER_CPU[i].affinity_mask.load(Ordering::Relaxed)
+                   & (1u32 << i) != 0
             && PER_CPU[i].state.load(Ordering::Relaxed) == STATE_ONLINE
         {
             cpus[online] = i;
@@ -1093,6 +1177,8 @@ pub fn dispatch(kind: u32, rows: usize, max_workers: usize,
         slot.job_end.store(end, Ordering::Relaxed);
         // Release-store last: publishes descriptor + range.
         slot.job_generation.store(generation, Ordering::Release);
+        post_ipi(cpus[w], IPI_JOB_WAKE);
+        let _ = backend.wake(cpus[w], IPI_JOB_WAKE);
     }
     // Boot CPU runs range 0 itself.
     let (bstart, bend) = plan.ranges[0];
@@ -1121,13 +1207,541 @@ pub fn dispatch(kind: u32, rows: usize, max_workers: usize,
     }
     JOB_KIND.store(JOB_NONE, Ordering::Relaxed);
     JOB_LOCK.store(false, Ordering::Release);
+    let mut cpus_mask = 0u32;
+    for w in 0..plan.workers { cpus_mask |= 1u32 << cpus[w]; }
     Some(DispatchOutcome {
         workers: plan.workers,
         boot_rows: bend - bstart,
         ap_rows,
         completed,
         generation,
+        cpus_mask,
     })
+}
+
+// ============================ dispatch interface ============================
+//
+// LENAOS-LINK: 4e935f0d-606d-4b1f-bbe9-7760f845983a component=smp-dispatch area=smp mirrored=no
+// Arch-neutral dispatch layer over the per-CPU blocks:
+// IPI inbox, mailbox parking/release protocol, TLB
+// shootdown hooks, scheduler affinity stubs, PLIC
+// affinity + WFI gate planners, and the secondary
+// service loop. Backends supply only wake/flush/idle;
+// every policy decision above them is pure or atomic-only
+// and host-tested with real threads as secondaries.
+// Honest gates: F64 shaped=4/wired=1, so F64 release and
+// PLIC contexts 1..3 are refused/reported, never rung;
+// x86 APs poll (NullBackend wake=false) until LAPIC IPI.
+
+/// IPI kinds: bit numbering identical to F64 BSP
+/// `smp::ipi_kind` so a kind means the same on both sides.
+pub const IPI_RESCHEDULE: u64 = 1 << 0;
+pub const IPI_TLB_SHOOTDOWN: u64 = 1 << 1;
+pub const IPI_ACCEL_COMPLETE: u64 = 1 << 2;
+pub const IPI_CALL: u64 = 1 << 3;
+pub const IPI_JOB_WAKE: u64 = 1 << 4;
+pub const IPI_ALL: u64 = IPI_RESCHEDULE | IPI_TLB_SHOOTDOWN
+    | IPI_ACCEL_COMPLETE | IPI_CALL | IPI_JOB_WAKE;
+
+pub fn online_mask() -> u32 {
+    let mut m = 0u32;
+    for i in 0..cpu_count().min(32) {
+        if PER_CPU[i].state.load(Ordering::Relaxed) == STATE_ONLINE {
+            m |= 1u32 << i;
+        }
+    }
+    m
+}
+
+/// Sanitise an affinity mask: 0 = any (all online);
+/// otherwise intersect with online. Empty result means
+/// no eligible AP (caller still runs range 0 itself).
+pub fn affinity_sanitise(mask: u32) -> u32 {
+    if mask == 0 { online_mask() } else { mask & online_mask() }
+}
+
+pub fn affinity_allows(cpu: usize, mask: u32) -> bool {
+    cpu < 32 && affinity_sanitise(mask) & (1u32 << cpu) != 0
+}
+
+/// Scheduler affinity stub: least-loaded eligible online
+/// CPU (runq_len, ties lowest id). The thread scheduler
+/// does not migrate yet; this is the pick it will call,
+/// and dispatch/GEMV already honour the same masks.
+pub fn sched_pick_cpu(mask: u32) -> Option<usize> {
+    let eligible = affinity_sanitise(mask);
+    (0..cpu_count().min(32))
+        .filter(|&i| eligible & (1u32 << i) != 0)
+        .min_by_key(|&i| (PER_CPU[i].runq_len.load(Ordering::Relaxed), i))
+}
+
+pub fn note_runnable(cpu: usize, delta: i32) {
+    if let Some(slot) = per_cpu(cpu) {
+        if delta >= 0 {
+            slot.runq_len.fetch_add(delta as u32, Ordering::Relaxed);
+        } else {
+            // Saturating decrement: a stub counter must
+            // never wrap to a huge load and starve a CPU.
+            let _ = slot.runq_len.fetch_update(
+                Ordering::Relaxed, Ordering::Relaxed,
+                |v| Some(v.saturating_sub(delta.unsigned_abs())));
+        }
+    }
+}
+
+/// Legacy process affinity (u8, 0 = any, else cpu+1 in
+/// process::Thread) as a mask, for the scheduler stub.
+pub fn legacy_affinity_mask(cpu_affinity: u8) -> u32 {
+    if cpu_affinity == 0 { 0 } else { 1u32 << (cpu_affinity as u32 - 1).min(31) }
+}
+
+/// Post IPI kinds to a CPU's inbox (publish half; waking
+/// is the backend's job). False for an unknown CPU.
+pub fn post_ipi(cpu: usize, kinds: u64) -> bool {
+    match per_cpu(cpu) {
+        Some(slot) => {
+            slot.ipi_inbox.fetch_or(kinds & IPI_ALL, Ordering::Release);
+            true
+        }
+        None => false,
+    }
+}
+
+pub fn ipi_peek(cpu: usize) -> u64 {
+    per_cpu(cpu).map(|s| s.ipi_inbox.load(Ordering::Acquire)).unwrap_or(0)
+}
+
+/// What one service step did (host tests + diagnostics).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Serviced {
+    pub kinds: u64,
+    pub ran_job: bool,
+    pub flushed_tlb: bool,
+}
+
+/// Backend: the only arch-specific dispatch operations.
+/// wake=false is legal (polling AP); flush must be a real
+/// local TLB flush where paging exists, a no-op only
+/// where identity/no-paging makes it vacuous (F64 today:
+/// SFENCE.VMA is still executed, it is cheap and correct
+/// when paging lands); idle is WFI/HLT/spin per arch.
+pub trait DispatchBackend {
+    fn wake(&self, cpu: usize, kinds: u64) -> bool;
+    fn flush_tlb_local(&self);
+    fn idle(&self, cpu: usize);
+}
+
+/// Polling backend (x86 APs today, host tests): no wake
+/// mechanism, AP service loop polls; idle spins.
+pub struct NullBackend;
+impl DispatchBackend for NullBackend {
+    fn wake(&self, _cpu: usize, _kinds: u64) -> bool { false }
+    fn flush_tlb_local(&self) {}
+    fn idle(&self, _cpu: usize) { core::hint::spin_loop(); }
+}
+
+/// One secondary service step: drain inbox, ack any
+/// shootdown (flush first, ack after), run a published
+/// job range if the generation moved. Touches only this
+/// CPU's slot + the published job descriptor. This is
+/// the exact step `secondary_loop` repeats and the host
+/// test runs on real threads.
+pub fn service_cpu_once(cpu: usize, backend: &dyn DispatchBackend) -> Serviced {
+    let mut out = Serviced::default();
+    let slot = match per_cpu(cpu) { Some(s) => s, None => return out };
+    out.kinds = slot.ipi_inbox.swap(0, Ordering::AcqRel);
+    if out.kinds != 0 {
+        slot.ipi_received.fetch_add(1, Ordering::Relaxed);
+    }
+    if out.kinds & IPI_TLB_SHOOTDOWN != 0 {
+        let generation = SHOOTDOWN_GENERATION.load(Ordering::Acquire);
+        backend.flush_tlb_local();
+        slot.shootdown_ack.store(generation, Ordering::Release);
+        out.flushed_tlb = true;
+    }
+    let generation = slot.job_generation.load(Ordering::Acquire);
+    if generation != slot.job_seen.load(Ordering::Relaxed) {
+        slot.job_seen.store(generation, Ordering::Relaxed);
+        let f = JOB_FN.load(Ordering::Acquire);
+        let ctx = JOB_CTX.load(Ordering::Relaxed);
+        let kind = JOB_KIND.load(Ordering::Relaxed);
+        let start = slot.job_start.load(Ordering::Relaxed);
+        let end = slot.job_end.load(Ordering::Relaxed);
+        if f != 0 && end > start {
+            let job: JobFn = unsafe { core::mem::transmute::<u64, JobFn>(f) };
+            job(ctx, start, end);
+            if kind == JOB_GEMV {
+                slot.gemv_rows_done.fetch_add((end - start) as u64,
+                                              Ordering::Relaxed);
+            }
+            out.ran_job = true;
+        }
+        slot.jobs_done.fetch_add(1, Ordering::Relaxed);
+        slot.job_ack.store(generation, Ordering::Release);
+    }
+    out
+}
+
+/// WFI/idle gate decision (pure): idle only when no inbox
+/// kinds, no unserviced job, and a wake line exists.
+/// Holds-no-lock is the caller's assertion (secondary
+/// loop holds none by construction).
+pub fn idle_allowed(cpu: usize, wake_line: bool) -> bool {
+    match per_cpu(cpu) {
+        Some(slot) => wake_line
+            && slot.ipi_inbox.load(Ordering::Acquire) == 0
+            && slot.job_generation.load(Ordering::Acquire)
+                   == slot.job_seen.load(Ordering::Relaxed),
+        None => false,
+    }
+}
+
+/// Secondary main loop (x86 AP entry + F64 released hart):
+/// mark Online, service, idle only through the gate.
+/// Never returns; touches no allocator/console/scheduler.
+pub fn secondary_loop(cpu: usize, backend: &dyn DispatchBackend) -> ! {
+    let cpu = cpu.min(MAX_CPUS - 1);
+    let slot = &PER_CPU[cpu];
+    slot.state.store(STATE_ONLINE, Ordering::SeqCst);
+    let mut spins: u64 = 0;
+    loop {
+        let serviced = service_cpu_once(cpu, backend);
+        if serviced.kinds == 0 && !serviced.ran_job {
+            if idle_allowed(cpu, true) {
+                slot.idle_waits.fetch_add(1, Ordering::Relaxed);
+                backend.idle(cpu);
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+        spins += 1;
+        if spins % 1_000_000 == 0 {
+            slot.heartbeat.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+// ---- TLB shootdown hooks ----
+// Generation-tagged acks (same design as F64 BSP
+// ShootdownState): completion is every target's
+// shootdown_ack == current generation, so a late ack
+// cannot satisfy a retry. One initiator at a time.
+static SHOOTDOWN_GENERATION: AtomicU64 = AtomicU64::new(0);
+static SHOOTDOWN_LOCK: AtomicBool = AtomicBool::new(false);
+
+pub fn shootdown_generation() -> u64 {
+    SHOOTDOWN_GENERATION.load(Ordering::Acquire)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShootdownOutcome {
+    pub generation: u64,
+    pub target_mask: u32,
+    pub missing_mask: u32,
+    pub completed: bool,
+}
+
+/// Request a shootdown of `mask` (0 = all online except
+/// caller). Local flush via backend first, publish
+/// generation, post+ wake targets, bounded ack wait.
+/// On timeout missing_mask harts still hold stale
+/// translations: caller must not reuse those pages until
+/// a retry completes. With one CPU online this is just
+/// the local flush and completes at once — the hook
+/// paging/unmap code calls unconditionally.
+pub fn tlb_shootdown(mask: u32, caller: usize,
+                     backend: &dyn DispatchBackend,
+                     timeout_spins: u64) -> ShootdownOutcome {
+    while SHOOTDOWN_LOCK.compare_exchange_weak(
+        false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        core::hint::spin_loop();
+    }
+    backend.flush_tlb_local();
+    let mut targets = affinity_sanitise(mask);
+    if caller < 32 { targets &= !(1u32 << caller); }
+    let generation = SHOOTDOWN_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    for cpu in 0..cpu_count().min(32) {
+        if targets & (1u32 << cpu) != 0 {
+            post_ipi(cpu, IPI_TLB_SHOOTDOWN);
+            let _ = backend.wake(cpu, IPI_TLB_SHOOTDOWN);
+        }
+    }
+    let limit = if timeout_spins == 0 { 2_000_000_000 } else { timeout_spins };
+    let mut spins = 0u64;
+    let missing = loop {
+        let mut m = 0u32;
+        for cpu in 0..cpu_count().min(32) {
+            if targets & (1u32 << cpu) != 0
+                && PER_CPU[cpu].shootdown_ack.load(Ordering::Acquire) != generation {
+                m |= 1u32 << cpu;
+            }
+        }
+        if m == 0 || spins > limit { break m; }
+        spins += 1;
+        core::hint::spin_loop();
+    };
+    SHOOTDOWN_LOCK.store(false, Ordering::Release);
+    ShootdownOutcome { generation, target_mask: targets,
+                       missing_mask: missing, completed: missing == 0 }
+}
+
+// ---- Mailbox parking / release (LenaOS-owned slots) ----
+// Field order mirrors F64 BSP MailboxSlot (state, entry,
+// arg, stack_top, generation, ack_generation, magic,
+// reserved; 64 B) so the boot shim and this protocol can
+// converge, but the slots live in LenaOS BSS: the BSP
+// fixed arena (0x30_0000) is inside LenaOS's image and
+// must never be used by LenaOS (docs/F64-SMP-DISPATCH.md).
+pub const MAILBOX_MAGIC: u64 = 0x0031_504d_5334_3646; // "F64SMP1\0"
+pub const MB_EMPTY: u64 = 0;
+pub const MB_PARKED: u64 = 1;
+pub const MB_RELEASED: u64 = 2;
+pub const MB_RUNNING: u64 = 3;
+pub const MB_STOPPED: u64 = 4;
+
+#[repr(align(64))]
+pub struct MailboxSlot {
+    pub state: AtomicU64,
+    pub entry: AtomicU64,
+    pub arg: AtomicU64,
+    pub stack_top: AtomicU64,
+    pub generation: AtomicU64,
+    pub ack_generation: AtomicU64,
+    pub magic: AtomicU64,
+    pub reserved: AtomicU64,
+}
+impl MailboxSlot {
+    const fn new() -> Self {
+        Self { state: AtomicU64::new(MB_EMPTY), entry: AtomicU64::new(0),
+               arg: AtomicU64::new(0), stack_top: AtomicU64::new(0),
+               generation: AtomicU64::new(0),
+               ack_generation: AtomicU64::new(0),
+               magic: AtomicU64::new(0), reserved: AtomicU64::new(0) }
+    }
+    pub fn init_parked(&self) {
+        self.entry.store(0, Ordering::Relaxed);
+        self.arg.store(0, Ordering::Relaxed);
+        self.stack_top.store(0, Ordering::Relaxed);
+        self.magic.store(MAILBOX_MAGIC, Ordering::Relaxed);
+        self.state.store(MB_PARKED, Ordering::Release);
+    }
+    /// Publish a release; Err(state) unless PARKED/STOPPED.
+    /// Entry must be non-zero 4-aligned, stack 0 or
+    /// 16-aligned (same validation as BSP prepare_release).
+    pub fn prepare_release(&self, entry: u64, arg: u64,
+                           stack_top: u64) -> Result<u64, u64> {
+        let state = self.state.load(Ordering::Acquire);
+        if state != MB_PARKED && state != MB_STOPPED {
+            return Err(state);
+        }
+        if entry == 0 || entry & 3 != 0
+            || (stack_top != 0 && stack_top & 15 != 0) {
+            return Err(state);
+        }
+        let generation = self.generation.load(Ordering::Relaxed) + 1;
+        self.entry.store(entry, Ordering::Relaxed);
+        self.arg.store(arg, Ordering::Relaxed);
+        self.stack_top.store(stack_top, Ordering::Relaxed);
+        self.generation.store(generation, Ordering::Relaxed);
+        self.magic.store(MAILBOX_MAGIC, Ordering::Relaxed);
+        self.state.store(MB_RELEASED, Ordering::Release);
+        Ok(generation)
+    }
+    /// Secondary claim: Some((entry, arg, stack, gen)) iff
+    /// magic+RELEASED+valid entry; acks generation and
+    /// marks RUNNING. Garbage RAM parks (None), never jumps.
+    pub fn try_claim(&self) -> Option<(u64, u64, u64, u64)> {
+        if self.magic.load(Ordering::Acquire) != MAILBOX_MAGIC
+            || self.state.load(Ordering::Acquire) != MB_RELEASED {
+            return None;
+        }
+        let entry = self.entry.load(Ordering::Relaxed);
+        if entry == 0 || entry & 3 != 0 { return None; }
+        let generation = self.generation.load(Ordering::Relaxed);
+        let arg = self.arg.load(Ordering::Relaxed);
+        let stack_top = self.stack_top.load(Ordering::Relaxed);
+        self.ack_generation.store(generation, Ordering::Release);
+        self.state.store(MB_RUNNING, Ordering::Release);
+        Some((entry, arg, stack_top, generation))
+    }
+    pub fn acked(&self, generation: u64) -> bool {
+        generation != 0
+            && self.ack_generation.load(Ordering::Acquire) == generation
+    }
+    pub fn mark_stopped(&self) {
+        self.state.store(MB_STOPPED, Ordering::Release);
+    }
+}
+
+static MAILBOXES: [MailboxSlot; MAX_CPUS] =
+    [const { MailboxSlot::new() }; MAX_CPUS];
+
+pub fn mailbox(cpu: usize) -> Option<&'static MailboxSlot> {
+    if cpu < MAX_CPUS { Some(&MAILBOXES[cpu]) } else { None }
+}
+
+/// Park every enumerated secondary's mailbox (boot CPU,
+/// before any release attempt). Idempotent for PARKED.
+pub fn init_mailboxes() {
+    for i in 0..cpu_count() {
+        if PER_CPU[i].state.load(Ordering::Relaxed) == STATE_PARKED {
+            MAILBOXES[i].init_parked();
+        }
+    }
+}
+
+/// Release gate (pure): shaped is not wired.
+pub const fn release_allowed(cpu: usize, wired: usize) -> bool {
+    cpu != 0 && cpu < F64_SHAPED_HARTS && cpu < wired
+}
+
+// ---- PLIC affinity planner (pure; apply is gated) ----
+// Device sources pin to the boot hart first; accel
+// completion (9/10 in the current F64 map) to the
+// submitter. Timer/IPI are per-hart lines, not PLIC.
+pub const PLIC_DEVICE_SOURCES: u32 = 0b1_1111_1110; // src 1..=8
+pub const PLIC_ACCEL_SOURCES: u32 = (1 << 9) | (1 << 10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlicPlan {
+    pub enable: [u32; F64_SHAPED_HARTS],
+    pub dropped: u32,
+}
+
+pub fn plic_affinity_plan(device_sources: u32, device_hart: usize,
+                          accel_sources: u32, submitter_hart: usize)
+    -> PlicPlan
+{
+    let mut plan = PlicPlan { enable: [0; F64_SHAPED_HARTS], dropped: 0 };
+    for (sources, hart) in [(device_sources, device_hart),
+                            (accel_sources, submitter_hart)] {
+        if sources & 1 != 0 { plan.dropped += 1; }
+        let sources = sources & !1;
+        if hart >= F64_SHAPED_HARTS {
+            plan.dropped += sources.count_ones();
+        } else {
+            let placed: u32 = plan.enable.iter().fold(0, |a, m| a | m);
+            plan.dropped += (sources & placed).count_ones();
+            plan.enable[hart] |= sources & !placed;
+        }
+    }
+    plan
+}
+
+/// Contexts in the plan that may NOT be written yet
+/// (shaped but unwired): reported, MMIO untouched.
+pub fn plic_gated_mask(wired: usize) -> u32 {
+    let boot = boot_cpu_index().unwrap_or(0);
+    let plan = plic_affinity_plan(PLIC_DEVICE_SOURCES, boot,
+                                  PLIC_ACCEL_SOURCES, boot);
+    let mut m = 0u32;
+    for (ctx, &enable) in plan.enable.iter().enumerate() {
+        if enable != 0 && ctx >= wired { m |= 1u32 << ctx; }
+    }
+    m
+}
+
+// ---- F64 backend + bring-up (gated) ----
+/// F64 backend over the vendored BSP primitives. wake
+/// rings msip[hart] (bounded: hart < shaped) after the
+/// inbox publish; flush is SFENCE.VMA; idle is WFI.
+/// Only ever invoked for wired harts by bring-up/dispatch
+/// gating — with wired=1 no secondary msip is rung.
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+pub struct F64Backend;
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+impl DispatchBackend for F64Backend {
+    fn wake(&self, cpu: usize, _kinds: u64) -> bool {
+        if cpu >= F64_SHAPED_HARTS { return false; }
+        // Vendored BSP has no fence/sfence shim yet (stale
+        // vs F64 bsp/); atomic SeqCst fence orders the
+        // publish, hardware FENCE shim is re-sync gate.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        f64_bsp::timer::set_msip(cpu, true);
+        true
+    }
+    fn flush_tlb_local(&self) {
+        // No SFENCE.VMA shim in vendored BSP and paging is
+        // off/identity today, so this is vacuous; wiring
+        // f64_sfence_vma is part of the BSP re-sync gate
+        // and must land before paging/unmap relies on it.
+        core::sync::atomic::fence(Ordering::SeqCst);
+    }
+    fn idle(&self, _cpu: usize) { f64_bsp::wfi(); }
+}
+
+/// F64 secondary entry: the released hart lands here
+/// (boot shim set sp/tp/sscratch from LenaOS's carve —
+/// that shim convergence is gated work, see doc). Claims
+/// its mailbox, then services dispatch forever. If the
+/// claim fails it parks in WFI rather than running on a
+/// garbage release.
+#[cfg(all(target_arch = "riscv64", target_os = "none"))]
+extern "C" fn f64_secondary_entry(hartid: u64, _arg: u64) -> ! {
+    let cpu = hartid as usize;
+    if cpu >= MAX_CPUS || mailbox(cpu).and_then(|m| m.try_claim()).is_none() {
+        loop { f64_bsp::wfi(); }
+    }
+    // Per-hart interrupt lines: SS (IPI) + ST (timer);
+    // PLIC SE stays off until its context is wired and
+    // the affinity plan is applied for this hart.
+    f64_bsp::csr::set_sie(f64_bsp::csr::IRQ_SS | f64_bsp::csr::IRQ_ST);
+    secondary_loop(cpu, &F64Backend)
+}
+
+/// Manual F64 bring-up (`smp bringup`, smp-ap builds):
+/// prepare LenaOS mailbox slots, then release only
+/// wired secondaries. Today wired=1, so this honestly
+/// returns Gated with slots PARKED and no msip rung —
+/// shaped MMIO is not evidence of a started hart.
+#[cfg(all(feature = "smp-ap", target_arch = "riscv64"))]
+fn bring_up_f64() -> BringUpOutcome {
+    init_mailboxes();
+    let parked: alloc::vec::Vec<usize> = (0..cpu_count())
+        .filter(|&i| PER_CPU[i].state.load(Ordering::Relaxed) == STATE_PARKED)
+        .collect();
+    let releasable: alloc::vec::Vec<usize> = parked.iter().copied()
+        .filter(|&i| release_allowed(i, F64_WIRED_HARTS)).collect();
+    if releasable.is_empty() {
+        log!("[smp] f64 bring-up gated: {} shaped / {} wired, {} secondary mailbox(es) parked, none released (no msip rung)",
+             F64_SHAPED_HARTS, F64_WIRED_HARTS, parked.len());
+        return BringUpOutcome::Gated { parked: parked.len() };
+    }
+    // Wired path (quad RTL): publish entry+stack, ring
+    // msip, bounded ack wait. Stacks are LenaOS-allocated
+    // (never the BSP gate arena inside our image).
+    let mut started = 0usize;
+    let mut failed = 0usize;
+    for i in releasable {
+        let layout = core::alloc::Layout::from_size_align(AP_STACK_SIZE, 16).unwrap();
+        let stack_base = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        if stack_base.is_null() { failed += 1; continue; }
+        let stack_top = stack_base as u64 + AP_STACK_SIZE as u64;
+        PER_CPU[i].stack_top.store(stack_top, Ordering::Relaxed);
+        PER_CPU[i].state.store(STATE_STARTING, Ordering::SeqCst);
+        #[cfg(target_os = "none")]
+        let entry = f64_secondary_entry as u64;
+        #[cfg(not(target_os = "none"))]
+        let entry = 0x1000u64;
+        match MAILBOXES[i].prepare_release(entry, i as u64, stack_top) {
+            Ok(generation) => {
+                #[cfg(target_os = "none")]
+                let _ = F64Backend.wake(i, 0);
+                let mut spins = 0u64;
+                while !MAILBOXES[i].acked(generation) && spins < 10_000_000 {
+                    core::hint::spin_loop();
+                    spins += 1;
+                }
+                if MAILBOXES[i].acked(generation) { started += 1; }
+                else {
+                    PER_CPU[i].state.store(STATE_FAILED, Ordering::Relaxed);
+                    failed += 1;
+                }
+            }
+            Err(_) => { failed += 1; }
+        }
+    }
+    BringUpOutcome::Attempted { started, failed }
 }
 
 // ============================ self-test ============================
@@ -1266,6 +1880,29 @@ pub fn selftest() {
         }
         check("gemv partition exact cover 1/2/4/6/8 workers", ok);
     }
+
+    check("dispatch affinity/plic/wfi/mailbox gates", {
+        let plan = plic_affinity_plan(PLIC_DEVICE_SOURCES, 0,
+                                      PLIC_ACCEL_SOURCES, 0);
+        plan.enable[0] == PLIC_DEVICE_SOURCES | PLIC_ACCEL_SOURCES
+            && plan.dropped == 0
+            && !release_allowed(1, F64_WIRED_HARTS)
+            && release_allowed(1, 2)
+            && legacy_affinity_mask(0) == 0
+            && legacy_affinity_mask(3) == 0b100
+            && IPI_JOB_WAKE == 1 << 4
+    });
+    check("mailbox claim validation", {
+        let slot = MailboxSlot::new();
+        let garbage_parks = slot.try_claim().is_none();
+        slot.init_parked();
+        let bad_entry = slot.prepare_release(0, 0, 0).is_err();
+        let gen = slot.prepare_release(0x1000, 7, 0x2_0000).unwrap_or(0);
+        let claim = slot.try_claim();
+        garbage_parks && bad_entry && gen == 1
+            && claim == Some((0x1000, 7, 0x2_0000, 1))
+            && slot.acked(1) && slot.try_claim().is_none()
+    });
 
     log!("[smptest] {}/{} passed", pass, pass + fail);
 }

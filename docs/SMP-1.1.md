@@ -171,3 +171,11 @@ GEMV is RAM-cached-models-first.
 - No CPU hotplug, no suspend/resume interaction (S3 resume
   would need AP re-bring-up), no NUMA, no SMT topology
   distinction (MADT entries are treated as equal workers).
+
+## F64 dispatch slice (23 Dec 2026)
+
+See docs/F64-SMP-DISPATCH.md: F64 shaped-hart enumeration,
+dispatch backend + affinity, IPI inbox, LenaOS-owned
+mailbox parking, shootdown hooks, PLIC/WFI planners,
+release gated at wired=1. Host-thread simulated
+secondaries; no hardware/QEMU-F64 claim.
