@@ -26,6 +26,7 @@ pub mod context;
 pub use crate::arch::context;
 pub mod scheduler;
 pub mod isolation;
+pub mod vtd_runtime;
 pub mod folder_model;
 
 use context::Context;
@@ -194,6 +195,10 @@ lazy_static! {
 /// Initialize process management
 pub fn init() {
     println!("[process] Initializing process management...");
+    // VT-d runtime planner self-test (pure logic, mirrored=no):
+    // invalidation/Aw48/multi-DRHD planners, no hardware touched.
+    let (checks, passed) = vtd_runtime::selftest();
+    println!("[iommu] vtd_runtime selftest {}/{}", passed, checks);
 
     // Create idle process (PID 0)
     let idle_process = Process::new(Pid::new(0), None, "idle");

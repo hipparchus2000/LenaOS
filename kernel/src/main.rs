@@ -2996,11 +2996,15 @@ fn process_platform_command(cmd_str: &str) -> bool {
             true
         }
         "print" => {
+            // print discover [timeout-ms]
             // print <path> <ip> [port] [--copies N] [--sides KW]
-            //       [--media KW] [--mono]
-            // print attrs|jobs <ip> [port]
-            // print cancel <ip> <job-id> [port]
-            // print validate <ip> [format]
+            //       [--media KW] [--mono] [--poll]
+            // print <path> <ipp://uri> [same flags] [--format MIME]
+            //       [--duplex]   (capability-negotiated)
+            // print attrs|jobs <ip|uri> [port]
+            // print cancel <ip|uri> <job-id> [port]
+            // print validate <ip|uri> [format]
+            // print poll <ip|uri> <job-id> [timeout-s]
             let args: Vec<&str> = rest.split_whitespace().collect();
             let parse_ip = |ip_str: &str| -> Option<[u8; 4]> {
                 let mut ip = [0u8; 4];
@@ -3014,45 +3018,116 @@ fn process_platform_command(cmd_str: &str) -> bool {
                 }
                 if n == 4 { Some(ip) } else { None }
             };
+            // A target is either a bare IP (legacy typed path)
+            // or a full ipp:// / ipps:// URI (discovered path).
+            let is_uri = |s: &str| s.contains("://");
+            let uri_for = |target: &str, port: u16| -> alloc::string::String {
+                if is_uri(target) {
+                    target.to_string()
+                } else {
+                    alloc::format!("ipp://{}:{}/ipp/print", target, port)
+                }
+            };
             match args.first().copied() {
+                Some("discover") => {
+                    let timeout_ms: u64 = args
+                        .get(1)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(3000);
+                    println!("{}", platform::ipp_discover(timeout_ms));
+                }
                 Some("attrs") | Some("jobs") => {
-                    let Some(ip) = args.get(1).and_then(|s| parse_ip(s)) else {
-                        println!("Usage: print attrs|jobs <printer-ip> [port]");
+                    let Some(target) = args.get(1).copied() else {
+                        println!("Usage: print attrs|jobs <printer-ip|ipp://uri> [port]");
                         return true;
                     };
                     let port: u16 = args.get(2).and_then(|p| p.parse().ok()).unwrap_or(platform::IPP_PORT);
-                    if args[0] == "attrs" {
-                        println!("{}", platform::ipp_printer_attributes(ip, port));
+                    if is_uri(target) {
+                        if args[0] == "attrs" {
+                            println!("{}", platform::ipp_printer_attributes_uri(target));
+                        } else {
+                            println!("{}", platform::ipp_get_jobs_uri(target));
+                        }
+                    } else if let Some(ip) = parse_ip(target) {
+                        if args[0] == "attrs" {
+                            println!("{}", platform::ipp_printer_attributes(ip, port));
+                        } else {
+                            println!("{}", platform::ipp_get_jobs(ip, port));
+                        }
                     } else {
-                        println!("{}", platform::ipp_get_jobs(ip, port));
+                        println!("Usage: print attrs|jobs <printer-ip|ipp://uri> [port]");
                     }
                 }
                 Some("cancel") => {
-                    let (Some(ip), Some(job_id)) = (
-                        args.get(1).and_then(|s| parse_ip(s)),
+                    let (Some(target), Some(job_id)) = (
+                        args.get(1).copied(),
                         args.get(2).and_then(|s| s.parse::<i32>().ok()),
                     ) else {
-                        println!("Usage: print cancel <printer-ip> <job-id> [port]");
+                        println!("Usage: print cancel <printer-ip|ipp://uri> <job-id> [port]");
                         return true;
                     };
                     let port: u16 = args.get(3).and_then(|p| p.parse().ok()).unwrap_or(platform::IPP_PORT);
-                    println!("{}", platform::ipp_cancel_job(ip, port, job_id));
+                    if is_uri(target) {
+                        println!("{}", platform::ipp_cancel_job_uri(target, job_id));
+                    } else if let Some(ip) = parse_ip(target) {
+                        println!("{}", platform::ipp_cancel_job(ip, port, job_id));
+                    } else {
+                        println!("Usage: print cancel <printer-ip|ipp://uri> <job-id> [port]");
+                    }
                 }
                 Some("validate") => {
-                    let Some(ip) = args.get(1).and_then(|s| parse_ip(s)) else {
-                        println!("Usage: print validate <printer-ip> [format]");
+                    let Some(target) = args.get(1).copied() else {
+                        println!("Usage: print validate <printer-ip|ipp://uri> [format]");
                         return true;
                     };
                     let format = args.get(2).copied().unwrap_or("application/pdf");
-                    println!("{}", platform::ipp_validate_job(ip, platform::IPP_PORT, format));
+                    if is_uri(target) {
+                        println!("{}", platform::ipp_validate_job_uri(target, format));
+                    } else if let Some(ip) = parse_ip(target) {
+                        println!("{}", platform::ipp_validate_job(ip, platform::IPP_PORT, format));
+                    } else {
+                        println!("Usage: print validate <printer-ip|ipp://uri> [format]");
+                    }
                 }
-                Some(path) => {
-                    let Some(ip) = args.get(1).and_then(|s| parse_ip(s)) else {
-                        println!("Usage: print <path> <printer-ip> [port] [--copies N] [--sides KW] [--media KW] [--mono]");
+                Some("poll") => {
+                    let (Some(target), Some(job_id)) = (
+                        args.get(1).copied(),
+                        args.get(2).and_then(|s| s.parse::<i32>().ok()),
+                    ) else {
+                        println!("Usage: print poll <printer-ip|ipp://uri> <job-id> [timeout-s]");
                         return true;
                     };
+                    if !is_uri(target) && parse_ip(target).is_none() {
+                        println!("Usage: print poll <printer-ip|ipp://uri> <job-id> [timeout-s]");
+                        return true;
+                    }
+                    let timeout_s: u64 = args
+                        .get(3)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(120);
+                    println!(
+                        "{}",
+                        platform::ipp_poll_job(
+                            &uri_for(target, platform::IPP_PORT),
+                            job_id,
+                            timeout_s.saturating_mul(1000),
+                        )
+                    );
+                }
+                Some(path) => {
+                    let Some(target) = args.get(1).copied() else {
+                        println!("Usage: print <path> <printer-ip|ipp://uri> [port] [--copies N] [--sides KW] [--media KW] [--mono] [--duplex] [--format MIME] [--poll]");
+                        return true;
+                    };
+                    if !is_uri(target) && parse_ip(target).is_none() {
+                        println!("Usage: print <path> <printer-ip|ipp://uri> [port] [--copies N] [--sides KW] [--media KW] [--mono] [--duplex] [--format MIME] [--poll]");
+                        return true;
+                    }
                     let mut port = platform::IPP_PORT;
                     let mut options = platform::ipp::JobOptions::default();
+                    let mut poll_after = false;
+                    let mut require_duplex = false;
+                    let mut format_override: Option<&str> = None;
                     let mut i = 2;
                     while i < args.len() {
                         match args[i] {
@@ -3068,8 +3143,21 @@ fn process_platform_command(cmd_str: &str) -> bool {
                                 options.media = Some(args[i + 1].to_string());
                                 i += 2;
                             }
+                            "--format" if i + 1 < args.len() => {
+                                format_override = Some(args[i + 1]);
+                                i += 2;
+                            }
                             "--mono" => {
                                 options.color_mode = Some("monochrome".to_string());
+                                i += 1;
+                            }
+                            "--duplex" => {
+                                options.sides = Some("two-sided-long-edge".to_string());
+                                require_duplex = true;
+                                i += 1;
+                            }
+                            "--poll" => {
+                                poll_after = true;
                                 i += 1;
                             }
                             other => {
@@ -3082,22 +3170,60 @@ fn process_platform_command(cmd_str: &str) -> bool {
                     }
                     match crate::fs::boot_disk::read_file(path) {
                         Some(data) => {
-                            let format = if data.starts_with(b"%PDF-") {
+                            let sniffed = if data.starts_with(b"%PDF-") {
                                 "application/pdf"
                             } else {
                                 "text/plain"
                             };
-                            println!(
-                                "{}",
-                                platform::print_document_with_options(
-                                    ip, port, path, format, &data, &options
+                            let format = format_override.unwrap_or(sniffed);
+                            let line = if is_uri(target) {
+                                platform::print_document_uri(
+                                    target,
+                                    path,
+                                    &[format],
+                                    &data,
+                                    &options,
+                                    require_duplex,
+                                    false,
                                 )
-                            );
+                            } else {
+                                platform::print_document_with_options(
+                                    parse_ip(target).unwrap(),
+                                    port,
+                                    path,
+                                    format,
+                                    &data,
+                                    &options,
+                                )
+                            };
+                            println!("{}", line);
+                            if poll_after {
+                                // Poll the job the spool just
+                                // recorded, if the printer gave
+                                // it an id.
+                                let job_id = platform::spool_jobs()
+                                    .iter()
+                                    .rev()
+                                    .find_map(|j| j.printer_job_id);
+                                match job_id {
+                                    Some(job_id) => println!(
+                                        "{}",
+                                        platform::ipp_poll_job(
+                                            &uri_for(target, port),
+                                            job_id,
+                                            120_000,
+                                        )
+                                    ),
+                                    None => println!(
+                                        "print poll: no printer job-id recorded; nothing to poll"
+                                    ),
+                                }
+                            }
                         }
                         None => println!("print: cannot read {}", path),
                     }
                 }
-                None => println!("Usage: print <path> <printer-ip> [port] | print attrs|jobs|cancel|validate ..."),
+                None => println!("Usage: print discover | print <path> <printer-ip|ipp://uri> [port] | print attrs|jobs|cancel|validate|poll ..."),
             }
             true
         }
@@ -4045,7 +4171,7 @@ fn process_command(cmd: &[u8]) {
             println!("  pdf        - PDF viewer: pdf <path> [render]");
             println!("  vault      - Encrypted volume: vault format|write|read <pass> [text]");
             println!("  power      - ACPI power/thermal/idle report");
-            println!("  print      - IPP print: print <path> <ip> [port]; spool lists jobs");
+            println!("  print      - IPP print: print discover | print <path> <ip|ipp://uri> [--poll]; spool lists jobs");
             println!("  bluetooth  - A2DP: bluetooth [status|scan|connect|tone|play|pause|test]");
             println!("  usb        - USB status; usb msc|msc test|bt|webcam [capture]");
             println!("  platformtest - Stage 75 platform self-test");

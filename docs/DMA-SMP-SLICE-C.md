@@ -72,6 +72,12 @@ inference GEMV pool. All new components are `mirrored=no`
   are programmed before translation is enabled; runtime
   driver mapping needs context/IOTLB invalidation first.
 - No interrupt remapping, no PASID, no ATS.
+- Update: pure planners for the three limits above
+  (runtime invalidation, Aw48, multi-bus/multi-DRHD)
+  now exist in `kernel/src/common/process/vtd_runtime.rs`;
+  see `docs/DMA-VTD-RUNTIME.md`. They are host-tested
+  logic only — the boot path above is unchanged and
+  hardware submission is still gated.
 
 ## SMP: what changed
 

@@ -13,10 +13,13 @@
 //! HTTP/1.1 wrapper (Content-Length and chunked responses —
 //! CUPS and several printer firmwares answer chunked).
 //!
-//! Honest limits: no IPP Everywhere discovery (mDNS/DNS-SD is
-//! a separate slice), no TLS (`ipps://`), no authentication,
-//! and document formats are whatever the printer accepts
-//! directly (PDF/text) — there is still no driver/PPD model.
+//! Discovery, URI validation, capability negotiation and
+//! job polling live in `ipp_discovery.rs` (mirrored=no).
+//! Honest limits: no TLS transport (`ipps://` printers are
+//! discovered but refused, never downgraded), no
+//! authentication, and document formats are whatever the
+//! printer accepts directly (PDF/text) — there is still no
+//! driver/PPD model.
 
 use alloc::format;
 use alloc::string::{String, ToString};

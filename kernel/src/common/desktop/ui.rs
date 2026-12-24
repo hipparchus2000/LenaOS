@@ -2675,11 +2675,11 @@ impl DesktopUI {
                         ly += 18;
                     }
                     // 1.1: power policy + print spool at a glance
-                    // (serial: power policy | print attrs <ip>).
+                    // (serial: power policy | print discover | print attrs <ip|uri>).
                     let mut ay = ly + 8;
                     for line in [
                         format!("Power: {}", crate::platform::power_status_line()),
-                        format!("Print spool: {} job(s); IPP attrs/cancel/jobs via serial 'print'", crate::platform::spool_jobs().len()),
+                        format!("Print spool: {} job(s); IPP discover/attrs/jobs/poll via serial 'print'", crate::platform::spool_jobs().len()),
                         format!("Contrast: {}; magnifier {}; reader queue {}",
                             crate::platform::contrast_theme().label(),
                             crate::platform::accessibility::magnifier_label(),

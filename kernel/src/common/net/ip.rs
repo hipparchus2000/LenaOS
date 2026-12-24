@@ -1,4 +1,5 @@
 // LENAOS-LINK: f674a76c-ffda-567a-aa28-69c9c611e2a6 component=net-ip area=net-ip
+// LENAOS-LINK: 2556b6d7-7ca5-4833-bc82-7811e5e52506 component=mdns-multicast-send area=printing mirrored=no
 //! IP (Internet Protocol) layer
 //!
 //! Handles IPv4 packet processing and routing.
@@ -184,6 +185,16 @@ pub fn process_ipv4_packet(data: &[u8]) {
     }
 }
 
+/// Ethernet group address for an IPv4 multicast destination
+/// (224.0.0.0/4), or None for unicast/broadcast.
+pub fn multicast_mac(dst: Ipv4Address) -> Option<MacAddress> {
+    let b = dst.as_bytes();
+    if !(224..=239).contains(&b[0]) {
+        return None;
+    }
+    Some(MacAddress::new([0x01, 0x00, 0x5e, b[1] & 0x7f, b[2], b[3]]))
+}
+
 /// Send IPv4 packet
 pub fn send_ipv4_packet(
     protocol: IpProtocol,
@@ -203,7 +214,17 @@ pub fn send_ipv4_packet(
     if payload.len() > 1480 {
         return Err(());
     }
-    if crate::bundle2::wireguard::routes_to_tunnel(dst) {
+    // Multicast (1.1 IPP discovery, mirrored=no): group
+    // addresses are never ARP-resolved and never tunnelled.
+    // The Ethernet destination is 01:00:5e + the low 23 bits
+    // of the group address (RFC 1112); TTL is 255 for the
+    // mDNS group 224.0.0.251 (RFC 6762 requires it so
+    // receivers can verify the packet stayed on-link) and 1
+    // for any other group, so nothing leaks off the LAN by
+    // default. Before this, a multicast send ARP-resolved
+    // the group address, waited a second, and failed.
+    let multicast_mac = multicast_mac(dst);
+    if multicast_mac.is_none() && crate::bundle2::wireguard::routes_to_tunnel(dst) {
         let src = crate::bundle2::wireguard::tunnel_ip();
         let mut header = Ipv4Header::new(protocol, src, dst, payload.len() as u16);
         header.checksum = header.calculate_checksum();
@@ -220,6 +241,9 @@ pub fn send_ipv4_packet(
 
     // Create header
     let mut header = Ipv4Header::new(protocol, config.ip, dst, payload.len() as u16);
+    if multicast_mac.is_some() {
+        header.ttl = if dst.as_bytes() == &[224, 0, 0, 251] { 255 } else { 1 };
+    }
     
     // Calculate and set checksum
     header.checksum = header.calculate_checksum();
@@ -231,10 +255,14 @@ pub fn send_ipv4_packet(
     packet[0..20].copy_from_slice(&header.to_bytes());
     packet[20..].copy_from_slice(payload);
 
-    // Resolve destination MAC
-    let dst_mac = match arp::resolve(dst) {
+    // Resolve destination MAC (multicast groups map
+    // directly; unicast goes through ARP as before).
+    let dst_mac = match multicast_mac {
         Some(mac) => mac,
-        None => return Err(()), // Could queue and retry
+        None => match arp::resolve(dst) {
+            Some(mac) => mac,
+            None => return Err(()), // Could queue and retry
+        },
     };
 
     // Build Ethernet frame. The old code sent source MAC 00:00:00:00:00:00

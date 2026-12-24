@@ -40,11 +40,25 @@ mid-word. Magnifier is a corner lens, not full-screen zoom.
   [--media KW] [--mono]`, `print attrs|jobs <ip>`,
   `print cancel <ip> <job-id>`, `print validate <ip> [format]`;
   spool records the printer-assigned job-id.
+- Discovery/negotiation/polling (`platform/ipp_discovery.rs`,
+  mirrored=no, `docs/IPP-DISCOVERY.md`): bounded mDNS/DNS-SD
+  PTR query for `_ipp._tcp` + `_ipps._tcp` with fail-closed
+  response parsing, TTL cache and goodbyes (`print discover`);
+  strict printer-URI validation; Get-Printer-Attributes
+  capability negotiation before URI prints (substitutions
+  reported, requirements enforced); Get-Job-Attributes
+  polling with backoff/deadline/attempt caps (`print poll`,
+  `--poll`). IP layer gained multicast send (01:00:5e MAC,
+  TTL 255 for the mDNS group, never ARP/tunnelled).
 
-Limits: no mDNS/DNS-SD discovery (printer IP is typed), no
-`ipps://`/TLS, no authentication, no driver/PPD model —
-document must be a format the printer takes directly
-(PDF/text). Not yet verified against a physical printer.
+Limits: `_ipps` printers are discovered but IPP-over-TLS
+transport is not wired yet — refused, never downgraded to
+plain `ipp://`. IPv4 mDNS only, no continuous browsing, no
+authentication, no driver/PPD model — document must be a
+format the printer takes directly (PDF/text), which
+negotiation checks first. Not yet verified against a
+physical printer; QEMU user-net does not carry LAN
+multicast, so discovery there correctly finds nothing.
 
 ## File sync / backup diff (`platform/sync_manifest.rs` + `backup.rs`)
 
@@ -93,10 +107,12 @@ blank overlay.
 ## Tests
 
 - Host: `rustc -O --edition 2021 tests/services11_host_test.rs`
-  (124 checks: queue caps/coalescing, theme contrast ratios,
+  (288 checks: queue caps/coalescing, theme contrast ratios,
   magnifier parsing/bounds, IPP fixtures incl. collections and
-  chunked HTTP, manifest diff/rename/three-way conflicts,
-  power thresholds either side of every limit).
+  chunked HTTP, mDNS discovery/URI/negotiation/polling
+  boundaries + seeded-random malformed-input fuzz, manifest
+  diff/rename/three-way conflicts, power thresholds either
+  side of every limit).
 - In-guest: the same module selftests run under `platformtest`
   and `a11y test` / `power test`.
 - Slice D (22 Dec 2026, `docs/PENTEST-1.1.md`) hardened

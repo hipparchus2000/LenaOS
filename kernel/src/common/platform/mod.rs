@@ -12,6 +12,10 @@
 pub mod accessibility;
 pub mod accessibility11;
 pub mod ipp;
+/// 1.1: IPP Everywhere mDNS/DNS-SD discovery, printer-URI
+/// validation, capability negotiation, job polling
+/// (mirrored=no; docs/IPP-DISCOVERY.md).
+pub mod ipp_discovery;
 pub mod power_policy;
 /// 1.1: screenlock decision layer (idle timeout, lock
 /// owner, unlock outcomes); glue below, prompt in
@@ -1593,8 +1597,11 @@ pub fn screenlock_handle_command(rest: &str) -> Option<String> {
 // Get-Printer-Attributes / Get-Jobs / Cancel-Job /
 // Validate-Job, chunked HTTP responses); this section is the
 // spool + socket exchange. Document formats: text/plain and
-// application/pdf. No driver model / PPD, no mDNS discovery,
-// no ipps/TLS yet — stated wherever printing surfaces.
+// application/pdf. Discovery/negotiation/polling live in
+// `ipp_discovery.rs` (mirrored=no). No driver model / PPD;
+// `_ipps` printers are discovered but IPP-over-TLS is not
+// wired yet and they are never downgraded to plain ipp:// —
+// stated wherever printing surfaces.
 
 pub const IPP_PORT: u16 = ipp::IPP_PORT;
 const SPOOL_MAX_JOBS: usize = 8;
@@ -1609,6 +1616,9 @@ pub struct PrintJob {
     pub state: &'static str, // queued / sent / failed
     /// Printer-assigned job-id, once the printer answers.
     pub printer_job_id: Option<i32>,
+    /// Printer URI for URI/discovered prints (None = legacy
+    /// typed-IP path).
+    pub uri: Option<String>,
 }
 
 static SPOOL: Mutex<Vec<PrintJob>> = Mutex::new(Vec::new());
@@ -1654,7 +1664,18 @@ pub fn ipp_parse_response(body: &[u8]) -> Result<(u16, Option<i32>), &'static st
 /// fails plainly, never hangs the desktop.
 pub fn ipp_exchange(ip: [u8; 4], port: u16, body: &[u8]) -> Result<ipp::Message, String> {
     let host = format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
-    let request = ipp::build_http_request(&host, port, "/ipp/print", body);
+    ipp_exchange_at(ip, port, &host, "/ipp/print", body)
+}
+
+fn ipp_exchange_at(
+    ip: [u8; 4],
+    port: u16,
+    host: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<ipp::Message, String> {
+    let host = host.to_string();
+    let request = ipp::build_http_request(&host, port, path, body);
     use crate::net::socket::{self, SocketDomain, SocketProtocol, SocketType};
     use crate::net::{Ipv4Address, Port};
     let fd = socket::socket(SocketDomain::Inet, SocketType::Stream, SocketProtocol::Tcp)
@@ -1705,23 +1726,19 @@ fn ipp_status_line(msg: &ipp::Message) -> String {
 
 /// Get-Printer-Attributes: the useful subset, one per line.
 pub fn ipp_printer_attributes(ip: [u8; 4], port: u16) -> String {
+    match ipp_discovery::PrinterUri::parse(&ipp_uri(ip, port)) {
+        Ok(uri) => ipp_printer_attributes_at(&uri),
+        Err(e) => format!("print attrs failed: {}", e),
+    }
+}
+
+fn ipp_printer_attributes_at(uri: &ipp_discovery::PrinterUri) -> String {
     let req = ipp::get_printer_attributes_request(
-        &ipp_uri(ip, port),
-        &[
-            "printer-name",
-            "printer-state",
-            "printer-state-reasons",
-            "printer-is-accepting-jobs",
-            "document-format-supported",
-            "media-supported",
-            "sides-supported",
-            "print-color-mode-supported",
-            "printer-resolution-default",
-            "queued-job-count",
-        ],
+        &uri.canonical(),
+        ipp_discovery::PrinterCapabilities::requested_attributes(),
         NEXT_IPP_REQUEST_ID.fetch_add(1, Ordering::Relaxed) as i32,
     );
-    match ipp_exchange(ip, port, &req) {
+    match ipp_exchange_uri(uri, &req) {
         Ok(msg) => {
             let mut out = ipp_status_line(&msg);
             for line in msg.describe_lines(24) {
@@ -1734,39 +1751,60 @@ pub fn ipp_printer_attributes(ip: [u8; 4], port: u16) -> String {
 }
 
 pub fn ipp_cancel_job(ip: [u8; 4], port: u16, job_id: i32) -> String {
+    match ipp_discovery::PrinterUri::parse(&ipp_uri(ip, port)) {
+        Ok(uri) => ipp_cancel_job_at(&uri, job_id),
+        Err(e) => format!("cancel job {} failed: {}", job_id, e),
+    }
+}
+
+fn ipp_cancel_job_at(uri: &ipp_discovery::PrinterUri, job_id: i32) -> String {
     let req = ipp::job_request(
         ipp::op::CANCEL_JOB,
-        &ipp_uri(ip, port),
+        &uri.canonical(),
         job_id,
         NEXT_IPP_REQUEST_ID.fetch_add(1, Ordering::Relaxed) as i32,
     );
-    match ipp_exchange(ip, port, &req) {
+    match ipp_exchange_uri(uri, &req) {
         Ok(msg) => format!("cancel job {}: {}", job_id, ipp_status_line(&msg)),
         Err(e) => format!("cancel job {} failed: {}", job_id, e),
     }
 }
 
 pub fn ipp_validate_job(ip: [u8; 4], port: u16, format: &str) -> String {
+    match ipp_discovery::PrinterUri::parse(&ipp_uri(ip, port)) {
+        Ok(uri) => ipp_validate_job_at(&uri, format),
+        Err(e) => format!("validate {} failed: {}", format, e),
+    }
+}
+
+fn ipp_validate_job_at(uri: &ipp_discovery::PrinterUri, format: &str) -> String {
     let req = ipp::validate_job_request(
-        &ipp_uri(ip, port),
+        &uri.canonical(),
         format,
         &ipp::JobOptions::default(),
         NEXT_IPP_REQUEST_ID.fetch_add(1, Ordering::Relaxed) as i32,
     );
-    match ipp_exchange(ip, port, &req) {
+    match ipp_exchange_uri(uri, &req) {
         Ok(msg) => format!("validate {}: {}", format, ipp_status_line(&msg)),
         Err(e) => format!("validate {} failed: {}", format, e),
     }
 }
 
 pub fn ipp_get_jobs(ip: [u8; 4], port: u16) -> String {
+    match ipp_discovery::PrinterUri::parse(&ipp_uri(ip, port)) {
+        Ok(uri) => ipp_get_jobs_at(&uri),
+        Err(e) => format!("print jobs failed: {}", e),
+    }
+}
+
+fn ipp_get_jobs_at(uri: &ipp_discovery::PrinterUri) -> String {
     let req = ipp::get_jobs_request(
-        &ipp_uri(ip, port),
+        &uri.canonical(),
         "not-completed",
         16,
         NEXT_IPP_REQUEST_ID.fetch_add(1, Ordering::Relaxed) as i32,
     );
-    match ipp_exchange(ip, port, &req) {
+    match ipp_exchange_uri(uri, &req) {
         Ok(msg) => {
             let mut out = ipp_status_line(&msg);
             for line in msg.describe_lines(32) {
@@ -1814,6 +1852,7 @@ pub fn print_document_with_options(
             bytes: document.len(),
             state: "queued",
             printer_job_id: None,
+            uri: None,
         });
     }
     // Printing inhibits idle sleep for the exchange.
@@ -1850,6 +1889,399 @@ pub fn print_document_with_options(
     } else {
         accessibility::announce("Print", &line);
     }
+    line
+}
+
+
+// ---- IPP discovery / negotiation / polling glue (1.1,
+// mirrored=no; pure logic in ipp_discovery.rs) ----
+
+static DISCOVERY_CACHE: Mutex<ipp_discovery::DiscoveryCache> =
+    Mutex::new(ipp_discovery::DiscoveryCache::new());
+
+pub fn discovered_printers() -> Vec<ipp_discovery::DiscoveredPrinter> {
+    DISCOVERY_CACHE
+        .lock()
+        .list(crate::drivers::timer::elapsed_ms())
+}
+
+/// Bounded mDNS/DNS-SD discovery window: PTR query for
+/// `_ipp._tcp` + `_ipps._tcp` to 224.0.0.251:5353 (twice),
+/// unicast-response bit set, listening on both the ephemeral
+/// source port and 5353 for multicast replies. Instances
+/// that arrive without SRV/TXT get one follow-up query each
+/// (cap 8). Responses are accepted only from port 5353 and
+/// parsed fail-closed into the TTL cache. Returns a report
+/// for the shell; the cache keeps printers until TTL expiry
+/// or a goodbye.
+pub fn ipp_discover(timeout_ms: u64) -> String {
+    use crate::net::{udp, Ipv4Address, Port};
+    let timeout_ms = timeout_ms.clamp(250, 5000);
+    let mut ephemeral = Port::new(49152);
+    let mut bound = false;
+    for _ in 0..8 {
+        ephemeral = Port::new(49152 + (crate::crypto::rng::random_u64() % 16384) as u16);
+        if udp::bind(ephemeral).is_ok() {
+            bound = true;
+            break;
+        }
+    }
+    if !bound {
+        return "print discover failed: cannot bind UDP socket".to_string();
+    }
+    let bound_mdns = udp::bind(Port::new(ipp_discovery::MDNS_PORT)).is_ok();
+    let group = Ipv4Address::new(ipp_discovery::MDNS_IPV4);
+    let query = ipp_discovery::build_mdns_query();
+    let start = crate::drivers::timer::elapsed_ms();
+    let deadline = start.saturating_add(timeout_ms);
+    let sent = udp::send_to(ephemeral, group, Port::new(ipp_discovery::MDNS_PORT), &query).is_ok();
+    let mut resent = false;
+    let mut malformed = 0u32;
+    let mut followups: Vec<String> = Vec::new();
+    // Counted loop as elsewhere: the deadline ends it, the
+    // attempt cap ends it if the timer misbehaves.
+    for _attempt in 0..(timeout_ms / 5 + 200) {
+        let now = crate::drivers::timer::elapsed_ms();
+        if now >= deadline {
+            break;
+        }
+        if sent && !resent && now.saturating_sub(start) >= timeout_ms / 2 {
+            resent = true;
+            let _ = udp::send_to(ephemeral, group, Port::new(ipp_discovery::MDNS_PORT), &query);
+        }
+        crate::net::poll();
+        let ports = [ephemeral, Port::new(ipp_discovery::MDNS_PORT)];
+        for (i, port) in ports.iter().enumerate() {
+            if i == 1 && !bound_mdns {
+                continue;
+            }
+            let mut buf = [0u8; ipp_discovery::MAX_MDNS_PACKET];
+            while let Some((src_ip, src_port, len)) = udp::receive_from(*port, &mut buf) {
+                if src_port.as_u16() != ipp_discovery::MDNS_PORT
+                    || src_ip.as_bytes()[0] >= 224
+                    || src_ip.as_bytes() == &[0, 0, 0, 0]
+                {
+                    continue;
+                }
+                let now = crate::drivers::timer::elapsed_ms();
+                match DISCOVERY_CACHE.lock().ingest_packet(&buf[..len], now) {
+                    Ok(parsed) => {
+                        for instance in parsed.incomplete {
+                            if followups.len() < 8
+                                && !followups.iter().any(|f| f.eq_ignore_ascii_case(&instance))
+                            {
+                                if let Ok(followup) =
+                                    ipp_discovery::build_instance_query(&instance)
+                                {
+                                    let _ = udp::send_to(
+                                        ephemeral,
+                                        group,
+                                        Port::new(ipp_discovery::MDNS_PORT),
+                                        &followup,
+                                    );
+                                }
+                                followups.push(instance);
+                            }
+                        }
+                    }
+                    Err(_) => malformed = malformed.saturating_add(1),
+                }
+            }
+        }
+        crate::drivers::timer::sleep_ms(5);
+    }
+    udp::close(ephemeral);
+    if bound_mdns {
+        udp::close(Port::new(ipp_discovery::MDNS_PORT));
+    }
+    if !sent {
+        return "print discover failed: cannot send mDNS query (is the network configured?)"
+            .to_string();
+    }
+    let printers = discovered_printers();
+    let mut out = format!(
+        "print discover: {} printer(s) in {} ms{}",
+        printers.len(),
+        timeout_ms,
+        if malformed > 0 {
+            format!(" ({} malformed response(s) refused)", malformed)
+        } else {
+            String::new()
+        }
+    );
+    for (i, printer) in printers.iter().enumerate() {
+        out.push_str(&format!("\n  {}. {}", i + 1, printer.describe()));
+    }
+    if printers.is_empty() {
+        out.push_str("\n  (no _ipp/_ipps printers answered; QEMU user-net does not carry LAN multicast)");
+    }
+    out
+}
+
+fn resolve_uri_endpoint(uri: &ipp_discovery::PrinterUri) -> Result<[u8; 4], String> {
+    if uri.service.needs_tls() {
+        return Err(format!(
+            "{} needs IPP-over-TLS, which is not wired yet; refusing to downgrade to plain ipp://",
+            uri.canonical()
+        ));
+    }
+    if let Some(ip) = uri.ipv4() {
+        return Ok(ip);
+    }
+    if uri.host.contains(':') {
+        return Err("IPv6 printer transport is not wired yet".to_string());
+    }
+    crate::net::dns::resolve(&uri.host)
+        .map(|ip| *ip.as_bytes())
+        .ok_or_else(|| {
+            if uri.host.ends_with(".local") {
+                format!(
+                    "cannot resolve {} (mDNS name with no A record; run 'print discover' and use the listed URI)",
+                    uri.host
+                )
+            } else {
+                format!("cannot resolve {}", uri.host)
+            }
+        })
+}
+
+/// One IPP exchange to a validated printer URI: resource
+/// path and Host header come from the URI, not hard-coded.
+pub fn ipp_exchange_uri(
+    uri: &ipp_discovery::PrinterUri,
+    body: &[u8],
+) -> Result<ipp::Message, String> {
+    let ip = resolve_uri_endpoint(uri)?;
+    let host = if uri.host.contains(':') {
+        format!("[{}]", uri.host)
+    } else {
+        uri.host.clone()
+    };
+    ipp_exchange_at(ip, uri.port, &host, &uri.path, body)
+}
+
+fn parse_uri_arg(uri_str: &str) -> Result<ipp_discovery::PrinterUri, String> {
+    ipp_discovery::PrinterUri::parse(uri_str).map_err(|e| e.to_string())
+}
+
+pub fn ipp_printer_attributes_uri(uri_str: &str) -> String {
+    match parse_uri_arg(uri_str) {
+        Ok(uri) => ipp_printer_attributes_at(&uri),
+        Err(e) => format!("print attrs failed: {}", e),
+    }
+}
+
+pub fn ipp_get_jobs_uri(uri_str: &str) -> String {
+    match parse_uri_arg(uri_str) {
+        Ok(uri) => ipp_get_jobs_at(&uri),
+        Err(e) => format!("print jobs failed: {}", e),
+    }
+}
+
+pub fn ipp_cancel_job_uri(uri_str: &str, job_id: i32) -> String {
+    match parse_uri_arg(uri_str) {
+        Ok(uri) => ipp_cancel_job_at(&uri, job_id),
+        Err(e) => format!("cancel job {} failed: {}", job_id, e),
+    }
+}
+
+pub fn ipp_validate_job_uri(uri_str: &str, format: &str) -> String {
+    match parse_uri_arg(uri_str) {
+        Ok(uri) => ipp_validate_job_at(&uri, format),
+        Err(e) => format!("validate {} failed: {}", format, e),
+    }
+}
+
+/// Get-Printer-Attributes parsed into negotiation
+/// capabilities. A non-success IPP status is an error here:
+/// negotiating against an error page would be guessing.
+pub fn ipp_printer_capabilities(
+    uri: &ipp_discovery::PrinterUri,
+) -> Result<ipp_discovery::PrinterCapabilities, String> {
+    let req = ipp::get_printer_attributes_request(
+        &uri.canonical(),
+        ipp_discovery::PrinterCapabilities::requested_attributes(),
+        NEXT_IPP_REQUEST_ID.fetch_add(1, Ordering::Relaxed) as i32,
+    );
+    let msg = ipp_exchange_uri(uri, &req)?;
+    if !ipp::is_success(msg.code) {
+        return Err(format!(
+            "Get-Printer-Attributes refused: {}",
+            ipp_status_line(&msg)
+        ));
+    }
+    Ok(ipp_discovery::PrinterCapabilities::from_message(&msg))
+}
+
+fn spool_push(name: &str, format: &str, bytes: usize, uri: Option<String>) -> u32 {
+    let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
+    let mut spool = SPOOL.lock();
+    if spool.len() >= SPOOL_MAX_JOBS {
+        spool.remove(0);
+    }
+    spool.push(PrintJob {
+        id,
+        name: name.to_string(),
+        format: format.to_string(),
+        bytes,
+        state: "queued",
+        printer_job_id: None,
+        uri,
+    });
+    id
+}
+
+fn spool_finish(id: u32, state: &'static str, printer_job_id: Option<i32>) {
+    if let Some(job) = SPOOL.lock().iter_mut().find(|j| j.id == id) {
+        job.state = state;
+        if printer_job_id.is_some() {
+            job.printer_job_id = printer_job_id;
+        }
+    }
+}
+
+/// Print to a printer URI with capability negotiation:
+/// Get-Printer-Attributes first, negotiate format/options
+/// (substitutions reported, requirements enforced), then
+/// Print-Job. Fails closed — no negotiation, no print.
+pub fn print_document_uri(
+    uri_str: &str,
+    name: &str,
+    format_preferences: &[&str],
+    document: &[u8],
+    options: &ipp::JobOptions,
+    require_duplex: bool,
+    require_color: bool,
+) -> String {
+    if document.len() > SPOOL_MAX_BYTES {
+        return format!(
+            "print: document too large ({} bytes, cap {})",
+            document.len(),
+            SPOOL_MAX_BYTES
+        );
+    }
+    let uri = match parse_uri_arg(uri_str) {
+        Ok(uri) => uri,
+        Err(e) => return format!("print failed: {}", e),
+    };
+    let _inhibit = power_inhibit_guard();
+    let caps = match ipp_printer_capabilities(&uri) {
+        Ok(caps) => caps,
+        Err(e) => return format!("print failed: {}", e),
+    };
+    let negotiated = match ipp_discovery::negotiate(
+        &caps,
+        &ipp_discovery::NegotiationRequest {
+            format_preferences: format_preferences.iter().map(|f| f.to_string()).collect(),
+            options: options.clone(),
+            require_duplex,
+            require_color,
+            require_media: false,
+        },
+    ) {
+        Ok(n) => n,
+        Err(e) => return format!("print refused by negotiation: {}", e),
+    };
+    let id = spool_push(name, &negotiated.format, document.len(), Some(uri.canonical()));
+    let body = ipp::print_job_request(
+        &uri.canonical(),
+        name,
+        &negotiated.format,
+        document,
+        &negotiated.options,
+        NEXT_IPP_REQUEST_ID.fetch_add(1, Ordering::Relaxed) as i32,
+    );
+    let result = ipp_exchange_uri(&uri, &body);
+    let (state, mut line, printer_job_id) = match &result {
+        Ok(msg) if ipp::is_success(msg.code) => (
+            "sent",
+            format!("print job {} sent to {}: {}", id, uri.canonical(), ipp_status_line(msg)),
+            msg.job_id(),
+        ),
+        Ok(msg) => (
+            "failed",
+            format!("print job {} refused: {}", id, ipp_status_line(msg)),
+            msg.job_id(),
+        ),
+        Err(e) => ("failed", format!("print job {} failed: {}", id, e), None),
+    };
+    spool_finish(id, state, printer_job_id);
+    for note in &negotiated.notes {
+        line.push_str(&format!("\n  note: {}", note));
+    }
+    println!("[print] {}", line);
+    if state == "sent" {
+        accessibility::announce_polite("Print", &line);
+    } else {
+        accessibility::announce("Print", &line);
+    }
+    line
+}
+
+/// Poll Get-Job-Attributes until the job reaches a terminal
+/// state, polling fails, or the bounded timeout expires.
+/// Updates the spool entry for this printer job-id as it
+/// goes. `uri_str` is a printer URI (the shell also accepts
+/// a bare IP and builds the URI).
+pub fn ipp_poll_job(uri_str: &str, job_id: i32, timeout_ms: u64) -> String {
+    let uri = match parse_uri_arg(uri_str) {
+        Ok(uri) => uri,
+        Err(e) => return format!("print poll failed: {}", e),
+    };
+    let _inhibit = power_inhibit_guard();
+    let mut poller = ipp_discovery::JobPoller::new(
+        job_id,
+        crate::drivers::timer::elapsed_ms(),
+        timeout_ms,
+        1000,
+    );
+    let outcome = loop {
+        let now = crate::drivers::timer::elapsed_ms();
+        match poller.action(now) {
+            ipp_discovery::PollAction::PollNow => {
+                poller.record_poll_sent(now);
+                let req = ipp::job_request(
+                    ipp::op::GET_JOB_ATTRIBUTES,
+                    &uri.canonical(),
+                    job_id,
+                    NEXT_IPP_REQUEST_ID.fetch_add(1, Ordering::Relaxed) as i32,
+                );
+                match ipp_exchange_uri(&uri, &req) {
+                    Ok(msg) => {
+                        poller.record_response(crate::drivers::timer::elapsed_ms(), &msg);
+                    }
+                    Err(e) => {
+                        poller.record_transport_error(crate::drivers::timer::elapsed_ms(), &e);
+                    }
+                }
+                if let Some(state) = poller.state {
+                    if let Some(job) = SPOOL
+                        .lock()
+                        .iter_mut()
+                        .find(|j| j.printer_job_id == Some(job_id))
+                    {
+                        job.state = state.name();
+                    }
+                }
+            }
+            ipp_discovery::PollAction::Wait(ms) => {
+                crate::drivers::timer::sleep_ms(ms.min(250));
+            }
+            done => break done,
+        }
+    };
+    let line = match outcome {
+        ipp_discovery::PollAction::Finished(state) => {
+            format!("print poll: {} — {}", poller.describe(), state.name())
+        }
+        ipp_discovery::PollAction::TimedOut => format!(
+            "print poll: {} — still not finished at timeout; stopped watching (job may still print)",
+            poller.describe()
+        ),
+        ipp_discovery::PollAction::Failed(e) => format!("print poll: {} — {}", poller.describe(), e),
+        _ => format!("print poll: {}", poller.describe()),
+    };
+    println!("[print] {}", line);
     line
 }
 
@@ -2206,6 +2638,8 @@ pub fn selftest() {
     check("a11y11 queue/theme/magnifier", f == 0 && p >= 5);
     let (p, f) = ipp::selftest();
     check("ipp client core", f == 0 && p >= 5);
+    let (p, f) = ipp_discovery::selftest();
+    check("ipp discovery/negotiation/polling", f == 0 && p >= 8);
     let (p, f) = sync_manifest::selftest();
     check("sync manifest diff", f == 0 && p >= 4);
     let (p, f) = power_policy::selftest();
