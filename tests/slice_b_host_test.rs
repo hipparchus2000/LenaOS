@@ -161,6 +161,10 @@ pub mod fs {
             seed(to, &data);
             Ok(())
         }
+        pub fn data_origin() -> crate::platform::backup_plan::DataOrigin {
+            // This harness's /data is a real second drive.
+            crate::platform::backup_plan::DataOrigin::SecondDrive
+        }
         pub fn is_system_path(path: &str) -> bool {
             let p = path.to_ascii_uppercase();
             ["/EFI", "/APPS", "/GAMES", "/STORE", "/FONTS"]
@@ -658,6 +662,8 @@ pub mod platform {
 
     #[path = "../../kernel/src/common/platform/sync_manifest.rs"]
     pub mod sync_manifest;
+    #[path = "../../kernel/src/common/platform/backup_plan.rs"]
+    pub mod backup_plan;
     #[path = "../../kernel/src/common/platform/backup.rs"]
     pub mod backup;
     #[path = "../../kernel/src/common/platform/system_webapp.rs"]

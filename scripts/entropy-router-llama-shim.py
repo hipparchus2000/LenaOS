@@ -41,32 +41,55 @@ ai router on. Stop with Ctrl-C / kill; nothing persists.
 """
 
 import argparse
+import hmac
 import json
 import math
 import sys
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
 
 MAX_BODY = 64 * 1024
+MAX_UPSTREAM_BODY = 256 * 1024
+MODES = ("whole", "continuation", "verifier")
 
 
 def signals_from_logprobs(choice):
     """Mean confidence/margin/truncated-entropy from the
     OpenAI-style logprobs block, or None if absent."""
-    content = ((choice.get("logprobs") or {}).get("content")) or []
+    if not isinstance(choice, dict):
+        return None
+    logprobs = choice.get("logprobs")
+    content = (logprobs.get("content") if isinstance(logprobs, dict)
+               else None) or []
+    if not isinstance(content, list):
+        return None
     confs, margins, entropies = [], [], []
     for tok in content:
+        if not isinstance(tok, dict):
+            continue
         tops = tok.get("top_logprobs") or []
+        if not isinstance(tops, list):
+            tops = []
         probs = []
         for t in tops:
+            if not isinstance(t, dict):
+                continue
             lp = t.get("logprob")
-            if isinstance(lp, (int, float)) and math.isfinite(lp):
-                probs.append(math.exp(max(lp, -50.0)))
+            # bool is an int subclass; a logprob is > 0
+            # never — clamp both ends so confidence and
+            # margin stay in [0, 1].
+            if (isinstance(lp, (int, float))
+                    and not isinstance(lp, bool)
+                    and math.isfinite(lp)):
+                probs.append(math.exp(min(max(lp, -50.0), 0.0)))
         if not probs:
             lp = tok.get("logprob")
-            if isinstance(lp, (int, float)) and math.isfinite(lp):
-                probs = [math.exp(max(lp, -50.0))]
+            if (isinstance(lp, (int, float))
+                    and not isinstance(lp, bool)
+                    and math.isfinite(lp)):
+                probs = [math.exp(min(max(lp, -50.0), 0.0))]
         if not probs:
             continue
         probs.sort(reverse=True)
@@ -89,23 +112,44 @@ def signals_from_logprobs(choice):
     }
 
 
+def validate_payload(payload):
+    """Endpoint-contract validation. Returns an error
+    string, or None when the payload is contract-shaped:
+    a JSON object, known mode, string fields only. A
+    malformed payload is a 400, never a crash and never
+    silently coerced (a dict prompt repr'd into the
+    question would leak structure to the upstream)."""
+    if not isinstance(payload, dict):
+        return "payload must be a JSON object"
+    mode = payload.get("mode", "whole")
+    if mode not in MODES:
+        return "unknown mode"
+    for field in ("prompt", "rag_context",
+                  "local_draft", "local_answer"):
+        if field in payload and not isinstance(payload[field], str):
+            return field + " must be a string"
+    if not str(payload.get("prompt", "")).strip():
+        return "prompt required"
+    return None
+
+
 def build_messages(payload):
     mode = payload.get("mode", "whole")
-    prompt = str(payload.get("prompt", ""))[:4000]
-    context = str(payload.get("rag_context", ""))[:1200]
+    prompt = payload.get("prompt", "")[:4000]
+    context = payload.get("rag_context", "")[:1200]
     parts = []
     if context.strip():
         parts.append("Local document excerpt:\n" + context)
     if mode == "continuation" and payload.get("local_draft"):
         parts.append(
             "A local model drafted this answer; continue or "
-            "fix it:\n" + str(payload["local_draft"])[:2000]
+            "fix it:\n" + payload["local_draft"][:2000]
         )
     elif mode == "verifier" and payload.get("local_answer"):
         parts.append(
             "A local model answered this; check it and give "
             "the corrected answer:\n"
-            + str(payload["local_answer"])[:2000]
+            + payload["local_answer"][:2000]
         )
     parts.append("Question: " + prompt)
     return [
@@ -136,16 +180,25 @@ def make_handler(upstream, key, upstream_key, model):
 
         def do_GET(self):
             if self.path == "/health":
-                self._send(200, {"status": "ok", "upstream": upstream})
+                # No upstream address: health is unauthenticated.
+                self._send(200, {"status": "ok"})
             else:
                 self._send(404, {"error": "not found"})
 
         def do_POST(self):
             auth = self.headers.get("Authorization", "")
-            if key and auth != "Bearer " + key:
+            if key and not hmac.compare_digest(auth, "Bearer " + key):
                 self._send(401, {"error": "bad test key"})
                 return
-            length = int(self.headers.get("Content-Length") or 0)
+            ctype = (self.headers.get("Content-Type") or "")
+            if ctype and not ctype.lower().startswith("application/json"):
+                self._send(415, {"error": "content type must be json"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self._send(400, {"error": "bad content length"})
+                return
             if length <= 0 or length > MAX_BODY:
                 self._send(413, {"error": "body size"})
                 return
@@ -153,6 +206,10 @@ def make_handler(upstream, key, upstream_key, model):
                 payload = json.loads(self.rfile.read(length))
             except (ValueError, UnicodeDecodeError):
                 self._send(400, {"error": "bad json"})
+                return
+            problem = validate_payload(payload)
+            if problem:
+                self._send(400, {"error": problem})
                 return
             req_body = json.dumps(
                 {
@@ -176,19 +233,37 @@ def make_handler(upstream, key, upstream_key, model):
             )
             try:
                 with urllib.request.urlopen(req, timeout=120) as resp:
-                    upstream_obj = json.loads(resp.read())
+                    raw = resp.read(MAX_UPSTREAM_BODY + 1)
+                    if len(raw) > MAX_UPSTREAM_BODY:
+                        raise ValueError("upstream body too large")
+                    upstream_obj = json.loads(raw)
             except (urllib.error.URLError, ValueError, TimeoutError) as e:
                 # Plain error; the router treats any failure
                 # as honest local fallback.
                 self._send(502, {"error": "upstream unavailable: %s"
                                  % type(e).__name__})
                 return
+            if not isinstance(upstream_obj, dict):
+                self._send(502, {"error": "upstream returned bad shape"})
+                return
             choices = upstream_obj.get("choices") or []
-            if not choices:
+            if not isinstance(choices, list) or not choices:
                 self._send(502, {"error": "upstream returned no choices"})
                 return
             choice = choices[0]
-            text = ((choice.get("message") or {}).get("content") or "")
+            if not isinstance(choice, dict):
+                self._send(502, {"error": "upstream returned bad shape"})
+                return
+            message = choice.get("message")
+            text = (message.get("content")
+                    if isinstance(message, dict) else None)
+            if not isinstance(text, str) or not text.strip():
+                # Empty is a failure, not an answer: the
+                # router falls back locally on 502 exactly
+                # as it would on an empty 200, but the
+                # contract stays honest.
+                self._send(502, {"error": "upstream returned no text"})
+                return
             self._send(
                 200,
                 {
@@ -217,6 +292,13 @@ def main():
     args = ap.parse_args()
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         sys.exit("refusing non-localhost bind: test shim only")
+    up = urlparse(args.upstream)
+    if (up.scheme != "http"
+            or up.hostname not in ("127.0.0.1", "localhost", "::1")):
+        # The shim receives the prompt; a non-localhost
+        # upstream would turn the test stand-in into a
+        # real external send. Refuse, like the bind.
+        sys.exit("refusing non-localhost upstream: test shim only")
     server = ThreadingHTTPServer(
         (args.host, args.port),
         make_handler(args.upstream, args.key,

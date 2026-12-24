@@ -9,7 +9,16 @@ menu overlapping the page, blank selects):
    even when author CSS gives them display:flex, and open
    <details> must show them. Checked by pixel counts in a
    harness render.
-2. A regex literal inside a template interpolation
+2. Summary click activation (slice D): JS click() on the
+   first summary toggles <details> and fires toggle;
+   preventDefault blocks it; a second summary toggles
+   nothing; nested content inside the summary still
+   toggles; interactive content inside does not; the
+   exclusive `name` accordion closes siblings; the open
+   property / setAttribute fire toggle; summary tabIndex
+   is 0. Composer's own Export summary is clicked in a
+   copy of composer.html and must open the menu.
+3. A regex literal inside a template interpolation
    (`${s.replace(/</g, "&lt;")}`) must tokenize as a
    regex, not division — the parse error killed Composer's
    whole module, so its JS-populated selects stayed blank.
@@ -40,6 +49,9 @@ details .shown{width:200px;height:100px;background:rgb(0,200,0)}
 </style></head><body>
 <details><summary>Export</summary><div class="menu">hidden</div></details>
 <details open><summary>More</summary><div class="shown">shown</div></details>
+<details id="d1" name="acc"><summary id="s1"><span id="inner">One</span></summary><summary id="s1b">Second</summary><div>a</div></details>
+<details id="d2" name="acc" open><summary id="s2">Two</summary><div>b</div></details>
+<details id="d3"><summary id="s3"><a href="#x" id="lnk">link</a></summary><div>c</div></details>
 <select id="s"></select>
 <script type="module">
 const esc = (s) => `<span>${s.replace(/</g, "&lt;")}</span>`;
@@ -50,6 +62,31 @@ document.getElementById("s").innerHTML =
 const sel = document.getElementById("s");
 sel.value = "1";
 console.log("select:" + sel.value + ":" + sel.options.length);
+const d1=document.getElementById("d1"),d2=document.getElementById("d2"),d3=document.getElementById("d3");
+let toggles=[];
+d1.addEventListener("toggle",()=>toggles.push("d1:"+d1.open));
+d2.addEventListener("toggle",()=>toggles.push("d2:"+d2.open));
+console.log("tabindex:" + document.getElementById("s1").tabIndex + ":" + document.getElementById("s1b").tabIndex);
+document.getElementById("s1b").click();
+console.log("second-summary:" + d1.open);
+document.getElementById("inner").click();
+console.log("nested-click:" + d1.open + ":d2:" + d2.open);
+document.getElementById("s1").click();
+console.log("close-click:" + d1.open);
+const prev=(e)=>e.preventDefault();
+document.getElementById("s1").addEventListener("click",prev);
+document.getElementById("s1").click();
+console.log("prevented:" + d1.open);
+document.getElementById("s1").removeEventListener("click",prev);
+document.getElementById("lnk").click();
+console.log("link-inside:" + d3.open);
+d1.open=true;
+console.log("prop-open:" + d1.open + ":d2:" + d2.open);
+d1.removeAttribute("open");
+console.log("attr-close:" + d1.open);
+d1.setAttribute("open","");
+console.log("attr-open:" + d1.open);
+console.log("toggles:" + toggles.join(","));
 </script></body></html>
 """
 
@@ -92,6 +129,21 @@ def main():
         assert "interp-regex:true" in out, out
         assert "select:1:2" in out, out
         checks += 4
+        # Slice D summary activation contract.
+        for needle in [
+            "tabindex:0:-1",
+            "second-summary:false",
+            "nested-click:true:d2:false",
+            "close-click:false",
+            "prevented:false",
+            "link-inside:false",
+            "prop-open:true:d2:false",
+            "attr-close:false",
+            "attr-open:true",
+            "toggles:d1:true,d2:false,d1:false,d1:true,d1:false,d1:true",
+        ]:
+            assert needle in out, f"{needle} missing:\n{out}"
+            checks += 1
 
         ppm = os.path.join(td, "probe.ppm")
         out = run([HARNESS, "render", td, "probe.html", ppm])
@@ -116,6 +168,37 @@ def main():
                    "composer.html", ppm])
         assert "script error" not in out, out
         checks += 1
+
+        # Composer itself: click its Export summary (JS
+        # activation path) in a copy with an appended
+        # probe script; the menu must open, and clicking
+        # More-chords must open that disclosure too.
+        with open(os.path.join(REPO, "system/apps/composer.html")) as f:
+            composer = f.read()
+        probe_js = """<script>
+const em=document.getElementById("exportMenu");
+const mc=document.getElementById("moreChords");
+console.log("composer-before:" + em.open + ":" + mc.open);
+em.querySelector("summary").click();
+console.log("composer-export:" + em.open);
+mc.querySelector("summary").click();
+console.log("composer-more:" + mc.open);
+em.querySelector("summary").click();
+console.log("composer-export-close:" + em.open);
+</script></body>"""
+        assert "</body>" in composer
+        cpath = os.path.join(td, "composer-click.html")
+        with open(cpath, "w") as f:
+            f.write(composer.replace("</body>", probe_js, 1))
+        out = run([HARNESS, "page", cpath,
+                   os.path.join(REPO, "system/apps"),
+                   "composer-click.html"])
+        for needle in ["composer-before:false:false",
+                       "composer-export:true",
+                       "composer-more:true",
+                       "composer-export-close:false"]:
+            assert needle in out, f"{needle} missing:\n{out}"
+            checks += 1
     print(f"composer_details_host: {checks} checks passed")
     return 0
 

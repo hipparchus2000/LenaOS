@@ -72,6 +72,9 @@ pub const MAX_PROMPT_CHARS: usize = 4_000;
 pub const MAX_CONTEXT_CHARS: usize = 1_200;
 pub const MAX_DRAFT_CHARS: usize = 2_000;
 pub const MAX_RESULT_CHARS: usize = 2_000;
+/// Reply bodies are untrusted: only this prefix is
+/// scanned for the answer field.
+pub const MAX_RESPONSE_SCAN_BYTES: usize = 64 * 1024;
 /// Budget ceiling: 100,000 millipence = 100p = £1. A test
 /// feature must not be able to authorise real money.
 pub const MAX_BUDGET_MILLIPENCE: u32 = 100_000;
@@ -233,6 +236,11 @@ impl Config {
         if self.max_escalations > MAX_ESCALATIONS_CAP {
             errs.push("max escalations above the test-feature ceiling");
         }
+        if self.cost_millipence == 0 {
+            // A zero estimate would make the budget cap
+            // meaningless (rate cap alone would bind).
+            errs.push("estimated cost per escalation must be positive");
+        }
         for (v, lo, hi) in [
             (self.entropy_threshold, 0.0f32, 20.0f32),
             (self.margin_threshold, 0.0, 1.0),
@@ -319,17 +327,81 @@ pub fn validate_url(url: &str) -> Result<String, &'static str> {
     if url == "mock://datacentre" {
         return Ok("datacentre (mock)".to_string());
     }
+    // A fragment is never sent to a server; in a configured
+    // endpoint it only hides part of the address from the
+    // user, so refuse it outright.
+    if url.contains('#') {
+        return Err("url fragment");
+    }
     let (scheme, rest) = url.split_once("://").ok_or("url scheme")?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         return Err("url authority");
+    }
+    // Authority shape: host[:port] or [ipv6][:port]. The
+    // port, when present, must be a real TCP port — a
+    // garbage port would otherwise pass validation and
+    // fail obscurely (or worse, parse differently) in the
+    // transport.
+    let (host_part, port_part) = if let Some(stripped) =
+        authority.strip_prefix('[')
+    {
+        let (inside, after) = stripped.split_once(']').ok_or("url host")?;
+        if inside.is_empty()
+            || !inside.chars().all(|c| {
+                c.is_ascii_hexdigit() || matches!(c, ':' | '.')
+            })
+            || !inside.contains(':')
+        {
+            return Err("url host");
+        }
+        let port = match after {
+            "" => None,
+            _ => Some(after.strip_prefix(':').ok_or("url authority")?),
+        };
+        (inside, port)
+    } else {
+        if authority.contains(['[', ']']) {
+            return Err("url host");
+        }
+        match authority.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if let Some(port) = port_part {
+        match port.parse::<u32>() {
+            Ok(n) if (1..=65535).contains(&n) => {}
+            _ => return Err("url port"),
+        }
+    }
+    // Host labels: letters/digits/hyphens/dots, no empty
+    // label, no leading/trailing dot or hyphen label.
+    // (IPv6 literal already checked above.)
+    let is_ipv6 = authority.starts_with('[');
+    if !is_ipv6 {
+        if host_part.is_empty()
+            || host_part.starts_with(['.', '-'])
+            || host_part.ends_with(['.', '-'])
+            || host_part.contains("..")
+            || !host_part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+        {
+            return Err("url host");
+        }
     }
     let host = host_of(url);
     if host.is_empty() {
         return Err("url host");
     }
-    let local = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1");
-    match scheme {
+    // Scheme and the localhost name are case-insensitive
+    // in URLs; the path is not touched.
+    let local = matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    );
+    match scheme.to_ascii_lowercase().as_str() {
         "https" => Ok(host),
         "http" if local => Ok(host),
         _ => Err("url scheme not allowed"),
@@ -527,7 +599,7 @@ fn plain_reason(reason: &str) -> &'static str {
 }
 
 fn display_text(cfg: &Config, text: &str, cap: usize) -> String {
-    let capped = truncate_chars(text.trim(), cap);
+    let capped = truncate_chars(&strip_controls(text.trim()), cap);
     let shown = if cfg.privacy == Privacy::Redacted {
         redact_text(&capped)
     } else {
@@ -832,8 +904,28 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Strip terminal control characters (ESC/ANSI sequences,
+/// BEL, backspace, DEL, C1 controls) from text that will
+/// be printed to the serial console or shown as the
+/// answer. A datacentre reply — or a prompt — must not be
+/// able to drive the user's terminal. Newline and tab
+/// survive; other controls become a space.
+pub fn strip_controls(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c == '\n' || c == '\t' {
+                c
+            } else if (c as u32) < 0x20 || (0x7f..0xa0).contains(&(c as u32)) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 fn clean_result(text: &str) -> String {
-    truncate_chars(text.trim(), MAX_RESULT_CHARS)
+    truncate_chars(strip_controls(text.trim()).trim(), MAX_RESULT_CHARS)
 }
 
 pub fn json_escape(text: &str) -> String {
@@ -857,22 +949,111 @@ pub fn json_escape(text: &str) -> String {
 /// postcode-like tokens. Prototype-grade, labelled as such
 /// in the docs — it is not a privacy guarantee.
 pub fn redact_text(text: &str) -> String {
-    let mut out = String::new();
-    for token in text.split_inclusive(|c: char| c.is_whitespace()) {
-        let trimmed = token.trim_end();
-        let suffix = &token[trimmed.len()..];
-        if trimmed.contains('@') && trimmed.contains('.') {
-            out.push_str("[email]");
-        } else if is_long_number(trimmed) {
-            out.push_str("[number]");
-        } else if is_postcode_like(trimmed) {
-            out.push_str("[postcode]");
-        } else {
-            out.push_str(trimmed);
+    // Token-window pass first: a UK phone number or
+    // postcode written with spaces ("07123 456789",
+    // "SY23 1BH") must not slip through token-by-token.
+    // Phone shape is deliberately narrow — starts 0 or
+    // +44, digit groups separated by single spaces, 10-13
+    // digits total — so ordinary number sequences in a
+    // question ("in 2026 there were 12345") survive.
+    let tokens: Vec<&str> = text.split(' ').collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        // Spaced postcode: outward + inward ("SY23 1BH").
+        if i + 1 < tokens.len()
+            && is_postcode_outward(tokens[i])
+            && is_postcode_inward(tokens[i + 1])
+        {
+            out.push("[postcode]".to_string());
+            i += 2;
+            continue;
         }
-        out.push_str(suffix);
+        // Spaced phone: consume digit groups while the
+        // running total stays phone-shaped.
+        if let Some(n) = spaced_phone_len(&tokens[i..]) {
+            out.push("[number]".to_string());
+            i += n;
+            continue;
+        }
+        out.push(redact_token(tokens[i]));
+        i += 1;
     }
-    out
+    out.join(" ")
+}
+
+fn redact_token(trimmed: &str) -> String {
+    if trimmed.contains('@') && trimmed.contains('.') {
+        "[email]".to_string()
+    } else if is_long_number(trimmed) {
+        "[number]".to_string()
+    } else if is_postcode_like(trimmed) {
+        "[postcode]".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_postcode_outward(token: &str) -> bool {
+    // 2-4 chars: letters then digit(s), optional letter
+    // (SY23, SW1A, M1). All-caps as written in addresses;
+    // a lowercase word+digit is too weak a signal.
+    let b = token.as_bytes();
+    (2..=4).contains(&b.len())
+        && b[0].is_ascii_uppercase()
+        && b.iter().any(|c| c.is_ascii_digit())
+        && b.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        && b[b.len() - 1] != b'0'
+        && token
+            .chars()
+            .take_while(|c| c.is_ascii_uppercase())
+            .count()
+            <= 2
+}
+
+fn is_postcode_inward(token: &str) -> bool {
+    // Digit + two uppercase letters (1BH), allowing
+    // trailing punctuation on the last token.
+    let t = token.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let b = t.as_bytes();
+    b.len() == 3
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_uppercase()
+        && b[2].is_ascii_uppercase()
+}
+
+/// Token count of a spaced UK phone number at the head
+/// of `tokens`, or None. First group starts with 0 or
+/// +44; groups are digits (first may carry the +);
+/// total digits 10..=13; at least two groups (a single
+/// group is is_long_number's job).
+fn spaced_phone_len(tokens: &[&str]) -> Option<usize> {
+    let first = tokens.first()?;
+    let first_digits = first.trim_start_matches('+');
+    if !(first.starts_with('0') || first.starts_with("+44"))
+        || first_digits.is_empty()
+        || !first_digits.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut digits = first_digits.len();
+    let mut n = 1usize;
+    while n < tokens.len() && n < 5 {
+        let t = tokens[n].trim_end_matches(|c: char| !c.is_alphanumeric());
+        if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit()) {
+            break;
+        }
+        digits += t.len();
+        n += 1;
+        if digits >= 10 {
+            break;
+        }
+    }
+    if n >= 2 && (10..=13).contains(&digits) {
+        Some(n)
+    } else {
+        None
+    }
 }
 
 fn is_long_number(token: &str) -> bool {
@@ -884,9 +1065,8 @@ fn is_long_number(token: &str) -> bool {
 }
 
 fn is_postcode_like(token: &str) -> bool {
-    // e.g. SY231BH / SY23 / 1BH halves are too weak alone;
-    // only the joined form is redacted (prototype regex
-    // also caught the spaced form; documented limit).
+    // Joined form only here (SY231BH); the spaced form
+    // (SY23 1BH) is the token-window pass above.
     let t: String = token.chars().filter(|c| c.is_alphanumeric()).collect();
     let b = t.as_bytes();
     (5..=7).contains(&b.len())
@@ -939,8 +1119,26 @@ pub fn build_payload(cfg: &Config, req: &Request) -> String {
 /// the usual escapes. Lenient by design: the endpoint is
 /// user-configured, shapes vary.
 pub fn json_string_field(text: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{}\":", key);
-    let i = text.find(&pat)?.saturating_add(pat.len());
+    // Bounded scan: a reply body is untrusted input; the
+    // answer field of a sane endpoint is near the front.
+    let mut end = text.len().min(MAX_RESPONSE_SCAN_BYTES);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let text = &text[..end];
+    let pat = format!("\"{}\"", key);
+    let mut from = 0usize;
+    let i = loop {
+        let at = text[from..].find(&pat)? + from + pat.len();
+        let after = text[at..].trim_start();
+        if let Some(rest) = after.strip_prefix(':') {
+            break text.len() - rest.len();
+        }
+        from = at;
+        if from >= text.len() {
+            return None;
+        }
+    };
     let rest = text.get(i..)?.trim_start();
     let rest = rest.strip_prefix('"')?;
     let chars: Vec<char> = rest.chars().collect();
@@ -998,10 +1196,33 @@ pub fn json_string_field(text: &str, key: &str) -> Option<String> {
 }
 
 /// Datacentre reply text from a response body: OpenAI-style
-/// `choices[0].message.content`, or a plain `answer` /
-/// `text` / `response` field. None = no usable text.
+/// `choices[0].message.content` (string, or the first text
+/// part of a content array), or a plain `answer` / `text`
+/// / `response` field. None = no usable text. An error
+/// body is never mined for an answer: `{"error": {...}}`
+/// with no choices is a failure, however answer-shaped
+/// its fields look — presenting an error message as the
+/// datacentre's answer would be fabrication.
 pub fn parse_response(body: &str) -> Option<String> {
-    for key in ["content", "answer", "text", "response"] {
+    if let Some(choices_at) = body.find("\"choices\"") {
+        let tail = &body[choices_at..];
+        if let Some(v) = json_string_field(tail, "content") {
+            if !v.trim().is_empty() {
+                return Some(v);
+            }
+        }
+        // Content-array form: [{"type":"text","text":"..."}]
+        if let Some(v) = json_string_field(tail, "text") {
+            if !v.trim().is_empty() {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    if body.contains("\"error\"") {
+        return None;
+    }
+    for key in ["answer", "text", "response"] {
         if let Some(v) = json_string_field(body, key) {
             if !v.trim().is_empty() {
                 return Some(v);
@@ -1169,6 +1390,24 @@ pub fn selftest() -> (usize, Vec<&'static str>) {
             .as_deref() == Some("Hi."));
     leg("parse-answer",
         parse_response("{\"answer\":\"Yo.\"}").as_deref() == Some("Yo."));
+    // Contract hardening: an error body is never an answer,
+    // garbage ports/fragments are refused, spaced phone /
+    // postcode redact, terminal controls are stripped.
+    leg("parse-error-not-answer",
+        parse_response("{\"error\":{\"message\":\"x\",\"content\":\"fake\"}}")
+            .is_none()
+            && parse_response("{\"error\":{\"text\":\"fake\"}}").is_none());
+    leg("url-port-fragment",
+        validate_url("https://example.com:abc/").is_err()
+            && validate_url("https://example.com:99999/").is_err()
+            && validate_url("https://example.com:8443/").is_ok()
+            && validate_url("https://example.com/v1#frag").is_err()
+            && validate_url("http://LOCALHOST:8080/mock").is_ok());
+    leg("redact-spaced",
+        redact_text("ring 07123 456789 or write SY23 1BH")
+            == "ring [number] or write [postcode]");
+    leg("strip-controls",
+        strip_controls("a\u{1b}[31mred\u{7}b") == "a [31mred b");
 
     (pass, fail)
 }

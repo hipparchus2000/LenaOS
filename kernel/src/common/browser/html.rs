@@ -1540,6 +1540,122 @@ pub fn set_attr(elem: &mut Element, name: &str, value: &str) {
     elem.attributes.push((String::from(name), String::from(value)));
 }
 
+/// Parent path of a DOM path ("" for a top-level element).
+pub fn parent_path(path: &str) -> Option<&str> {
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.rsplit_once('/').map(|(p, _)| p).unwrap_or(""))
+    }
+}
+
+/// If `path` is the first <summary> child of a <details>
+/// parent — the only summary that is the disclosure
+/// control (HTML spec; later summaries are ordinary
+/// content, and layout suppresses them while closed) —
+/// return the <details> path. Composer's Export /
+/// More-chords menus are this shape.
+pub fn details_for_summary(doc: &Document, path: &str) -> Option<String> {
+    let elem = element_at(doc, path)?;
+    if elem.tag != "summary" {
+        return None;
+    }
+    let parent = parent_path(path)?;
+    let details = element_at(doc, parent)?;
+    if details.tag != "details" {
+        return None;
+    }
+    // First summary child, by child index (paths index all
+    // child nodes, text included).
+    let first = details.children.iter().enumerate().find_map(|(i, c)| {
+        match c {
+            Node::Element(e) if e.tag == "summary" => Some(i),
+            _ => None,
+        }
+    })?;
+    let want = if parent.is_empty() {
+        alloc::format!("{}", first)
+    } else {
+        alloc::format!("{}/{}", parent, first)
+    };
+    if want == path {
+        Some(String::from(parent))
+    } else {
+        None
+    }
+}
+
+/// Set a <details> element's open state, honouring the
+/// exclusive-accordion `name` group: opening one named
+/// details closes every other open details with the same
+/// non-empty name in the document. Returns the paths
+/// whose state actually changed (the target first), so
+/// callers can fire `toggle` on each. No change = empty.
+pub fn set_details_open(
+    doc: &mut Document,
+    path: &str,
+    open: bool,
+) -> Vec<String> {
+    let mut changed: Vec<String> = Vec::new();
+    let name = match element_at(doc, path) {
+        Some(e) if e.tag == "details" => {
+            if e.get_attr("open").is_some() == open {
+                return changed;
+            }
+            e.get_attr("name").map(String::from)
+        }
+        _ => return changed,
+    };
+    if let Some(e) = element_at_mut(doc, path) {
+        if open {
+            set_attr(e, "open", "");
+        } else {
+            e.attributes.retain(|(k, _)| k != "open");
+        }
+    }
+    changed.push(String::from(path));
+    if open {
+        if let Some(name) = name.filter(|n| !n.is_empty()) {
+            // Collect same-name open details paths first;
+            // mutating while walking would invalidate them.
+            let mut others: Vec<String> = Vec::new();
+            fn walk(
+                e: &Element,
+                path: &str,
+                name: &str,
+                self_path: &str,
+                out: &mut Vec<String>,
+            ) {
+                if e.tag == "details"
+                    && path != self_path
+                    && e.get_attr("name") == Some(name)
+                    && e.get_attr("open").is_some()
+                {
+                    out.push(String::from(path));
+                }
+                for (i, c) in e.children.iter().enumerate() {
+                    if let Node::Element(ce) = c {
+                        let cp = if path.is_empty() {
+                            alloc::format!("{}", i)
+                        } else {
+                            alloc::format!("{}/{}", path, i)
+                        };
+                        walk(ce, &cp, name, self_path, out);
+                    }
+                }
+            }
+            walk(&doc.root, "", &name, path, &mut others);
+            for other in others {
+                if let Some(e) = element_at_mut(doc, &other) {
+                    e.attributes.retain(|(k, _)| k != "open");
+                    changed.push(other);
+                }
+            }
+        }
+    }
+    changed
+}
+
 /// All text under an element, recursively.
 pub fn text_content(elem: &Element) -> String {
     // Iterative pre-order walk: depth is parser-capped, but

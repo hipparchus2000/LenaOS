@@ -865,7 +865,7 @@ fn bring_up_aps_enabled() -> BringUpOutcome {
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
     {
-        log!("[smp] AP bring-up not implemented for this arch yet (aarch64: PSCI CPU_ON / Pi spin-table release is slice 2)");
+        log!("[smp] AP bring-up not implemented for this arch yet (aarch64: release planner is host/self-test verified; device-tree descriptors + AP entry stub + Pi verification still owed)");
         BringUpOutcome::UnsupportedArch
     }
     #[cfg(target_arch = "x86_64")]
@@ -1217,6 +1217,299 @@ pub fn dispatch_affinity(kind: u32, rows: usize, max_workers: usize,
         generation,
         cpus_mask,
     })
+}
+
+// ==================== aarch64 release planning ====================
+//
+// LENAOS-LINK: ced6c25c-1ec0-436b-973c-66cb11319387 component=smp-aarch64-release area=smp mirrored=no
+// Pure planner for releasing parked aarch64 secondaries,
+// either by PSCI CPU_ON (firmware conduit SMC/HVC) or by
+// the spin-table protocol (write the entry address to the
+// CPU's cpu-release-addr, barrier, SEV). This is the logic
+// half of docs/SMP-1.1.md slice-2 item 4: it validates CPU
+// descriptors as a device-tree parser will one day supply
+// them (reg = MPIDR affinity, enable-method, release
+// address) and produces the exact ordered step list a
+// future hardware slice executes. It touches no hardware,
+// claims no Pi result, and `bring_up_aps` on aarch64 still
+// returns UnsupportedArch until descriptors + an AP entry
+// stub exist and are verified in the Pi emulator / on a Pi.
+// Host-tested in tests/smp_backup_slice_c_host_test.rs;
+// the in-guest selftest re-checks the core cases.
+
+/// MPIDR_EL1 affinity fields: Aff0 [7:0], Aff1 [15:8],
+/// Aff2 [23:16], Aff3 [39:32]. MT (24) and U (30) are not
+/// affinity and must not reach a PSCI target_cpu or a
+/// duplicate check.
+pub const MPIDR_AFFINITY_MASK: u64 = 0x0000_00FF_00FF_FFFF;
+
+/// Affinity value from a raw MPIDR_EL1 read (what a device
+/// tree `reg` property carries, and what PSCI CPU_ON wants
+/// as target_cpu).
+pub fn mpidr_affinity(raw_mpidr: u64) -> u64 {
+    raw_mpidr & MPIDR_AFFINITY_MASK
+}
+
+/// PSCI CPU_ON function id, 64-bit calling convention
+/// (SMC64/HVC64). The 32-bit id 0x8400_0003 is never used:
+/// LenaOS aarch64 is EL1 AArch64 throughout.
+pub const PSCI_CPU_ON_64: u32 = 0xC400_0003;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsciConduit {
+    Smc,
+    Hvc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnableMethod {
+    /// Firmware PSCI; conduit from the DT psci node.
+    Psci(PsciConduit),
+    /// Spin-table: `release_addr` is this CPU's
+    /// cpu-release-addr, polled by the firmware stub.
+    SpinTable,
+    /// No enable-method / unknown string: never released.
+    Unknown,
+}
+
+/// One CPU as enumeration will describe it. `mpidr` is the
+/// affinity value (already masked; reserved bits are an
+/// error, not silently stripped, so a raw-MPIDR bug in the
+/// caller is caught here). `stack_top` is the AP stack the
+/// entry stub will use (0 for the boot CPU, which already
+/// has one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Aarch64CpuDesc {
+    pub mpidr: u64,
+    pub method: EnableMethod,
+    pub release_addr: u64,
+    pub stack_top: u64,
+}
+
+/// One executable step of a release plan, in order. The
+/// hardware slice performs these verbatim: a PSCI call, or
+/// for spin-table a release-address write followed by the
+/// barrier+SEV pair that makes the parked CPU observe it.
+/// Steps are serial per CPU (release one, wait for Online
+/// or timeout, then the next) exactly like x86 bring-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseStep {
+    PsciCpuOn {
+        cpu_index: usize,
+        conduit: PsciConduit,
+        function_id: u32,
+        target_mpidr: u64,
+        entry: u64,
+        /// Passed through to the AP entry; the CPU index,
+        /// so the AP knows its per-CPU slot without reading
+        /// MPIDR and searching the table.
+        context_id: u64,
+    },
+    SpinTableWrite {
+        cpu_index: usize,
+        release_addr: u64,
+        entry: u64,
+    },
+    /// DSB SY + SEV after a spin-table write.
+    BarrierSev { cpu_index: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Aarch64ReleasePlan {
+    /// CPUs in the descriptor list (including boot).
+    pub cpu_count: usize,
+    /// Index of the boot CPU (never released).
+    pub boot_index: usize,
+    /// APs the plan releases (cpu_count - 1).
+    pub ap_count: usize,
+    /// Ordered steps; spin-table CPUs take two slots.
+    pub steps: [Option<ReleaseStep>; 2 * MAX_CPUS],
+    pub step_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleasePlanError {
+    /// No descriptors at all.
+    Empty,
+    /// More than MAX_CPUS descriptors.
+    TooMany,
+    /// Entry address zero or not 4-byte aligned (AArch64
+    /// instructions are 4 bytes; a misaligned entry is a
+    /// caller bug, and PSCI would refuse it anyway).
+    BadEntry,
+    /// Boot MPIDR not in the descriptor list.
+    BootNotFound,
+    /// Two descriptors with the same MPIDR affinity.
+    DuplicateMpidr,
+    /// Reserved (non-affinity) bits set in a descriptor
+    /// MPIDR: the caller passed a raw MPIDR_EL1.
+    ReservedMpidrBits,
+    /// An AP with EnableMethod::Unknown.
+    UnknownMethod,
+    /// Spin-table AP with a zero, misaligned (not 8-byte)
+    /// or duplicated release address, or one equal to the
+    /// entry address (writing the entry over itself).
+    BadReleaseAddr,
+    /// AP stack top zero, not 16-byte aligned (AAPCS), or
+    /// shared with another AP.
+    BadStack,
+}
+
+/// Validate descriptors and build the release plan. Fails
+/// closed on the first defect: a half-valid plan that
+/// releases some APs into a bad stack/entry is worse than
+/// staying single-core, which is the current behaviour.
+pub fn plan_aarch64_release(
+    descs: &[Aarch64CpuDesc],
+    boot_mpidr: u64,
+    entry: u64,
+) -> Result<Aarch64ReleasePlan, ReleasePlanError> {
+    if descs.is_empty() {
+        return Err(ReleasePlanError::Empty);
+    }
+    if descs.len() > MAX_CPUS {
+        return Err(ReleasePlanError::TooMany);
+    }
+    if entry == 0 || entry % 4 != 0 {
+        return Err(ReleasePlanError::BadEntry);
+    }
+    let boot_aff = mpidr_affinity(boot_mpidr);
+    let mut boot_index = None;
+    for (i, d) in descs.iter().enumerate() {
+        if d.mpidr & !MPIDR_AFFINITY_MASK != 0 {
+            return Err(ReleasePlanError::ReservedMpidrBits);
+        }
+        if descs[..i].iter().any(|o| o.mpidr == d.mpidr) {
+            return Err(ReleasePlanError::DuplicateMpidr);
+        }
+        if d.mpidr == boot_aff {
+            boot_index = Some(i);
+        }
+    }
+    let boot_index = boot_index.ok_or(ReleasePlanError::BootNotFound)?;
+
+    let mut plan = Aarch64ReleasePlan {
+        cpu_count: descs.len(),
+        boot_index,
+        ap_count: descs.len() - 1,
+        steps: [None; 2 * MAX_CPUS],
+        step_count: 0,
+    };
+    for (i, d) in descs.iter().enumerate() {
+        if i == boot_index {
+            continue;
+        }
+        if d.stack_top == 0
+            || d.stack_top % 16 != 0
+            || descs[..i].iter().enumerate().any(|(j, o)| {
+                j != boot_index && o.stack_top == d.stack_top
+            })
+        {
+            return Err(ReleasePlanError::BadStack);
+        }
+        match d.method {
+            EnableMethod::Unknown => {
+                return Err(ReleasePlanError::UnknownMethod)
+            }
+            EnableMethod::Psci(conduit) => {
+                plan.steps[plan.step_count] = Some(ReleaseStep::PsciCpuOn {
+                    cpu_index: i,
+                    conduit,
+                    function_id: PSCI_CPU_ON_64,
+                    target_mpidr: d.mpidr,
+                    entry,
+                    context_id: i as u64,
+                });
+                plan.step_count += 1;
+            }
+            EnableMethod::SpinTable => {
+                if d.release_addr == 0
+                    || d.release_addr % 8 != 0
+                    || d.release_addr == entry
+                    || descs[..i].iter().any(|o| {
+                        o.method == EnableMethod::SpinTable
+                            && o.release_addr == d.release_addr
+                    })
+                {
+                    return Err(ReleasePlanError::BadReleaseAddr);
+                }
+                plan.steps[plan.step_count] =
+                    Some(ReleaseStep::SpinTableWrite {
+                        cpu_index: i,
+                        release_addr: d.release_addr,
+                        entry,
+                    });
+                plan.steps[plan.step_count + 1] =
+                    Some(ReleaseStep::BarrierSev { cpu_index: i });
+                plan.step_count += 2;
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// What a PSCI CPU_ON return code means for the release
+/// state machine. Codes per the PSCI specification:
+/// 0 SUCCESS, -1 NOT_SUPPORTED, -2 INVALID_PARAMETERS,
+/// -3 DENIED, -4 ALREADY_ON, -5 ON_PENDING,
+/// -6 INTERNAL_FAILURE, -7 NOT_PRESENT, -8 DISABLED,
+/// -9 INVALID_ADDRESS. Anything else is a firmware bug
+/// and is treated as failure, never as success.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsciOutcome {
+    /// CPU is starting; wait for it to mark Online.
+    Starting,
+    /// Already on (released earlier, or firmware kept it
+    /// running): wait for Online like Starting, but a
+    /// timeout means it is running something else, not
+    /// that the release failed to happen.
+    AlreadyOn,
+    /// A previous CPU_ON is still in flight; wait.
+    OnPending,
+    /// Permanent refusal for this CPU; mark Failed.
+    Failed,
+}
+
+pub fn psci_cpu_on_outcome(rc: i64) -> PsciOutcome {
+    match rc {
+        0 => PsciOutcome::Starting,
+        -4 => PsciOutcome::AlreadyOn,
+        -5 => PsciOutcome::OnPending,
+        _ => PsciOutcome::Failed,
+    }
+}
+
+/// Legal per-CPU state transitions for AP release. The
+/// boot CPU is installed Online and never transitions;
+/// an AP goes Parked/Enumerated -> Starting -> Online or
+/// Failed, and a Failed AP may be retried (Starting again)
+/// because a timeout can be a slow firmware stub, while
+/// an Online AP must never be re-released (a second
+/// CPU_ON / spin-table write to a running core is how
+/// memory corruption starts).
+pub fn can_transition(from: u32, to: u32) -> bool {
+    matches!(
+        (from, to),
+        (STATE_PARKED, STATE_STARTING)
+            | (STATE_ENUMERATED, STATE_STARTING)
+            | (STATE_FAILED, STATE_STARTING)
+            | (STATE_STARTING, STATE_ONLINE)
+            | (STATE_STARTING, STATE_FAILED)
+    )
+}
+
+/// State to record when the Online wait times out, given
+/// how the release was answered. AlreadyOn is the one
+/// case that is not Failed: the core is running, just not
+/// running our entry. It stays Starting — never Online
+/// (dispatch must not send it jobs it will never ack) and
+/// never Failed (that would invite a retry release into
+/// a live core; can_transition has no Starting->Starting).
+pub fn state_on_release_timeout(outcome: PsciOutcome) -> u32 {
+    match outcome {
+        PsciOutcome::AlreadyOn => STATE_STARTING,
+        _ => STATE_FAILED,
+    }
 }
 
 // ============================ dispatch interface ============================
@@ -1852,6 +2145,84 @@ pub fn selftest() {
     });
     check("per-cpu cache-line aligned",
         core::mem::align_of::<PerCpu>() >= 64);
+
+    // aarch64 release planner: quad-core spin-table plan,
+    // PSCI plan, and the fail-closed cases. Pure logic;
+    // no AP is released by this test.
+    check("aarch64 spin-table release plan", {
+        let descs = [
+            Aarch64CpuDesc { mpidr: 0, method: EnableMethod::SpinTable,
+                             release_addr: 0xD8, stack_top: 0 },
+            Aarch64CpuDesc { mpidr: 1, method: EnableMethod::SpinTable,
+                             release_addr: 0xE0, stack_top: 0x10_0000 },
+            Aarch64CpuDesc { mpidr: 2, method: EnableMethod::SpinTable,
+                             release_addr: 0xE8, stack_top: 0x11_0000 },
+            Aarch64CpuDesc { mpidr: 3, method: EnableMethod::SpinTable,
+                             release_addr: 0xF0, stack_top: 0x12_0000 },
+        ];
+        match plan_aarch64_release(&descs, 0, 0x80_0000) {
+            Ok(p) => p.boot_index == 0 && p.ap_count == 3
+                && p.step_count == 6
+                && p.steps[0] == Some(ReleaseStep::SpinTableWrite {
+                    cpu_index: 1, release_addr: 0xE0, entry: 0x80_0000 })
+                && p.steps[1] == Some(ReleaseStep::BarrierSev { cpu_index: 1 }),
+            Err(_) => false,
+        }
+    });
+    check("aarch64 psci release plan + return codes", {
+        let descs = [
+            Aarch64CpuDesc { mpidr: 0x100,
+                             method: EnableMethod::Psci(PsciConduit::Smc),
+                             release_addr: 0, stack_top: 0 },
+            Aarch64CpuDesc { mpidr: 0x101,
+                             method: EnableMethod::Psci(PsciConduit::Smc),
+                             release_addr: 0, stack_top: 0x10_0000 },
+        ];
+        // Raw boot MPIDR with U/MT bits set still matches.
+        let ok = match plan_aarch64_release(
+            &descs, 0x100 | (1 << 30) | (1 << 24), 0x80_0000)
+        {
+            Ok(p) => p.step_count == 1 && p.steps[0]
+                == Some(ReleaseStep::PsciCpuOn {
+                    cpu_index: 1, conduit: PsciConduit::Smc,
+                    function_id: PSCI_CPU_ON_64, target_mpidr: 0x101,
+                    entry: 0x80_0000, context_id: 1 }),
+            Err(_) => false,
+        };
+        ok && psci_cpu_on_outcome(0) == PsciOutcome::Starting
+            && psci_cpu_on_outcome(-4) == PsciOutcome::AlreadyOn
+            && psci_cpu_on_outcome(-9) == PsciOutcome::Failed
+            && state_on_release_timeout(PsciOutcome::AlreadyOn)
+                == STATE_STARTING
+    });
+    check("aarch64 release plan fails closed", {
+        let base = [
+            Aarch64CpuDesc { mpidr: 0, method: EnableMethod::SpinTable,
+                             release_addr: 0xD8, stack_top: 0 },
+            Aarch64CpuDesc { mpidr: 1, method: EnableMethod::SpinTable,
+                             release_addr: 0xE0, stack_top: 0x10_0000 },
+        ];
+        let mut dup = base;
+        dup[1].mpidr = 0;
+        let mut bad_rel = base;
+        bad_rel[1].release_addr = 0xE1;
+        let mut unknown = base;
+        unknown[1].method = EnableMethod::Unknown;
+        plan_aarch64_release(&[], 0, 0x80_0000)
+            == Err(ReleasePlanError::Empty)
+            && plan_aarch64_release(&base, 7, 0x80_0000)
+                == Err(ReleasePlanError::BootNotFound)
+            && plan_aarch64_release(&base, 0, 0x80_0002)
+                == Err(ReleasePlanError::BadEntry)
+            && plan_aarch64_release(&dup, 0, 0x80_0000)
+                == Err(ReleasePlanError::DuplicateMpidr)
+            && plan_aarch64_release(&bad_rel, 0, 0x80_0000)
+                == Err(ReleasePlanError::BadReleaseAddr)
+            && plan_aarch64_release(&unknown, 0, 0x80_0000)
+                == Err(ReleasePlanError::UnknownMethod)
+            && can_transition(STATE_PARKED, STATE_STARTING)
+            && !can_transition(STATE_ONLINE, STATE_STARTING)
+    });
 
     #[cfg(target_os = "none")]
     {

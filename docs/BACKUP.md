@@ -80,7 +80,31 @@ backup schedule off
   has one, else a second FAT32/exFAT drive (slice B:
   previously only the GPT partition mounted, so a
   second-drive backup silently landed in a `DATA`
-  directory on the boot disk).
+  directory on the boot disk). Master slice C closed the
+  remaining silent cases, via the pure planner in
+  `platform/backup_plan.rs` (GUID component
+  `backup-second-drive-plan`, mirrored=no): `--to /data/…`
+  with nothing mounted at `/data` is now refused instead
+  of landing in that boot-disk `DATA` directory with the
+  warning suppressed; a GPT data partition at `/data`
+  warns as same-disk (only a physically separate second
+  drive is reported off-disk, tracked by
+  `fs::boot_disk::data_origin`); destinations that are
+  system/settings/secret files, under `/linux`, or inside
+  a backed-up tree (`/HOME`, `/APPDATA`, …) are refused
+  rather than overwritten by the archive. Reading
+  (list/verify/restore) an archive under an unmounted
+  `/data` warns but still works, so archives written by
+  older builds are not stranded. Second-drive mount
+  eligibility/order (non-boot device, non-ESP, non-ext4,
+  ≥4096 sectors) is the same planner, wired into
+  `try_mount_second_drive_data` with mount-failure
+  fall-through to the next candidate. Restore selection
+  is planned before any write (caps, duplicate paths,
+  exact new/overwrite/unchanged/skipped counts; the
+  manifest is no longer counted as a restored file in
+  `--dry-run`). Host tests:
+  `tests/smp_backup_slice_c_host_test.rs`.
 - Restore cross-checks the manifest against the archive
   entries (every entry listed once, category/size/SHA-256
   matching, nothing unlisted or ghost-listed) before

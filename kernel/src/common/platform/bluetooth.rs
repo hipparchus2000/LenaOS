@@ -14,10 +14,15 @@
 //!   firmware loading + a BT UART driver; the H4 parser
 //!   here is ready for it, but that wiring does not exist
 //!   yet. The console PL011 is not stolen for it.
-//! - Pairing supports SSP "Just Works" / numeric comparison
-//!   auto-confirm and legacy PIN "0000" (typical speakers),
-//!   but only for a pairing this stack initiated: unsolicited
-//!   PIN/confirmation requests are declined, incoming ACL is
+//! - Pairing supports SSP "Just Works" auto-confirm and
+//!   legacy PIN "0000" for initiated audio pairing, and
+//!   (slice A) user-confirmed numeric comparison / passkey
+//!   entry via the `bt_wire::PairingPrompt` logic: a HID
+//!   pairing prompts (Settings status line + serial
+//!   `bluetooth pair-confirm|pair-reject|pair-passkey:NNNNNN`)
+//!   and no HCI reply is sent until the user decides or the
+//!   prompt expires. Unsolicited PIN/confirmation/passkey
+//!   requests are declined, incoming ACL is
 //!   accepted only from an already-paired device, the
 //!   controller is connectable but not discoverable, and a
 //!   connection that fails authentication or encryption is
@@ -57,6 +62,11 @@ pub fn fmt_addr(a: &BdAddr) -> String {
         s.push(HEX[(b & 0x0F) as usize] as char);
     }
     s
+}
+
+/// Monotonic milliseconds for pairing-prompt deadlines.
+fn now_ms() -> u64 {
+    crate::drivers::timer::ticks()
 }
 
 pub fn parse_addr(s: &str) -> Option<BdAddr> {
@@ -1290,6 +1300,10 @@ pub struct Device {
     pub handle: Option<u16>,
     pub link_key: Option<[u8; 16]>,
     pub has_audio_sink: bool,
+    /// IO capability from the peer's IO Capability
+    /// Response, if seen. HID numeric comparison prompts
+    /// only with this evidence of a MITM model (slice A).
+    pub remote_io_cap: Option<u8>,
 }
 
 impl Device {
@@ -1339,6 +1353,8 @@ pub struct BtStack {
     encoder: Option<super::sbc::SbcEncoder>,
     pub packets_sent: u64,
     pub frames_sent: u64,
+    /// Pending user pairing prompt (slice A), if any.
+    pub pairing: super::bt_wire::PairingPrompt,
 }
 
 impl BtStack {
@@ -1360,6 +1376,7 @@ impl BtStack {
             encoder: None,
             packets_sent: 0,
             frames_sent: 0,
+            pairing: super::bt_wire::PairingPrompt::new(),
         }
     }
 
@@ -1403,6 +1420,7 @@ impl BtStack {
             handle: None,
             link_key: None,
             has_audio_sink: false,
+            remote_io_cap: None,
         });
         let n = self.devices.len();
         Some(&mut self.devices[n - 1])
@@ -1429,6 +1447,154 @@ impl BtStack {
         self.known(addr)
             .map(|d| d.state == DeviceState::Pairing)
             .unwrap_or(false)
+    }
+
+    /// The prompt line Settings/serial show while a pairing
+    /// decision is owed. The six digits are the point of
+    /// numeric comparison, so they are in the line; a
+    /// passkey being typed is not echoed, only its length.
+    pub fn pairing_prompt_line(&self) -> Option<String> {
+        let view = self.pairing.view()?;
+        let name = String::from_utf8_lossy(view.name_bytes());
+        let name = if name.is_empty() { "(unnamed)".into() } else { name.into_owned() };
+        Some(match view.value_digits() {
+            Some(digits) => format!(
+                "PAIRING: {} {} shows {} - check the same digits there, then 'bluetooth pair-confirm' or 'bluetooth pair-reject'",
+                name,
+                fmt_addr(&view.addr),
+                String::from_utf8_lossy(&digits)
+            ),
+            None => format!(
+                "PAIRING: type the 6-digit passkey shown on {} {} via 'bluetooth pair-passkey:NNNNNN' ({} entered) or 'bluetooth pair-reject'",
+                name,
+                fmt_addr(&view.addr),
+                view.entered_len
+            ),
+        })
+    }
+
+    /// Execute a pairing-prompt action: show it, or send
+    /// the HCI reply it names. ShowPrompt sends nothing —
+    /// the controller waits for the user.
+    fn apply_pairing_action(
+        &mut self,
+        t: &mut dyn Transport,
+        action: super::bt_wire::PairingAction,
+    ) {
+        use super::bt_wire::PairingAction as A;
+        match action {
+            A::None => {}
+            A::ShowPrompt(_) => {
+                if let Some(line) = self.pairing_prompt_line() {
+                    println!("[bt] {}", line);
+                    self.status = line;
+                }
+            }
+            A::Confirm { addr } => {
+                let _ = t.send_command(&hci_command(HCI_CMD_USER_CONFIRMATION_REPLY, &addr));
+                self.status = format!("pairing confirmed for {}", fmt_addr(&addr));
+                println!("[bt] user confirmed pairing {}", fmt_addr(&addr));
+            }
+            A::SubmitPasskey { addr, value } => {
+                let mut p = addr.to_vec();
+                p.extend_from_slice(&value.to_le_bytes());
+                let _ = t.send_command(&hci_command(HCI_CMD_USER_PASSKEY_REPLY, &p));
+                self.status = format!("passkey submitted for {}", fmt_addr(&addr));
+                println!("[bt] user passkey submitted for {}", fmt_addr(&addr));
+            }
+            A::RefuseConfirmation { addr, reason } => {
+                let _ = t.send_command(&hci_command(
+                    HCI_CMD_USER_CONFIRMATION_NEG_REPLY,
+                    &addr,
+                ));
+                self.status =
+                    format!("pairing refused for {} ({:?})", fmt_addr(&addr), reason);
+                println!("[bt] pairing confirmation refused {} {:?}", fmt_addr(&addr), reason);
+            }
+            A::RefusePasskey { addr, reason } => {
+                let _ = t.send_command(&hci_command(
+                    HCI_CMD_USER_PASSKEY_NEG_REPLY,
+                    &addr,
+                ));
+                self.status =
+                    format!("passkey pairing refused for {} ({:?})", fmt_addr(&addr), reason);
+                println!("[bt] passkey pairing refused {} {:?}", fmt_addr(&addr), reason);
+            }
+        }
+    }
+
+    /// User pressed confirm on the prompt they were shown.
+    pub fn pairing_user_confirm(
+        &mut self,
+        t: &mut dyn Transport,
+    ) -> Result<String, &'static str> {
+        let view = self.pairing.view().ok_or("bt: no pairing prompt pending")?;
+        let action = self.pairing.user_confirm(view.id, now_ms());
+        if action == super::bt_wire::PairingAction::None {
+            return Err("bt: prompt is not a numeric-comparison prompt");
+        }
+        self.apply_pairing_action(t, action);
+        // Collect SSP-complete / link-key / auth-complete
+        // so the device state is settled when this returns.
+        self.pump(t, 1500);
+        Ok(self.status.clone())
+    }
+
+    pub fn pairing_user_reject(
+        &mut self,
+        t: &mut dyn Transport,
+    ) -> Result<String, &'static str> {
+        let view = self.pairing.view().ok_or("bt: no pairing prompt pending")?;
+        let action = self.pairing.user_reject(view.id, now_ms());
+        if action == super::bt_wire::PairingAction::None {
+            return Err("bt: pairing prompt already gone");
+        }
+        self.apply_pairing_action(t, action);
+        self.pump(t, 1000);
+        Ok(self.status.clone())
+    }
+
+    /// User typed a whole passkey (serial/Settings field).
+    /// Exactly six ASCII digits, validated before the
+    /// prompt is touched, then fed through the same digit
+    /// logic a keypad UI would use.
+    pub fn pairing_user_passkey(
+        &mut self,
+        t: &mut dyn Transport,
+        digits: &str,
+    ) -> Result<String, &'static str> {
+        let bytes = digits.as_bytes();
+        if bytes.len() != 6 || !bytes.iter().all(|b| b.is_ascii_digit()) {
+            return Err("bt: passkey must be exactly 6 digits");
+        }
+        let view = self.pairing.view().ok_or("bt: no pairing prompt pending")?;
+        // Start from a clean entry whatever a keypad left.
+        while self.pairing.view().map(|v| v.entered_len).unwrap_or(0) > 0 {
+            if self.pairing.user_backspace(view.id, now_ms()).is_none() {
+                break;
+            }
+        }
+        for &b in bytes {
+            if self.pairing.user_digit(view.id, b - b'0', now_ms()).is_none() {
+                return Err("bt: passkey entry refused (prompt expired or wrong kind)");
+            }
+        }
+        let action = self.pairing.user_submit_passkey(view.id, now_ms());
+        if action == super::bt_wire::PairingAction::None {
+            return Err("bt: passkey submit refused");
+        }
+        self.apply_pairing_action(t, action);
+        self.pump(t, 1500);
+        Ok(self.status.clone())
+    }
+
+    /// Expire the prompt if its deadline passed, sending
+    /// the HCI negative reply. Called from pump/connect
+    /// waits and snapshot polls, so expiry does not depend
+    /// on the user looking at the right screen.
+    pub fn pairing_tick(&mut self, t: &mut dyn Transport) {
+        let action = self.pairing.tick(now_ms());
+        self.apply_pairing_action(t, action);
     }
 
     /// Send an HCI command and wait for its Command Complete
@@ -1530,6 +1696,7 @@ impl BtStack {
                     }
                 }
                 if let Some(addr) = gone {
+                    self.pairing.cancel(&addr);
                     self.channels.retain(|c| c.addr != addr);
                     if self.stream_addr == Some(addr) {
                         self.streaming = false;
@@ -1547,6 +1714,31 @@ impl BtStack {
                         if d.handle == Some(handle) {
                             d.state = DeviceState::Paired;
                         }
+                    }
+                } else {
+                    // Async pairing path (prompt answered
+                    // outside connect): an unauthenticated
+                    // ACL must not linger usable. Drop it.
+                    // The blocking connect loop intercepts
+                    // its own AuthComplete before here.
+                    let mut gone = None;
+                    for d in self.devices.iter_mut() {
+                        if d.handle == Some(handle) {
+                            d.handle = None;
+                            d.state = if d.link_key.is_some() {
+                                DeviceState::Paired
+                            } else {
+                                DeviceState::Failed
+                            };
+                            gone = Some(d.addr);
+                        }
+                    }
+                    if let Some(addr) = gone {
+                        self.pairing.cancel(&addr);
+                        self.channels.retain(|c| c.addr != addr);
+                        let mut p = handle.to_le_bytes().to_vec();
+                        p.push(0x13);
+                        let _ = t.send_command(&hci_command(HCI_CMD_DISCONNECT, &p));
                     }
                 }
             }
@@ -1645,18 +1837,28 @@ impl BtStack {
                 if self.is_hid(&addr) {
                     // Never auto-confirm a HID pairing: the
                     // numeric value must be compared by the
-                    // user, and that confirmation UI does not
-                    // exist yet — fail closed rather than
-                    // pair a possible impersonator.
-                    println!(
-                        "[bt] HID numeric comparison {} for {} — declined (user confirmation UI not yet wired; refusing auto-confirm)",
+                    // user (slice A prompt logic). No HCI
+                    // reply until they confirm/reject or the
+                    // prompt expires; without MITM evidence
+                    // (remote IO capability) it is refused.
+                    let remote = self
+                        .known(&addr)
+                        .and_then(|d| d.remote_io_cap)
+                        .and_then(super::bt_wire::IoCap::from_hci);
+                    let name = self
+                        .known(&addr)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_default();
+                    let action = self.pairing.request_confirmation(
+                        addr,
+                        super::bt_wire::DeviceKind::Hid,
+                        remote,
+                        self.pairing_initiated(&addr),
                         value,
-                        fmt_addr(&addr)
+                        name.as_bytes(),
+                        now_ms(),
                     );
-                    let _ = t.send_command(&hci_command(
-                        HCI_CMD_USER_CONFIRMATION_NEG_REPLY,
-                        &addr,
-                    ));
+                    self.apply_pairing_action(t, action);
                 } else if self.pairing_initiated(&addr) {
                     println!(
                         "[bt] numeric comparison {} for {} (auto-confirm, Just Works, initiated pairing)",
@@ -1673,18 +1875,40 @@ impl BtStack {
                 }
             }
             BtEvent::UserPasskeyRequest { addr } => {
-                println!("[bt] passkey entry requested by {} — not supported yet", fmt_addr(&addr));
-                let _ = t.send_command(&hci_command(
-                    HCI_CMD_USER_PASSKEY_NEG_REPLY,
-                    &addr,
-                ));
+                // Slice A: prompt for the passkey the peer
+                // displays, for a pairing we initiated;
+                // unsolicited requests are refused inside
+                // the prompt logic.
+                let name = self
+                    .known(&addr)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_default();
+                let initiated = self.pairing_initiated(&addr);
+                let action = self.pairing.request_passkey(
+                    addr,
+                    initiated,
+                    name.as_bytes(),
+                    now_ms(),
+                );
+                self.apply_pairing_action(t, action);
             }
             BtEvent::SimplePairingComplete { status, addr } => {
                 println!("[bt] SSP complete {} status {}", fmt_addr(&addr), status);
+                // Pairing resolved either way: a prompt for
+                // this device is moot and must not linger
+                // to be confirmed against a later pairing.
+                self.pairing.cancel(&addr);
                 if status == 0 {
                     if let Some(d) = self.devices.iter_mut().find(|d| d.addr == addr) {
                         d.state = DeviceState::Paired;
                     }
+                }
+            }
+            BtEvent::IoCapabilityResponse { addr, capability } => {
+                // Evidence for the HID MITM decision when a
+                // confirmation request follows (slice A).
+                if let Some(d) = self.devices.iter_mut().find(|d| d.addr == addr) {
+                    d.remote_io_cap = Some(capability);
                 }
             }
             BtEvent::ConnectionRequest { addr, link_type, .. } => {
@@ -1730,6 +1954,7 @@ impl BtStack {
                     }
                 }
                 None => {
+                    self.pairing_tick(t);
                     waited = waited.saturating_add(100);
                     if waited >= timeout_ms {
                         break;
@@ -1853,7 +2078,29 @@ impl BtStack {
         }
         if let Some(d) = self.known(&addr) {
             if let Some(h) = d.handle {
-                return Ok(h);
+                if d.state != DeviceState::Pairing {
+                    return Ok(h);
+                }
+                // ACL up, pairing still in flight (slice A
+                // prompt flow): collect what has arrived,
+                // then either the pairing settled or the
+                // user still owes a decision. Never start a
+                // second connection/auth over the first.
+                self.pump(t, 2000);
+                if self.pairing.is_pending_for(&addr) {
+                    return Err("bt: pairing prompt pending - confirm or reject it, then connect again");
+                }
+                match self.known(&addr) {
+                    Some(d) if d.handle == Some(h)
+                        && d.state != DeviceState::Pairing =>
+                    {
+                        return Ok(h);
+                    }
+                    Some(d) if d.handle.is_some() => {
+                        return Err("bt: pairing still in progress");
+                    }
+                    _ => {}
+                }
             }
         }
         match self.device_mut(&addr) {
@@ -1922,10 +2169,22 @@ impl BtStack {
                         authed = status == 0;
                         break;
                     }
-                    Ok(ev) => self.handle_event(t, ev),
+                    Ok(ev) => {
+                        self.handle_event(t, ev);
+                        if self.pairing.is_pending_for(&addr) {
+                            // The user must decide, and they
+                            // cannot while connect blocks the
+                            // main loop: return with the ACL
+                            // and prompt intact. pair-confirm
+                            // / pair-passkey pumps completion;
+                            // connect again afterwards.
+                            return Err("bt: pairing prompt pending - confirm or reject it, then connect again");
+                        }
+                    }
                     Err(_) => {}
                 },
                 None => {
+                    self.pairing_tick(t);
                     waited = waited.saturating_add(500);
                     if waited > 15000 {
                         break;
@@ -2533,6 +2792,12 @@ impl BtStack {
     }
 
     pub fn status_line(&self, present: bool) -> String {
+        // A pending pairing decision outranks routine
+        // status: Settings truncates this line, and the
+        // digits the user must compare are at its start.
+        if let Some(line) = self.pairing_prompt_line() {
+            return line;
+        }
         format!(
             "controller={} local={} devices={} streaming={} packets={} status={}",
             if present { "present" } else { "absent" },
@@ -2584,6 +2849,10 @@ pub struct FakePeer {
     // (remote_cid, local_cid, psm, is_media) per channel, so
     // the fixture works whatever order channels open in.
     chans: Vec<(u16, u16, u16, bool)>,
+    /// HCI opcodes sent to the fake controller, in order
+    /// (pairing-prompt selftest asserts no reply is sent
+    /// before the user decides).
+    pub sent_opcodes: Vec<u16>,
 }
 
 impl FakePeer {
@@ -2597,6 +2866,7 @@ impl FakePeer {
             next_remote_cid: 0x0050,
             peer_addr: [0x66, 0x55, 0x44, 0x33, 0x22, 0x11],
             chans: Vec::new(),
+            sent_opcodes: Vec::new(),
         }
     }
     fn event(&mut self, code: u8, params: &[u8]) {
@@ -2632,6 +2902,7 @@ impl Transport for FakePeer {
             return Err("fake: bad command");
         }
         let opcode = u16::from_le_bytes([h4[1], h4[2]]);
+        self.sent_opcodes.push(opcode);
         match opcode {
             super::HCI_CMD_READ_BD_ADDR => {
                 self.cmd_complete(opcode, &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06])
@@ -3032,6 +3303,97 @@ pub fn selftest() -> (u32, u32) {
     check(&mut pass, &mut fail, "fake suspend", stack.suspend(&mut peer, addr).is_ok());
     check(&mut pass, &mut fail, "fake disconnect", stack.disconnect(&mut peer, addr).is_ok());
 
+    // HID pairing prompt (slice A): no HCI reply before
+    // the user decides; confirm/reject/passkey each send
+    // exactly their reply; unsolicited HID is refused.
+    {
+        let kb: BdAddr = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let mut peer = FakePeer::new();
+        let mut stack = BtStack::new();
+        if let Some(d) = stack.device_mut(&kb) {
+            d.name = String::from("Keyboard");
+            d.class = 0x002540; // peripheral / keyboard
+            d.state = DeviceState::Pairing;
+        }
+        stack.handle_event(&mut peer, BtEvent::IoCapabilityResponse {
+            addr: kb, capability: 0x04, // KeyboardDisplay
+        });
+        stack.handle_event(&mut peer, BtEvent::UserConfirmationRequest {
+            addr: kb, value: 42,
+        });
+        check(&mut pass, &mut fail, "hid prompt pending, no reply yet",
+            stack.pairing.view().is_some()
+                && !peer.sent_opcodes.contains(&HCI_CMD_USER_CONFIRMATION_REPLY)
+                && !peer.sent_opcodes.contains(&HCI_CMD_USER_CONFIRMATION_NEG_REPLY));
+        check(&mut pass, &mut fail, "hid prompt line shows digits",
+            stack.pairing_prompt_line()
+                .map(|l| l.contains("000042"))
+                .unwrap_or(false));
+        check(&mut pass, &mut fail, "hid prompt confirm sends reply",
+            stack.pairing_user_confirm(&mut peer).is_ok()
+                && peer.sent_opcodes.contains(&HCI_CMD_USER_CONFIRMATION_REPLY)
+                && stack.pairing.view().is_none());
+        // Reject path.
+        stack.handle_event(&mut peer, BtEvent::UserConfirmationRequest {
+            addr: kb, value: 424242,
+        });
+        check(&mut pass, &mut fail, "hid prompt reject sends negative",
+            stack.pairing_user_reject(&mut peer).is_ok()
+                && peer.sent_opcodes.contains(&HCI_CMD_USER_CONFIRMATION_NEG_REPLY));
+        // Passkey path: bad form refused without touching
+        // the prompt, six digits submit.
+        stack.handle_event(&mut peer, BtEvent::UserPasskeyRequest { addr: kb });
+        check(&mut pass, &mut fail, "passkey bad form refused, prompt kept",
+            stack.pairing_user_passkey(&mut peer, "12345").is_err()
+                && stack.pairing.view().is_some());
+        check(&mut pass, &mut fail, "passkey submit sends reply",
+            stack.pairing_user_passkey(&mut peer, "012345").is_ok()
+                && peer.sent_opcodes.contains(&HCI_CMD_USER_PASSKEY_REPLY)
+                && stack.pairing.view().is_none());
+        // Unsolicited HID confirmation: immediate negative,
+        // no prompt (device no longer in Pairing state).
+        if let Some(d) = stack.device_mut(&kb) {
+            d.state = DeviceState::Discovered;
+        }
+        let neg_before = peer.sent_opcodes.iter()
+            .filter(|&&op| op == HCI_CMD_USER_CONFIRMATION_NEG_REPLY).count();
+        stack.handle_event(&mut peer, BtEvent::UserConfirmationRequest {
+            addr: kb, value: 111111,
+        });
+        let neg_after = peer.sent_opcodes.iter()
+            .filter(|&&op| op == HCI_CMD_USER_CONFIRMATION_NEG_REPLY).count();
+        check(&mut pass, &mut fail, "unsolicited hid refused, no prompt",
+            neg_after == neg_before + 1 && stack.pairing.view().is_none());
+    }
+
+    // Connect -> prompt -> confirm -> reconnect, against
+    // the fake peer as a HID keyboard: connect must return
+    // with the prompt pending (not block on the user, not
+    // drop the ACL), confirm pumps completion to Paired,
+    // and a second connect settles on the same handle.
+    {
+        let mut peer = FakePeer::new();
+        let mut stack = BtStack::new();
+        let addr = peer.peer_addr;
+        check(&mut pass, &mut fail, "hid fake init", stack.init(&mut peer).is_ok());
+        if let Some(d) = stack.device_mut(&addr) {
+            d.name = String::from("Keyboard");
+            d.class = 0x002540;
+            d.remote_io_cap = Some(0x04); // KeyboardDisplay
+        }
+        let first = stack.connect(&mut peer, addr);
+        check(&mut pass, &mut fail, "hid connect returns prompt pending",
+            first == Err("bt: pairing prompt pending - confirm or reject it, then connect again")
+                && stack.pairing.view().is_some());
+        check(&mut pass, &mut fail, "hid confirm pumps to paired",
+            stack.pairing_user_confirm(&mut peer).is_ok()
+                && stack.devices.first()
+                    .map(|d| d.link_key.is_some() && d.state == DeviceState::Paired)
+                    .unwrap_or(false));
+        check(&mut pass, &mut fail, "hid reconnect settles on handle",
+            stack.connect(&mut peer, addr).is_ok());
+    }
+
     println!("[bluetooth] selftest {} pass {} fail", pass, fail);
     (pass, fail)
 }
@@ -3226,6 +3588,11 @@ pub fn action(action: &str, addr: Option<BdAddr>) -> String {
                     stack.disconnect(&mut t, addr)?;
                     Ok(String::from("disconnected"))
                 }
+                "pair-confirm" => stack.pairing_user_confirm(&mut t),
+                "pair-reject" => stack.pairing_user_reject(&mut t),
+                _ if action.starts_with("pair-passkey:") => {
+                    stack.pairing_user_passkey(&mut t, &action["pair-passkey:".len()..])
+                }
                 _ => Err("bt: unknown action"),
             }
         })();
@@ -3245,8 +3612,12 @@ pub fn action(action: &str, addr: Option<BdAddr>) -> String {
 
 /// Snapshot for Settings UI: (present, status, device lines).
 pub fn snapshot() -> (bool, String, Vec<String>) {
-    let present = UsbTransport.present();
+    let mut t = UsbTransport;
+    let present = t.present();
     with_stack(|stack| {
+        // Settings polls this: an expired prompt refuses
+        // itself here even if nothing else is pumping.
+        stack.pairing_tick(&mut t);
         (
             present,
             stack.status_line(present),

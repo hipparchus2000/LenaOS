@@ -19,6 +19,10 @@
 //!   8-byte boot report the existing HID parser consumes —
 //!   so a Bluetooth keyboard reaches the same input path
 //!   as a USB one. HIDP was entirely absent.
+//! - Pairing prompt UI logic (slice A): numeric-comparison
+//!   and passkey-entry prompts with generation ids, expiry,
+//!   one-at-a-time and rejection cooldown, so HID pairing
+//!   no longer has to fail closed for lack of a prompt.
 //! - A2DP media *receive* framing: RTP header parse, SBC
 //!   payload header, and splitting/validating the SBC
 //!   frames inside (all channel modes incl. joint/dual,
@@ -902,6 +906,524 @@ pub fn is_hid_class(class: u32) -> bool {
     (class >> 8) & 0x1F == 0x05
 }
 
+
+// ============================ pairing prompt UI logic ===========================
+//
+// Slice A (23 Dec 2026, mirrored=no): the user-confirmation
+// layer slice D left missing, which is why HID pairing had
+// to fail closed. This is the pure logic a Settings/serial
+// prompt drives; `super::bluetooth` translates the returned
+// actions into HCI replies and renders the view. Rules that
+// matter, all enforced here rather than in the renderer:
+//
+// - One prompt at a time. A second device asking while a
+//   prompt is up is refused (Busy), never queued: a queued
+//   attacker prompt surfacing after the real one is exactly
+//   how a user confirms the wrong device.
+// - Every prompt carries a generation id. A stale click
+//   (prompt timed out, a new prompt replaced it) cannot
+//   confirm the new device: user actions must name the id
+//   they saw.
+// - A prompt expires. Confirming at/after the deadline is
+//   a timeout refusal, not a late yes; the HCI negative
+//   reply is returned for the caller to send.
+// - HID numeric comparison requires evidence of a
+//   MITM-capable remote IO capability. A confirmation
+//   request alone proves nothing (Just Works generates one
+//   too), so unknown/NoInputNoOutput HID remotes are
+//   refused. A passkey-entry request is MITM by
+//   construction (the remote displays a passkey we type),
+//   so it needs only an initiated pairing.
+// - Repeated user rejections/timeouts from one address
+//   cool down: after PAIRING_MAX_FAILURES the address
+//   cannot prompt again for PAIRING_COOLDOWN_MS, so a
+//   pairing loop cannot wear the user down.
+// - Device names are air-supplied: capped, control and
+//   non-ASCII bytes shown as '?', never raw to the UI/log.
+//
+// LENAOS-LINK: 35b5b943-2310-4237-b8f1-fa383b39c74d component=bt-pairing-prompt area=bt-wire mirrored=no
+
+/// How long a prompt waits for the user before it is
+/// refused as a timeout: long enough to compare six
+/// digits on another device, short enough that a pairing
+/// window does not sit open unattended.
+pub const PAIRING_PROMPT_TIMEOUT_MS: u64 = 25_000;
+/// SSP numeric-comparison / passkey values are six digits.
+pub const PAIRING_MAX_VALUE: u32 = 999_999;
+pub const PAIRING_NAME_CAP: usize = 32;
+/// Rejections/timeouts from one address before cooldown.
+pub const PAIRING_MAX_FAILURES: u8 = 3;
+pub const PAIRING_COOLDOWN_MS: u64 = 60_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingPromptKind {
+    /// Show `value` (six digits); user checks the same
+    /// digits are on the other device, then confirms.
+    NumericComparison { value: u32 },
+    /// User types the six digits the other device shows.
+    PasskeyEntry,
+}
+
+/// What the UI renders for the pending prompt. Copyable,
+/// fixed-size, no alloc: the renderer cannot accidentally
+/// hold a reference the state machine has moved past.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairingPromptView {
+    pub id: u32,
+    pub addr: [u8; 6],
+    pub kind: PairingPromptKind,
+    pub name: [u8; PAIRING_NAME_CAP],
+    pub name_len: usize,
+    pub deadline_ms: u64,
+    /// Passkey digits entered so far (0..=6); the digits
+    /// themselves are not exposed back to the renderer
+    /// beyond a count, so a screenshot/log of the prompt
+    /// does not leak the passkey being typed.
+    pub entered_len: u8,
+}
+
+impl PairingPromptView {
+    pub fn name_bytes(&self) -> &[u8] {
+        &self.name[..self.name_len.min(PAIRING_NAME_CAP)]
+    }
+    /// Six ASCII digits, zero-padded, for numeric
+    /// comparison; None for passkey entry.
+    pub fn value_digits(&self) -> Option<[u8; 6]> {
+        match self.kind {
+            PairingPromptKind::NumericComparison { value } => {
+                let mut out = [b'0'; 6];
+                let mut v = value.min(PAIRING_MAX_VALUE);
+                let mut i = 6;
+                while i > 0 {
+                    i -= 1;
+                    out[i] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                }
+                Some(out)
+            }
+            PairingPromptKind::PasskeyEntry => None,
+        }
+    }
+    pub fn remaining_ms(&self, now_ms: u64) -> u64 {
+        self.deadline_ms.saturating_sub(now_ms)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingRefusal {
+    Unsolicited,
+    /// HID pairing with no MITM-protected model available.
+    NoMitm,
+    /// Another prompt is already up.
+    Busy,
+    /// Too many recent rejections/timeouts from this addr.
+    Cooldown,
+    /// Value outside the six-digit SSP range.
+    BadValue,
+    UserRejected,
+    TimedOut,
+}
+
+/// What the caller must do next. `Refuse*` variants mean
+/// send the matching HCI negative reply for `addr`;
+/// `ShowPrompt` means no HCI reply yet — the controller
+/// waits while the user decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingAction {
+    None,
+    ShowPrompt(PairingPromptView),
+    Confirm { addr: [u8; 6] },
+    SubmitPasskey { addr: [u8; 6], value: u32 },
+    RefuseConfirmation { addr: [u8; 6], reason: PairingRefusal },
+    RefusePasskey { addr: [u8; 6], reason: PairingRefusal },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingPrompt {
+    id: u32,
+    addr: [u8; 6],
+    kind: PairingPromptKind,
+    name: [u8; PAIRING_NAME_CAP],
+    name_len: usize,
+    deadline_ms: u64,
+    entered: [u8; 6],
+    entered_len: u8,
+}
+
+impl PendingPrompt {
+    fn view(&self) -> PairingPromptView {
+        PairingPromptView {
+            id: self.id,
+            addr: self.addr,
+            kind: self.kind,
+            name: self.name,
+            name_len: self.name_len,
+            deadline_ms: self.deadline_ms,
+            entered_len: self.entered_len,
+        }
+    }
+    fn refuse(&self, reason: PairingRefusal) -> PairingAction {
+        match self.kind {
+            PairingPromptKind::NumericComparison { .. } => {
+                PairingAction::RefuseConfirmation { addr: self.addr, reason }
+            }
+            PairingPromptKind::PasskeyEntry => {
+                PairingAction::RefusePasskey { addr: self.addr, reason }
+            }
+        }
+    }
+}
+
+fn sanitize_prompt_name(raw: &[u8]) -> ([u8; PAIRING_NAME_CAP], usize) {
+    let mut name = [0u8; PAIRING_NAME_CAP];
+    let mut n = 0usize;
+    for &b in raw {
+        if b == 0 || n >= PAIRING_NAME_CAP {
+            break;
+        }
+        name[n] = if (0x20..0x7F).contains(&b) { b } else { b'?' };
+        n += 1;
+    }
+    (name, n)
+}
+
+/// The single pending pairing prompt plus its anti-spam
+/// bookkeeping. Pure: caller supplies `now_ms` (monotonic)
+/// and executes the returned action.
+pub struct PairingPrompt {
+    pending: Option<PendingPrompt>,
+    next_id: u32,
+    failure_addr: Option<[u8; 6]>,
+    failures: u8,
+    cooldown_until_ms: u64,
+}
+
+impl Default for PairingPrompt {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PairingPrompt {
+    pub const fn new() -> Self {
+        PairingPrompt {
+            pending: None,
+            next_id: 1,
+            failure_addr: None,
+            failures: 0,
+            cooldown_until_ms: 0,
+        }
+    }
+
+    pub fn view(&self) -> Option<PairingPromptView> {
+        self.pending.as_ref().map(|p| p.view())
+    }
+
+    pub fn is_pending_for(&self, addr: &[u8; 6]) -> bool {
+        self.pending.as_ref().map(|p| &p.addr == addr).unwrap_or(false)
+    }
+
+    fn cooling_down(&mut self, addr: &[u8; 6], now_ms: u64) -> bool {
+        if self.failure_addr.as_ref() != Some(addr)
+            || self.failures < PAIRING_MAX_FAILURES
+        {
+            return false;
+        }
+        if now_ms >= self.cooldown_until_ms {
+            // Cooldown served: the address starts clean.
+            self.failures = 0;
+            self.failure_addr = None;
+            false
+        } else {
+            true
+        }
+    }
+
+    fn record_failure(&mut self, addr: [u8; 6], now_ms: u64) {
+        if self.failure_addr == Some(addr) {
+            self.failures = self.failures.saturating_add(1);
+        } else {
+            self.failure_addr = Some(addr);
+            self.failures = 1;
+        }
+        if self.failures >= PAIRING_MAX_FAILURES {
+            self.cooldown_until_ms = now_ms.saturating_add(PAIRING_COOLDOWN_MS);
+        }
+    }
+
+    fn record_success(&mut self, addr: &[u8; 6]) {
+        if self.failure_addr.as_ref() == Some(addr) {
+            self.failure_addr = None;
+            self.failures = 0;
+            self.cooldown_until_ms = 0;
+        }
+    }
+
+    fn begin(
+        &mut self,
+        addr: [u8; 6],
+        kind: PairingPromptKind,
+        name: &[u8],
+        now_ms: u64,
+    ) -> PairingAction {
+        // Duplicate request for the prompt already up
+        // (controller retransmit): re-show the same prompt
+        // with the same id and deadline. Never extend the
+        // deadline — a peer must not keep a prompt alive.
+        if let Some(p) = &self.pending {
+            if p.addr == addr && p.kind == kind {
+                return PairingAction::ShowPrompt(p.view());
+            }
+            return match kind {
+                PairingPromptKind::NumericComparison { .. } => {
+                    PairingAction::RefuseConfirmation {
+                        addr,
+                        reason: PairingRefusal::Busy,
+                    }
+                }
+                PairingPromptKind::PasskeyEntry => PairingAction::RefusePasskey {
+                    addr,
+                    reason: PairingRefusal::Busy,
+                },
+            };
+        }
+        if self.cooling_down(&addr, now_ms) {
+            return match kind {
+                PairingPromptKind::NumericComparison { .. } => {
+                    PairingAction::RefuseConfirmation {
+                        addr,
+                        reason: PairingRefusal::Cooldown,
+                    }
+                }
+                PairingPromptKind::PasskeyEntry => PairingAction::RefusePasskey {
+                    addr,
+                    reason: PairingRefusal::Cooldown,
+                },
+            };
+        }
+        let (name, name_len) = sanitize_prompt_name(name);
+        let id = self.next_id;
+        // Generation ids never reuse 0 (the "no prompt"
+        // sentinel a renderer might hold) and wrap past it.
+        self.next_id = self.next_id.wrapping_add(1);
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        let pending = PendingPrompt {
+            id,
+            addr,
+            kind,
+            name,
+            name_len,
+            deadline_ms: now_ms.saturating_add(PAIRING_PROMPT_TIMEOUT_MS),
+            entered: [0; 6],
+            entered_len: 0,
+        };
+        let view = pending.view();
+        self.pending = Some(pending);
+        PairingAction::ShowPrompt(view)
+    }
+
+    /// HCI User Confirmation Request. `remote` is the IO
+    /// capability from the peer's IO Capability Response,
+    /// if one was seen; HID pairing without that evidence
+    /// of a MITM model is refused, not prompted.
+    pub fn request_confirmation(
+        &mut self,
+        addr: [u8; 6],
+        kind: DeviceKind,
+        remote: Option<IoCap>,
+        initiated: bool,
+        value: u32,
+        name: &[u8],
+        now_ms: u64,
+    ) -> PairingAction {
+        let refuse = |reason| PairingAction::RefuseConfirmation { addr, reason };
+        if !initiated {
+            return refuse(PairingRefusal::Unsolicited);
+        }
+        if value > PAIRING_MAX_VALUE {
+            return refuse(PairingRefusal::BadValue);
+        }
+        if kind == DeviceKind::Hid {
+            match remote {
+                Some(cap)
+                    if pairing_decision(kind, cap, true)
+                        != PairingDecision::RefuseNoMitm => {}
+                _ => return refuse(PairingRefusal::NoMitm),
+            }
+        }
+        self.begin(
+            addr,
+            PairingPromptKind::NumericComparison { value },
+            name,
+            now_ms,
+        )
+    }
+
+    /// HCI User Passkey Request: the peer displays a
+    /// passkey and the user types it here. MITM-protected
+    /// by construction; still requires an initiated pairing.
+    pub fn request_passkey(
+        &mut self,
+        addr: [u8; 6],
+        initiated: bool,
+        name: &[u8],
+        now_ms: u64,
+    ) -> PairingAction {
+        if !initiated {
+            return PairingAction::RefusePasskey {
+                addr,
+                reason: PairingRefusal::Unsolicited,
+            };
+        }
+        self.begin(addr, PairingPromptKind::PasskeyEntry, name, now_ms)
+    }
+
+    /// Take the pending prompt if `id` names it and it has
+    /// not expired. An expired prompt is refused as a
+    /// timeout even if the user's click raced the deadline.
+    fn take_live(&mut self, id: u32, now_ms: u64) -> Result<PendingPrompt, PairingAction> {
+        match self.pending {
+            Some(p) if p.id == id => {
+                self.pending = None;
+                if now_ms >= p.deadline_ms {
+                    self.record_failure(p.addr, now_ms);
+                    Err(p.refuse(PairingRefusal::TimedOut))
+                } else {
+                    Ok(p)
+                }
+            }
+            // Stale id / no prompt: nothing to confirm, and
+            // crucially nothing is confirmed by accident.
+            _ => Err(PairingAction::None),
+        }
+    }
+
+    pub fn user_confirm(&mut self, id: u32, now_ms: u64) -> PairingAction {
+        match self.take_live(id, now_ms) {
+            Ok(p) => match p.kind {
+                PairingPromptKind::NumericComparison { .. } => {
+                    self.record_success(&p.addr);
+                    PairingAction::Confirm { addr: p.addr }
+                }
+                // Confirm button on a passkey prompt is a
+                // renderer bug; put the prompt back rather
+                // than submitting a half-typed passkey.
+                PairingPromptKind::PasskeyEntry => {
+                    self.pending = Some(p);
+                    PairingAction::None
+                }
+            },
+            Err(action) => action,
+        }
+    }
+
+    pub fn user_reject(&mut self, id: u32, now_ms: u64) -> PairingAction {
+        match self.take_live(id, now_ms) {
+            Ok(p) => {
+                self.record_failure(p.addr, now_ms);
+                p.refuse(PairingRefusal::UserRejected)
+            }
+            Err(action) => action,
+        }
+    }
+
+    /// One passkey digit. Returns the updated view, or
+    /// None if the digit was refused (stale id, expired,
+    /// not a passkey prompt, digit > 9, already 6 entered).
+    /// An expired prompt is dropped here; `tick` is what
+    /// emits its timeout refusal to the controller, so a
+    /// renderer polling digits cannot swallow it — expiry
+    /// on digit entry therefore records the failure and
+    /// leaves the refusal to the next tick... except the
+    /// prompt is gone by then. To keep exactly one refusal
+    /// path, digit entry on an expired prompt does NOT
+    /// drop it: it refuses the digit and `tick` refuses
+    /// the pairing.
+    pub fn user_digit(&mut self, id: u32, digit: u8, now_ms: u64) -> Option<PairingPromptView> {
+        if digit > 9 {
+            return None;
+        }
+        let p = self.pending.as_mut()?;
+        if p.id != id
+            || p.kind != PairingPromptKind::PasskeyEntry
+            || now_ms >= p.deadline_ms
+            || p.entered_len >= 6
+        {
+            return None;
+        }
+        p.entered[p.entered_len as usize] = digit;
+        p.entered_len += 1;
+        Some(p.view())
+    }
+
+    pub fn user_backspace(&mut self, id: u32, now_ms: u64) -> Option<PairingPromptView> {
+        let p = self.pending.as_mut()?;
+        if p.id != id
+            || p.kind != PairingPromptKind::PasskeyEntry
+            || now_ms >= p.deadline_ms
+            || p.entered_len == 0
+        {
+            return None;
+        }
+        p.entered_len -= 1;
+        p.entered[p.entered_len as usize] = 0;
+        Some(p.view())
+    }
+
+    /// Submit the typed passkey. Fewer than six digits is
+    /// not a submittable passkey (leading zeroes are
+    /// significant to the user comparing displays), so the
+    /// prompt stays up.
+    pub fn user_submit_passkey(&mut self, id: u32, now_ms: u64) -> PairingAction {
+        match self.pending {
+            Some(p) if p.id == id && p.kind == PairingPromptKind::PasskeyEntry => {
+                if now_ms < p.deadline_ms && p.entered_len < 6 {
+                    return PairingAction::None;
+                }
+            }
+            _ => return PairingAction::None,
+        }
+        match self.take_live(id, now_ms) {
+            Ok(p) => {
+                let mut value = 0u32;
+                for &d in &p.entered {
+                    value = value * 10 + d as u32;
+                }
+                self.record_success(&p.addr);
+                PairingAction::SubmitPasskey { addr: p.addr, value }
+            }
+            Err(action) => action,
+        }
+    }
+
+    /// Periodic expiry check. The caller sends the HCI
+    /// negative reply when this returns a refusal.
+    pub fn tick(&mut self, now_ms: u64) -> PairingAction {
+        match self.pending {
+            Some(p) if now_ms >= p.deadline_ms => {
+                self.pending = None;
+                self.record_failure(p.addr, now_ms);
+                p.refuse(PairingRefusal::TimedOut)
+            }
+            _ => PairingAction::None,
+        }
+    }
+
+    /// The link went away (disconnect / pairing complete
+    /// by another path): drop the prompt with no HCI reply
+    /// — there is nobody left to reply to. Not a failure.
+    pub fn cancel(&mut self, addr: &[u8; 6]) -> bool {
+        if self.is_pending_for(addr) {
+            self.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// In-kernel self-test (pure logic). Returns (pass, fail).
 pub fn selftest() -> (u32, u32) {
     let mut pass = 0u32;
@@ -955,6 +1477,51 @@ pub fn selftest() -> (u32, u32) {
             == PairingDecision::RefuseUnsolicited,
     );
     check(is_hid_class(0x002540) && !is_hid_class(0x240414));
+    // Pairing prompt (slice A): HID numeric comparison
+    // prompts only with MITM evidence; stale id cannot
+    // confirm; expiry refuses.
+    {
+        let addr = [1u8, 2, 3, 4, 5, 6];
+        let mut prompt = PairingPrompt::new();
+        check(matches!(
+            prompt.request_confirmation(addr, DeviceKind::Hid, None, true, 123456, b"KB", 0),
+            PairingAction::RefuseConfirmation { reason: PairingRefusal::NoMitm, .. }
+        ));
+        let shown = prompt.request_confirmation(
+            addr, DeviceKind::Hid, Some(IoCap::KeyboardDisplay), true, 42, b"KB", 0,
+        );
+        let id = match shown {
+            PairingAction::ShowPrompt(v) => {
+                check(v.value_digits() == Some(*b"000042"));
+                v.id
+            }
+            _ => 0,
+        };
+        check(id != 0);
+        check(prompt.user_confirm(id.wrapping_add(1), 1) == PairingAction::None);
+        check(prompt.view().is_some());
+        check(prompt.user_confirm(id, PAIRING_PROMPT_TIMEOUT_MS - 1)
+            == PairingAction::Confirm { addr });
+        // Passkey entry: six digits, leading zero kept.
+        let shown = prompt.request_passkey(addr, true, b"KB", 0);
+        let id = match shown { PairingAction::ShowPrompt(v) => v.id, _ => 0 };
+        for d in [0u8, 1, 2, 3, 4] {
+            check(prompt.user_digit(id, d, 1).is_some());
+        }
+        check(prompt.user_submit_passkey(id, 1) == PairingAction::None);
+        check(prompt.user_digit(id, 5, 1).is_some());
+        check(prompt.user_digit(id, 6, 1).is_none());
+        check(prompt.user_submit_passkey(id, 1)
+            == PairingAction::SubmitPasskey { addr, value: 12345 });
+        // Expiry at the deadline, not before.
+        let shown = prompt.request_passkey(addr, true, b"KB", 1_000);
+        check(matches!(shown, PairingAction::ShowPrompt(_)));
+        check(prompt.tick(1_000 + PAIRING_PROMPT_TIMEOUT_MS - 1) == PairingAction::None);
+        check(matches!(
+            prompt.tick(1_000 + PAIRING_PROMPT_TIMEOUT_MS),
+            PairingAction::RefusePasskey { reason: PairingRefusal::TimedOut, .. }
+        ));
+    }
     check(sequence_gap(10, 11) == 0);
     check(sequence_gap(10, 13) == 2);
     check(parse_h4(&[0x09, 0x00]).is_err());

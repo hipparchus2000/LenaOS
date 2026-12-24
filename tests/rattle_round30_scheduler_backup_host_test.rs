@@ -125,6 +125,9 @@ pub mod fs {
         pub fn list_dir(_path: &str) -> Option<Vec<String>> {
             None
         }
+        pub fn data_origin() -> crate::platform::backup_plan::DataOrigin {
+            crate::platform::backup_plan::DataOrigin::SecondDrive
+        }
         pub fn rename_file(from: &str, to: &str) -> Result<(), String> {
             let data = snapshot(from).ok_or_else(|| String::from("no source"))?;
             delete_file(from);
@@ -318,6 +321,8 @@ pub mod platform {
     }
     #[path = "../../kernel/src/common/platform/sync_manifest.rs"]
     pub mod sync_manifest;
+    #[path = "../../kernel/src/common/platform/backup_plan.rs"]
+    pub mod backup_plan;
     #[path = "../../kernel/src/common/platform/backup.rs"]
     pub mod backup;
 }

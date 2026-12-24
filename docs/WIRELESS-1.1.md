@@ -55,10 +55,13 @@ The SoftMAC frame layer any 802.11 radio needs:
   deauth, ToDS data frame with SNAP header.
 - Channel ↔ frequency for 2.4 GHz and common 5 GHz.
 
-Not here: MLME state machine, scan cache, rate control,
-A-MPDU aggregation, WPA supplicant, CCMP decryption.
-Those sit above this layer and are only meaningful
-against a live radio.
+Not here (at that slice): MLME state machine, scan cache,
+rate control, A-MPDU aggregation, WPA supplicant, CCMP
+decryption. Scan cache/join policy/EAPOL parsing landed
+in slice D and the association MLME in slice A (below);
+rate control, aggregation and supplicant crypto still sit
+above this layer and are only meaningful against a live
+radio.
 
 ### `kernel/src/common/net/drivers/ar9271.rs`
 
@@ -191,3 +194,127 @@ parsing in `ieee80211.rs`, Bluetooth SSP pairing policy
 in `bt_wire.rs` (HID pairing now requires MITM and fails
 closed until a confirmation UI exists), and wired the
 wireless selftests into `platformtest`.
+
+## Slice A (23 Dec 2026): pairing prompt + association MLME
+
+Jeff approved anything LenaOS coding without a real-world
+dependency that evening; this slice is the two host/QEMU
+pieces the documents above left open. Everything is
+`mirrored=no` (new GUIDs in the three modules); the Rattle
+proof census is unchanged and says nothing about this code.
+No radio, dongle or AP was touched: QEMU here has no
+Bluetooth or Atheros model, so the evidence is host tests
+plus in-guest selftests (`bluetooth test`, `platformtest`
+via the module selftests), not interoperability.
+
+### Bluetooth pairing prompt UI logic
+
+`bt_wire::PairingPrompt` is the pure prompt state machine;
+`bluetooth.rs` wires it to HCI events and renders it in
+the Settings Bluetooth status line / serial:
+
+- HID numeric comparison now prompts instead of failing
+  closed: the six digits and device name/address are
+  shown, no HCI reply is sent until the user runs
+  `bluetooth pair-confirm` / `pair-reject` (serial today;
+  the same `pairing_user_*` calls are what Settings
+  buttons would invoke — desktop button wiring was out of
+  this slice's candidate files), or the 25 s prompt
+  expires into an HCI negative reply.
+- Passkey entry prompts likewise
+  (`bluetooth pair-passkey:NNNNNN`, exactly six digits).
+- One prompt at a time (a second device is refused Busy,
+  never queued), generation ids so a stale click cannot
+  confirm a later prompt, duplicate requests re-show the
+  same prompt without extending its deadline, and three
+  rejections/timeouts from one address cool it down for
+  60 s.
+- HID numeric comparison still requires evidence of a
+  MITM model: the peer's IO Capability Response is now
+  recorded, and unknown/NoInputNoOutput HID remotes are
+  refused rather than prompted (a confirmation request
+  alone proves nothing — Just Works generates one too).
+  Unsolicited requests are refused as before; initiated
+  audio Just Works / PIN 0000 behaviour is unchanged.
+- `connect` does not block on the prompt (the user cannot
+  answer while it blocks the main loop): it returns
+  "pairing prompt pending" with ACL and prompt intact,
+  `pair-confirm`/`pair-passkey` pump the completion
+  events, and connecting again settles on the paired
+  handle. Prompt expiry is ticked from pump/snapshot so
+  it does not depend on which screen the user is looking
+  at.
+
+Still gated: a physical dongle + keyboard to prove the
+dialogue over the air, Settings buttons for
+confirm/reject/passkey, legacy-PIN entry prompt (speakers
+still use 0000), and persistent link-key storage.
+
+### Atheros Wi-Fi association state machine
+
+`ieee80211::Association` is the station MLME above the
+frame layer; `ar9271::assoc_plan` / `mgmt_tx_allowed`
+are the Atheros preflight in front of it:
+
+- Start pins one scan-cache BSS (BSSID/SSID/channel/
+  security) after shared validation
+  (`validate_assoc_target`): stale entries, open twins of
+  saved networks, PSK/open mismatches, SAE and legacy
+  security are refused at start; a second start while
+  active is Busy, so the target cannot be swapped
+  mid-join. The AR9271 plan additionally requires probe
+  Ready and a claimed channel (2.4 GHz 1–13 only; 5 GHz
+  is not claimed for AR7010 until the paired AR928x is
+  identified on hardware) and gates each management
+  frame on HTC credits.
+- Auth → assoc with bounded retries/backoff (3 attempts),
+  AP-busy (status 17) retry, AID bounds (1–2007), and
+  only frames from the pinned BSSID addressed to us move
+  the machine. A beacon from the target that stops
+  advertising the pinned security fails the join
+  (continuous anti-downgrade); deauth/disassoc fails it
+  with no automatic reconnect loop.
+- WPA2-PSK: association is not connection. EAPOL message
+  1 (key-length/ANonce/key-data checked, retransmissions
+  bounded) → message 2 action; message 3 (replay must
+  strictly increase) → `VerifyEapol3`, and only the
+  supplicant's MIC verdict (`eapol3_verified`) installs
+  the key and connects. A retransmitted message 3 after
+  connection re-sends message 4 without key reinstall
+  (KRACK shape). This module holds no PMK/PTK and does
+  no crypto.
+- Sequence numbers are owned by the machine (wrap
+  4095→0); disconnect deauths and returns to Idle;
+  optional beacon-loss timeout for callers that stay
+  on-channel.
+
+Still gated: the dongle itself (firmware download, WMI
+layouts still UNVERIFIED, scan receive), the WPA
+supplicant crypto (PBKDF2/PTK/MIC/CCMP), SAE, roaming/
+rekey, DHCP on top, and any sentence of the form
+"Wi-Fi works".
+
+### Evidence
+
+- `tests/wireless_host_test.rs`: 32,375 checks PASS
+  (overflow-checks on), up from 474: limit-1/limit/limit+1
+  bounds for prompt value/digits/deadline/cooldown/name,
+  SSID/channel/staleness/AID/key-length/replay/credit
+  bounds, full prompt and association walks, and 20,000
+  seeded random prompt operations + 20,000 seeded random
+  association frames/events (invariant: a WPA2 join never
+  reaches Connected without a MIC verdict).
+- `tests/pentest11_host_test.rs`: 40,164 checks PASS
+  (unchanged — slice-D policy legs still hold).
+- `cargo check -p kernel --target x86_64-unknown-none`
+  passes (full codegen build was OOM-killed under
+  parallel slice load in this VM, with no compile
+  errors; re-run it on a quiet machine). In-guest
+  `bluetooth test`
+  gained HID prompt legs (no reply before the user
+  decides, confirm/reject/passkey replies, unsolicited
+  refusal) and the module selftests gained prompt /
+  association / plan walks for `platformtest`. QEMU was
+  not run in this VM (no `qemu-system-x86_64` binary);
+  run `bluetooth test` + `platformtest` where QEMU
+  exists before physical testing.

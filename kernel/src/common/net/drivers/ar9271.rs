@@ -45,7 +45,10 @@
 //! ath9k_htc/htc_9271-1.4.0.fw; observed sizes ~51 KB;
 //! a loaded target typically reports 33 HTC credits.
 
-use super::ieee80211::Error;
+use super::ieee80211::{
+    channel_freq_mhz, validate_assoc_target, AssocStartError, BssEntry, Error,
+    JoinPolicy, Security,
+};
 
 // ============================ identification ===========================
 
@@ -724,6 +727,122 @@ pub fn probe_step(state: ProbeState, event: ProbeEvent) -> Result<ProbeState, Er
     }
 }
 
+
+// ============================ association plan / TX gate ===========================
+//
+// Slice A (23 Dec 2026, mirrored=no): the Atheros-specific
+// preflight between "probe says Ready" and the generic
+// 802.11 association machine (`super::ieee80211`). It
+// answers, before any frame is built: is this chip (as far
+// as we have verified) able to use that channel, is the
+// probe actually finished, does the target pass the same
+// anti-downgrade validation the MLME will apply, and does
+// the HTC credit pool cover one management frame right
+// now. No WMI command is encoded here — WMI layouts are
+// still UNVERIFIED (module header) and inventing them
+// would be exactly the wrong-constant risk this file
+// exists to avoid; the plan names the service the frame
+// will ride once those layouts are confirmed on hardware.
+//
+// LENAOS-LINK: 1813cc18-5ef2-405b-a43b-ad8d60e2f4d2 component=ar9271-assoc-plan area=ar9271 mirrored=no
+
+/// Channels this chip is claimed to support. AR9271 is a
+/// 2.4 GHz part (module header): channels 1..=13, not 14
+/// (802.11b-only, Japan) and no 5 GHz. AR7010's radio is
+/// a paired AR928x whose band depends on the exact part
+/// (AR9285 is 2.4-only, AR9280 dual-band) and the USB ID
+/// alone does not say which, so only 2.4 GHz is claimed
+/// until hardware identifies the paired chip — claiming
+/// 5 GHz and tuning nowhere would fail a join silently.
+/// Regulatory limits (which of 1..=13 may transmit where)
+/// are the caller's country configuration, not silicon.
+pub fn channel_supported(chip: Chip, channel: u8) -> bool {
+    match chip {
+        Chip::Ar9271 | Chip::Ar7010 => (1..=13).contains(&channel),
+        Chip::NeedsModeswitch => false,
+    }
+}
+
+/// Largest management frame this gate will pass to HTC.
+/// Assoc requests with RSN/rates are well under 256
+/// bytes; 1024 is generous headroom that still stops a
+/// caller handing the dongle a data-sized buffer as
+/// "management".
+pub const MGMT_FRAME_MAX: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssocPlan {
+    pub chip: Chip,
+    pub channel: u8,
+    pub freq_mhz: u16,
+    pub security: Security,
+    /// WPA2 target: association must be followed by the
+    /// EAPOL 4-way handshake before data flows.
+    pub needs_eapol: bool,
+    /// HTC service the management frames ride (WMI mgmt).
+    pub mgmt_service: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssocPlanError {
+    /// Probe has not reached Ready for this chip (firmware
+    /// not loaded / services not connected / failed).
+    ProbeNotReady,
+    /// Channel outside what this chip is claimed to do.
+    UnsupportedChannel(u8),
+    /// Target failed MLME start validation (downgrade,
+    /// stale, missing PSK, unsupported security, ...).
+    Target(AssocStartError),
+}
+
+/// Preflight one join on this dongle. Pure: the caller
+/// then runs `ieee80211::Association` and gates each
+/// management transmission with `mgmt_tx_allowed`.
+pub fn assoc_plan(
+    probe: &ProbeState,
+    target: &BssEntry,
+    policy: JoinPolicy,
+    has_psk: bool,
+    now_ms: u64,
+) -> Result<AssocPlan, AssocPlanError> {
+    let chip = match probe {
+        ProbeState::Ready { chip } => *chip,
+        _ => return Err(AssocPlanError::ProbeNotReady),
+    };
+    validate_assoc_target(target, policy, has_psk, now_ms)
+        .map_err(AssocPlanError::Target)?;
+    if !channel_supported(chip, target.channel) {
+        return Err(AssocPlanError::UnsupportedChannel(target.channel));
+    }
+    // channel_supported implies a known frequency; the
+    // ok_or keeps the function total without unwrap.
+    let freq_mhz = channel_freq_mhz(target.channel)
+        .ok_or(AssocPlanError::UnsupportedChannel(target.channel))?;
+    Ok(AssocPlan {
+        chip,
+        channel: target.channel,
+        freq_mhz,
+        security: target.security,
+        needs_eapol: target.security == Security::Wpa2PskCcmp,
+        mgmt_service: SVC_WMI_MGMT,
+    })
+}
+
+/// May one management frame of `frame_len` bytes go to
+/// the target now? The HTC credit pool is small (a loaded
+/// AR9271 reports ~33 credits) and shared with data: a
+/// join that cannot get its auth frame out must wait for
+/// credits, not overrun the dongle. Does not reserve —
+/// the caller `acquire`s on send and `release`s on the
+/// target's credit return.
+pub fn mgmt_tx_allowed(credits: &Credits, frame_len: usize) -> bool {
+    if frame_len == 0 || frame_len > MGMT_FRAME_MAX {
+        return false;
+    }
+    let need = credits.needed(frame_len);
+    need > 0 && credits.in_use.saturating_add(need) <= credits.total
+}
+
 /// In-kernel self-test (pure logic). Returns (pass, fail).
 pub fn selftest() -> (u32, u32) {
     let mut pass = 0u32;
@@ -763,5 +882,40 @@ pub fn selftest() -> (u32, u32) {
     state = probe_step(state, ProbeEvent::DownloadCompleteSent)
         .unwrap_or(ProbeState::Failed { reason: "x" });
     check(matches!(state, ProbeState::AwaitingHtcReady { .. }));
+    // Association plan (slice A): Ready + WPA2 2.4 GHz
+    // target plans; not-ready probe, 5 GHz target and
+    // open twin do not. Credit gate bounds frame size.
+    {
+        let mut ssid = [0u8; 32];
+        ssid[..7].copy_from_slice(b"HomeNet");
+        let target = BssEntry {
+            bssid: [0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE],
+            ssid, ssid_len: 7, channel: 6, rssi_dbm: -60,
+            security: Security::Wpa2PskCcmp, capability: 0x0011,
+            last_seen_ms: 1_000,
+        };
+        let ready = ProbeState::Ready { chip: Chip::Ar9271 };
+        match assoc_plan(&ready, &target, JoinPolicy::RequirePskCcmp, true, 2_000) {
+            Ok(plan) => {
+                check(plan.freq_mhz == 2437 && plan.needs_eapol);
+                check(plan.mgmt_service == SVC_WMI_MGMT);
+            }
+            Err(_) => check(false),
+        }
+        check(assoc_plan(&state, &target, JoinPolicy::RequirePskCcmp, true, 2_000)
+            == Err(AssocPlanError::ProbeNotReady));
+        let mut five_ghz = target;
+        five_ghz.channel = 36;
+        check(assoc_plan(&ready, &five_ghz, JoinPolicy::RequirePskCcmp, true, 2_000)
+            == Err(AssocPlanError::UnsupportedChannel(36)));
+        check(channel_supported(Chip::Ar9271, 13)
+            && !channel_supported(Chip::Ar9271, 14)
+            && !channel_supported(Chip::NeedsModeswitch, 6));
+        let credits = Credits { total: 33, size: 512, in_use: 32 };
+        check(mgmt_tx_allowed(&credits, 512));
+        check(!mgmt_tx_allowed(&credits, 513));
+        check(!mgmt_tx_allowed(&credits, 0));
+        check(!mgmt_tx_allowed(&credits, MGMT_FRAME_MAX + 1));
+    }
     (pass, fail)
 }

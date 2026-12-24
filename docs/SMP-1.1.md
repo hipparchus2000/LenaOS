@@ -153,7 +153,21 @@ GEMV is RAM-cached-models-first.
    ratios will not match real hardware; label the basis).
 4. aarch64 release: PSCI `CPU_ON` where firmware offers it,
    else Pi spin-table release addresses; verify in the Pi
-   emulator before claiming Pi SMP.
+   emulator before claiming Pi SMP. The pure planning half
+   landed in master slice C (`plan_aarch64_release` in
+   `smp.rs`, GUID component `smp-aarch64-release`,
+   mirrored=no): descriptor validation (MPIDR affinity /
+   reserved bits, duplicates, boot present, entry/stack/
+   release-address alignment and uniqueness, unknown
+   enable-method refused), the ordered PSCI/spin-table
+   step list, PSCI return-code outcomes, and the AP state-
+   transition guard, host-tested in
+   `tests/smp_backup_slice_c_host_test.rs` and re-checked
+   by in-guest `smptest`. Still owed before any AP is
+   released on aarch64: device-tree descriptor parsing, an
+   AP entry stub, executing the plan, and Pi-emulator /
+   real-Pi verification. `smp bringup` on aarch64 still
+   returns UnsupportedArch; no Pi SMP is claimed.
 5. Rattle mirror + re-prove: `smp` and `ai-partition` are
    new components with GUIDs; the proved claim does not cover
    them until mirrored and re-proved. `matmul` gained only a

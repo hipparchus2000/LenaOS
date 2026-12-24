@@ -1882,7 +1882,14 @@ impl Browser {
             }
             String::from(s.trim())
         }
-        fn walk(elem: &html::Element, path: &str, out: &mut Vec<A11yItem>) {
+        fn walk(
+            elem: &html::Element,
+            path: &str,
+            // Some(open) when this element is the disclosure
+            // summary of a <details> with that open state.
+            disclosure: Option<bool>,
+            out: &mut Vec<A11yItem>,
+        ) {
             if out.len() >= 256 {
                 return;
             }
@@ -1911,6 +1918,23 @@ impl Browser {
                 "button" if !text.is_empty() => Some(A11yItem {
                     role: "button",
                     text,
+                    dom_path: String::from(path),
+                    activatable: true,
+                }),
+                // Disclosure summary (Composer's Export):
+                // activatable, state spoken. Later summaries
+                // get no stop, like layout suppresses them.
+                "summary" if disclosure.is_some() => Some(A11yItem {
+                    role: "disclosure",
+                    text: alloc::format!(
+                        "{} ({})",
+                        if text.is_empty() { "Details" } else { &text },
+                        if disclosure == Some(true) {
+                            "expanded"
+                        } else {
+                            "collapsed"
+                        }
+                    ),
                     dom_path: String::from(path),
                     activatable: true,
                 }),
@@ -1958,18 +1982,43 @@ impl Browser {
                     return;
                 }
             }
+            // Closed <details>: only its disclosure summary
+            // is reachable; the hidden content gets no stops
+            // (mirrors layout suppression).
+            let closed_details =
+                tag == "details" && elem.get_attr("open").is_none();
+            let first_summary = if tag == "details" {
+                elem.children.iter().enumerate().find_map(|(i, c)| {
+                    match c {
+                        html::Node::Element(e) if e.tag == "summary" => {
+                            Some(i)
+                        }
+                        _ => None,
+                    }
+                })
+            } else {
+                None
+            };
             for (i, child) in elem.children.iter().enumerate() {
                 if let html::Node::Element(child_elem) = child {
+                    if closed_details && Some(i) != first_summary {
+                        continue;
+                    }
                     let child_path = if path.is_empty() {
                         alloc::format!("{}", i)
                     } else {
                         alloc::format!("{}/{}", path, i)
                     };
-                    walk(child_elem, &child_path, out);
+                    let child_disclosure = if Some(i) == first_summary {
+                        Some(elem.get_attr("open").is_some())
+                    } else {
+                        None
+                    };
+                    walk(child_elem, &child_path, child_disclosure, out);
                 }
             }
         }
-        walk(&doc.lock().root, "", &mut out);
+        walk(&doc.lock().root, "", None, &mut out);
         out
     }
 
@@ -3020,6 +3069,15 @@ impl Browser {
             Some("a") | Some("area") => self.has_attr(path, "href"),
             Some("button") | Some("select") | Some("textarea") => true,
             Some("input") => self.input_type(path) != "hidden",
+            // The disclosure summary is naturally focusable
+            // (tabIndex 0); later summaries are not.
+            Some("summary") => self
+                .document
+                .as_ref()
+                .map(|doc_rc| {
+                    html::details_for_summary(&doc_rc.lock(), path).is_some()
+                })
+                .unwrap_or(false),
             _ => self.is_content_editable(path),
         }
     }
@@ -4651,35 +4709,35 @@ impl Browser {
                     // Toggle the parent <details> open state
                     // (Composer's Export menu, More-chords
                     // disclosure). Only the first summary
-                    // child is the disclosure control; layout
-                    // suppresses the rest while closed, so a
-                    // click here is that control in practice.
-                    if let Some((details, _)) = anc.rsplit_once('/') {
-                        let details = String::from(details);
-                        if self.tag_of(&details).as_deref() == Some("details") {
-                            let open = !self.has_attr(&details, "open");
-                            if let Some(doc_rc) = self.document.clone() {
-                                let mut doc = doc_rc.lock();
-                                if let Some(e) =
-                                    html::element_at_mut(&mut doc, &details)
-                                {
-                                    if open {
-                                        html::set_attr(e, "open", "");
-                                    } else {
-                                        e.attributes
-                                            .retain(|(k, _)| k != "open");
-                                    }
-                                }
-                            }
+                    // child is the disclosure control; a later
+                    // summary is ordinary content and toggles
+                    // nothing. Opening honours the exclusive
+                    // `name` accordion group. The JS-side
+                    // activation (element.click/dispatchEvent,
+                    // host harness) shares html::set_details_open.
+                    let details = self.document.as_ref().and_then(|doc_rc| {
+                        html::details_for_summary(&doc_rc.lock(), &anc)
+                    });
+                    if let Some(details) = details {
+                        let open = !self.has_attr(&details, "open");
+                        let changed = match self.document.clone() {
+                            Some(doc_rc) => html::set_details_open(
+                                &mut doc_rc.lock(),
+                                &details,
+                                open,
+                            ),
+                            None => Vec::new(),
+                        };
+                        for p in changed {
                             self.dispatch_rich(
-                                Target::Element(details),
+                                Target::Element(p),
                                 "toggle",
                                 Vec::new(),
                                 false,
                             );
-                            let _ = self.layout();
-                            let _ = self.render();
                         }
+                        let _ = self.layout();
+                        let _ = self.render();
                     }
                     return;
                 }
@@ -4989,7 +5047,7 @@ impl Browser {
                 if let Some(p) = self.focus_path.clone() {
                     let tag = self.tag_of(&p).unwrap_or_default();
                     let ty = self.input_type(&p);
-                    if tag == "button"
+                    if tag == "button" || tag == "summary"
                         || (tag == "input" && matches!(ty.as_str(), "checkbox" | "radio" | "submit" | "button" | "reset"))
                     {
                         self.dispatch_click_path(&p, 0.0, 0.0, 1);
@@ -5083,7 +5141,7 @@ impl Browser {
                         _ => {}
                     }
                     let tag = self.tag_of(p).unwrap_or_default();
-                    if matches!(tag.as_str(), "button" | "a" | "select")
+                    if matches!(tag.as_str(), "button" | "a" | "select" | "summary")
                         || (tag == "input" && matches!(self.input_type(p).as_str(), "checkbox" | "radio" | "submit" | "button"))
                     {
                         self.dispatch_click_path(p, 0.0, 0.0, 1);
@@ -5132,7 +5190,7 @@ impl Browser {
                 // control is focused (activation on keyup).
                 if let Some(p) = &focus {
                     let tag = self.tag_of(p).unwrap_or_default();
-                    if tag == "button"
+                    if tag == "button" || tag == "summary"
                         || (tag == "input" && matches!(self.input_type(p).as_str(), "checkbox" | "radio" | "submit" | "button" | "reset"))
                     {
                         return true;

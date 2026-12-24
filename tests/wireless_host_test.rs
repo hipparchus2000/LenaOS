@@ -811,6 +811,704 @@ fn test_fuzz_no_panic() {
     check!(true, "fuzz completed without panic");
 }
 
+
+// ============================ slice A: pairing prompt ===========================
+
+const KB_ADDR: [u8; 6] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+const OTHER_ADDR: [u8; 6] = [0x77, 0x66, 0x55, 0x44, 0x33, 0x22];
+
+fn prompt_id(action: PairingAction) -> u32 {
+    match action {
+        PairingAction::ShowPrompt(v) => v.id,
+        other => panic!("expected ShowPrompt, got {:?}", other),
+    }
+}
+
+fn test_pairing_prompt() {
+    // Value bounds: 999999 prompts, 1000000 refused.
+    let mut p = PairingPrompt::new();
+    let id = prompt_id(p.request_confirmation(
+        KB_ADDR, DeviceKind::Hid, Some(IoCap::KeyboardDisplay), true, 999_999,
+        b"Keyboard", 0,
+    ));
+    check!(p.view().unwrap().value_digits() == Some(*b"999999"), "prompt max value digits");
+    // Duplicate request: same id, deadline not extended.
+    let dup = p.request_confirmation(
+        KB_ADDR, DeviceKind::Hid, Some(IoCap::KeyboardDisplay), true, 999_999,
+        b"Keyboard", 10_000,
+    );
+    check!(prompt_id(dup) == id, "prompt duplicate same id");
+    check!(
+        p.view().unwrap().deadline_ms == PAIRING_PROMPT_TIMEOUT_MS,
+        "prompt duplicate deadline unchanged"
+    );
+    // Second device while busy: refused, first prompt kept.
+    check!(
+        matches!(
+            p.request_confirmation(
+                OTHER_ADDR, DeviceKind::Hid, Some(IoCap::KeyboardDisplay), true, 1,
+                b"Evil", 10_000,
+            ),
+            PairingAction::RefuseConfirmation { reason: PairingRefusal::Busy, .. }
+        ),
+        "prompt busy refuses second device"
+    );
+    check!(p.is_pending_for(&KB_ADDR), "prompt busy keeps first");
+    // Stale id cannot confirm; live id at deadline-1 can.
+    check!(p.user_confirm(id + 1, 10_000) == PairingAction::None, "prompt stale id");
+    check!(p.view().is_some(), "prompt stale id keeps prompt");
+    check!(
+        p.user_confirm(id, PAIRING_PROMPT_TIMEOUT_MS - 1)
+            == PairingAction::Confirm { addr: KB_ADDR },
+        "prompt confirm at deadline-1"
+    );
+    check!(
+        matches!(
+            p.request_confirmation(
+                KB_ADDR, DeviceKind::Hid, Some(IoCap::KeyboardDisplay), true,
+                1_000_000, b"Keyboard", 0,
+            ),
+            PairingAction::RefuseConfirmation { reason: PairingRefusal::BadValue, .. }
+        ),
+        "prompt value 1000000 refused"
+    );
+    // HID MITM evidence: unknown and NoInputNoOutput
+    // refused; DisplayYesNo / KeyboardOnly allowed (MITM
+    // models exist); unsolicited always refused.
+    for (remote, ok) in [
+        (None, false),
+        (Some(IoCap::NoInputNoOutput), false),
+        (Some(IoCap::DisplayYesNo), true),
+        (Some(IoCap::KeyboardOnly), true),
+        (Some(IoCap::DisplayOnly), true),
+    ] {
+        let mut p = PairingPrompt::new();
+        let a = p.request_confirmation(KB_ADDR, DeviceKind::Hid, remote, true, 1, b"K", 0);
+        check!(matches!(a, PairingAction::ShowPrompt(_)) == ok, "prompt hid mitm evidence");
+    }
+    let mut p = PairingPrompt::new();
+    check!(
+        matches!(
+            p.request_confirmation(
+                KB_ADDR, DeviceKind::Hid, Some(IoCap::KeyboardDisplay), false, 1,
+                b"K", 0,
+            ),
+            PairingAction::RefuseConfirmation { reason: PairingRefusal::Unsolicited, .. }
+        ),
+        "prompt unsolicited refused"
+    );
+    check!(
+        matches!(
+            p.request_passkey(KB_ADDR, false, b"K", 0),
+            PairingAction::RefusePasskey { reason: PairingRefusal::Unsolicited, .. }
+        ),
+        "passkey unsolicited refused"
+    );
+    // Expiry: tick at deadline-1 nothing, at deadline a
+    // timeout refusal, exactly once. Late confirm also
+    // refuses as timeout rather than confirming.
+    let mut p = PairingPrompt::new();
+    let id = prompt_id(p.request_passkey(KB_ADDR, true, b"K", 5_000));
+    check!(p.tick(5_000 + PAIRING_PROMPT_TIMEOUT_MS - 1) == PairingAction::None, "prompt tick early");
+    check!(
+        matches!(
+            p.user_confirm(id, 5_000 + PAIRING_PROMPT_TIMEOUT_MS),
+            PairingAction::RefusePasskey { reason: PairingRefusal::TimedOut, .. }
+        ),
+        "prompt late confirm is timeout"
+    );
+    check!(p.tick(5_000 + PAIRING_PROMPT_TIMEOUT_MS + 1) == PairingAction::None, "prompt timeout once");
+    // Passkey digits: 9 ok, 10 refused; backspace at 0
+    // refused; 5 digits cannot submit, 6 can, 7th refused.
+    let mut p = PairingPrompt::new();
+    let id = prompt_id(p.request_passkey(KB_ADDR, true, b"K", 0));
+    check!(p.user_backspace(id, 0).is_none(), "passkey backspace empty");
+    check!(p.user_digit(id, 10, 0).is_none(), "passkey digit 10 refused");
+    for d in [9u8, 0, 0, 0, 0] {
+        check!(p.user_digit(id, d, 0).is_some(), "passkey digit accepted");
+    }
+    check!(p.user_submit_passkey(id, 0) == PairingAction::None, "passkey 5 digits no submit");
+    check!(p.view().unwrap().entered_len == 5, "passkey entered count kept");
+    check!(p.user_backspace(id, 0).unwrap().entered_len == 4, "passkey backspace");
+    check!(p.user_digit(id, 0, 0).is_some(), "passkey refill 5");
+    check!(p.user_digit(id, 1, 0).is_some(), "passkey refill 6");
+    check!(p.user_digit(id, 2, 0).is_none(), "passkey 7th digit refused");
+    check!(
+        p.user_submit_passkey(id, 0)
+            == PairingAction::SubmitPasskey { addr: KB_ADDR, value: 900_001 },
+        "passkey submit value"
+    );
+    // Digit entry after expiry refused; tick still emits
+    // the timeout refusal (not swallowed by the renderer).
+    let mut p = PairingPrompt::new();
+    let id = prompt_id(p.request_passkey(KB_ADDR, true, b"K", 0));
+    check!(p.user_digit(id, 1, PAIRING_PROMPT_TIMEOUT_MS).is_none(), "passkey digit expired");
+    check!(
+        matches!(
+            p.tick(PAIRING_PROMPT_TIMEOUT_MS),
+            PairingAction::RefusePasskey { reason: PairingRefusal::TimedOut, .. }
+        ),
+        "passkey expiry refusal after digit attempt"
+    );
+    // Name sanitising: controls/non-ASCII become '?', NUL
+    // ends it, cap is 32.
+    let mut p = PairingPrompt::new();
+    let long = [b'A'; 40];
+    let id = prompt_id(p.request_passkey(KB_ADDR, true, &long, 0));
+    check!(p.view().unwrap().name_len == PAIRING_NAME_CAP, "prompt name capped");
+    check!(p.cancel(&KB_ADDR) && p.view().is_none(), "prompt cancel");
+    let _ = id;
+    let mut p = PairingPrompt::new();
+    prompt_id(p.request_passkey(KB_ADDR, true, b"Bad\x1b[31m\nName\x00tail", 0));
+    check!(
+        p.view().unwrap().name_bytes() == b"Bad?[31m?Name",
+        "prompt name sanitised"
+    );
+    // Cooldown: 2 rejections still prompt, 3rd cools down;
+    // refused at cooldown-1, allowed at cooldown end.
+    // A different address is unaffected.
+    let mut p = PairingPrompt::new();
+    for round in 0..PAIRING_MAX_FAILURES {
+        let id = prompt_id(p.request_passkey(KB_ADDR, true, b"K", round as u64 * 10));
+        check!(
+            matches!(p.user_reject(id, round as u64 * 10),
+                PairingAction::RefusePasskey { reason: PairingRefusal::UserRejected, .. }),
+            "prompt reject"
+        );
+    }
+    let cooled_from = (PAIRING_MAX_FAILURES as u64 - 1) * 10;
+    check!(
+        matches!(
+            p.request_passkey(KB_ADDR, true, b"K", cooled_from + PAIRING_COOLDOWN_MS - 1),
+            PairingAction::RefusePasskey { reason: PairingRefusal::Cooldown, .. }
+        ),
+        "prompt cooldown at limit-1"
+    );
+    check!(
+        matches!(p.request_passkey(OTHER_ADDR, true, b"O", cooled_from + 1),
+            PairingAction::ShowPrompt(_)),
+        "prompt cooldown is per-address"
+    );
+    check!(p.cancel(&OTHER_ADDR), "prompt cancel other");
+    let id = prompt_id(p.request_passkey(
+        KB_ADDR, true, b"K", cooled_from + PAIRING_COOLDOWN_MS,
+    ));
+    check!(p.user_reject(id, cooled_from + PAIRING_COOLDOWN_MS).is_refusal(), "prompt after cooldown");
+    // Seeded random operations: no panic, invariants hold,
+    // Confirm/Submit only ever name the pending address.
+    let mut rng = Rng(0xB7A1_2026_1223_0001);
+    let mut p = PairingPrompt::new();
+    let mut now = 0u64;
+    for _ in 0..20_000 {
+        now = now.saturating_add(rng.below(5_000) as u64);
+        let addr = if rng.below(2) == 0 { KB_ADDR } else { OTHER_ADDR };
+        let pending_addr = p.view().map(|v| v.addr);
+        let action = match rng.below(7) {
+            0 => p.request_confirmation(
+                addr,
+                if rng.below(2) == 0 { DeviceKind::Hid } else { DeviceKind::Audio },
+                [None, Some(IoCap::NoInputNoOutput), Some(IoCap::KeyboardDisplay)]
+                    [rng.below(3)],
+                rng.below(4) != 0,
+                (rng.next() % 1_100_000) as u32,
+                b"Rand",
+                now,
+            ),
+            1 => p.request_passkey(addr, rng.below(4) != 0, b"Rand", now),
+            2 => p.user_confirm(rng.next() as u32, now),
+            3 => p.user_reject(p.view().map(|v| v.id).unwrap_or(0), now),
+            4 => {
+                if let Some(v) = p.view() {
+                    let _ = p.user_digit(v.id, (rng.next() % 12) as u8, now);
+                    let _ = p.user_backspace(v.id, now);
+                }
+                PairingAction::None
+            }
+            5 => p.user_submit_passkey(p.view().map(|v| v.id).unwrap_or(0), now),
+            _ => p.tick(now),
+        };
+        match action {
+            PairingAction::Confirm { addr } | PairingAction::SubmitPasskey { addr, .. } => {
+                check!(pending_addr == Some(addr), "fuzz confirm names pending addr");
+            }
+            PairingAction::ShowPrompt(v) => {
+                check!(v.entered_len <= 6 && v.name_len <= PAIRING_NAME_CAP, "fuzz view bounds");
+            }
+            _ => {}
+        }
+        if let Some(v) = p.view() {
+            check!(v.entered_len <= 6, "fuzz entered bound");
+        }
+    }
+    check!(true, "pairing prompt fuzz completed");
+}
+
+trait IsRefusal {
+    fn is_refusal(&self) -> bool;
+}
+impl IsRefusal for PairingAction {
+    fn is_refusal(&self) -> bool {
+        matches!(
+            self,
+            PairingAction::RefuseConfirmation { .. } | PairingAction::RefusePasskey { .. }
+        )
+    }
+}
+
+// ============================ slice A: association ===========================
+
+fn bss(security: Security, channel: u8, last_seen_ms: u64) -> BssEntry {
+    let mut ssid = [0u8; 32];
+    ssid[..7].copy_from_slice(b"HomeNet");
+    BssEntry {
+        bssid: BSSID,
+        ssid,
+        ssid_len: 7,
+        channel,
+        rssi_dbm: -60,
+        security,
+        capability: 0x0011,
+        last_seen_ms,
+    }
+}
+
+fn assoc_cfg(target: BssEntry) -> AssocConfig {
+    AssocConfig {
+        own: SRC,
+        target,
+        policy: JoinPolicy::RequirePskCcmp,
+        has_psk: true,
+        beacon_timeout_ms: 0,
+        initial_seq: 0,
+    }
+}
+
+fn mgmt_from(subtype: u8, dst: &Mac, tx: &Mac, bssid: &Mac, body: &[u8]) -> Vec<u8> {
+    let fc = FrameControl {
+        version: 0,
+        ty: FrameType::Management,
+        subtype,
+        to_ds: false,
+        from_ds: false,
+        more_frag: false,
+        retry: false,
+        power_mgmt: false,
+        more_data: false,
+        protected: false,
+        order: false,
+    };
+    let mut f = Vec::new();
+    f.extend_from_slice(&fc.encode());
+    f.extend_from_slice(&[0, 0]);
+    f.extend_from_slice(dst);
+    f.extend_from_slice(tx);
+    f.extend_from_slice(bssid);
+    f.extend_from_slice(&[0, 0]);
+    f.extend_from_slice(body);
+    f
+}
+
+fn auth_resp(status: u16) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&AUTH_OPEN_SYSTEM.to_le_bytes());
+    body.extend_from_slice(&2u16.to_le_bytes());
+    body.extend_from_slice(&status.to_le_bytes());
+    mgmt_from(MGMT_AUTH, &SRC, &BSSID, &BSSID, &body)
+}
+
+fn assoc_resp(status: u16, aid: u16) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&0x0011u16.to_le_bytes());
+    body.extend_from_slice(&status.to_le_bytes());
+    body.extend_from_slice(&aid.to_le_bytes());
+    mgmt_from(MGMT_ASSOC_RESP, &SRC, &BSSID, &BSSID, &body)
+}
+
+fn beacon(security_rsn: bool) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0u8; 8]); // timestamp
+    body.extend_from_slice(&100u16.to_le_bytes());
+    let cap: u16 = if security_rsn { 0x0011 } else { 0x0001 };
+    body.extend_from_slice(&cap.to_le_bytes());
+    body.push(IE_SSID);
+    body.push(7);
+    body.extend_from_slice(b"HomeNet");
+    if security_rsn {
+        let mut rsn = [0u8; 32];
+        let n = rsn_psk_ccmp_value(&mut rsn).unwrap();
+        body.push(IE_RSN);
+        body.push(n as u8);
+        body.extend_from_slice(&rsn[..n]);
+    }
+    mgmt_from(MGMT_BEACON, &BROADCAST, &BSSID, &BSSID, &body)
+}
+
+fn eapol_payload(key_info: u16, key_len: u16, replay: u64, key_data: &[u8]) -> Vec<u8> {
+    let declared = 95 + key_data.len();
+    let mut p = Vec::new();
+    p.push(2);
+    p.push(3);
+    p.extend_from_slice(&(declared as u16).to_be_bytes());
+    p.push(2); // descriptor: RSN
+    p.extend_from_slice(&key_info.to_be_bytes());
+    p.extend_from_slice(&key_len.to_be_bytes());
+    p.extend_from_slice(&replay.to_be_bytes());
+    let mut nonce = [0u8; 32];
+    nonce[0] = 0xA5;
+    p.extend_from_slice(&nonce);
+    p.extend_from_slice(&[0u8; 16]); // IV
+    p.extend_from_slice(&[0u8; 8]); // RSC
+    p.extend_from_slice(&[0u8; 8]); // ID
+    p.extend_from_slice(&[0x5A; 16]); // MIC
+    p.extend_from_slice(&(key_data.len() as u16).to_be_bytes());
+    p.extend_from_slice(key_data);
+    p
+}
+
+const EAPOL1_INFO: u16 = 0x008A; // pairwise + ack
+const EAPOL3_INFO: u16 = 0x13CA; // + install/secure/mic/encrypted
+
+fn associated_wpa2() -> Association {
+    let mut a = Association::new();
+    check!(matches!(
+        a.start(assoc_cfg(bss(Security::Wpa2PskCcmp, 6, 1_000)), 1_000),
+        Ok(AssocAction::SendAuth { attempt: 1, .. })
+    ), "assoc start");
+    check!(matches!(a.on_frame(&auth_resp(0), 1_100),
+        AssocAction::SendAssoc { attempt: 1, .. }), "assoc auth ok");
+    check!(a.on_frame(&assoc_resp(0, 0xC001), 1_200)
+        == AssocAction::Associated { aid: 1 }, "assoc associated not connected");
+    a
+}
+
+fn test_association() {
+    // Start validation bounds.
+    let now = 100_000u64;
+    let fresh = now - SCAN_MAX_AGE_MS;
+    check!(validate_assoc_target(&bss(Security::Wpa2PskCcmp, 6, fresh),
+        JoinPolicy::RequirePskCcmp, true, now).is_ok(), "assoc age at limit ok");
+    check!(validate_assoc_target(&bss(Security::Wpa2PskCcmp, 6, fresh - 1),
+        JoinPolicy::RequirePskCcmp, true, now) == Err(AssocStartError::StaleBss),
+        "assoc age limit+1 stale");
+    for (ssid_len, ok) in [(0usize, false), (1, true), (32, true), (33, false)] {
+        let mut t = bss(Security::Wpa2PskCcmp, 6, now);
+        t.ssid_len = ssid_len;
+        check!(validate_assoc_target(&t, JoinPolicy::RequirePskCcmp, true, now).is_ok() == ok,
+            "assoc ssid len bounds");
+    }
+    for (channel, ok) in [(0u8, false), (1, true), (14, true), (15, false), (36, true)] {
+        check!(validate_assoc_target(&bss(Security::Wpa2PskCcmp, channel, now),
+            JoinPolicy::RequirePskCcmp, true, now).is_ok() == ok, "assoc channel bounds");
+    }
+    check!(validate_assoc_target(&bss(Security::Open, 6, now),
+        JoinPolicy::AllowOpen, false, now).is_ok(), "assoc open explicit ok");
+    check!(validate_assoc_target(&bss(Security::Open, 6, now),
+        JoinPolicy::AllowOpen, true, now) == Err(AssocStartError::Downgrade),
+        "assoc open with psk downgrade");
+    check!(validate_assoc_target(&bss(Security::Open, 6, now),
+        JoinPolicy::RequirePskCcmp, false, now) == Err(AssocStartError::Downgrade),
+        "assoc open twin downgrade");
+    check!(validate_assoc_target(&bss(Security::Wpa2PskCcmp, 6, now),
+        JoinPolicy::RequirePskCcmp, false, now) == Err(AssocStartError::MissingPsk),
+        "assoc wpa2 missing psk");
+    for sec in [Security::Wpa3Sae, Security::LegacyOrBroken] {
+        check!(validate_assoc_target(&bss(sec, 6, now),
+            JoinPolicy::RequirePskCcmp, true, now)
+            == Err(AssocStartError::UnsupportedSecurity), "assoc unsupported security");
+    }
+    let mut t = bss(Security::Wpa2PskCcmp, 6, now);
+    t.bssid = BROADCAST;
+    check!(validate_assoc_target(&t, JoinPolicy::RequirePskCcmp, true, now)
+        == Err(AssocStartError::BadBssid), "assoc broadcast bssid");
+    let mut a = Association::new();
+    let mut cfg = assoc_cfg(bss(Security::Wpa2PskCcmp, 6, now));
+    cfg.own = BROADCAST;
+    check!(a.start(cfg, now) == Err(AssocStartError::BadOwnMac), "assoc own mac");
+
+    // Sequence wrap 4095 -> 0 across auth/assoc.
+    let mut a = Association::new();
+    let mut cfg = assoc_cfg(bss(Security::Wpa2PskCcmp, 6, 1_000));
+    cfg.initial_seq = 4095;
+    check!(a.start(cfg, 1_000) == Ok(AssocAction::SendAuth { seq: 4095, attempt: 1 }),
+        "assoc seq 4095");
+    check!(a.on_frame(&auth_resp(0), 1_100)
+        == AssocAction::SendAssoc { seq: 0, attempt: 1 }, "assoc seq wraps");
+    // Busy: target cannot be swapped mid-join.
+    check!(a.start(cfg, 1_100) == Err(AssocStartError::Busy), "assoc busy");
+
+    // Auth timeout retries: deadline-1 nothing, deadline
+    // retry, attempts exhausted -> fail. Backoff grows.
+    let mut a = Association::new();
+    a.start(assoc_cfg(bss(Security::Wpa2PskCcmp, 6, 0)), 0).unwrap();
+    check!(a.tick(ASSOC_AUTH_TIMEOUT_MS - 1) == AssocAction::None, "auth tick early");
+    check!(matches!(a.tick(ASSOC_AUTH_TIMEOUT_MS),
+        AssocAction::SendAuth { attempt: 2, .. }), "auth retry 2");
+    let d2 = ASSOC_AUTH_TIMEOUT_MS + ASSOC_AUTH_TIMEOUT_MS * 2;
+    check!(a.tick(d2 - 1) == AssocAction::None, "auth backoff deadline-1");
+    check!(matches!(a.tick(d2), AssocAction::SendAuth { attempt: 3, .. }), "auth retry 3");
+    let d3 = d2 + ASSOC_AUTH_TIMEOUT_MS * 3;
+    check!(a.tick(d3) == AssocAction::Failed(AssocFailure::AuthTimeout), "auth timeout fail");
+    check!(a.state() == AssocState::Failed, "auth failed state");
+    check!(a.stats().retries == 2, "auth retry count");
+
+    // Auth/assoc rejection, AP-busy retry, AID bounds.
+    let mut a = Association::new();
+    a.start(assoc_cfg(bss(Security::Wpa2PskCcmp, 6, 0)), 0).unwrap();
+    check!(a.on_frame(&auth_resp(13), 100)
+        == AssocAction::Failed(AssocFailure::AuthRejected(13)), "auth rejected");
+    let mut a = Association::new();
+    a.start(assoc_cfg(bss(Security::Wpa2PskCcmp, 6, 0)), 0).unwrap();
+    a.on_frame(&auth_resp(0), 100);
+    check!(matches!(a.on_frame(&assoc_resp(STATUS_ASSOC_TRY_AGAIN_LATER, 0), 200),
+        AssocAction::SendAssoc { attempt: 2, .. }), "assoc ap-busy retry");
+    check!(a.on_frame(&assoc_resp(0, 0xC000), 300)
+        == AssocAction::Failed(AssocFailure::BadAid(0)), "assoc aid 0");
+    for (aid, ok) in [(1u16, true), (2007, true), (2008, false)] {
+        let mut a = Association::new();
+        a.start(assoc_cfg(bss(Security::Wpa2PskCcmp, 6, 0)), 0).unwrap();
+        a.on_frame(&auth_resp(0), 100);
+        let action = a.on_frame(&assoc_resp(0, 0xC000 | aid), 200);
+        check!(matches!(action, AssocAction::Associated { .. }) == ok, "assoc aid bounds");
+    }
+    let mut a = Association::new();
+    a.start(assoc_cfg(bss(Security::Wpa2PskCcmp, 6, 0)), 0).unwrap();
+    a.on_frame(&auth_resp(0), 100);
+    check!(a.on_frame(&assoc_resp(18, 0), 200)
+        == AssocAction::Failed(AssocFailure::AssocRejected(18)), "assoc rejected");
+
+    // Wrong-BSSID / wrong-destination frames ignored;
+    // broadcast deauth from target fails the join.
+    let mut a = Association::new();
+    a.start(assoc_cfg(bss(Security::Wpa2PskCcmp, 6, 0)), 0).unwrap();
+    let evil: Mac = [0x02, 0x66, 0x66, 0x66, 0x66, 0x66];
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0, 0, 2, 0, 0, 0]);
+    check!(a.on_frame(&mgmt_from(MGMT_AUTH, &SRC, &evil, &evil, &body), 100)
+        == AssocAction::Ignored, "assoc wrong bssid ignored");
+    check!(a.on_frame(&mgmt_from(MGMT_AUTH, &evil, &BSSID, &BSSID, &body), 100)
+        == AssocAction::Ignored, "assoc wrong dst ignored");
+    check!(a.state() == AssocState::Authenticating, "assoc still authenticating");
+    let deauth = mgmt_from(MGMT_DEAUTH, &BROADCAST, &BSSID, &BSSID, &7u16.to_le_bytes());
+    check!(a.on_frame(&deauth, 200)
+        == AssocAction::Failed(AssocFailure::Deauthenticated(7)), "assoc broadcast deauth");
+
+    // Open join connects at assoc; disconnect deauths and
+    // a fresh start works afterwards.
+    let mut a = Association::new();
+    let mut cfg = assoc_cfg(bss(Security::Open, 6, 0));
+    cfg.policy = JoinPolicy::AllowOpen;
+    cfg.has_psk = false;
+    a.start(cfg, 0).unwrap();
+    a.on_frame(&auth_resp(0), 100);
+    check!(a.on_frame(&assoc_resp(0, 0xC002), 200)
+        == AssocAction::Connected { aid: 2 }, "open connected");
+    check!(matches!(a.disconnect(),
+        AssocAction::SendDeauth { reason: REASON_DEAUTH_LEAVING, .. }), "disconnect deauth");
+    check!(a.state() == AssocState::Idle, "disconnect idle");
+    check!(a.start(cfg, 300).is_ok(), "restart after disconnect");
+
+    // EAPOL sequencing and bounds.
+    let mut a = associated_wpa2();
+    check!(a.on_eapol(&eapol_payload(EAPOL1_INFO, 15, 7, &[]), 1_300)
+        == AssocAction::Ignored, "eapol1 key_len 15");
+    check!(a.on_eapol(&eapol_payload(EAPOL1_INFO, 17, 7, &[]), 1_300)
+        == AssocAction::Ignored, "eapol1 key_len 17");
+    let mut zero_nonce = eapol_payload(EAPOL1_INFO, 16, 7, &[]);
+    zero_nonce[17] = 0;
+    check!(a.on_eapol(&zero_nonce, 1_300) == AssocAction::Ignored, "eapol1 zero anonce");
+    check!(a.on_eapol(&eapol_payload(EAPOL1_INFO, 16, 7, &[1]), 1_300)
+        == AssocAction::Ignored, "eapol1 key data refused");
+    check!(a.on_eapol(&eapol_payload(EAPOL1_INFO, 16, 7, &[]), 1_300)
+        == AssocAction::SendEapol2 { replay_counter: 7 }, "eapol1 -> send 2");
+    check!(a.anonce()[0] == 0xA5, "eapol anonce stored");
+    // Message 3 replay must exceed message 1's.
+    check!(a.on_eapol(&eapol_payload(EAPOL3_INFO, 16, 7, &[1; 16]), 1_400)
+        == AssocAction::Ignored, "eapol3 replay equal refused");
+    check!(a.stats().replay_refusals >= 1, "eapol replay counted");
+    check!(a.on_eapol(&eapol_payload(EAPOL3_INFO, 16, 8, &[1; 16]), 1_400)
+        == AssocAction::VerifyEapol3 { replay_counter: 8 }, "eapol3 verify");
+    check!(a.state() == AssocState::AwaitingMicVerdict, "eapol not connected pre-mic");
+    check!(a.eapol3_verified(1_500)
+        == AssocAction::SendEapol4 { replay_counter: 8, reinstall_key: true },
+        "eapol verified installs");
+    check!(a.state() == AssocState::Connected, "eapol connected");
+    // KRACK shape: retransmitted message 3, no reinstall.
+    check!(a.on_eapol(&eapol_payload(EAPOL3_INFO, 16, 8, &[1; 16]), 1_600)
+        == AssocAction::SendEapol4 { replay_counter: 8, reinstall_key: false },
+        "eapol3 retransmit no reinstall");
+    check!(a.on_eapol(&eapol_payload(EAPOL3_INFO, 16, 9, &[1; 16]), 1_700)
+        == AssocAction::Ignored, "eapol3 new replay while connected ignored");
+    // Beacon downgrade from the pinned BSSID fails it.
+    check!(a.on_frame(&beacon(true), 1_800) == AssocAction::None, "beacon same security");
+    check!(a.on_frame(&beacon(false), 1_900)
+        == AssocAction::Failed(AssocFailure::SecurityDowngrade), "beacon downgrade fails");
+
+    // MIC failure fails closed; verdict after EAPOL
+    // deadline fails as timeout.
+    let mut a = associated_wpa2();
+    a.on_eapol(&eapol_payload(EAPOL1_INFO, 16, 7, &[]), 1_300);
+    a.on_eapol(&eapol_payload(EAPOL3_INFO, 16, 8, &[1; 16]), 1_400);
+    check!(a.eapol3_mic_failed()
+        == AssocAction::Failed(AssocFailure::MicVerificationFailed), "mic failed");
+    let mut a = associated_wpa2();
+    a.on_eapol(&eapol_payload(EAPOL1_INFO, 16, 7, &[]), 1_300);
+    a.on_eapol(&eapol_payload(EAPOL3_INFO, 16, 8, &[1; 16]), 1_400);
+    let deadline = 1_200 + ASSOC_EAPOL_TIMEOUT_MS;
+    check!(a.eapol3_verified(deadline)
+        == AssocAction::Failed(AssocFailure::EapolTimeout), "mic verdict too late");
+    // EAPOL timeout via tick, deadline-1 vs deadline.
+    let mut a = associated_wpa2();
+    check!(a.tick(deadline - 1) == AssocAction::None, "eapol tick early");
+    check!(a.tick(deadline) == AssocAction::Failed(AssocFailure::EapolTimeout),
+        "eapol tick deadline");
+
+    // Message-1 retransmissions bounded.
+    let mut a = associated_wpa2();
+    for i in 0..ASSOC_MAX_EAPOL2_SENDS {
+        check!(matches!(
+            a.on_eapol(&eapol_payload(EAPOL1_INFO, 16, 7 + i as u64, &[]), 1_300),
+            AssocAction::SendEapol2 { .. }
+        ), "eapol1 retransmit answered");
+    }
+    check!(a.on_eapol(&eapol_payload(EAPOL1_INFO, 16, 99, &[]), 1_300)
+        == AssocAction::Ignored, "eapol1 retransmit cap");
+    check!(a.stats().eapol2_sends == ASSOC_MAX_EAPOL2_SENDS as u32, "eapol2 send count");
+
+    // EAPOL via a real FromDS data frame; wrong addr3 ignored.
+    let mut a = associated_wpa2();
+    let payload = eapol_payload(EAPOL1_INFO, 16, 7, &[]);
+    let fc = FrameControl {
+        version: 0, ty: FrameType::Data, subtype: 0,
+        to_ds: false, from_ds: true, more_frag: false, retry: false,
+        power_mgmt: false, more_data: false, protected: false, order: false,
+    };
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&fc.encode());
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&SRC);
+    frame.extend_from_slice(&BSSID);
+    frame.extend_from_slice(&BSSID);
+    frame.extend_from_slice(&[0, 0]);
+    frame.extend_from_slice(&[0xAA, 0xAA, 0x03, 0, 0, 0]);
+    frame.extend_from_slice(&ETHERTYPE_EAPOL.to_be_bytes());
+    frame.extend_from_slice(&payload);
+    check!(a.on_frame(&frame, 1_300)
+        == AssocAction::SendEapol2 { replay_counter: 7 }, "eapol via data frame");
+
+    // Beacon-loss timeout (opt-in): at limit ok, past fails.
+    let mut a = Association::new();
+    let mut cfg = assoc_cfg(bss(Security::Open, 6, 0));
+    cfg.policy = JoinPolicy::AllowOpen;
+    cfg.has_psk = false;
+    cfg.beacon_timeout_ms = 5_000;
+    a.start(cfg, 0).unwrap();
+    a.on_frame(&auth_resp(0), 100);
+    a.on_frame(&assoc_resp(0, 0xC001), 200);
+    check!(a.tick(200 + 5_000) == AssocAction::None, "beacon timeout at limit");
+    check!(a.on_frame(&beacon(false), 5_200) == AssocAction::None, "beacon refreshes");
+    check!(a.tick(5_200 + 5_001) == AssocAction::Failed(AssocFailure::BeaconLost),
+        "beacon lost past limit");
+
+    // Seeded random frames/events against a WPA2 join:
+    // never Connected without a MIC verdict (none is ever
+    // given here), never panics.
+    let mut rng = Rng(0xA550_C202_6122_3002);
+    let mut a = Association::new();
+    a.start(assoc_cfg(bss(Security::Wpa2PskCcmp, 6, 0)), 0).unwrap();
+    let mut now = 0u64;
+    let mut buf = [0u8; 160];
+    for _ in 0..20_000 {
+        now = now.saturating_add(rng.below(2_000) as u64);
+        match rng.below(5) {
+            0 => {
+                let len = rng.below(150);
+                rng.fill(&mut buf[..len]);
+                // Bias half the frames to look like they
+                // came from the target BSSID.
+                if len >= 24 && rng.below(2) == 0 {
+                    buf[10..16].copy_from_slice(&BSSID);
+                    buf[16..22].copy_from_slice(&BSSID);
+                    buf[4..10].copy_from_slice(&SRC);
+                }
+                let _ = a.on_frame(&buf[..len], now);
+            }
+            1 => {
+                let info = [EAPOL1_INFO, EAPOL3_INFO, 0x010A, 0x030A][rng.below(4)];
+                let _ = a.on_eapol(
+                    &eapol_payload(info, 16, rng.next() % 20, &[1; 16]),
+                    now,
+                );
+            }
+            2 => {
+                let _ = a.tick(now);
+            }
+            3 => {
+                let _ = a.on_frame(&auth_resp((rng.next() % 20) as u16), now);
+                let _ = a.on_frame(
+                    &assoc_resp((rng.next() % 20) as u16, 0xC001),
+                    now,
+                );
+            }
+            _ => {
+                if !a.is_active() {
+                    let _ = a.start(
+                        assoc_cfg(bss(Security::Wpa2PskCcmp, 6, now)),
+                        now,
+                    );
+                }
+            }
+        }
+        check!(a.state() != AssocState::Connected, "fuzz wpa2 never connected without mic");
+    }
+    check!(true, "association fuzz completed");
+}
+
+// ============================ slice A: AR9271 plan ===========================
+
+fn test_assoc_plan() {
+    let ready = ProbeState::Ready { chip: Chip::Ar9271 };
+    let target = bss(Security::Wpa2PskCcmp, 6, 1_000);
+    let plan = assoc_plan(&ready, &target, JoinPolicy::RequirePskCcmp, true, 2_000)
+        .unwrap();
+    check!(plan.channel == 6 && plan.freq_mhz == 2437 && plan.needs_eapol, "plan wpa2");
+    check!(plan.mgmt_service == SVC_WMI_MGMT, "plan mgmt service");
+    // Probe must be Ready for a chip.
+    for probe in [
+        ProbeState::Identified { chip: Chip::Ar9271 },
+        ProbeState::AwaitingHtcReady { chip: Chip::Ar9271 },
+        ProbeState::Failed { reason: "x" },
+    ] {
+        check!(assoc_plan(&probe, &target, JoinPolicy::RequirePskCcmp, true, 2_000)
+            == Err(AssocPlanError::ProbeNotReady), "plan probe not ready");
+    }
+    // Channel claim bounds: 1 and 13 in, 0/14/36 out.
+    for (channel, ok) in [(0u8, false), (1, true), (13, true), (14, false), (36, false)] {
+        let t = bss(Security::Wpa2PskCcmp, channel, 1_000);
+        let result = assoc_plan(&ready, &t, JoinPolicy::RequirePskCcmp, true, 2_000);
+        check!(result.is_ok() == ok, "plan channel bounds");
+        check!(channel_supported(Chip::Ar9271, channel) == ok, "channel_supported bounds");
+    }
+    check!(!channel_supported(Chip::NeedsModeswitch, 6), "modeswitch no channel");
+    // Downgrade target refused through the plan too.
+    let twin = bss(Security::Open, 6, 1_000);
+    check!(assoc_plan(&ready, &twin, JoinPolicy::RequirePskCcmp, true, 2_000)
+        == Err(AssocPlanError::Target(AssocStartError::Downgrade)), "plan downgrade");
+    // Open plan needs no EAPOL.
+    let plan = assoc_plan(&ready, &twin, JoinPolicy::AllowOpen, false, 2_000).unwrap();
+    check!(!plan.needs_eapol, "plan open no eapol");
+    // Credit gate: frame-size and pool bounds.
+    let credits = Credits { total: 33, size: 512, in_use: 32 };
+    check!(!mgmt_tx_allowed(&credits, 0), "mgmt gate empty frame");
+    check!(mgmt_tx_allowed(&credits, 1), "mgmt gate 1 byte 1 credit");
+    check!(mgmt_tx_allowed(&credits, 512), "mgmt gate at credit size");
+    check!(!mgmt_tx_allowed(&credits, 513), "mgmt gate 2 credits unavailable");
+    let empty_pool = Credits { total: 33, size: 512, in_use: 31 };
+    check!(mgmt_tx_allowed(&empty_pool, 1024), "mgmt gate max frame fits");
+    check!(!mgmt_tx_allowed(&empty_pool, MGMT_FRAME_MAX + 1), "mgmt gate oversize");
+    let full = Credits { total: 33, size: 512, in_use: 33 };
+    check!(!mgmt_tx_allowed(&full, 1), "mgmt gate pool full");
+}
+
 fn test_selftests() {
     let (p, f) = ieee80211::selftest();
     check!(f == 0 && p >= 10, "ieee80211 selftest");
@@ -837,6 +1535,9 @@ fn main() {
     test_sbc_framing();
     test_a2dp_media();
     test_fuzz_no_panic();
+    test_pairing_prompt();
+    test_association();
+    test_assoc_plan();
     test_selftests();
     println!("wireless_host_test: {} checks PASS", unsafe { CHECKS });
 }

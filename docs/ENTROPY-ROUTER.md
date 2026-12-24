@@ -71,7 +71,10 @@ wired to the router in v1** — `LenaAI.chat` keeps its
 - **URL rules.** https anywhere; http only for localhost
   (local mock server); `mock://datacentre` is the built-in
   no-network test endpoint. No userinfo, no
-  whitespace/controls. Logs show host only, never path.
+  whitespace/controls, no fragment, port must be a real
+  TCP port, host labels must be well-formed (scheme and
+  the localhost name are case-insensitive). Logs show
+  host only, never path.
 - **Offline fallback.** Unreachable / HTTP error / empty
   reply = the existing local flow (grounded answer or
   honest don't-know) with `local-fallback` provenance.
@@ -141,14 +144,20 @@ the user. `POST <your URL>`, `Authorization: Bearer
 {"mode":"verifier","prompt":"...","rag_context":"...","local_answer":"..."}
 ```
 
-Reply: OpenAI-style `choices[0].message.content`, or a
-plain `{"answer":"..."}` (also `text`/`response`).
-Prompt/context/draft are char-capped (4000/1200/2000);
-the reply is capped at 2000 chars. In `redacted` mode,
-email-like tokens, long digit runs and joined UK
-postcode-like tokens are scrubbed first — prototype-grade
-redaction, not a privacy guarantee (spaced postcodes and
-names are not caught).
+Reply: OpenAI-style `choices[0].message.content` (string
+or first text part of a content array), or a plain
+`{"answer":"..."}` (also `text`/`response`). An error
+body (`{"error":...}` with no choices) is never mined
+for an answer, and only the first 64 KiB of a reply is
+scanned. Prompt/context/draft are char-capped
+(4000/1200/2000); the reply is capped at 2000 chars and
+terminal control characters are stripped before display,
+so a reply cannot drive the serial console. In
+`redacted` mode, email-like tokens, long digit runs,
+spaced UK phone numbers (07123 456789) and joined or
+spaced UK postcodes (SY231BH / SY23 1BH) are scrubbed
+first — prototype-grade redaction, not a privacy
+guarantee (names are not caught).
 
 ## Honest limits
 
@@ -191,6 +200,10 @@ names are not caught).
   high-entropy generation, no local source, mock router
   with consent → datacentre provenance, readable
   discussion printed/recorded, no JSON/key in it.
+- `tests/entropy_router_shim_host.py` — shim contract
+  against an in-process mock upstream: modes, auth,
+  malformed-payload 400s, upstream bad-shape 502s,
+  signal bounds, non-localhost upstream/bind refused.
 - `tests/entropy_router_qemu.py` — guest: status shows
   disabled + no key, selftest passes, mock configure +
   enable, key absent from serial output, asktoy router
@@ -233,6 +246,11 @@ the trade-off most; RAG gap barely moves it.
 router contract to llama.cpp's `/v1/chat/completions` on
 localhost, test keys only, so a second local LLM can play
 the datacentre with no external call and no real key.
+The shim refuses a non-localhost upstream as well as a
+non-localhost bind (it receives the prompt), validates
+the payload contract strictly (400, never coercion), and
+answers 502 rather than an empty 200 when the upstream
+returns no text.
 First run: llama.cpp b13105 + SmolLM2-135M-Instruct
 Q8_0 (145 MB, Apache-2.0 base model) on 127.0.0.1.
 It answered a known factual question correctly with

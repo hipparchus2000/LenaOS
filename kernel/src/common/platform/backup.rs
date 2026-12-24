@@ -18,6 +18,11 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 use crate::println;
+use super::backup_plan::{
+    archive_path_warns_unmounted_data, plan_destination, plan_restore,
+    restore_action, DestError, DestMount, RestoreAction, RestoreEntry,
+    RestoreOpts,
+};
 use super::bundle1::{backup_create, backup_open};
 use super::permissions;
 
@@ -504,6 +509,17 @@ struct CreateOpts {
 }
 
 fn create(passphrase: &str, opts: &CreateOpts) -> Result<String, String> {
+    // Slice C: validate/classify the destination before any
+    // work. In particular /data/... with nothing mounted at
+    // /data is refused (it used to land silently in a DATA
+    // directory on the boot disk with the same-disk warning
+    // suppressed), and system/settings/backed-up-tree paths
+    // can no longer be overwritten by an archive.
+    let dest_plan = plan_destination(
+        &opts.destination,
+        crate::fs::boot_disk::data_origin(),
+    )
+    .map_err(|e| format!("{}: {}", opts.destination, e.describe()))?;
     let mut wanted = if opts.explicit.is_empty() {
         let (paths, truncated) = default_paths(opts.include_secrets);
         if truncated {
@@ -634,16 +650,17 @@ fn create(passphrase: &str, opts: &CreateOpts) -> Result<String, String> {
         ("bytes", format!("{}", blob.len())),
         ("sha256", hex(&crate::crypto::sha256::hash(&blob))),
     ]);
-    let same_disk = !opts.destination.to_ascii_lowercase().starts_with("/data/");
     Ok(format!(
         "wrote {}: {} file(s), {} bytes encrypted, verified by read-back{}",
         opts.destination,
         files.len(),
         blob.len(),
-        if same_disk {
-            " — WARNING: same disk, does not protect against disk loss (use --to /data/BACKUP.BIN)"
+        if dest_plan.off_boot_disk {
+            " — on the second drive at /data"
+        } else if dest_plan.mount == DestMount::Data {
+            " — WARNING: /data is a partition on the boot disk, does not protect against disk loss (attach a second drive for that)"
         } else {
-            ""
+            " — WARNING: same disk, does not protect against disk loss (use --to /data/BACKUP.BIN with a second drive attached)"
         }
     ))
 }
@@ -664,43 +681,84 @@ fn restore(
             ));
         }
     }
+    if archive_path_warns_unmounted_data(
+        archive,
+        crate::fs::boot_disk::data_origin(),
+    ) {
+        println!("[backup] WARNING: nothing is mounted at /data, so {} is being read from a DATA directory on the boot disk, not a second drive", archive);
+    }
     let data = crate::fs::boot_disk::read_file(archive)
         .ok_or_else(|| format!("no {} on disk", archive))?;
     let files = backup_open(passphrase, &data)?;
     // Manifest must describe exactly these entries before
     // anything is selected or written (slice B).
     verify_manifest(&files)?;
-    let mut selected: Vec<(String, Vec<u8>)> = Vec::new();
-    for (path, body) in &files {
-        // Round 30: unknown paths were 'legacy' and
-        // written under the broker -- an archive could
-        // restore over any path. Refuse them outright.
-        let Some(cat) = category_of(path) else {
-            println!("[backup] skipping uncategorised {} (refused)", path);
-            continue;
-        };
-        if let Some(want) = category {
-            if cat != want && cat != "manifest" {
-                continue;
+    // Slice C: plan the restore (selection, caps, duplicate
+    // paths, exact counts) before anything is written.
+    // Round 30 rule preserved inside the planner: unknown
+    // paths are refused, never written under the broker.
+    let plan_entries: Vec<RestoreEntry> = files
+        .iter()
+        .map(|(path, body)| {
+            let on_disk = crate::fs::boot_disk::read_file(path);
+            RestoreEntry {
+                path,
+                size: body.len() as u64,
+                category: category_of(path),
+                unchanged: on_disk.as_deref() == Some(body.as_slice()),
+                exists: on_disk.is_some(),
             }
+        })
+        .collect();
+    let plan_opts = RestoreOpts {
+        category,
+        include_secrets,
+        max_files: super::bundle1::BACKUP_MAX_FILES,
+        max_total_bytes: super::bundle1::BACKUP_MAX_TOTAL,
+    };
+    let plan = plan_restore(&plan_entries, &plan_opts)
+        .map_err(|e| e.describe().to_string())?;
+    let mut selected: Vec<(String, Vec<u8>)> = Vec::new();
+    for ((path, body), entry) in files.iter().zip(plan_entries.iter()) {
+        match restore_action(entry, &plan_opts) {
+            RestoreAction::Write
+            | RestoreAction::Unchanged
+            | RestoreAction::Manifest
+            | RestoreAction::Grants => {
+                selected.push((path.clone(), body.clone()))
+            }
+            RestoreAction::SkipSecret => println!(
+                "[backup] skipping secret {} (pass --secrets to restore it)",
+                path
+            ),
+            RestoreAction::RefuseUncategorised => println!(
+                "[backup] skipping uncategorised {} (refused)",
+                path
+            ),
+            RestoreAction::SkipCategory => {}
         }
-        if cat == "secrets" && !include_secrets {
-            println!("[backup] skipping secret {} (pass --secrets to restore it)", path);
-            continue;
-        }
-        selected.push((path.clone(), body.clone()));
     }
     if dry_run {
         let mut out = String::new();
-        for (path, body) in &selected {
-            let state = match crate::fs::boot_disk::read_file(path) {
-                Some(old) if old == *body => "unchanged",
-                Some(_) => "overwrite",
-                None => "new",
+        for ((path, body), entry) in files.iter().zip(plan_entries.iter()) {
+            let state = match restore_action(entry, &plan_opts) {
+                RestoreAction::Write if entry.exists => "overwrite",
+                RestoreAction::Write => "new",
+                RestoreAction::Unchanged => "unchanged",
+                RestoreAction::Manifest => "manifest (verified, not written)",
+                RestoreAction::Grants => "grants (imported after files verify)",
+                RestoreAction::SkipCategory => continue,
+                RestoreAction::SkipSecret => "skipped secret (needs --secrets)",
+                RestoreAction::RefuseUncategorised => "refused (uncategorised)",
             };
             out.push_str(&format!("{} {} ({} bytes)\n", state, path, body.len()));
         }
-        out.push_str(&format!("dry-run: {} file(s), nothing written", selected.len()));
+        out.push_str(&format!(
+            "dry-run: {} file(s) to write ({} new, {} overwrite, {} bytes), {} unchanged, {} skipped by category, {} secret(s) skipped, nothing written",
+            plan.write_files, plan.new_files, plan.overwrite_files,
+            plan.write_bytes, plan.unchanged_files,
+            plan.skipped_category, plan.skipped_secret
+        ));
         return Ok(out);
     }
 
@@ -993,6 +1051,12 @@ pub fn handle_command(rest: &str) {
         }
         Some("list") if parts.len() >= 2 => {
             let path = parts.get(2).copied().unwrap_or("/BACKUP.BIN");
+            if archive_path_warns_unmounted_data(
+                path,
+                crate::fs::boot_disk::data_origin(),
+            ) {
+                println!("[backup] WARNING: nothing is mounted at /data, so {} is being read from a DATA directory on the boot disk, not a second drive", path);
+            }
             match crate::fs::boot_disk::read_file(path) {
                 Some(data) => match backup_open(parts[1], &data)
                     .and_then(|f| verify_manifest(&f).map(|()| f))
@@ -1016,6 +1080,12 @@ pub fn handle_command(rest: &str) {
         }
         Some("verify") if parts.len() >= 2 => {
             let path = parts.get(2).copied().unwrap_or("/BACKUP.BIN");
+            if archive_path_warns_unmounted_data(
+                path,
+                crate::fs::boot_disk::data_origin(),
+            ) {
+                println!("[backup] WARNING: nothing is mounted at /data, so {} is being read from a DATA directory on the boot disk, not a second drive", path);
+            }
             match crate::fs::boot_disk::read_file(path) {
                 Some(data) => match backup_open(parts[1], &data)
                     .and_then(|f| verify_manifest(&f).map(|()| f))
@@ -1144,6 +1214,26 @@ pub fn handle_command(rest: &str) {
                             i += 2;
                         }
                         _ => i += 1,
+                    }
+                }
+                // Slice C: validate the scheduled destination
+                // now, not at 02:00. An unmounted /data only
+                // warns (a drive may be attached by then, and
+                // create() will refuse rather than write to
+                // the boot disk); a reserved//linux destination
+                // is refused outright.
+                let sched_dest = format!("{}/BACKUP1.BIN", dir.trim_end_matches('/'));
+                match plan_destination(
+                    &sched_dest,
+                    crate::fs::boot_disk::data_origin(),
+                ) {
+                    Ok(_) => {}
+                    Err(DestError::DataNotMounted) => println!(
+                        "[backup] WARNING: nothing is mounted at /data now; the scheduled backup will refuse to run until a data partition or second drive is mounted there"
+                    ),
+                    Err(e) => {
+                        println!("[backup] {}: {}", sched_dest, e.describe());
+                        return;
                     }
                 }
                 match wrap_passphrase(parts[3]) {

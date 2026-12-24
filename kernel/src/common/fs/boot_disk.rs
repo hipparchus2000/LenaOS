@@ -108,6 +108,12 @@ lazy_static! {
     /// (device, start_lba) of the root and /data partitions, so
     /// the ext4 scan never tries to mount them again.
     static ref BOOT_PARTITIONS: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+    /// True when /data is a physically separate device
+    /// (try_mount_second_drive_data), false when it is a
+    /// GPT partition on the boot disk or not mounted.
+    /// Backup destination warnings depend on the difference:
+    /// a same-disk partition does not survive disk loss.
+    static ref DATA_SECOND_DRIVE: Mutex<bool> = Mutex::new(false);
 }
 
 /// Start LBA of the root volume on device 0 (0 for a
@@ -173,6 +179,22 @@ pub fn sync_linux() {
 /// True when a /data partition is mounted (Stage 77).
 pub fn data_mounted() -> bool {
     DATA_FS.lock().is_some()
+}
+
+/// Where /data came from (slice C): not mounted, a GPT
+/// partition on the boot disk, or a second drive. Backup
+/// planning refuses an unmounted /data destination and
+/// warns on a same-disk partition instead of reporting
+/// either as off-disk protection.
+pub fn data_origin() -> crate::platform::backup_plan::DataOrigin {
+    use crate::platform::backup_plan::DataOrigin;
+    if !data_mounted() {
+        DataOrigin::NotMounted
+    } else if *DATA_SECOND_DRIVE.lock() {
+        DataOrigin::SecondDrive
+    } else {
+        DataOrigin::SameDiskPartition
+    }
 }
 
 /// Route a path to its mount: `/data` and `/data/...` go to
@@ -361,35 +383,58 @@ fn try_mount_second_drive_data() {
     if data_mounted() {
         return;
     }
+    // Collect every candidate volume first (device order,
+    // then partition order), let the pure planner in
+    // platform::backup_plan decide eligibility/order, then
+    // attempt mounts in that order — a volume that fails
+    // to mount falls through to the next candidate, as
+    // before.
+    use crate::platform::backup_plan::{
+        plan_second_drive_attempts, VolumeCandidate,
+    };
     let count = crate::storage::device_count();
+    let mut disks: Vec<Arc<crate::storage::boot_disk::BootDisk>> = Vec::new();
+    let mut candidates: Vec<VolumeCandidate> = Vec::new();
     for idx in 1..count {
         let disk = crate::storage::boot_disk::device_disk(idx);
-        if disk.block_count() < 4096 {
-            continue;
-        }
-        // GPT: first non-ESP partition; superfloppy: whole.
+        // GPT: its partitions; superfloppy: the whole device.
         let parts = gpt_partitions(&disk);
-        let candidates: Vec<(u64, u64)> = if parts.is_empty() {
-            alloc::vec![(0, disk.block_count())]
+        if parts.is_empty() {
+            candidates.push(VolumeCandidate {
+                device: idx,
+                first_lba: 0,
+                sectors: disk.block_count(),
+                is_esp: false,
+                is_ext4: probe_ext4(&disk, 0),
+            });
+            disks.push(disk);
         } else {
-            parts
-                .iter()
-                .filter(|p| !p.2)
-                .map(|p| (p.0, p.1))
-                .collect()
-        };
-        for (first, sectors) in candidates {
-            if sectors < 4096 || probe_ext4(&disk, first) {
-                continue;
+            for p in &parts {
+                candidates.push(VolumeCandidate {
+                    device: idx,
+                    first_lba: p.0,
+                    sectors: p.1,
+                    is_esp: p.2,
+                    is_ext4: !p.2 && probe_ext4(&disk, p.0),
+                });
+                disks.push(disk.clone());
             }
-            if let Some(fs) = mount_volume(&disk, first, sectors, "/data") {
-                println!(
-                    "[boot_disk] second drive (device {}) mounted at /data",
-                    idx
-                );
-                *DATA_FS.lock() = Some(fs);
-                return;
-            }
+        }
+    }
+    let mut attempts = alloc::vec![0usize; candidates.len()];
+    let n = plan_second_drive_attempts(&candidates, &mut attempts);
+    for &i in &attempts[..n] {
+        let c = candidates[i];
+        if let Some(fs) =
+            mount_volume(&disks[i], c.first_lba, c.sectors, "/data")
+        {
+            println!(
+                "[boot_disk] second drive (device {}) mounted at /data",
+                c.device
+            );
+            *DATA_FS.lock() = Some(fs);
+            *DATA_SECOND_DRIVE.lock() = true;
+            return;
         }
     }
 }
@@ -419,6 +464,7 @@ pub fn mount_boot_disk() -> bool {
                 // records behind.
                 *MOUNTED_FS.lock() = Some(fs);
                 *DATA_FS.lock() = None;
+                *DATA_SECOND_DRIVE.lock() = false;
                 *BOOT_PARTITIONS.lock() = alloc::vec![(0, 0)];
                 try_mount_second_drive_data();
                 true
@@ -441,6 +487,7 @@ pub fn mount_boot_disk() -> bool {
     };
     *MOUNTED_FS.lock() = Some(root);
     *DATA_FS.lock() = None;
+    *DATA_SECOND_DRIVE.lock() = false;
     let mut records = alloc::vec![(0, esp.0)];
     // Multi-mount: first non-ESP partition at /data that does
     // not overlap the ESP (a crafted table must not alias the

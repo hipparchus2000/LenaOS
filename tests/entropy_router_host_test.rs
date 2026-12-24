@@ -460,6 +460,82 @@ fn main() {
         check!(score <= 1000, "score bounded");
     }
 
+    // ---------- slice D contract hardening ----------
+    // URL authority shape: ports, fragments, host labels,
+    // case-insensitive scheme/localhost.
+    for (url, ok) in [
+        ("https://dc.example.com:8443/v1", true),
+        ("https://dc.example.com:1/", true),
+        ("https://dc.example.com:65535/", true),
+        ("https://dc.example.com:65536/", false),
+        ("https://dc.example.com:0/", false),
+        ("https://dc.example.com:abc/", false),
+        ("https://dc.example.com:/", false),
+        ("https://dc.example.com/v1#frag", false),
+        ("https://-bad.example.com/", false),
+        ("https://bad..example.com/", false),
+        ("https://bad_host.example.com/", false),
+        ("https://[::1]:8443/v1", true),
+        ("https://[::1/v1", false),
+        ("https://[notipv6]/", false),
+        ("http://LOCALHOST:8080/mock", true),
+        ("http://localhost.evil.com/", false),
+        ("http://127.0.0.1.evil.com/", false),
+        ("HTTPS://dc.example.com/v1", true),
+    ] {
+        check!(validate_url(url).is_ok() == ok, "url authority shape");
+    }
+    // Zero cost estimate would void the budget cap.
+    let mut c = enabled_cfg();
+    c.cost_millipence = 0;
+    check!(!c.validate().is_empty(), "zero cost refused");
+
+    // Response parsing: error bodies never mined, choices
+    // content wins over later fields, content-array text,
+    // whitespace before colon, bounded scan.
+    check!(parse_response(
+        "{\"error\":{\"message\":\"x\",\"content\":\"fake\"}}").is_none(),
+        "error content not an answer");
+    check!(parse_response("{\"error\":{\"text\":\"fake\"}}").is_none(),
+           "error text not an answer");
+    check!(parse_response(
+        "{\"choices\":[{\"message\":{\"content\":\"real\"}}],\"answer\":\"decoy\"}")
+        .as_deref() == Some("real"), "choices content wins");
+    check!(parse_response(
+        "{\"choices\":[{\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"part\"}]}}]}")
+        .as_deref() == Some("part"), "content-array text part");
+    check!(parse_response("{\"answer\" : \"spaced\"}").as_deref()
+        == Some("spaced"), "space before colon");
+    check!(parse_response("{\"choices\":[]}").is_none(),
+           "empty choices none, no fallback mining");
+    let huge = format!("{{\"pad\":\"{}\",\"answer\":\"late\"}}",
+                       "x".repeat(MAX_RESPONSE_SCAN_BYTES));
+    check!(parse_response(&huge).is_none(), "scan bounded at 64KiB");
+
+    // Redaction: spaced phone/postcode, ordinary numbers kept.
+    check!(redact_text("ring 07123 456789 today")
+        == "ring [number] today", "spaced mobile redacted");
+    check!(redact_text("ring 020 7946 0958 today")
+        == "ring [number] today", "spaced landline redacted");
+    check!(redact_text("write to SY23 1BH please")
+        == "write to [postcode] please", "spaced postcode redacted");
+    check!(redact_text("in 2026 there were 12345 items")
+        == "in 2026 there were 12345 items", "ordinary numbers kept");
+    check!(redact_text("the answer is 42 or 43")
+        == "the answer is 42 or 43", "short numbers kept");
+
+    // Terminal controls stripped from answers/discussion.
+    check!(strip_controls("a\u{1b}[31mred\u{7}b\u{7f}c\nd")
+        == "a [31mred b c\nd", "ANSI/control stripped, newline kept");
+    let mut ansi_mock = MockDatacentre::new("\u{1b}[2Jcleared");
+    let mut c = enabled_cfg();
+    c.privacy = Privacy::Auto;
+    let mut r = Router::new(c);
+    let out = r.route(&req(weak()), |_| true, |u, k, p| ansi_mock.call(u, k, p));
+    check!(out.text.as_deref() == Some("[2Jcleared")
+           && !out.discussion.contains('\u{1b}'),
+           "remote ANSI cannot drive the terminal");
+
     // In-guest selftest legs all pass on host too.
     let (pass, fail) = selftest();
     check!(fail.is_empty() && pass >= 15, "selftest legs pass");

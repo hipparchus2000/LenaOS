@@ -1313,9 +1313,15 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
         "grid-template-columns" | "grid-template-rows"
         | "grid-auto-columns" | "grid-auto-rows" => {
             // Track list: lengths, fr, %, minmax(), repeat(),
-            // auto/min/max-content, line names. `subgrid` and
-            // `masonry` are not implemented.
+            // auto/min/max-content, line names. `subgrid`
+            // (optionally with line-name sets) is implemented
+            // (gQ); `masonry` is not.
             low == "none"
+                || low == "subgrid"
+                || (low.starts_with("subgrid ")
+                    && toks[1..].iter().all(|t| {
+                        t.starts_with('[') && t.ends_with(']')
+                    }))
                 || (!toks.is_empty()
                     && toks.iter().all(|t| {
                         let l = t.to_ascii_lowercase();

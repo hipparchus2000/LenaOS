@@ -24,6 +24,9 @@ pub mod sync_manifest;
 pub mod system_webapp;
 pub mod appstore;
 pub mod backup;
+/// Pure backup destination / second-drive / restore
+/// planning (slice C); glue in backup.rs + fs::boot_disk.
+pub mod backup_plan;
 pub mod bluetooth;
 /// 1.1: H4 framing, L2CAP reassembly, HIDP, A2DP/SBC
 /// receive framing (protocol level; see docs/WIRELESS-1.1.md).

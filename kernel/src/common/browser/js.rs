@@ -1906,6 +1906,11 @@ pub struct JsContext {
     rng: u64,
     /// Set when a script mutated the DOM; the Browser re-layouts.
     pub needs_rerender: bool,
+    /// Re-entrancy guard for synchronous <details> `toggle`
+    /// dispatch (spec queues it; we fire inline like the
+    /// guest shell, but a handler that flips `open` back
+    /// must not recurse without bound).
+    details_toggle_depth: u32,
     /// Recursion guard.
     depth: usize,
     /// Stage 61: microtask queue (promise reactions, async
@@ -2433,6 +2438,7 @@ impl JsContext {
             output: String::new(),
             rng: 0x9E3779B97F4A7C15,
             needs_rerender: false,
+            details_toggle_depth: 0,
             depth: 0,
             steps: 0,
             run_start_ms: 0,
@@ -12732,7 +12738,18 @@ impl JsContext {
             "isContentEditable" => Value::Boolean(
                 has_attr(self, "contenteditable") && attr(self, "contenteditable") != "false"),
             "tabIndex" => Value::Number(
-                attr(self, "tabindex").parse::<f64>().unwrap_or(-1.0)),
+                attr(self, "tabindex").parse::<f64>().unwrap_or_else(|_| {
+                    // Naturally focusable elements report 0:
+                    // links/buttons/form controls, and the
+                    // first <summary> of a <details>.
+                    let focusable = matches!(
+                        tag.as_str(),
+                        "button" | "select" | "textarea" | "input"
+                    ) || (tag == "a" && has_attr(self, "href"))
+                        || (tag == "summary"
+                            && self.summary_details_for_click(path).is_some());
+                    if focusable { 0.0 } else { -1.0 }
+                })),
             "width" | "height" => {
                 // canvas/img width/height are numbers.
                 let raw = attr(self, prop);
@@ -13598,6 +13615,15 @@ impl JsContext {
             | "autoplay" | "loop" | "muted" => {
                 let name = if prop == "readOnly" { "readonly" } else { prop };
                 let on = value.is_truthy();
+                // details.open: exclusive-name group + toggle
+                // event, not a bare attribute flip.
+                if prop == "open"
+                    && self.with_element(path, |e| e.tag == "details")
+                        .unwrap_or(false)
+                {
+                    self.set_details_open_js(path, on);
+                    return Ok(true);
+                }
                 self.with_element_mut(path, |e| {
                     if on {
                         html::set_attr(e, name, "");
@@ -14614,6 +14640,231 @@ impl JsContext {
                 }
             }
         }
+        // Grid shorthand/longhand synthesis: the cascade
+        // expands gap/place-* to longhands and keeps
+        // grid-column/grid-area as written, so computed
+        // style must derive the other half either way
+        // (cs.gap, cs.gridColumnStart, cs.placeSelf, ...).
+        // Placement components replay declarations in
+        // cascade order, mirroring layout's apply order.
+        if matches!(
+            css.as_str(),
+            "gap" | "grid-column" | "grid-row" | "grid-area"
+                | "grid-column-start" | "grid-column-end"
+                | "grid-row-start" | "grid-row-end"
+                | "place-items" | "place-content" | "place-self"
+                | "grid-template"
+        ) {
+            if let Some(decls) = chain.last() {
+                let get = |name: &str| -> Option<String> {
+                    decls
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == name)
+                        .map(|(_, v)| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                };
+                let pair = |a: Option<String>, b: Option<String>,
+                            da: &str, db: &str|
+                 -> String {
+                    let a = a.unwrap_or_else(|| String::from(da));
+                    let b = b.unwrap_or_else(|| String::from(db));
+                    if a == b {
+                        a
+                    } else {
+                        alloc::format!("{} {}", a, b)
+                    }
+                };
+                let value = match css.as_str() {
+                    "gap" => pair(
+                        get("row-gap"),
+                        get("column-gap"),
+                        "normal",
+                        "normal",
+                    ),
+                    "place-items" => pair(
+                        get("align-items"),
+                        get("justify-items"),
+                        "normal",
+                        "normal",
+                    ),
+                    "place-content" => pair(
+                        get("align-content"),
+                        get("justify-content"),
+                        "normal",
+                        "normal",
+                    ),
+                    "place-self" => pair(
+                        get("align-self"),
+                        get("justify-self"),
+                        "auto",
+                        "auto",
+                    ),
+                    "grid-template" => {
+                        // Replay in cascade order: the
+                        // shorthand itself is a declaration,
+                        // longhands override its halves.
+                        // Areas form pairs each area string
+                        // with a row size; return it as
+                        // written rather than reconstructing.
+                        let mut rows = String::from("none");
+                        let mut cols = String::from("none");
+                        let mut areas_form: Option<String> = None;
+                        for (k, v) in decls.iter() {
+                            let v = v.trim();
+                            match k.as_str() {
+                                "grid-template-rows" => {
+                                    rows = String::from(v)
+                                }
+                                "grid-template-columns" => {
+                                    cols = String::from(v)
+                                }
+                                "grid-template-areas" => {
+                                    if v != "none" {
+                                        areas_form =
+                                            Some(String::from(v));
+                                    } else {
+                                        areas_form = None;
+                                    }
+                                }
+                                "grid-template" | "grid" => {
+                                    if v.contains('"')
+                                        || v.contains('\'')
+                                    {
+                                        areas_form =
+                                            Some(String::from(v));
+                                    } else if v == "none" {
+                                        rows = String::from("none");
+                                        cols = String::from("none");
+                                        areas_form = None;
+                                    } else {
+                                        areas_form = None;
+                                        match v.split_once('/') {
+                                            Some((r, c)) => {
+                                                rows = String::from(
+                                                    r.trim(),
+                                                );
+                                                cols = String::from(
+                                                    c.trim(),
+                                                );
+                                            }
+                                            None => {
+                                                rows =
+                                                    String::from(v);
+                                                cols =
+                                                    String::from("none");
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some(raw) = areas_form {
+                            if raw.contains('/') {
+                                raw
+                            } else {
+                                alloc::format!("{} / {}", raw, cols)
+                            }
+                        } else if rows == "none" && cols == "none" {
+                            String::from("none")
+                        } else {
+                            alloc::format!("{} / {}", rows, cols)
+                        }
+                    }
+                    _ => {
+                        // Placement: replay in cascade order.
+                        let (mut rs, mut cs_, mut re, mut ce) = (
+                            String::from("auto"),
+                            String::from("auto"),
+                            String::from("auto"),
+                            String::from("auto"),
+                        );
+                        let ident = |x: &str| -> Option<String> {
+                            let t = x.trim();
+                            if !t.is_empty()
+                                && t.split_whitespace().count() == 1
+                                && t != "auto"
+                                && t != "span"
+                                && t.parse::<i32>().is_err()
+                            {
+                                Some(String::from(t))
+                            } else {
+                                None
+                            }
+                        };
+                        for (k, v) in decls.iter() {
+                            let v = v.trim();
+                            match k.as_str() {
+                                "grid-row-start" => rs = String::from(v),
+                                "grid-row-end" => re = String::from(v),
+                                "grid-column-start" => {
+                                    cs_ = String::from(v)
+                                }
+                                "grid-column-end" => ce = String::from(v),
+                                "grid-row" | "grid-column" => {
+                                    let mut it = v.splitn(2, '/');
+                                    let start =
+                                        it.next().unwrap_or("auto").trim();
+                                    let end = it
+                                        .next()
+                                        .map(|x| String::from(x.trim()))
+                                        .or_else(|| ident(start))
+                                        .unwrap_or_else(|| {
+                                            String::from("auto")
+                                        });
+                                    if k == "grid-row" {
+                                        rs = String::from(start);
+                                        re = end;
+                                    } else {
+                                        cs_ = String::from(start);
+                                        ce = end;
+                                    }
+                                }
+                                "grid-area" => {
+                                    let parts: Vec<&str> =
+                                        v.split('/').collect();
+                                    let part = |i: usize| {
+                                        parts
+                                            .get(i)
+                                            .map(|x| String::from(x.trim()))
+                                    };
+                                    rs = part(0)
+                                        .unwrap_or_else(|| String::from("auto"));
+                                    cs_ = part(1)
+                                        .or_else(|| ident(&rs))
+                                        .unwrap_or_else(|| String::from("auto"));
+                                    re = part(2)
+                                        .or_else(|| ident(&rs))
+                                        .unwrap_or_else(|| String::from("auto"));
+                                    ce = part(3)
+                                        .or_else(|| ident(&cs_))
+                                        .unwrap_or_else(|| String::from("auto"));
+                                }
+                                _ => {}
+                            }
+                        }
+                        match css.as_str() {
+                            "grid-row-start" => rs,
+                            "grid-row-end" => re,
+                            "grid-column-start" => cs_,
+                            "grid-column-end" => ce,
+                            "grid-row" => {
+                                alloc::format!("{} / {}", rs, re)
+                            }
+                            "grid-column" => {
+                                alloc::format!("{} / {}", cs_, ce)
+                            }
+                            _ => alloc::format!(
+                                "{} / {} / {} / {}",
+                                rs, cs_, re, ce
+                            ),
+                        }
+                    }
+                };
+                return Value::String(value);
+            }
+        }
         let levels: Vec<&Vec<(String, String)>> = if inherited {
             chain.iter().rev().collect()
         } else {
@@ -14658,6 +14909,21 @@ impl JsContext {
                 return Value::String(String::from("auto"))
             }
             "column-gap" | "row-gap" => {
+                return Value::String(String::from("normal"))
+            }
+            "grid-auto-flow" => {
+                return Value::String(String::from("row"))
+            }
+            "grid-auto-columns" | "grid-auto-rows"
+            | "align-self" | "justify-self" => {
+                return Value::String(String::from("auto"))
+            }
+            "grid-template-columns" | "grid-template-rows"
+            | "grid-template-areas" => {
+                return Value::String(String::from("none"))
+            }
+            "align-items" | "justify-items" | "align-content"
+            | "justify-content" => {
                 return Value::String(String::from("normal"))
             }
             "column-span" => return Value::String(String::from("none")),
@@ -15111,6 +15377,77 @@ impl JsContext {
         Ok(handled)
     }
 
+    /// The <details> a click at `path` would toggle, if
+    /// any: the click must land on (or inside) the first
+    /// <summary> child of a <details>, and no nearer
+    /// interactive element (link/button/form control)
+    /// claims the activation first. Composer's Export
+    /// summary is the motivating shape; a second summary
+    /// is ordinary content and toggles nothing.
+    fn summary_details_for_click(&self, path: &str) -> Option<String> {
+        if path.starts_with('d') {
+            return None;
+        }
+        let dom = self.dom.as_ref()?;
+        let doc = dom.lock();
+        let mut cur = String::from(path);
+        loop {
+            let elem = html::element_at(&doc, &cur)?;
+            match elem.tag.as_str() {
+                "summary" => return html::details_for_summary(&doc, &cur),
+                "button" | "input" | "select" | "textarea" => return None,
+                "a" if elem.get_attr("href").is_some() => return None,
+                _ => {}
+            }
+            cur = String::from(html::parent_path(&cur)?);
+            if cur.is_empty() {
+                return None;
+            }
+        }
+    }
+
+    /// Set a <details> open state (exclusive `name` group
+    /// included) and fire `toggle` (non-bubbling) on every
+    /// element that changed. Used by summary activation,
+    /// the `open` property and set/removeAttribute, so all
+    /// three paths agree; the guest shell's pointer path
+    /// does the same via html::set_details_open directly.
+    fn set_details_open_js(&mut self, path: &str, open: bool) {
+        if path.starts_with('d') {
+            // Detached details: plain attribute, no group.
+            self.with_element_mut(path, |e| {
+                if e.tag == "details" {
+                    if open {
+                        html::set_attr(e, "open", "");
+                    } else {
+                        e.attributes.retain(|(k, _)| k != "open");
+                    }
+                }
+            });
+            self.needs_rerender = true;
+            return;
+        }
+        let changed = match &self.dom {
+            Some(dom) => html::set_details_open(&mut dom.lock(), path, open),
+            None => Vec::new(),
+        };
+        if changed.is_empty() {
+            return;
+        }
+        self.needs_rerender = true;
+        if self.details_toggle_depth >= 8 {
+            return;
+        }
+        self.details_toggle_depth += 1;
+        for p in &changed {
+            let t = self.element_wrapper(p);
+            let mut init = EventInit::new("toggle");
+            init.bubbles = false;
+            let _ = self.dispatch_event_init(&t, &init);
+        }
+        self.details_toggle_depth -= 1;
+    }
+
     /// Dispatch an event with full init to `target`, bubbling
     /// through ancestors/document/window when `bubbles` is set.
     /// Returns (handled, default_prevented).
@@ -15145,6 +15482,25 @@ impl JsContext {
                 }
             }
         }
+        // Summary activation behaviour: a click on the first
+        // <summary> child of a <details> toggles it after
+        // handlers run, unless prevented (the guest shell's
+        // pointer path does the same in browser/mod.rs; this
+        // covers element.click()/dispatchEvent and the host
+        // harness, which has no shell).
+        let summary_details = if init.type_ == "click" {
+            match target {
+                Value::Object(o) => match &o.lock().dom {
+                    Some(DomRef::Element(path)) => {
+                        self.summary_details_for_click(path)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
         let event = self.make_event_init(init, target.clone());
         let chain = if init.bubbles {
             self.bubble_chain(target)
@@ -15177,6 +15533,16 @@ impl JsContext {
                     let t = self.element_wrapper(&path);
                     let _ = self.dispatch_event_init(&t, &EventInit::new("input"));
                     let _ = self.dispatch_event_init(&t, &EventInit::new("change"));
+                }
+            }
+            if !prevented {
+                if let Some(details) = summary_details {
+                    let open = self
+                        .with_element(&details, |e| {
+                            e.get_attr("open").is_some()
+                        })
+                        .unwrap_or(false);
+                    self.set_details_open_js(&details, !open);
                 }
             }
         }
@@ -28306,6 +28672,14 @@ impl JsContext {
             e.get_attr(name).map(String::from)
         }).flatten();
         self.queue_attribute_mutation(path, name, None, old.clone());
+        // details[open]: group + toggle semantics.
+        if name == "open"
+            && self.with_element(path, |e| e.tag == "details").unwrap_or(false)
+        {
+            self.set_details_open_js(path, true);
+            self.attribute_changed(path, name, old.as_deref(), Some(value));
+            return old;
+        }
         let v = String::from(value);
         self.with_element_mut(path, |e| {
             // Setting an existing attribute (setAttribute on a
@@ -28325,6 +28699,15 @@ impl JsContext {
         }).flatten();
         if old.is_some() {
             self.queue_attribute_mutation(path, name, None, old.clone());
+            // details[open]: toggle semantics.
+            if name == "open"
+                && self.with_element(path, |e| e.tag == "details")
+                    .unwrap_or(false)
+            {
+                self.set_details_open_js(path, false);
+                self.attribute_changed(path, name, old.as_deref(), None);
+                return old;
+            }
             self.with_element_mut(path, |e| {
                 e.attributes.retain(|(k, _)| k != name);
                 e.attr_namespaces.retain(|(q, _, _)| q != name);

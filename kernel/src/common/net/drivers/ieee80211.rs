@@ -20,11 +20,14 @@
 //!   random no-panic fuzzing of every parser entry point —
 //!   802.11 frames are untrusted input from the air, so
 //!   every length is checked before it is believed.
-//! - No MLME state machine, rate control, aggregation
-//!   (A-MPDU), or WPA supplicant here (slice D added the
-//!   scan cache, anti-downgrade join policy and EAPOL-Key
-//!   parsing below; MIC/PTK crypto sits with the future
-//!   supplicant). Those sit
+//! - Slice A added the association MLME below (auth ->
+//!   assoc -> EAPOL 1-4 sequencing, retries, anti-
+//!   downgrade, KRACK-safe message-3 handling). Still no
+//!   rate control, aggregation (A-MPDU), or WPA supplicant
+//!   crypto here (slice D added the scan cache, join
+//!   policy and EAPOL-Key parsing; MIC/PTK sits with the
+//!   future supplicant, whose verdict the MLME requires
+//!   before it will call a WPA2 join connected). Those sit
 //!   above this layer and are only meaningful against a
 //!   live radio; the RSN element parsing/building below is
 //!   the piece a WPA2-PSK join will need first.
@@ -1300,6 +1303,717 @@ pub fn eapol_replay_ok(previous: u64, next: u64) -> bool {
     next > previous
 }
 
+
+// ============================ association (MLME) ===========================
+//
+// Slice A (23 Dec 2026, mirrored=no): the station-mode
+// association state machine above the frame layer, for the
+// AR9271 when it arrives (any SoftMAC radio, in fact). It
+// owns no transport and no crypto: the caller executes the
+// returned action (build the frame with the builders above,
+// send it via HTC/WMI, run the WPA supplicant) and feeds
+// received frames and time back in. Rules enforced here:
+//
+// - The target is pinned at start: BSSID, SSID, channel and
+//   security classification come from one scan-cache entry
+//   and cannot be swapped mid-handshake. A second start
+//   while active is refused, so an evil twin cannot
+//   redirect a join already in progress.
+// - Anti-downgrade is continuous, not just at selection:
+//   a beacon from the target BSSID that stops advertising
+//   the pinned security fails the join, and a saved-PSK
+//   join to an open BSS (or an open join with a PSK in
+//   hand) is refused at start.
+// - Only frames from the pinned BSSID, addressed to us (or
+//   broadcast deauth/disassoc/beacon), move the machine.
+//   Everything else is counted and ignored: 802.11
+//   management frames are unauthenticated, so the most a
+//   spoofed deauth can do is fail this join — it can never
+//   make the machine connect somewhere else, and there is
+//   no automatic reconnect loop for a deauth flood to spin.
+// - WPA2-PSK: association is not connection. The machine
+//   is Connected only after EAPOL message 3 has been
+//   MIC-verified by the caller's supplicant (this file
+//   holds no PMK/PTK and derives nothing): message 3
+//   returns VerifyEapol3, and only `eapol3_verified`
+//   installs. A retransmitted message 3 after connection
+//   (the KRACK shape) re-sends message 4 WITHOUT key
+//   reinstall. Replay counters must strictly increase
+//   from message 1 to message 3.
+// - SAE/WPA3 and legacy security are refused at start as
+//   unsupported, honestly, rather than half-attempted:
+//   there is no SAE authentication or CCMP crypto here.
+// - Bounded retries with backoff for auth/assoc timeouts
+//   and AP-busy (status 17); EAPOL is AP-driven, so its
+//   timeout fails instead of retransmitting blindly.
+//
+// LENAOS-LINK: f39899d1-61f8-43dc-946b-de70780c7d8f component=wifi-association area=ieee80211 mirrored=no
+
+pub const ASSOC_AUTH_TIMEOUT_MS: u64 = 2_000;
+pub const ASSOC_ASSOC_TIMEOUT_MS: u64 = 2_000;
+/// Whole 4-way handshake budget from association. The AP
+/// retransmits message 1/3 on its own timers inside this.
+pub const ASSOC_EAPOL_TIMEOUT_MS: u64 = 10_000;
+/// Total auth (and assoc) transmissions, first try
+/// included, before the join fails.
+pub const ASSOC_MAX_ATTEMPTS: u8 = 3;
+/// Message-2 (re)sends per handshake before we stop
+/// answering retransmitted message 1s and let the EAPOL
+/// timeout fail the join.
+pub const ASSOC_MAX_EAPOL2_SENDS: u8 = 4;
+/// AP status: "association denied temporarily, try again
+/// later" — the one assoc rejection worth retrying.
+pub const STATUS_ASSOC_TRY_AGAIN_LATER: u16 = 17;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssocState {
+    Idle,
+    Authenticating,
+    Associating,
+    /// Associated to a WPA2 BSS; waiting for EAPOL msg 1.
+    AwaitingEapol1,
+    /// Message 2 sent; waiting for EAPOL msg 3.
+    AwaitingEapol3,
+    /// Message 3 received and structurally sound; waiting
+    /// for the supplicant's MIC verdict. Not connected.
+    AwaitingMicVerdict,
+    Connected,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssocFailure {
+    AuthRejected(u16),
+    AssocRejected(u16),
+    AuthTimeout,
+    AssocTimeout,
+    EapolTimeout,
+    Deauthenticated(u16),
+    Disassociated(u16),
+    /// Target BSSID stopped advertising pinned security.
+    SecurityDowngrade,
+    /// Supplicant reported message-3 MIC failure.
+    MicVerificationFailed,
+    /// Assoc response carried an implausible AID.
+    BadAid(u16),
+    /// No beacon from the target inside the configured
+    /// beacon timeout (only when that check is enabled).
+    BeaconLost,
+}
+
+/// Why a join would not even start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssocStartError {
+    /// A join/connection is already in progress.
+    Busy,
+    /// Scan entry older than SCAN_MAX_AGE_MS.
+    StaleBss,
+    /// Security does not satisfy the join policy
+    /// (open twin of a saved network, PSK/open mismatch).
+    Downgrade,
+    /// SAE or legacy/broken security: not implemented.
+    UnsupportedSecurity,
+    /// WPA2 BSS but no PSK configured.
+    MissingPsk,
+    BadChannel,
+    BadBssid,
+    BadSsid,
+    BadOwnMac,
+}
+
+/// What the caller must do next. `Send*` actions carry the
+/// 802.11 sequence number to build the frame with; the
+/// machine owns the sequence counter so retries and
+/// deauths cannot reuse a number inside one join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssocAction {
+    None,
+    /// Frame/event did not move the machine (wrong BSSID,
+    /// wrong state, malformed, replay). Counted in stats.
+    Ignored,
+    SendAuth { seq: u16, attempt: u8 },
+    SendAssoc { seq: u16, attempt: u8 },
+    /// Associated (WPA2): AID assigned, EAPOL still owed.
+    /// Not yet connected — no data traffic may flow.
+    Associated { aid: u16 },
+    /// Supplicant: build message 2 answering this replay
+    /// counter (ANonce via `Association::anonce`).
+    SendEapol2 { replay_counter: u64 },
+    /// Supplicant: verify message 3's MIC and decrypt its
+    /// key data, then call `eapol3_verified` or
+    /// `eapol3_mic_failed`. Nothing is installed yet.
+    VerifyEapol3 { replay_counter: u64 },
+    /// Install the verified key and send message 4.
+    /// `reinstall_key` is false for a retransmitted
+    /// message 3 after connection (KRACK): answer with
+    /// message 4, do not reinstall or reset counters.
+    SendEapol4 { replay_counter: u64, reinstall_key: bool },
+    SendDeauth { seq: u16, reason: u16 },
+    Connected { aid: u16 },
+    Failed(AssocFailure),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssocConfig {
+    pub own: Mac,
+    pub target: BssEntry,
+    pub policy: JoinPolicy,
+    /// A PSK/passphrase is configured for this SSID. The
+    /// secret itself never enters this module.
+    pub has_psk: bool,
+    /// Fail a Connected join if no beacon from the target
+    /// is seen for this long; 0 disables (the caller may
+    /// dwell off-channel, where silence means nothing).
+    pub beacon_timeout_ms: u64,
+    /// First 802.11 sequence number to use (0..=4095).
+    pub initial_seq: u16,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AssocStats {
+    pub ignored_frames: u32,
+    pub retries: u32,
+    pub deauths: u32,
+    pub replay_refusals: u32,
+    pub eapol2_sends: u32,
+}
+
+/// Validate a scan entry as a join target under `policy`.
+/// Shared by `Association::start` and the AR9271 plan
+/// check, so the two can never disagree about downgrade.
+pub fn validate_assoc_target(
+    target: &BssEntry,
+    policy: JoinPolicy,
+    has_psk: bool,
+    now_ms: u64,
+) -> Result<(), AssocStartError> {
+    if is_multicast(&target.bssid) {
+        return Err(AssocStartError::BadBssid);
+    }
+    if target.ssid_len == 0 || target.ssid_len > 32 {
+        return Err(AssocStartError::BadSsid);
+    }
+    if channel_freq_mhz(target.channel).is_none() {
+        return Err(AssocStartError::BadChannel);
+    }
+    if now_ms.saturating_sub(target.last_seen_ms) > SCAN_MAX_AGE_MS {
+        return Err(AssocStartError::StaleBss);
+    }
+    match target.security {
+        Security::LegacyOrBroken | Security::Wpa3Sae => {
+            Err(AssocStartError::UnsupportedSecurity)
+        }
+        Security::Open => {
+            // A PSK in hand for an open BSS is the evil-twin
+            // shape; an explicit open join has no PSK.
+            if policy != JoinPolicy::AllowOpen || has_psk {
+                Err(AssocStartError::Downgrade)
+            } else {
+                Ok(())
+            }
+        }
+        Security::Wpa2PskCcmp => {
+            if !has_psk {
+                Err(AssocStartError::MissingPsk)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// One station-mode join attempt / connection. Pure state
+/// machine: caller supplies frames and monotonic time.
+pub struct Association {
+    state: AssocState,
+    config: Option<AssocConfig>,
+    attempt: u8,
+    deadline_ms: u64,
+    seq: u16,
+    aid: u16,
+    replay1: u64,
+    replay3: u64,
+    anonce: [u8; 32],
+    eapol2_sends: u8,
+    last_beacon_ms: u64,
+    stats: AssocStats,
+}
+
+impl Default for Association {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Association {
+    pub const fn new() -> Self {
+        Association {
+            state: AssocState::Idle,
+            config: None,
+            attempt: 0,
+            deadline_ms: 0,
+            seq: 0,
+            aid: 0,
+            replay1: 0,
+            replay3: 0,
+            anonce: [0; 32],
+            eapol2_sends: 0,
+            last_beacon_ms: 0,
+            stats: AssocStats {
+                ignored_frames: 0,
+                retries: 0,
+                deauths: 0,
+                replay_refusals: 0,
+                eapol2_sends: 0,
+            },
+        }
+    }
+
+    pub fn state(&self) -> AssocState {
+        self.state
+    }
+    pub fn aid(&self) -> u16 {
+        self.aid
+    }
+    pub fn stats(&self) -> AssocStats {
+        self.stats
+    }
+    pub fn target(&self) -> Option<BssEntry> {
+        self.config.map(|c| c.target)
+    }
+    /// ANonce from EAPOL message 1, for the supplicant's
+    /// PTK derivation. Zero before message 1.
+    pub fn anonce(&self) -> [u8; 32] {
+        self.anonce
+    }
+    pub fn is_active(&self) -> bool {
+        !matches!(self.state, AssocState::Idle | AssocState::Failed)
+    }
+
+    fn next_seq(&mut self) -> u16 {
+        let seq = self.seq & 0x0FFF;
+        self.seq = (self.seq.wrapping_add(1)) & 0x0FFF;
+        seq
+    }
+
+    fn ignored(&mut self) -> AssocAction {
+        self.stats.ignored_frames = self.stats.ignored_frames.saturating_add(1);
+        AssocAction::Ignored
+    }
+
+    fn fail(&mut self, failure: AssocFailure) -> AssocAction {
+        self.state = AssocState::Failed;
+        AssocAction::Failed(failure)
+    }
+
+    /// Begin a join. On success the caller sends the auth
+    /// frame named by the returned action.
+    pub fn start(
+        &mut self,
+        config: AssocConfig,
+        now_ms: u64,
+    ) -> Result<AssocAction, AssocStartError> {
+        if self.is_active() {
+            return Err(AssocStartError::Busy);
+        }
+        if is_multicast(&config.own) {
+            return Err(AssocStartError::BadOwnMac);
+        }
+        validate_assoc_target(&config.target, config.policy, config.has_psk, now_ms)?;
+        self.config = Some(config);
+        self.state = AssocState::Authenticating;
+        self.attempt = 1;
+        self.deadline_ms = now_ms.saturating_add(ASSOC_AUTH_TIMEOUT_MS);
+        self.seq = config.initial_seq & 0x0FFF;
+        self.aid = 0;
+        self.replay1 = 0;
+        self.replay3 = 0;
+        self.anonce = [0; 32];
+        self.eapol2_sends = 0;
+        self.last_beacon_ms = now_ms;
+        Ok(AssocAction::SendAuth { seq: self.next_seq(), attempt: 1 })
+    }
+
+    /// User-initiated disconnect: deauth the AP (reason 3,
+    /// leaving) and return to Idle, ready for a new start.
+    pub fn disconnect(&mut self) -> AssocAction {
+        if self.config.is_none() {
+            self.state = AssocState::Idle;
+            return AssocAction::None;
+        }
+        // Also from Failed: the AP may still hold the
+        // association (e.g. MIC failure, beacon loss), so
+        // deauth is owed there too, not only when active.
+        let seq = self.next_seq();
+        self.state = AssocState::Idle;
+        self.config = None;
+        AssocAction::SendDeauth { seq, reason: REASON_DEAUTH_LEAVING }
+    }
+
+    /// Feed one received 802.11 frame (FCS already stripped
+    /// by the radio, as `parse_frame(frame, false)`).
+    pub fn on_frame(&mut self, frame_bytes: &[u8], now_ms: u64) -> AssocAction {
+        let Some(config) = self.config else {
+            return self.ignored();
+        };
+        if !self.is_active() {
+            return self.ignored();
+        }
+        let Ok(frame) = parse_frame(frame_bytes, false) else {
+            return self.ignored();
+        };
+        let target = config.target;
+        match frame.fc.ty {
+            FrameType::Management => {
+                // From the pinned BSSID, and only the pinned
+                // BSSID: addr2 is the transmitter, addr3 the
+                // BSSID; a mismatch is spoof-shaped.
+                if frame.addr2 != Some(target.bssid)
+                    || frame.addr3 != Some(target.bssid)
+                {
+                    return self.ignored();
+                }
+                match frame.fc.subtype {
+                    MGMT_BEACON | MGMT_PROBE_RESP => {
+                        self.on_beacon(&frame, &config, now_ms)
+                    }
+                    MGMT_AUTH => {
+                        if frame.addr1 != config.own
+                            || self.state != AssocState::Authenticating
+                        {
+                            return self.ignored();
+                        }
+                        let Ok((MgmtFixed::Auth { algorithm, seq, status }, _)) =
+                            mgmt_fixed(frame.fc.subtype, frame.body)
+                        else {
+                            return self.ignored();
+                        };
+                        if algorithm != AUTH_OPEN_SYSTEM || seq != 2 {
+                            return self.ignored();
+                        }
+                        if status != STATUS_SUCCESS {
+                            return self.fail(AssocFailure::AuthRejected(status));
+                        }
+                        self.state = AssocState::Associating;
+                        self.attempt = 1;
+                        self.deadline_ms =
+                            now_ms.saturating_add(ASSOC_ASSOC_TIMEOUT_MS);
+                        AssocAction::SendAssoc { seq: self.next_seq(), attempt: 1 }
+                    }
+                    MGMT_ASSOC_RESP | MGMT_REASSOC_RESP => {
+                        if frame.addr1 != config.own
+                            || self.state != AssocState::Associating
+                        {
+                            return self.ignored();
+                        }
+                        let Ok((MgmtFixed::AssocResp { status, aid, .. }, _)) =
+                            mgmt_fixed(frame.fc.subtype, frame.body)
+                        else {
+                            return self.ignored();
+                        };
+                        if status != STATUS_SUCCESS {
+                            if status == STATUS_ASSOC_TRY_AGAIN_LATER
+                                && self.attempt < ASSOC_MAX_ATTEMPTS
+                            {
+                                self.attempt += 1;
+                                self.stats.retries =
+                                    self.stats.retries.saturating_add(1);
+                                self.deadline_ms = now_ms.saturating_add(
+                                    ASSOC_ASSOC_TIMEOUT_MS
+                                        .saturating_mul(self.attempt as u64),
+                                );
+                                return AssocAction::SendAssoc {
+                                    seq: self.next_seq(),
+                                    attempt: self.attempt,
+                                };
+                            }
+                            return self.fail(AssocFailure::AssocRejected(status));
+                        }
+                        // AID: low 14 bits, 1..=2007 (top two
+                        // bits are set by the AP and masked).
+                        let aid = aid & 0x3FFF;
+                        if aid == 0 || aid > 2007 {
+                            return self.fail(AssocFailure::BadAid(aid));
+                        }
+                        self.aid = aid;
+                        self.last_beacon_ms = now_ms;
+                        match target.security {
+                            Security::Open => {
+                                self.state = AssocState::Connected;
+                                AssocAction::Connected { aid }
+                            }
+                            _ => {
+                                self.state = AssocState::AwaitingEapol1;
+                                self.deadline_ms =
+                                    now_ms.saturating_add(ASSOC_EAPOL_TIMEOUT_MS);
+                                AssocAction::Associated { aid }
+                            }
+                        }
+                    }
+                    MGMT_DEAUTH | MGMT_DISASSOC => {
+                        if frame.addr1 != config.own
+                            && !is_broadcast(&frame.addr1)
+                        {
+                            return self.ignored();
+                        }
+                        let Ok((MgmtFixed::Reason(reason), _)) =
+                            mgmt_fixed(frame.fc.subtype, frame.body)
+                        else {
+                            return self.ignored();
+                        };
+                        self.stats.deauths = self.stats.deauths.saturating_add(1);
+                        if frame.fc.subtype == MGMT_DEAUTH {
+                            self.fail(AssocFailure::Deauthenticated(reason))
+                        } else {
+                            self.fail(AssocFailure::Disassociated(reason))
+                        }
+                    }
+                    _ => self.ignored(),
+                }
+            }
+            FrameType::Data => {
+                // EAPOL arrives as FromDS data to us from
+                // the BSSID, SNAP ethertype 0x888E. Protected
+                // bodies are opaque here (message 3's key
+                // data is encrypted, the frame is not).
+                if !frame.fc.from_ds
+                    || frame.fc.to_ds
+                    || frame.addr1 != config.own
+                    || frame.addr2 != Some(target.bssid)
+                    || frame.addr3 != Some(target.bssid)
+                {
+                    return self.ignored();
+                }
+                let Ok(snap) = parse_snap(frame.body) else {
+                    return self.ignored();
+                };
+                if snap.ethertype != ETHERTYPE_EAPOL {
+                    return self.ignored();
+                }
+                self.on_eapol(snap.payload, now_ms)
+            }
+            _ => self.ignored(),
+        }
+    }
+
+    fn on_beacon(
+        &mut self,
+        frame: &Frame<'_>,
+        config: &AssocConfig,
+        now_ms: u64,
+    ) -> AssocAction {
+        let Ok((MgmtFixed::BeaconLike { capability, .. }, ies)) =
+            mgmt_fixed(frame.fc.subtype, frame.body)
+        else {
+            return self.ignored();
+        };
+        // Same SSID only: a multi-SSID AP beacons other
+        // names from other BSSIDs, and a hidden-SSID beacon
+        // (empty SSID) says nothing about our target.
+        match ssid(ies) {
+            Some(s) if s == config.target.ssid_bytes() => {}
+            _ => return self.ignored(),
+        }
+        // Continuous anti-downgrade: the pinned BSSID must
+        // keep advertising the pinned security.
+        if classify_security(capability, ies) != config.target.security {
+            return self.fail(AssocFailure::SecurityDowngrade);
+        }
+        self.last_beacon_ms = now_ms;
+        AssocAction::None
+    }
+
+    /// Feed one EAPOL-Key payload (after LLC/SNAP). Split
+    /// from `on_frame` so a supplicant that receives EAPOL
+    /// already decapsulated (e.g. via WMI data indication)
+    /// drives the same machine.
+    pub fn on_eapol(&mut self, payload: &[u8], _now_ms: u64) -> AssocAction {
+        if self.config.is_none() || !self.is_active() {
+            return self.ignored();
+        }
+        let Ok(key) = parse_eapol_key(payload) else {
+            return self.ignored();
+        };
+        // RSN key descriptor, pairwise key: anything else
+        // (WPA1 descriptor 254, group handshake) is not
+        // this machine's handshake.
+        if key.descriptor_type != 2 || !key.pairwise() {
+            return self.ignored();
+        }
+        match key.message() {
+            EapolMessage::One => {
+                // CCMP temporal key length, a real ANonce,
+                // and no key data in message 1.
+                if key.key_len != 16
+                    || key.nonce == [0u8; 32]
+                    || !key.key_data.is_empty()
+                {
+                    return self.ignored();
+                }
+                match self.state {
+                    AssocState::AwaitingEapol1 => {
+                        self.replay1 = key.replay_counter;
+                        self.anonce = key.nonce;
+                        self.state = AssocState::AwaitingEapol3;
+                        self.send_eapol2(key.replay_counter)
+                    }
+                    AssocState::AwaitingEapol3
+                    | AssocState::AwaitingMicVerdict => {
+                        // AP retransmitting message 1 (our
+                        // message 2 was lost) or restarting
+                        // the handshake with a new counter.
+                        // Answer, but bounded: an attacker
+                        // replaying message 1 must not make
+                        // us emit message 2 forever.
+                        if self.eapol2_sends >= ASSOC_MAX_EAPOL2_SENDS {
+                            self.stats.replay_refusals =
+                                self.stats.replay_refusals.saturating_add(1);
+                            return self.ignored();
+                        }
+                        self.replay1 = key.replay_counter;
+                        self.anonce = key.nonce;
+                        self.state = AssocState::AwaitingEapol3;
+                        self.send_eapol2(key.replay_counter)
+                    }
+                    _ => self.ignored(),
+                }
+            }
+            EapolMessage::Three => {
+                if !key.encrypted_key_data() || key.key_data.is_empty() {
+                    return self.ignored();
+                }
+                match self.state {
+                    AssocState::AwaitingEapol3 => {
+                        if !eapol_replay_ok(self.replay1, key.replay_counter) {
+                            self.stats.replay_refusals =
+                                self.stats.replay_refusals.saturating_add(1);
+                            return self.ignored();
+                        }
+                        self.replay3 = key.replay_counter;
+                        self.state = AssocState::AwaitingMicVerdict;
+                        AssocAction::VerifyEapol3 {
+                            replay_counter: key.replay_counter,
+                        }
+                    }
+                    AssocState::Connected
+                        if key.replay_counter == self.replay3 =>
+                    {
+                        // Retransmitted message 3 (our message
+                        // 4 was lost) — or KRACK. Answer with
+                        // message 4, never reinstall the key.
+                        AssocAction::SendEapol4 {
+                            replay_counter: key.replay_counter,
+                            reinstall_key: false,
+                        }
+                    }
+                    _ => {
+                        self.stats.replay_refusals =
+                            self.stats.replay_refusals.saturating_add(1);
+                        self.ignored()
+                    }
+                }
+            }
+            // Messages 2/4 are ours to send, not receive;
+            // Other (group-key shapes) is not handled here.
+            _ => self.ignored(),
+        }
+    }
+
+    fn send_eapol2(&mut self, replay_counter: u64) -> AssocAction {
+        self.eapol2_sends = self.eapol2_sends.saturating_add(1);
+        self.stats.eapol2_sends = self.stats.eapol2_sends.saturating_add(1);
+        AssocAction::SendEapol2 { replay_counter }
+    }
+
+    /// Supplicant verdict: message 3's MIC verified and
+    /// key data decrypted. Only now may the key install
+    /// and the join count as connected.
+    pub fn eapol3_verified(&mut self, now_ms: u64) -> AssocAction {
+        if self.state != AssocState::AwaitingMicVerdict {
+            return self.ignored();
+        }
+        if now_ms >= self.deadline_ms {
+            return self.fail(AssocFailure::EapolTimeout);
+        }
+        self.state = AssocState::Connected;
+        self.last_beacon_ms = now_ms;
+        AssocAction::SendEapol4 {
+            replay_counter: self.replay3,
+            reinstall_key: true,
+        }
+    }
+
+    /// Supplicant verdict: message 3's MIC did not verify.
+    /// Fail closed; the caller deauths (a Failed action
+    /// from any path means tear the association down).
+    pub fn eapol3_mic_failed(&mut self) -> AssocAction {
+        if self.state != AssocState::AwaitingMicVerdict {
+            return self.ignored();
+        }
+        self.fail(AssocFailure::MicVerificationFailed)
+    }
+
+    /// Periodic timeout/retry check. At the deadline the
+    /// step retries (auth/assoc, bounded, backoff by
+    /// attempt) or fails; before it, nothing.
+    pub fn tick(&mut self, now_ms: u64) -> AssocAction {
+        match self.state {
+            AssocState::Authenticating | AssocState::Associating => {
+                if now_ms < self.deadline_ms {
+                    return AssocAction::None;
+                }
+                if self.attempt >= ASSOC_MAX_ATTEMPTS {
+                    return if self.state == AssocState::Authenticating {
+                        self.fail(AssocFailure::AuthTimeout)
+                    } else {
+                        self.fail(AssocFailure::AssocTimeout)
+                    };
+                }
+                self.attempt += 1;
+                self.stats.retries = self.stats.retries.saturating_add(1);
+                let base = if self.state == AssocState::Authenticating {
+                    ASSOC_AUTH_TIMEOUT_MS
+                } else {
+                    ASSOC_ASSOC_TIMEOUT_MS
+                };
+                self.deadline_ms =
+                    now_ms.saturating_add(base.saturating_mul(self.attempt as u64));
+                if self.state == AssocState::Authenticating {
+                    AssocAction::SendAuth {
+                        seq: self.next_seq(),
+                        attempt: self.attempt,
+                    }
+                } else {
+                    AssocAction::SendAssoc {
+                        seq: self.next_seq(),
+                        attempt: self.attempt,
+                    }
+                }
+            }
+            AssocState::AwaitingEapol1
+            | AssocState::AwaitingEapol3
+            | AssocState::AwaitingMicVerdict => {
+                if now_ms >= self.deadline_ms {
+                    self.fail(AssocFailure::EapolTimeout)
+                } else {
+                    AssocAction::None
+                }
+            }
+            AssocState::Connected => {
+                let timeout = self.config.map(|c| c.beacon_timeout_ms).unwrap_or(0);
+                if timeout > 0
+                    && now_ms.saturating_sub(self.last_beacon_ms) > timeout
+                {
+                    self.fail(AssocFailure::BeaconLost)
+                } else {
+                    AssocAction::None
+                }
+            }
+            AssocState::Idle | AssocState::Failed => AssocAction::None,
+        }
+    }
+}
+
 /// In-kernel self-test (pure logic; host test in
 /// `tests/wireless_host_test.rs` is the thorough one).
 /// Returns (pass, fail).
@@ -1404,6 +2118,83 @@ pub fn selftest() -> (u32, u32) {
             Err(_) => check(false),
         }
         check(eapol_replay_ok(7, 8) && !eapol_replay_ok(7, 7));
+    }
+    // Association MLME (slice A): WPA2 walk auth -> assoc
+    // -> EAPOL 1/3 -> MIC verdict -> connected; a
+    // retransmitted message 3 must not reinstall the key.
+    {
+        let target = BssEntry {
+            bssid, ssid: *b"HomeNet\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            ssid_len: 7, channel: 6, rssi_dbm: -60,
+            security: Security::Wpa2PskCcmp, capability: 0x0011,
+            last_seen_ms: 1_000,
+        };
+        let mgmt = |subtype: u8, body: &[u8]| -> [u8; 64] {
+            let mut f = [0u8; 64];
+            let fc = FrameControl {
+                version: 0, ty: FrameType::Management, subtype,
+                to_ds: false, from_ds: false, more_frag: false,
+                retry: false, power_mgmt: false, more_data: false,
+                protected: false, order: false,
+            };
+            f[..2].copy_from_slice(&fc.encode());
+            f[4..10].copy_from_slice(&src);
+            f[10..16].copy_from_slice(&bssid);
+            f[16..22].copy_from_slice(&bssid);
+            f[24..24 + body.len()].copy_from_slice(body);
+            f
+        };
+        let mut assoc = Association::new();
+        let cfg = AssocConfig {
+            own: src, target, policy: JoinPolicy::RequirePskCcmp,
+            has_psk: true, beacon_timeout_ms: 0, initial_seq: 0,
+        };
+        check(matches!(assoc.start(cfg, 1_000),
+            Ok(AssocAction::SendAuth { attempt: 1, .. })));
+        check(assoc.start(cfg, 1_000) == Err(AssocStartError::Busy));
+        let f = mgmt(MGMT_AUTH, &[0, 0, 2, 0, 0, 0]);
+        check(matches!(assoc.on_frame(&f[..30], 1_100),
+            AssocAction::SendAssoc { attempt: 1, .. }));
+        let f = mgmt(MGMT_ASSOC_RESP, &[0x11, 0x00, 0, 0, 0x01, 0xC0]);
+        check(assoc.on_frame(&f[..30], 1_200)
+            == AssocAction::Associated { aid: 1 });
+        check(assoc.state() == AssocState::AwaitingEapol1);
+        // EAPOL message 1 (key_info 0x008A), replay 7.
+        let mut eapol = [0u8; 99];
+        eapol[0] = 2; eapol[1] = 3;
+        eapol[2..4].copy_from_slice(&95u16.to_be_bytes());
+        eapol[4] = 2;
+        eapol[5..7].copy_from_slice(&0x008Au16.to_be_bytes());
+        eapol[7..9].copy_from_slice(&16u16.to_be_bytes());
+        eapol[9..17].copy_from_slice(&7u64.to_be_bytes());
+        eapol[17] = 0xA5; // ANonce nonzero
+        check(assoc.on_eapol(&eapol, 1_300)
+            == AssocAction::SendEapol2 { replay_counter: 7 });
+        // Message 3: ack+mic+install+secure+encrypted
+        // (0x13CA), replay 8, some key data.
+        let mut eapol3 = [0u8; 99 + 16];
+        eapol3[0] = 2; eapol3[1] = 3;
+        eapol3[2..4].copy_from_slice(&111u16.to_be_bytes());
+        eapol3[4] = 2;
+        eapol3[5..7].copy_from_slice(&0x13CAu16.to_be_bytes());
+        eapol3[7..9].copy_from_slice(&16u16.to_be_bytes());
+        eapol3[9..17].copy_from_slice(&8u64.to_be_bytes());
+        eapol3[17] = 0xA5;
+        eapol3[97..99].copy_from_slice(&16u16.to_be_bytes());
+        check(assoc.on_eapol(&eapol3, 1_400)
+            == AssocAction::VerifyEapol3 { replay_counter: 8 });
+        check(assoc.state() == AssocState::AwaitingMicVerdict);
+        check(assoc.eapol3_verified(1_500)
+            == AssocAction::SendEapol4 { replay_counter: 8, reinstall_key: true });
+        check(assoc.state() == AssocState::Connected);
+        check(assoc.on_eapol(&eapol3, 1_600)
+            == AssocAction::SendEapol4 { replay_counter: 8, reinstall_key: false });
+        // Open twin of a saved network refused at start.
+        let mut twin = target;
+        twin.security = Security::Open;
+        let mut assoc2 = Association::new();
+        check(assoc2.start(AssocConfig { target: twin, ..cfg }, 1_000)
+            == Err(AssocStartError::Downgrade));
     }
     check(channel_freq_mhz(6) == Some(2437));
     check(freq_channel(2437) == Some(6));
