@@ -1,0 +1,690 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Web</title><link rel="manifest" href="web.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:90px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all;max-height:420px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+.drop{border:2px dashed #33404e;border-radius:12px;padding:22px;text-align:center;color:#8fa3b3}
+.drop.over{border-color:#2e7d5b;color:#fff}.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}
+.msg{border:1px solid #2a3644;border-radius:8px;padding:10px;margin:8px 0}
+.bar{height:14px;background:#0d1116;border:1px solid #33404e;border-radius:7px;overflow:hidden}.bar i{display:block;height:100%;background:#2e7d5b;width:0}
+canvas{border:1px solid #33404e;background:#0d1116;max-width:100%}
+</style></head><body><main>
+<h1>Web</h1>
+<p class="sub">Web, internet services and downloads toolbox: download queue, torrent files, URL and HTTP tools, bookmarks, page saving, feeds/podcasts and small-web formats. Runs locally; fetching other sites only works where those sites allow it (CORS) — the app says so plainly when they do not.</p>
+<div class="drop" id="drop">Drop a .torrent, bookmarks file, feed or HTML page here, or <input type="file" id="anyfile"></div>
+<pre id="identify">Nothing loaded yet.</pre>
+<nav id="tabs"></nav>
+
+<section id="tab-downloads"><h2>Download manager (lite)</h2>
+<p>Queue URLs and download them with progress, speed and cancel. Honest limits: the browser only lets a page read a cross-origin response if the server sends CORS headers — many download servers do not, and then this fails where a native manager (aria2, uGet) would succeed. No resume of partial files, no multi-connection splitting, no FTP.</p>
+<textarea id="dlurls" style="min-height:64px" placeholder="One URL per line"></textarea><br>
+<button class="act" id="dlgo">Download all</button>
+<div id="dlout"></div>
+<h3>History (this browser)</h3><div id="dlhistory"></div>
+<button class="plain" id="dlclear">Clear history</button>
+</section>
+
+<section id="tab-torrent"><h2>Torrent files &amp; magnet links</h2>
+<p>Parse a .torrent (bencode), inspect its files, piece size and trackers, compute the info-hash, build a magnet link, parse a magnet link, or create a .torrent from your own files (SHA-1 piece hashing done here). Actually downloading via BitTorrent needs peer connections a static page cannot make — no DHT, no tracker announce, no seeding.</p>
+<input type="file" id="torfile" accept=".torrent">
+<pre id="torout">No torrent loaded.</pre>
+<button class="plain" id="tormagnet">Copy magnet link</button><br>
+<label>Magnet link <input id="magnetin" size="64" placeholder="magnet:?xt=urn:btih:…"></label>
+<button class="plain" id="magnetgo">Parse magnet</button>
+<pre id="magnetout"></pre>
+<h3>Create a .torrent</h3>
+<label>Files <input type="file" id="tormakefiles" multiple></label>
+<label>Name <input id="tormakename" size="24" placeholder="my-release"></label>
+<label>Tracker <input id="tormaketracker" size="36" placeholder="udp://tracker.example:6969/announce"></label>
+<label>Piece size <select id="torpiece"><option value="262144">256 KB</option><option value="524288">512 KB</option><option value="1048576">1 MB</option></select></label>
+<button class="act" id="tormake">Create .torrent</button>
+<pre id="tormakeout"></pre>
+</section>
+
+<section id="tab-url"><h2>URL tools</h2>
+<label>URL <input id="urlin" size="72" placeholder="https://user@example.org:8443/path/page?q=1&amp;utm_source=x#frag"></label><br>
+<button class="act" id="urlgo">Parse</button>
+<button class="plain" id="urlclean">Strip tracking parameters</button>
+<button class="plain" id="urlenc">Percent-encode</button>
+<button class="plain" id="urldec">Percent-decode</button>
+<pre id="urlout"></pre>
+<h3>Query-string builder</h3>
+<textarea id="qsin" style="min-height:64px" placeholder="key=value, one per line"></textarea><br>
+<button class="plain" id="qsgo">Build query string</button>
+<pre id="qsout"></pre>
+<h3>Slug maker</h3>
+<label>Title <input id="slugin" size="52"></label>
+<button class="plain" id="sluggo">Make slug</button>
+<pre id="slugout"></pre>
+</section>
+
+<section id="tab-http"><h2>HTTP explainer</h2>
+<p>Paste a raw response head, look up a status code or header, build a curl command, or try a live fetch (CORS permitting) to see status and readable headers.</p>
+<textarea id="httpin" placeholder="HTTP/1.1 404 Not Found&#10;Content-Type: text/html&#10;Cache-Control: max-age=3600"></textarea><br>
+<button class="act" id="httpgo">Explain response</button>
+<pre id="httpout"></pre>
+<label>Status code <input id="statusin" size="6" placeholder="418"></label>
+<button class="plain" id="statusgo">Look up</button>
+<label>Header <input id="headerin" size="24" placeholder="Strict-Transport-Security"></label>
+<button class="plain" id="headergo">Explain header</button>
+<pre id="lookupout"></pre>
+<h3>curl builder / live check</h3>
+<label>URL <input id="curlurl" size="52"></label>
+<label>Method <select id="curlmethod"><option>GET</option><option>HEAD</option><option>POST</option></select></label>
+<label>Extra header <input id="curlheader" size="30" placeholder="Accept: application/json"></label><br>
+<button class="plain" id="curlgo">Build curl command</button>
+<button class="plain" id="livego">Fetch it (CORS permitting)</button>
+<pre id="curlout"></pre>
+</section>
+
+<section id="tab-bookmarks"><h2>Bookmarks</h2>
+<p>Import a browser bookmarks export (Netscape HTML) or JSON, search, de-duplicate, add, and export back to HTML/JSON. Stored in this browser.</p>
+<input type="file" id="bmfile">
+<label>Search <input id="bmsearch" size="26"></label>
+<button class="plain" id="bmdedupe">Remove duplicates</button>
+<button class="plain" id="bmexport">Export HTML</button>
+<button class="plain" id="bmjson">Export JSON</button>
+<div id="bmlist"></div>
+<h3>Add bookmark</h3>
+<label>Title <input id="bmtitle" size="34"></label><label>URL <input id="bmurl" size="44"></label>
+<label>Folder <input id="bmfolder" size="18"></label>
+<button class="act" id="bmadd">Add</button>
+<pre id="bmout"></pre>
+</section>
+
+<section id="tab-saver"><h2>Page saver / archiver</h2>
+<p>Fetch a page (CORS permitting) or paste/open its HTML, then save a single-file snapshot with a provenance banner, extract the readable text as Markdown/plain text, and list its links and images. Images and stylesheets are <i>not</i> inlined — a browser page usually cannot read them cross-origin, so a snapshot may still reference the live site. That is stated in the saved file.</p>
+<label>URL <input id="saveurl" size="60"></label>
+<button class="plain" id="savefetch">Fetch page</button>
+<input type="file" id="savefile" accept=".html,.htm">
+<textarea id="savein" placeholder="…or paste page HTML here"></textarea><br>
+<button class="act" id="savego">Analyse</button>
+<button class="plain" id="savesnap">Download snapshot .html</button>
+<button class="plain" id="savemd">Download text .md</button>
+<pre id="saveout"></pre>
+</section>
+
+<section id="tab-feeds"><h2>Feeds &amp; podcasts</h2>
+<p>Read RSS/Atom (file, paste, or CORS-permitting URL), list podcast enclosures with durations, and import/export OPML subscription lists.</p>
+<input type="file" id="feedfile"><br>
+<label>Feed URL <input id="feedurl" size="56"></label>
+<button class="plain" id="feedfetch">Fetch URL</button><br>
+<textarea id="feedin" placeholder="…or paste feed / OPML XML here"></textarea><br>
+<button class="act" id="feedgo">Read feed</button>
+<button class="plain" id="opmlgo">Read as OPML</button>
+<div id="feedout"></div>
+</section>
+
+<section id="tab-local"><h2>Local web: pastebin, issues, small-web, image maps</h2>
+<h3>Pastebin (no server)</h3>
+<p>A paste is encoded into a link's fragment (<code>#paste=…</code>) — the text travels in the link itself, nothing is uploaded anywhere. Long pastes make long links; that is the honest trade.</p>
+<textarea id="pastein" placeholder="Paste text to share as a link"></textarea><br>
+<button class="act" id="pastemake">Make paste link</button>
+<button class="plain" id="pasteload">Load paste from this page's URL fragment</button>
+<pre id="pasteout"></pre>
+<h3>Issue tracker (local)</h3>
+<label>Title <input id="issuetitle" size="44"></label>
+<label>Labels <input id="issuelabels" size="22" placeholder="bug, ui"></label>
+<button class="act" id="issueadd">Add issue</button>
+<button class="plain" id="issueexport">Export issues (.md)</button>
+<div id="issuelist"></div>
+<h3>Gemtext / small-web renderer</h3>
+<p>Renders Gemtext (Gemini protocol documents) to HTML and explains gemini:// / gopher:// URLs. Actually fetching them needs a proxy — browsers speak neither protocol.</p>
+<textarea id="gemin" placeholder="# Title&#10;=&gt; gemini://example.org A link&#10;* a list item&#10;```&#10;preformatted&#10;```"></textarea><br>
+<button class="plain" id="gemgo">Render gemtext</button>
+<div id="gemout" class="msg"></div>
+<h3>Image-map authoring</h3>
+<p>Load an image, click to add rectangle corners (two clicks per area), get HTML <code>&lt;map&gt;</code> code.</p>
+<input type="file" id="mapfile" accept="image/*">
+<label>Link for next area <input id="maphref" size="36" placeholder="https://example.org/"></label><br>
+<canvas id="mapcanvas" width="640" height="360"></canvas>
+<button class="plain" id="mapclear">Clear areas</button>
+<pre id="mapout"></pre>
+</section>
+
+<section id="tab-about"><h2>Coverage — what Web does and does not do</h2>
+<table>
+<tr><th>Debian web function</th><th>In Web</th></tr>
+<tr><td>Web server (11: Apache, nginx, Caddy…)</td><td>Not done. A browser page cannot listen on a port. The snapshot saver and curl builder are the client-side neighbours.</td></tr>
+<tr><td>Feed reader (9: Newsboat, RSS Guard, gPodder…)</td><td>RSS/Atom parsing from file/paste/URL, podcast enclosures, OPML import/export, subscriptions. URL fetching is CORS-limited; no background polling while the page is closed.</td></tr>
+<tr><td>Web application server (7: gunicorn, uvicorn…)</td><td>Not done (server). Nothing here runs other people's code.</td></tr>
+<tr><td>Download manager (3: aria2, uGet, KGet…)</td><td>Queue with progress/speed/cancel and history, where CORS allows reading the response. No resume, no segmented downloads, no FTP/BitTorrent protocols — aria2 remains the real tool.</td></tr>
+<tr><td>Web utility (3: urlscan, hypothesis…)</td><td>URL parsing/cleaning, query builder, slug maker, link/image extraction from saved pages.</td></tr>
+<tr><td>Git forge / web frontend (2: cgit, Pagure…)</td><td>Not done — that is a server hosting repositories. The local issue tracker covers the issue-list slice offline.</td></tr>
+<tr><td>Issue tracking system (2: Request Tracker, bugz…)</td><td>Local issue list with labels, open/close, Markdown export, stored in the browser. No multi-user workflow, email gateway or permissions.</td></tr>
+<tr><td>BitTorrent client (1: Fragments)</td><td>Torrent file parsing/creation, info-hash, magnet build/parse, file/piece inspection. No peer protocol: browsers cannot open the TCP/UDP connections BitTorrent needs, and there is no WebRTC swarm here.</td></tr>
+<tr><td>Pastebin client (1: pastebinit…)</td><td>Serverless paste links (text encoded in the URL fragment). Nothing is hosted; whoever has the link has the text.</td></tr>
+<tr><td>Small-web client/server (1: Amfora, Bombadillo, gopher…)</td><td>Gemtext renderer and gemini/gopher URL explanation. No fetching — browsers speak neither protocol and this page has no proxy.</td></tr>
+<tr><td>Web authoring tool (1: KImageMapEditor)</td><td>Image-map editor producing HTML map code; page snapshot/text extraction. Not a general HTML editor (LenaOffice/notes cover writing).</td></tr>
+<tr><td>Web browser (1: vimb)</td><td>Not done — you are already in one. This app works on web artefacts (URLs, headers, feeds, pages) rather than rendering sites.</td></tr>
+<tr><td>Web file sharing / pastebin server (1: droopy, fiche…)</td><td>Not done (server). Sharing here means downloading a file or copying a fragment link.</td></tr>
+</table>
+<p class="small">Clean-room reimplementation in one HTML file. The boundary is the browser sandbox: no listening ports, no raw sockets, cross-origin reads only with the other server's CORS permission. Everything file-shaped — torrent metainfo, bookmarks, feeds, headers, snapshots — is fully implemented.</p>
+</section>
+</main>
+<script>
+'use strict';
+/* ---------- pure helpers ---------- */
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function fmtBytes(n){if(n<1024)return n+' B';var u=['KB','MB','GB','TB'];var i=-1;
+ do{n/=1024;i++;}while(n>=1024&&i<u.length-1);return n.toFixed(n<10?1:0)+' '+u[i];}
+/* bencode */
+function bdecode(bytes,pos){
+ pos=pos||0;var c=String.fromCharCode(bytes[pos]);
+ if(c==='i'){var end=pos+1;while(String.fromCharCode(bytes[end])!=='e')end++;
+  return{value:parseInt(new TextDecoder().decode(bytes.slice(pos+1,end)),10),next:end+1};}
+ if(c==='l'||c==='d'){var isDict=c==='d';var out=isDict?{}:[];var p=pos+1;
+  while(String.fromCharCode(bytes[p])!=='e'){
+   if(isDict){var k=bdecode(bytes,p);p=k.next;var v=bdecode(bytes,p);p=v.next;
+    out[new TextDecoder().decode(k.value)]=v.value;}
+   else{var item=bdecode(bytes,p);p=item.next;out.push(item.value);}}
+  return{value:out,next:p+1};}
+ if(c>='0'&&c<='9'){var colon=pos;while(String.fromCharCode(bytes[colon])!==':')colon++;
+  var len=parseInt(new TextDecoder().decode(bytes.slice(pos,colon)),10);
+  return{value:bytes.slice(colon+1,colon+1+len),next:colon+1+len};}
+ throw new Error('Bad bencode at '+pos);}
+function bencode(v){
+ var enc=new TextEncoder();
+ if(typeof v==='number')return enc.encode('i'+v+'e');
+ if(ArrayBuffer.isView(v)){var head=enc.encode(v.length+':');
+  var out=new Uint8Array(head.length+v.length);out.set(head);out.set(v,head.length);return out;}
+ if(typeof v==='string')return bencode(enc.encode(v));
+ if(Array.isArray(v)){var parts=[enc.encode('l')];v.forEach(function(x){parts.push(bencode(x));});
+  parts.push(enc.encode('e'));return concatBytes(parts);}
+ var keys=Object.keys(v).sort();var ps=[enc.encode('d')];
+ keys.forEach(function(k){ps.push(bencode(k));ps.push(bencode(v[k]));});
+ ps.push(enc.encode('e'));return concatBytes(ps);}
+function concatBytes(parts){var len=parts.reduce(function(a,p){return a+p.length;},0);
+ var out=new Uint8Array(len);var o=0;parts.forEach(function(p){out.set(p,o);o+=p.length;});return out;}
+function bytesToHex(b){return Array.prototype.map.call(b,function(x){return x.toString(16).padStart(2,'0');}).join('');}
+function findInfoSlice(bytes){
+ /* locate raw bencoded info dict for the info-hash */
+ var marker=new TextEncoder().encode('4:info');var idx=-1;
+ outer:for(var i=0;i<bytes.length-marker.length;i++){
+  for(var j=0;j<marker.length;j++)if(bytes[i+j]!==marker[j])continue outer;
+  idx=i;break;}
+ if(idx<0)return null;
+ var start=idx+marker.length;var end=bdecode(bytes,start).next;
+ return bytes.slice(start,end);}
+function torrentSummary(bytes){
+ var top=bdecode(bytes,0).value;var info=top.info||{};var dec=new TextDecoder();
+ var name=info.name?dec.decode(info.name):'(unnamed)';
+ var files=[];
+ if(info.files){info.files.forEach(function(f){
+  files.push({path:f.path.map(function(p){return dec.decode(p);}).join('/'),length:f.length});});}
+ else files.push({path:name,length:info.length||0});
+ var trackers=[];
+ if(top.announce)trackers.push(dec.decode(top.announce));
+ (top['announce-list']||[]).forEach(function(tier){tier.forEach(function(t){trackers.push(dec.decode(t));});});
+ return{name:name,files:files,total:files.reduce(function(a,f){return a+f.length;},0),
+  pieceLength:info['piece length']||0,
+  pieces:info.pieces?Math.floor(info.pieces.length/20):0,
+  trackers:trackers,private:!!info.private,
+  comment:top.comment?dec.decode(top.comment):'',
+  createdBy:top['created by']?dec.decode(top['created by']):''};}
+function magnetLink(infoHashHex,name,trackers){
+ var m='magnet:?xt=urn:btih:'+infoHashHex;
+ if(name)m+='&dn='+encodeURIComponent(name);
+ (trackers||[]).forEach(function(t){m+='&tr='+encodeURIComponent(t);});
+ return m;}
+function parseMagnet(uri){
+ var out={infoHash:'',name:'',trackers:[],params:{}};
+ var q=String(uri).split('?')[1]||'';
+ q.split('&').forEach(function(pair){var i=pair.indexOf('=');if(i<0)return;
+  var k=pair.slice(0,i),v=decodeURIComponent(pair.slice(i+1).replace(/\+/g,' '));
+  if(k==='xt'&&/urn:btih:/i.test(v))out.infoHash=v.replace(/.*urn:btih:/i,'');
+  else if(k==='dn')out.name=v;else if(k==='tr')out.trackers.push(v);
+  else out.params[k]=v;});
+ return out;}
+var TRACKING_PARAMS=['utm_source','utm_medium','utm_campaign','utm_term','utm_content','fbclid','gclid','dclid','msclkid','mc_cid','mc_eid','igshid','ref_src','_hsenc','_hsmi','yclid','twclid'];
+function cleanUrl(u){var url=new URL(u);
+ TRACKING_PARAMS.forEach(function(p){url.searchParams.delete(p);});return url.toString();}
+function parseUrlParts(u){var url=new URL(u);var params=[];
+ url.searchParams.forEach(function(v,k){params.push([k,v]);});
+ return{protocol:url.protocol,host:url.hostname,port:url.port||'(default)',
+  path:url.pathname,params:params,fragment:url.hash,username:url.username,
+  origin:url.origin};}
+function slugify(s){return String(s).toLowerCase().normalize('NFKD')
+ .replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'');}
+var STATUS_TEXT={100:'Continue',101:'Switching Protocols',200:'OK',201:'Created',202:'Accepted',
+ 204:'No Content',206:'Partial Content',301:'Moved Permanently',302:'Found',303:'See Other',
+ 304:'Not Modified',307:'Temporary Redirect',308:'Permanent Redirect',400:'Bad Request',
+ 401:'Unauthorized',403:'Forbidden',404:'Not Found',405:'Method Not Allowed',408:'Request Timeout',
+ 409:'Conflict',410:'Gone',413:'Payload Too Large',418:"I'm a teapot",429:'Too Many Requests',
+ 500:'Internal Server Error',501:'Not Implemented',502:'Bad Gateway',503:'Service Unavailable',
+ 504:'Gateway Timeout'};
+function statusClass(code){code=+code;
+ if(code>=100&&code<200)return'Informational — request received, continue.';
+ if(code>=200&&code<300)return'Success.';
+ if(code>=300&&code<400)return'Redirection — further action needed (often: follow Location).';
+ if(code>=400&&code<500)return'Client error — the request was wrong or refused.';
+ if(code>=500&&code<600)return'Server error — the server failed a valid-looking request.';
+ return'Not a standard HTTP status range.';}
+var HEADER_NOTES={
+ 'content-type':'Media type of the body, e.g. text/html; charset=utf-8.',
+ 'content-length':'Body size in bytes.',
+ 'cache-control':'Caching rules: max-age seconds, no-store, private/public, immutable…',
+ 'etag':'Version tag for conditional requests (If-None-Match → 304).',
+ 'last-modified':'When the resource last changed; used with If-Modified-Since.',
+ 'location':'Redirect target (3xx) or new resource URL (201).',
+ 'set-cookie':'Asks the browser to store a cookie; check Secure/HttpOnly/SameSite.',
+ 'strict-transport-security':'HSTS: browser must use HTTPS for this host for max-age seconds.',
+ 'content-security-policy':'CSP: which sources scripts/styles/images may load from; main XSS defence-in-depth.',
+ 'access-control-allow-origin':'CORS: which origins may read this response from a web page. * means any.',
+ 'x-content-type-options':'nosniff stops browsers guessing a different content type.',
+ 'referrer-policy':'How much of the referring URL is sent onward.',
+ 'content-encoding':'Compression applied to the body (gzip, br, zstd).',
+ 'transfer-encoding':'Hop-by-hop framing; chunked means streamed without a length.',
+ 'server':'Server software banner — often deliberately vague.',
+ 'date':'Server clock when the response was generated.',
+ 'expires':'Old-style cache expiry date; Cache-Control wins when both present.',
+ 'vary':'Request headers the response varies by; caches must key on them.',
+ 'www-authenticate':'Authentication challenge (with 401): scheme and realm.',
+ 'retry-after':'How long to wait before retrying (429/503), seconds or a date.',
+ 'x-frame-options':'Whether the page may be framed (clickjacking defence); CSP frame-ancestors is the modern form.'};
+function explainHeader(name){return HEADER_NOTES[String(name).trim().toLowerCase()]||
+ 'No note for this header. Custom X- headers are application-specific; check the service documentation.';}
+function parseHttpHead(text){
+ var lines=String(text).split(/\r?\n/);var first=lines[0]||'';
+ var m=first.match(/^HTTP\/([\d.]+)\s+(\d{3})\s*(.*)$/);
+ var headers=[];
+ lines.slice(1).forEach(function(l){var i=l.indexOf(':');
+  if(i>0)headers.push({name:l.slice(0,i).trim(),value:l.slice(i+1).trim()});});
+ return{version:m?m[1]:'',status:m?+m[2]:0,statusText:m?m[3]:'',headers:headers};}
+function parseBookmarksHtml(html){
+ var out=[];var folder='';
+ String(html).split(/\r?\n/).forEach(function(line){
+  var h=line.match(/<H3[^>]*>([^<]+)<\/H3>/i);if(h)folder=h[1].trim();
+  var a=line.match(/<A\s+[^>]*HREF="([^"]+)"[^>]*>([^<]*)<\/A>/i);
+  if(a)out.push({title:a[2].trim()||a[1],url:a[1],folder:folder});});
+ return out;}
+function bookmarksToHtml(list){
+ return '<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">\n'+
+ '<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n'+
+ list.map(function(b){return '    <DT><A HREF="'+esc(b.url)+'">'+esc(b.title)+'</A>';}).join('\n')+
+ '\n</DL><p>\n';}
+function dedupeBookmarks(list){var seen={},out=[];
+ list.forEach(function(b){var k=b.url.replace(/\/$/,'').toLowerCase();
+  if(!seen[k]){seen[k]=1;out.push(b);}});return out;}
+function htmlToText(html){
+ return String(html)
+  .replace(/<script[\s\S]*?<\/script>/gi,'').replace(/<style[\s\S]*?<\/style>/gi,'')
+  .replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h\1>/gi,function(m,n,t){
+   return '\n\n'+'#'.repeat(+n)+' '+t.replace(/<[^>]+>/g,'').trim()+'\n';})
+  .replace(/<a\s+[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi,function(m,href,t){
+   var txt=t.replace(/<[^>]+>/g,'').trim();return txt?txt+' ('+href+')':href;})
+  .replace(/<li[^>]*>/gi,'\n- ').replace(/<\/(p|div|tr|section|article)>/gi,'\n\n')
+  .replace(/<br\s*\/?>/gi,'\n').replace(/<[^>]+>/g,'')
+  .replace(/&nbsp;/g,' ').replace(/&lt;/g,'<').replace(/&gt;/g,'>')
+  .replace(/&quot;/g,'"').replace(/&#39;|&apos;/g,"'").replace(/&amp;/g,'&')
+  .replace(/[ \t]+/g,' ').replace(/\n{3,}/g,'\n\n').trim();}
+function extractLinks(html){var links=[],images=[];var m;
+ var re=/<a\s+[^>]*href="([^"]+)"/gi;while((m=re.exec(html)))links.push(m[1]);
+ re=/<img\s+[^>]*src="([^"]+)"/gi;while((m=re.exec(html)))images.push(m[1]);
+ return{links:links,images:images};}
+function pageTitle(html){var m=String(html).match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+ return m?m[1].replace(/\s+/g,' ').trim():'(untitled page)';}
+function xmlText(block,tag){
+ var m=block.match(new RegExp('<'+tag+'[^>]*>([\\s\\S]*?)</'+tag+'>','i'));if(!m)return'';
+ return m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g,'$1').replace(/<[^>]+>/g,'')
+  .replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&amp;/g,'&').trim();}
+function parseFeed(xml){xml=String(xml);var isAtom=/<feed[\s>]/i.test(xml);
+ var blocks=xml.match(isAtom?/<entry[\s>][\s\S]*?<\/entry>/gi:/<item[\s>][\s\S]*?<\/item>/gi)||[];
+ var items=blocks.map(function(b){
+  var enc=b.match(/<enclosure[^>]*url="([^"]*)"[^>]*>/i);
+  var encType=b.match(/<enclosure[^>]*type="([^"]*)"/i);
+  var link=xmlText(b,'link');
+  if(!link){var lm=b.match(/<link[^>]*href="([^"]*)"/i);link=lm?lm[1]:'';}
+  return{title:xmlText(b,'title')||'(untitled)',link:link,
+   date:xmlText(b,'pubDate')||xmlText(b,'published')||xmlText(b,'updated'),
+   duration:xmlText(b,'itunes:duration'),
+   enclosure:enc?enc[1]:'',enclosureType:encType?encType[1]:''};});
+ return{title:xmlText(xml.split(/<item[\s>]|<entry[\s>]/i)[0],'title')||'(untitled feed)',
+  format:isAtom?'Atom':'RSS',items:items};}
+function parseOpml(xml){var out=[];var re=/<outline[^>]*>/gi;var m;
+ while((m=re.exec(String(xml)))){
+  var url=(m[0].match(/xmlUrl="([^"]*)"/i)||[])[1];
+  var text=(m[0].match(/text="([^"]*)"/i)||m[0].match(/title="([^"]*)"/i)||[])[1];
+  if(url)out.push({name:text||url,url:url});}
+ return out;}
+function renderGemtext(text){
+ var out=[];var pre=false;
+ String(text).split(/\r?\n/).forEach(function(line){
+  if(/^```/.test(line)){out.push(pre?'</pre>':'<pre>');pre=!pre;return;}
+  if(pre){out.push(esc(line));return;}
+  var m;
+  if((m=line.match(/^(#{1,3})\s+(.*)$/)))out.push('<h'+m[1].length+'>'+esc(m[2])+'</h'+m[1].length+'>');
+  else if((m=line.match(/^=>\s*(\S+)(?:\s+(.*))?$/)))
+   out.push('<p><a href="'+esc(m[1])+'">'+esc(m[2]||m[1])+'</a></p>');
+  else if((m=line.match(/^\*\s+(.*)$/)))out.push('<p>• '+esc(m[1])+'</p>');
+  else if((m=line.match(/^>\s?(.*)$/)))out.push('<blockquote>'+esc(m[1])+'</blockquote>');
+  else if(line.trim())out.push('<p>'+esc(line)+'</p>');});
+ if(pre)out.push('</pre>');
+ return out.join('\n');}
+function pasteEncode(text){
+ var bytes=new TextEncoder().encode(text);var bin='';
+ bytes.forEach(function(b){bin+=String.fromCharCode(b);});
+ return btoa(bin).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');}
+function pasteDecode(code){
+ var b64=code.replace(/-/g,'+').replace(/_/g,'/');
+ while(b64.length%4)b64+='=';
+ var bin=atob(b64);var bytes=new Uint8Array(bin.length);
+ for(var i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
+ return new TextDecoder().decode(bytes);}
+
+/* ---------- DOM wiring ---------- */
+if(typeof document!=='undefined'){
+var $=function(id){return document.getElementById(id);};
+function download(name,content,type){var blob=content instanceof Blob?content:new Blob([content],{type:type||'text/plain'});
+ var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();
+ setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+var TABS=[['downloads','Downloads'],['torrent','Torrent'],['url','URL tools'],['http','HTTP'],
+ ['bookmarks','Bookmarks'],['saver','Page saver'],['feeds','Feeds & podcasts'],
+ ['local','Local web'],['about','Coverage']];
+TABS.forEach(function(t,i){var b=document.createElement('button');b.textContent=t[1];
+ if(i===0)b.className='on';
+ b.onclick=function(){document.querySelectorAll('nav button').forEach(function(x){x.className='';});
+  b.className='on';document.querySelectorAll('section').forEach(function(s){s.className='';});
+  $('tab-'+t[0]).className='on';};
+ $('tabs').appendChild(b);});
+$('tab-downloads').className='on';
+function readFile(file,cb,asBuffer){var r=new FileReader();
+ r.onload=function(){cb(r.result,file.name);};
+ if(asBuffer)r.readAsArrayBuffer(file);else r.readAsText(file);}
+
+/* downloads */
+function dlHistory(){try{return JSON.parse(localStorage.getItem('web-dl')||'[]');}catch(e){return[];}}
+function showDlHistory(){var h=dlHistory();
+ $('dlhistory').innerHTML=h.length?h.map(function(x){
+  return '<div class="msg"><span class="small">'+esc(x.when)+'</span> '+esc(x.url)+' — '+esc(x.result)+'</div>';}).join('')
+  :'<p class="small">No downloads yet.</p>';}
+showDlHistory();
+$('dlclear').onclick=function(){localStorage.removeItem('web-dl');showDlHistory();};
+$('dlgo').onclick=function(){
+ var urls=$('dlurls').value.split(/\r?\n/).map(function(s){return s.trim();}).filter(Boolean);
+ $('dlout').innerHTML='';
+ urls.forEach(function(url){
+  var row=document.createElement('div');row.className='msg';
+  row.innerHTML='<b>'+esc(url)+'</b><div class="bar"><i></i></div><span class="small">starting…</span> ';
+  var cancel=document.createElement('button');cancel.className='plain';cancel.textContent='Cancel';
+  row.appendChild(cancel);$('dlout').appendChild(row);
+  var bar=row.querySelector('i'),label=row.querySelector('span');
+  var ctrl=new AbortController();cancel.onclick=function(){ctrl.abort();};
+  var started=Date.now(),received=0,chunks=[];
+  fetch(url,{signal:ctrl.signal}).then(function(resp){
+   if(!resp.ok)throw new Error('HTTP '+resp.status);
+   var total=+resp.headers.get('Content-Length')||0;
+   var reader=resp.body.getReader();
+   function pump(){return reader.read().then(function(r){
+    if(r.done)return;
+    chunks.push(r.value);received+=r.value.length;
+    var secs=(Date.now()-started)/1000;
+    if(total)bar.style.width=Math.min(100,received/total*100)+'%';
+    label.textContent=fmtBytes(received)+(total?' of '+fmtBytes(total):'')+
+     ' · '+fmtBytes(secs?received/secs:0)+'/s';
+    return pump();});}
+   return pump().then(function(){
+    var blob=new Blob(chunks,{type:resp.headers.get('Content-Type')||'application/octet-stream'});
+    var name=(new URL(url).pathname.split('/').pop())||'download';
+    download(name,blob);bar.style.width='100%';
+    label.textContent='Done: '+fmtBytes(received)+' saved as '+name;
+    var h=dlHistory();h.unshift({when:new Date().toLocaleString(),url:url,result:fmtBytes(received)});
+    localStorage.setItem('web-dl',JSON.stringify(h.slice(0,50)));showDlHistory();});
+  }).catch(function(e){
+   label.textContent=(e.name==='AbortError'?'Cancelled.':
+    'Failed ('+e.message+'). Likely CORS: the server did not allow this page to read the response. '+
+    'A native manager (aria2/uGet) or right-click → Save link as will work.');
+   var h=dlHistory();h.unshift({when:new Date().toLocaleString(),url:url,result:'failed'});
+   localStorage.setItem('web-dl',JSON.stringify(h.slice(0,50)));showDlHistory();});});};
+
+/* torrent */
+var lastMagnet='';
+function showTorrent(bytes,name){
+ try{var s=torrentSummary(bytes);var slice=findInfoSlice(bytes);
+  $('identify').textContent=name+': torrent "'+s.name+'", '+s.files.length+' file(s), '+fmtBytes(s.total)+'.';
+  var base='Name: '+s.name+'\nTotal: '+fmtBytes(s.total)+' in '+s.files.length+' file(s)\n'+
+   'Piece length: '+fmtBytes(s.pieceLength)+' · '+s.pieces+' pieces\n'+
+   (s.private?'Private torrent (no DHT/PEX).\n':'')+
+   (s.comment?'Comment: '+s.comment+'\n':'')+(s.createdBy?'Created by: '+s.createdBy+'\n':'')+
+   'Trackers:\n'+(s.trackers.map(function(t){return '  '+t;}).join('\n')||'  (none — DHT only)')+
+   '\nFiles:\n'+s.files.map(function(f){return '  '+fmtBytes(f.length)+'  '+f.path;}).join('\n');
+  $('torout').textContent=base+'\nComputing info-hash…';
+  if(slice&&crypto.subtle)crypto.subtle.digest('SHA-1',slice).then(function(h){
+   var hex=bytesToHex(new Uint8Array(h));
+   lastMagnet=magnetLink(hex,s.name,s.trackers);
+   $('torout').textContent=base+'\nInfo-hash: '+hex+'\nMagnet: '+lastMagnet;});
+ }catch(e){$('torout').textContent='Could not parse torrent: '+e.message;}}
+$('torfile').onchange=function(){if(this.files[0])readFile(this.files[0],function(buf,name){
+ showTorrent(new Uint8Array(buf),name);},true);};
+$('tormagnet').onclick=function(){if(lastMagnet&&navigator.clipboard)
+ navigator.clipboard.writeText(lastMagnet).then(function(){$('torout').textContent+='\nMagnet link copied.';});};
+$('magnetgo').onclick=function(){var m=parseMagnet($('magnetin').value);
+ $('magnetout').textContent='Info-hash: '+(m.infoHash||'(none — not a btih magnet)')+
+  '\nName: '+(m.name||'(none)')+'\nTrackers:\n'+
+  (m.trackers.map(function(t){return '  '+t;}).join('\n')||'  (none)')+
+  (Object.keys(m.params).length?'\nOther params: '+JSON.stringify(m.params):'');};
+$('tormake').onclick=function(){
+ var files=Array.prototype.slice.call($('tormakefiles').files);
+ if(!files.length){$('tormakeout').textContent='Pick at least one file.';return;}
+ var piece=+($('torpiece').value);var name=$('tormakename').value||files[0].name;
+ $('tormakeout').textContent='Hashing pieces…';
+ Promise.all(files.map(function(f){return f.arrayBuffer();})).then(function(buffers){
+  var all=concatBytes(buffers.map(function(b){return new Uint8Array(b);}));
+  var hashes=[];var jobs=[];
+  for(var o=0;o<all.length;o+=piece){
+   (function(chunk){jobs.push(crypto.subtle.digest('SHA-1',chunk)
+    .then(function(h){hashes.push(new Uint8Array(h));}));})(all.slice(o,o+piece));}
+  return Promise.all(jobs).then(function(){
+   /* hashes were pushed in completion order; re-hash sequentially if order matters */
+   var seq=Promise.resolve();hashes=[];
+   for(var o2=0;o2<all.length;o2+=piece){
+    (function(chunk){seq=seq.then(function(){
+     return crypto.subtle.digest('SHA-1',chunk).then(function(h){hashes.push(new Uint8Array(h));});});
+    })(all.slice(o2,o2+piece));}
+   return seq.then(function(){
+    var info={name:name,'piece length':piece,pieces:concatBytes(hashes)};
+    if(files.length===1)info.length=files[0].size;
+    else info.files=files.map(function(f){return{length:f.size,path:[f.name]};});
+    var top={info:info,'created by':'Web (LenaOS)','creation date':Math.floor(Date.now()/1000)};
+    if($('tormaketracker').value)top.announce=$('tormaketracker').value;
+    download(name+'.torrent',new Blob([bencode(top)],{type:'application/x-bittorrent'}));
+    $('tormakeout').textContent='Created '+name+'.torrent: '+files.length+' file(s), '+
+     fmtBytes(all.length)+', '+hashes.length+' pieces of '+fmtBytes(piece)+'.';});});})
+ .catch(function(e){$('tormakeout').textContent='Failed: '+e.message;});};
+
+/* URL tools */
+$('urlgo').onclick=function(){try{var p=parseUrlParts($('urlin').value.trim());
+ $('urlout').textContent='Protocol: '+p.protocol+'\nHost: '+p.host+'\nPort: '+p.port+
+  '\nPath: '+p.path+'\nOrigin: '+p.origin+
+  (p.username?'\nUsername in URL: '+p.username+' (passwords in URLs are a bad idea)':'')+
+  '\nFragment: '+(p.fragment||'(none)')+'\nQuery parameters ('+p.params.length+'):\n'+
+  p.params.map(function(kv){return '  '+kv[0]+' = '+kv[1];}).join('\n');
+ }catch(e){$('urlout').textContent='Not a valid absolute URL: '+e.message;}};
+$('urlclean').onclick=function(){try{$('urlout').textContent='Cleaned:\n'+cleanUrl($('urlin').value.trim());}
+ catch(e){$('urlout').textContent='Not a valid absolute URL: '+e.message;}};
+$('urlenc').onclick=function(){$('urlout').textContent=encodeURIComponent($('urlin').value);};
+$('urldec').onclick=function(){try{$('urlout').textContent=decodeURIComponent($('urlin').value);}
+ catch(e){$('urlout').textContent='Bad percent-encoding: '+e.message;}};
+$('qsgo').onclick=function(){var qs=new URLSearchParams();
+ $('qsin').value.split(/\r?\n/).forEach(function(l){var i=l.indexOf('=');
+  if(i>0)qs.append(l.slice(0,i).trim(),l.slice(i+1).trim());});
+ $('qsout').textContent='?'+qs.toString();};
+$('sluggo').onclick=function(){$('slugout').textContent=slugify($('slugin').value);};
+
+/* HTTP */
+$('httpgo').onclick=function(){var r=parseHttpHead($('httpin').value);
+ if(!r.status){$('httpout').textContent='First line is not an HTTP status line (HTTP/x.y CODE text).';return;}
+ $('httpout').textContent='HTTP/'+r.version+' '+r.status+' '+(r.statusText||STATUS_TEXT[r.status]||'')+
+  '\n'+statusClass(r.status)+'\n\n'+
+  r.headers.map(function(h){return h.name+': '+h.value+'\n    — '+explainHeader(h.name);}).join('\n');};
+$('statusgo').onclick=function(){var c=+$('statusin').value;
+ $('lookupout').textContent=c+' '+(STATUS_TEXT[c]||'(no standard text)')+'\n'+statusClass(c);};
+$('headergo').onclick=function(){$('lookupout').textContent=
+ $('headerin').value+': '+explainHeader($('headerin').value);};
+$('curlgo').onclick=function(){var url=$('curlurl').value.trim();
+ var cmd='curl -i -X '+$('curlmethod').value+' '+JSON.stringify(url);
+ if($('curlheader').value)cmd+=' -H '+JSON.stringify($('curlheader').value);
+ $('curlout').textContent=cmd;};
+$('livego').onclick=function(){var url=$('curlurl').value.trim();if(!url)return;
+ $('curlout').textContent='Fetching…';
+ fetch(url,{method:$('curlmethod').value}).then(function(resp){
+  var lines=['HTTP '+resp.status+' '+resp.statusText,statusClass(resp.status),'Readable headers:'];
+  resp.headers.forEach(function(v,k){lines.push(k+': '+v);});
+  lines.push('(CORS only exposes a safelisted subset unless the server opts in.)');
+  $('curlout').textContent=lines.join('\n');})
+ .catch(function(e){$('curlout').textContent='Fetch failed ('+e.message+'). Most likely CORS: '+
+  'the server did not allow this page to read it. The curl command above runs without that restriction.';});};
+
+/* bookmarks */
+function loadBm(){try{return JSON.parse(localStorage.getItem('web-bm')||'[]');}catch(e){return[];}}
+function saveBm(b){localStorage.setItem('web-bm',JSON.stringify(b));}
+function showBm(){var q=$('bmsearch').value.toLowerCase();var list=loadBm();
+ var shown=list.filter(function(b){return !q||(b.title+' '+b.url+' '+b.folder).toLowerCase().indexOf(q)>=0;});
+ $('bmlist').innerHTML='<p class="small">'+list.length+' bookmark(s) stored, '+shown.length+' shown.</p>'+
+  shown.slice(0,500).map(function(b){return '<div class="msg"><a href="'+esc(b.url)+
+   '" target="_blank" rel="noopener">'+esc(b.title)+'</a> <span class="small">'+
+   esc(b.folder)+' '+esc(b.url)+'</span></div>';}).join('');}
+showBm();
+$('bmsearch').oninput=showBm;
+$('bmfile').onchange=function(){if(this.files[0])readFile(this.files[0],function(t,name){
+ var added=/^\s*[[{]/.test(t)?JSON.parse(t):parseBookmarksHtml(t);
+ var all=loadBm().concat(added);saveBm(all);showBm();
+ $('bmout').textContent=name+': imported '+added.length+', '+all.length+' stored.';});};
+$('bmadd').onclick=function(){var all=loadBm();
+ all.push({title:$('bmtitle').value||$('bmurl').value,url:$('bmurl').value,folder:$('bmfolder').value});
+ saveBm(all);showBm();};
+$('bmdedupe').onclick=function(){var before=loadBm();var after=dedupeBookmarks(before);
+ saveBm(after);showBm();$('bmout').textContent='Removed '+(before.length-after.length)+' duplicate(s).';};
+$('bmexport').onclick=function(){download('bookmarks.html',bookmarksToHtml(loadBm()),'text/html');};
+$('bmjson').onclick=function(){download('bookmarks.json',JSON.stringify(loadBm(),null,2),'application/json');};
+
+/* saver */
+function analysePage(html,source){
+ var links=extractLinks(html);
+ $('saveout').textContent='Title: '+pageTitle(html)+'\nSource: '+source+
+  '\nHTML size: '+fmtBytes(html.length)+'\nLinks: '+links.links.length+
+  ' · Images: '+links.images.length+'\n\nText preview:\n'+htmlToText(html).slice(0,1500);
+ return links;}
+$('savefetch').onclick=function(){var url=$('saveurl').value.trim();if(!url)return;
+ $('saveout').textContent='Fetching…';
+ fetch(url).then(function(r){return r.text();}).then(function(t){
+  $('savein').value=t;analysePage(t,url);})
+ .catch(function(e){$('saveout').textContent='Fetch failed ('+e.message+'). Likely CORS. '+
+  'Save the page from your browser (Ctrl+S) and open the file here instead.';});};
+$('savefile').onchange=function(){if(this.files[0])readFile(this.files[0],function(t,name){
+ $('savein').value=t;analysePage(t,name);});};
+$('savego').onclick=function(){analysePage($('savein').value,$('saveurl').value||'pasted HTML');};
+$('savesnap').onclick=function(){var html=$('savein').value;
+ var banner='<!-- Snapshot saved by Web (LenaOS) on '+new Date().toISOString()+
+  ' from '+($('saveurl').value||'pasted HTML')+
+  '. External images/styles/scripts were NOT inlined and may load from the live site or be missing. -->\n';
+ download(slugify(pageTitle(html))||'page'+'.html',banner+html,'text/html');};
+$('savemd').onclick=function(){var html=$('savein').value;
+ download((slugify(pageTitle(html))||'page')+'.md',
+  '# '+pageTitle(html)+'\n\n'+htmlToText(html)+'\n','text/markdown');};
+
+/* feeds */
+function renderFeed(feed){
+ $('feedout').innerHTML='<h3>'+esc(feed.title)+' ('+feed.format+', '+feed.items.length+' items)</h3>'+
+  feed.items.map(function(it){return '<div class="msg"><b>'+esc(it.title)+'</b> '+
+   '<span class="small">'+esc(it.date)+(it.duration?' · '+esc(it.duration):'')+'</span>'+
+   (it.link?'<br><a href="'+esc(it.link)+'" target="_blank" rel="noopener">'+esc(it.link)+'</a>':'')+
+   (it.enclosure?'<br><span class="small">Enclosure ('+esc(it.enclosureType)+'): '+
+    '<a href="'+esc(it.enclosure)+'" target="_blank" rel="noopener">'+esc(it.enclosure)+'</a></span>':'')+
+   '</div>';}).join('');}
+$('feedfile').onchange=function(){if(this.files[0])readFile(this.files[0],function(t){
+ $('feedin').value=t;renderFeed(parseFeed(t));});};
+$('feedgo').onclick=function(){renderFeed(parseFeed($('feedin').value));};
+$('opmlgo').onclick=function(){var subs=parseOpml($('feedin').value);
+ $('feedout').innerHTML='<h3>'+subs.length+' subscription(s)</h3>'+subs.map(function(s){
+  return '<div class="msg"><b>'+esc(s.name)+'</b> <span class="small">'+esc(s.url)+'</span></div>';}).join('');};
+$('feedfetch').onclick=function(){var url=$('feedurl').value.trim();if(!url)return;
+ $('feedout').innerHTML='<p class="small">Fetching…</p>';
+ fetch(url).then(function(r){return r.text();}).then(function(t){
+  $('feedin').value=t;renderFeed(parseFeed(t));})
+ .catch(function(e){$('feedout').innerHTML='<p>Fetch failed ('+esc(e.message)+'). Likely CORS — '+
+  'download the feed and open the file instead.</p>';});};
+
+/* local web */
+$('pastemake').onclick=function(){
+ var link=location.href.split('#')[0]+'#paste='+pasteEncode($('pastein').value);
+ $('pasteout').textContent=link+'\n\n('+link.length+' characters; the text is inside the link, nothing was uploaded.)';
+ if(navigator.clipboard)navigator.clipboard.writeText(link).catch(function(){});};
+$('pasteload').onclick=function(){var m=location.hash.match(/#paste=([A-Za-z0-9_-]+)/);
+ if(!m){$('pasteout').textContent='No #paste=… fragment in this page URL.';return;}
+ try{$('pastein').value=pasteDecode(m[1]);$('pasteout').textContent='Paste loaded from URL fragment.';}
+ catch(e){$('pasteout').textContent='Could not decode paste: '+e.message;}};
+function loadIssues(){try{return JSON.parse(localStorage.getItem('web-issues')||'[]');}catch(e){return[];}}
+function showIssues(){var list=loadIssues();
+ $('issuelist').innerHTML=list.length?list.map(function(it,i){
+  return '<div class="msg">#'+(i+1)+' <b>'+esc(it.title)+'</b> <span class="small">'+
+   esc(it.labels)+' · '+(it.open?'open':'closed')+' · '+esc(it.when)+'</span> '+
+   '<button class="plain" data-toggle="'+i+'">'+(it.open?'Close':'Reopen')+'</button></div>';}).join('')
+  :'<p class="small">No issues yet.</p>';
+ document.querySelectorAll('[data-toggle]').forEach(function(b){b.onclick=function(){
+  var l=loadIssues();var i=+b.getAttribute('data-toggle');l[i].open=!l[i].open;
+  localStorage.setItem('web-issues',JSON.stringify(l));showIssues();};});}
+showIssues();
+$('issueadd').onclick=function(){var l=loadIssues();
+ l.push({title:$('issuetitle').value,labels:$('issuelabels').value,open:true,
+  when:new Date().toLocaleDateString()});
+ localStorage.setItem('web-issues',JSON.stringify(l));showIssues();};
+$('issueexport').onclick=function(){download('issues.md','# Issues\n\n'+
+ loadIssues().map(function(it,i){return '- ['+(it.open?' ':'x')+'] #'+(i+1)+' '+it.title+
+  (it.labels?' ('+it.labels+')':'');}).join('\n')+'\n','text/markdown');};
+$('gemgo').onclick=function(){$('gemout').innerHTML=renderGemtext($('gemin').value);};
+
+/* image map */
+var mapAreas=[],mapPending=null,mapImg=null;
+$('mapfile').onchange=function(){var f=this.files[0];if(!f)return;
+ var img=new Image();img.onload=function(){mapImg=img;
+  var cv=$('mapcanvas');cv.width=img.naturalWidth;cv.height=img.naturalHeight;
+  cv.getContext('2d').drawImage(img,0,0);};
+ img.src=URL.createObjectURL(f);};
+function mapCode(){
+ $('mapout').textContent='<img src="your-image.png" usemap="#map">\n<map name="map">\n'+
+  mapAreas.map(function(a){return '  <area shape="rect" coords="'+a.coords.join(',')+
+   '" href="'+a.href+'" alt="">';}).join('\n')+'\n</map>';}
+$('mapcanvas').onclick=function(e){var cv=$('mapcanvas');var r=cv.getBoundingClientRect();
+ var x=Math.round((e.clientX-r.left)*cv.width/r.width);
+ var y=Math.round((e.clientY-r.top)*cv.height/r.height);
+ if(!mapPending){mapPending=[x,y];$('mapout').textContent='First corner '+x+','+y+' — click the opposite corner.';return;}
+ var coords=[Math.min(mapPending[0],x),Math.min(mapPending[1],y),
+  Math.max(mapPending[0],x),Math.max(mapPending[1],y)];
+ mapAreas.push({coords:coords,href:$('maphref').value||'#'});mapPending=null;
+ var ctx=cv.getContext('2d');ctx.strokeStyle='#7ee2a8';ctx.lineWidth=2;
+ ctx.strokeRect(coords[0],coords[1],coords[2]-coords[0],coords[3]-coords[1]);
+ mapCode();};
+$('mapclear').onclick=function(){mapAreas=[];mapPending=null;
+ if(mapImg)$('mapcanvas').getContext('2d').drawImage(mapImg,0,0);mapCode();};
+
+/* drop zone */
+var drop=$('drop');
+drop.ondragover=function(e){e.preventDefault();drop.className='drop over';};
+drop.ondragleave=function(){drop.className='drop';};
+drop.ondrop=function(e){e.preventDefault();drop.className='drop';
+ if(e.dataTransfer.files[0])handleAny(e.dataTransfer.files[0]);};
+$('anyfile').onchange=function(){if(this.files[0])handleAny(this.files[0]);};
+function handleAny(file){
+ if(/\.torrent$/i.test(file.name)){readFile(file,function(buf,name){
+  showTorrent(new Uint8Array(buf),name);},true);return;}
+ readFile(file,function(t,name){
+  if(/NETSCAPE-Bookmark/i.test(t)||/<A\s+[^>]*HREF=/i.test(t)){
+   var added=parseBookmarksHtml(t);var all=loadBm().concat(added);saveBm(all);showBm();
+   $('identify').textContent=name+': '+added.length+' bookmark(s) imported — see Bookmarks tab.';}
+  else if(/<(rss|feed)[\s>]/i.test(t)){renderFeed(parseFeed(t));
+   $('identify').textContent=name+': feed parsed — see Feeds tab.';}
+  else if(/<html[\s>]/i.test(t)){$('savein').value=t;analysePage(t,name);
+   $('identify').textContent=name+': HTML page — see Page saver tab.';}
+  else $('identify').textContent=name+': not recognised as torrent/bookmarks/feed/HTML.';});}
+if('serviceWorker' in navigator){navigator.serviceWorker.register('web-sw.js').catch(function(){});}
+}
+</script></body></html>

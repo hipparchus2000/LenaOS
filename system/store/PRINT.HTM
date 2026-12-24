@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Print</title><link rel="manifest" href="print.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:80px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-word;max-height:420px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+canvas{background:#fff;border:1px solid #33404e;max-width:100%}.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}
+.sheet{background:#fff;color:#111;padding:10px;margin:10px 0;overflow:auto}
+@media print{body{background:#fff}nav,button,input,select,textarea,.noprint{display:none!important}section{display:none!important;border:0}section.on{display:block!important;background:#fff;color:#000}pre{background:#fff;color:#000}}
+</style></head><body><main>
+<h1>Print</h1>
+<p class="sub">Printing, scanning and fonts in one page: booklet imposition, labels and cards, a font viewer, scan-images-to-PDF with OCR preparation, and a printer test page. Everything runs locally; this page cannot drive a printer or scanner directly — it makes correct files and printable sheets for the printer you already have.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-layout"><h2>Print layout &amp; booklet imposition</h2>
+<h3>Booklet (saddle-stitch) page order</h3>
+<p>Give the number of pages in your document. Print double-sided, flip on short edge, fold the stack in half.</p>
+<label>Pages <input id="bkpages" type="number" value="16" min="4" step="1"></label>
+<label>Paper <select id="bkpaper"><option value="210x297">A4</option><option value="148x210">A5</option><option value="216x279">US Letter</option><option value="297x420">A3</option></select></label>
+<label>Paper thickness (mm/sheet) <input id="bkthick" type="number" value="0.1" step="0.01" min="0"></label>
+<button class="act" id="bkgo">Calculate imposition</button>
+<pre id="bkout"></pre>
+<h3>N-up and poster tiling</h3>
+<label>Page W mm <input id="nupw" type="number" value="148"></label>
+<label>Page H mm <input id="nuph" type="number" value="210"></label>
+<label>Sheet W mm <input id="sheetw" type="number" value="210"></label>
+<label>Sheet H mm <input id="sheeth" type="number" value="297"></label>
+<label>Margin mm <input id="nupmargin" type="number" value="10"></label>
+<label>Gap mm <input id="nupgap" type="number" value="4"></label>
+<button class="act" id="nupgo">Fit pages on sheet</button>
+<pre id="nupout"></pre>
+<label>Poster: image W px <input id="postw" type="number" value="6000"></label>
+<label>H px <input id="posth" type="number" value="4000"></label>
+<label>Print width mm <input id="postmm" type="number" value="900"></label>
+<label>Overlap mm <input id="postov" type="number" value="15"></label>
+<button class="plain" id="postgo">Plan poster tiles</button>
+<pre id="postout"></pre>
+<h3>Text to printable sheet (a2ps / enscript style)</h3>
+<textarea id="a2text" placeholder="Paste plain text or source code"></textarea><br>
+<label>Columns <select id="a2cols"><option>1</option><option>2</option></select></label>
+<label>Font pt <input id="a2pt" type="number" value="9"></label>
+<label><input type="checkbox" id="a2num"> line numbers</label>
+<label><input type="checkbox" id="a2head" checked> header with date</label>
+<button class="act" id="a2go">Preview sheet</button>
+<button class="plain" id="a2dl">Download printable HTML</button>
+<button class="plain" id="a2print">Print this tab</button>
+<div class="sheet" id="a2sheet"></div>
+<h3>Image print size / DPI</h3>
+<label>Image W px <input id="dpiw" type="number" value="3000"></label>
+<label>H px <input id="dpih" type="number" value="2000"></label>
+<label>Target DPI <input id="dpit" type="number" value="300"></label>
+<button class="plain" id="dpigo">Calculate</button>
+<pre id="dpiout"></pre>
+</section>
+
+<section id="tab-labels"><h2>Label &amp; card maker</h2>
+<p>Generic label sheets (measure your sheet and type the numbers — no brand templates are bundled) and business cards. Use <code>{n}</code> in the text for a running number, <code>{name}</code> etc. with the CSV box.</p>
+<label>Preset <select id="labpreset">
+<option value="3,8,63.5,33.9,7,13,2.5,0">Address 3×8 (63.5×33.9mm)</option>
+<option value="2,7,99.1,38.1,4.5,15,2.5,0">Address 2×7 (99.1×38.1mm)</option>
+<option value="2,5,85,54,15,15,10,10">Business cards 2×5 (85×54mm)</option>
+<option value="4,10,45,25,8,10,2,2">Small 4×10 (45×25mm)</option>
+<option value="1,1,210,297,10,10,0,0">Full A4 sheet / cover</option>
+</select></label><br>
+<label>Columns <input id="labcols" type="number" value="3"></label>
+<label>Rows <input id="labrows" type="number" value="8"></label>
+<label>Label W mm <input id="labw" type="number" value="63.5" step="0.1"></label>
+<label>H mm <input id="labh" type="number" value="33.9" step="0.1"></label>
+<label>Left margin <input id="lablm" type="number" value="7" step="0.1"></label>
+<label>Top margin <input id="labtm" type="number" value="13" step="0.1"></label>
+<label>H gap <input id="labhg" type="number" value="2.5" step="0.1"></label>
+<label>V gap <input id="labvg" type="number" value="0" step="0.1"></label><br>
+<label>Start at label # <input id="labstart" type="number" value="1" min="1"></label>
+<label>Font pt <input id="labpt" type="number" value="11"></label>
+<label>Align <select id="labalign"><option>left</option><option>center</option></select></label>
+<textarea id="labtext">Jeff Example
+1 Stone House
+Aberystwyth SY23 1AA</textarea>
+<p class="small">Optional CSV merge — first row is headers, one label per row, placeholders like {name}:</p>
+<textarea id="labcsv" placeholder="name,town&#10;Penny,Borth&#10;Tom,Newcastle-under-Lyme"></textarea><br>
+<button class="act" id="labgo">Preview</button>
+<button class="plain" id="labdl">Download printable HTML</button>
+<button class="plain" id="labprint">Print this tab</button>
+<pre id="labout"></pre>
+<div class="sheet" id="labsheet"></div>
+</section>
+
+<section id="tab-fonts"><h2>Font viewer &amp; character map</h2>
+<p>Open a .ttf/.otf/.woff/.woff2 file: it is loaded with the browser's FontFace API and its name table is parsed locally. Nothing is uploaded or installed.</p>
+<input type="file" id="fontfile" accept=".ttf,.otf,.woff,.woff2">
+<label>Or family name <input id="fontname" value="Georgia" size="18"></label>
+<button class="plain" id="fontnamed">Use named font</button>
+<pre id="fontout">No font file loaded; specimen uses the named family.</pre>
+<label>Specimen text <input id="fontsamp" value="Pack my box with five dozen liquor jugs 0123456789" size="52"></label>
+<div class="sheet" id="fontsheet"></div>
+<h3>Character map</h3>
+<label>Block <select id="fontblock">
+<option value="32,126">Basic Latin</option><option value="160,255">Latin-1 supplement</option>
+<option value="880,1023">Greek</option><option value="1024,1279">Cyrillic</option>
+<option value="8192,8303">Punctuation &amp; symbols</option><option value="8592,8703">Arrows &amp; maths</option>
+</select></label>
+<button class="plain" id="fontmap">Show map</button>
+<div class="sheet" id="fontmapout" style="font-size:22px;line-height:1.6"></div>
+<h3>Which common fonts does this system have?</h3>
+<button class="plain" id="fontcheck">Check</button>
+<pre id="fontcheckout"></pre>
+<h3>Embed this font in a web page</h3>
+<button class="plain" id="fontcss">Make @font-face CSS (base64)</button>
+<textarea id="fontcssout" placeholder="Load a font file first, then generate CSS"></textarea>
+</section>
+
+<section id="tab-scan"><h2>Scan images → PDF, and OCR preparation</h2>
+<p>Add page images from a scanner app, phone or camera. Reorder, clean them up, then build a real PDF with each page embedded. Honest limit: there is <b>no OCR engine in this page</b> — the cleanup below (greyscale, Otsu threshold, invert) makes scans that OCR tools such as Tesseract read well, and the command to run is generated for you.</p>
+<input type="file" id="scanfiles" accept="image/*" multiple>
+<button class="plain" id="scanclear">Clear pages</button>
+<div id="scanlist"></div>
+<label>Page size <select id="scanpaper"><option value="595,842">A4</option><option value="420,595">A5</option><option value="612,792">US Letter</option><option value="0,0">Fit image</option></select></label>
+<label>Cleanup <select id="scanclean"><option value="none">None (colour)</option><option value="gray">Greyscale</option><option value="otsu">Black &amp; white (Otsu)</option><option value="otsu-inv">B&amp;W inverted</option></select></label>
+<label>JPEG quality <input id="scanq" type="number" value="85" min="10" max="100"></label>
+<button class="act" id="scanpdf">Build PDF</button>
+<button class="plain" id="scanpng">Download cleaned page 1 as PNG</button>
+<pre id="scanout">No pages yet.</pre>
+<canvas id="scancv" width="595" height="420"></canvas>
+<h3>OCR command for the cleaned pages</h3>
+<label>Language <input id="ocrlang" value="eng" size="8"></label>
+<label>Page segmentation <select id="ocrpsm"><option value="3">3 — auto</option><option value="6">6 — uniform block</option><option value="11">11 — sparse text</option></select></label>
+<button class="plain" id="ocrgo">Generate commands</button>
+<pre id="ocrout"></pre>
+</section>
+
+<section id="tab-test"><h2>Printer test page &amp; ink coverage</h2>
+<p>Colour bars, gradients, registration marks, a true-size ruler and text down to 4pt. Print at 100% (no “fit to page”) and measure the ruler to check scaling.</p>
+<label>Paper <select id="testpaper"><option value="1240,1754">A4 @150dpi</option><option value="2480,3508">A4 @300dpi</option><option value="1275,1650">Letter @150dpi</option></select></label>
+<button class="act" id="testgo">Draw test page</button>
+<button class="plain" id="testdl">Download PNG</button>
+<button class="plain" id="testprint">Print this tab</button>
+<br><canvas id="testcv" width="620" height="877"></canvas>
+<h3>Ink coverage estimator</h3>
+<p class="small">Open any image: mean coverage per channel, the figure behind “how much ink will this page use”.</p>
+<input type="file" id="inkfile" accept="image/*">
+<pre id="inkout"></pre>
+</section>
+
+<section id="tab-about"><h2>Coverage — what Print does and does not do</h2>
+<table>
+<tr><th>Debian printing/scanning/fonts function</th><th>In Print</th></tr>
+<tr><td>Printer/scanner tool (ink levels, scanbd, Skanpage…)</td><td>Scan-images-to-PDF with cleanup, ink-coverage estimator, test page. No ink-level reading and no scanner control: a browser page cannot talk to USB/IPP scanners — use your scanner app to make images, then assemble here.</td></tr>
+<tr><td>Font conversion/editor (bdf2psf, gbdfed, t1utils…)</td><td>Font viewer: FontFace loading, name-table parsing, specimen, character map, @font-face CSS export. No glyph editing and no format conversion (TTF↔BDF/PSF/Type1).</td></tr>
+<tr><td>Font manager/character tool</td><td>Character map by Unicode block, click-to-copy codepoints, installed-font check for common families. Does not install or remove system fonts.</td></tr>
+<tr><td>Print filter/driver (a2ps, enscript, poster, psutils, impose+…)</td><td>Booklet imposition order + creep, N-up fitting, poster tiling plan, text-to-printable-sheet in the a2ps spirit, DPI sizing. It plans and lays out; it does not reorder pages inside an existing PDF or PostScript file, and includes no printer drivers.</td></tr>
+<tr><td>Label/cover designer (gLabels)</td><td>Label sheets and business cards with measured geometry, running numbers and CSV merge, printable HTML export. No bundled brand template database — measure your sheet.</td></tr>
+<tr><td>Printing system (CUPS, lprng…)</td><td>Not replaced. Print uses the browser's own print dialogue, which hands off to CUPS/the OS. No queues, no IPP, no driver management.</td></tr>
+<tr><td>OCR (implied by scanning)</td><td>No OCR engine is included. Otsu threshold cleanup plus generated Tesseract commands instead — stated plainly rather than faked.</td></tr>
+</table>
+<p class="small">Clean-room single HTML file, in the spirit of the Debian packages above without copying their code.</p>
+</section>
+</main>
+<script>
+'use strict';
+/* ---------- pure logic ---------- */
+function bookletOrder(pages){
+ var total=Math.ceil(pages/4)*4,sheets=[];
+ for(var i=0;i<total/4;i++){
+  var a=total-2*i,b=2*i+1,c=2*i+2,d=total-2*i-1;
+  sheets.push({sheet:i+1,front:[a,b],back:[c,d]});}
+ return {total:total,blanks:total-pages,sheets:sheets};
+}
+function creepMm(sheets,thicknessMm){return Math.max(0,(sheets-1))*thicknessMm;}
+function nUp(pageW,pageH,sheetW,sheetH,margin,gap){
+ function fit(pw,ph){var aw=sheetW-2*margin,ah=sheetH-2*margin;
+  var cols=Math.floor((aw+gap)/(pw+gap)),rows=Math.floor((ah+gap)/(ph+gap));
+  return {cols:Math.max(0,cols),rows:Math.max(0,rows),count:Math.max(0,cols)*Math.max(0,rows)};}
+ var a=fit(pageW,pageH),b=fit(pageH,pageW);
+ b.rotated=true;a.rotated=false;
+ return a.count>=b.count?a:b;
+}
+function posterTiles(imgW,imgH,printWmm,sheetWmm,sheetHmm,overlapMm,marginMm){
+ var scale=printWmm/imgW,printHmm=imgH*scale;
+ var tw=sheetWmm-2*marginMm,th=sheetHmm-2*marginMm;
+ var stepX=tw-overlapMm,stepY=th-overlapMm;
+ var cols=printWmm<=tw?1:1+Math.ceil((printWmm-tw)/stepX);
+ var rows=printHmm<=th?1:1+Math.ceil((printHmm-th)/stepY);
+ return {printHmm:printHmm,cols:cols,rows:rows,tiles:cols*rows,
+  dpi:25.4/scale,tileWmm:tw,tileHmm:th};
+}
+function dpiSize(pxW,pxH,dpi){return {wMm:pxW/dpi*25.4,hMm:pxH/dpi*25.4,
+ wIn:pxW/dpi,hIn:pxH/dpi};}
+function labelPositions(cols,rows,w,h,lm,tm,hg,vg){
+ var out=[];
+ for(var r=0;r<rows;r++)for(var c=0;c<cols;c++)
+  out.push({n:r*cols+c+1,x:lm+c*(w+hg),y:tm+r*(h+vg),w:w,h:h});
+ return out;
+}
+function parseCsv(text){
+ var rows=[],row=[],cur='',q=false;
+ for(var i=0;i<text.length;i++){var ch=text[i];
+  if(q){if(ch==='"'){if(text[i+1]==='"'){cur+='"';i++;}else q=false;}else cur+=ch;}
+  else if(ch==='"')q=true;
+  else if(ch===','){row.push(cur);cur='';}
+  else if(ch==='\n'){row.push(cur);rows.push(row);row=[];cur='';}
+  else if(ch!=='\r')cur+=ch;}
+ if(cur!==''||row.length){row.push(cur);rows.push(row);}
+ return rows.filter(function(r){return r.join('').trim()!=='';});
+}
+function fillTemplate(tpl,vars){
+ return tpl.replace(/\{(\w+)\}/g,function(m,k){
+  return vars[k]!==undefined?String(vars[k]):m;});
+}
+function otsuThreshold(gray){
+ var hist=new Array(256).fill(0),i;
+ for(i=0;i<gray.length;i++)hist[gray[i]&255]++;
+ var total=gray.length,sum=0;
+ for(i=0;i<256;i++)sum+=i*hist[i];
+ var sumB=0,wB=0,best=-1,thr=127;
+ for(i=0;i<256;i++){wB+=hist[i];if(!wB)continue;
+  var wF=total-wB;if(!wF)break;
+  sumB+=i*hist[i];
+  var mB=sumB/wB,mF=(sum-sumB)/wF;
+  var between=wB*wF*(mB-mF)*(mB-mF);
+  if(between>best){best=between;thr=i;}}
+ return thr;
+}
+function inkCoverage(rgba){
+ var n=rgba.length/4,c=0,m=0,y=0,k=0;
+ for(var i=0;i<rgba.length;i+=4){
+  var r=rgba[i]/255,g=rgba[i+1]/255,b=rgba[i+2]/255;
+  var kk=1-Math.max(r,g,b);
+  k+=kk;
+  if(kk<1){c+=(1-r-kk)/(1-kk);m+=(1-g-kk)/(1-kk);y+=(1-b-kk)/(1-kk);}}
+ return {c:c/n*100,m:m/n*100,y:y/n*100,k:k/n*100,
+  total:(c+m+y+k)/n*100};
+}
+/* Minimal PDF writer: one JPEG per page. pages=[{w,h,jpeg:Uint8Array,pageW,pageH}] (points) */
+function buildPdf(pages){
+ var enc=new TextEncoder(),parts=[],len=0,offsets={};
+ function push(x){var b=typeof x==='string'?enc.encode(x):x;
+  parts.push(b);len+=b.length;}
+ push('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n');
+ var nObj=2+pages.length*3;
+ function obj(num,body){offsets[num]=len;push(num+' 0 obj\n');
+  if(typeof body==='function')body();else push(body);
+  push('\nendobj\n');}
+ var kids=pages.map(function(p,i){return (3+i*3)+' 0 R';}).join(' ');
+ obj(1,'<< /Type /Catalog /Pages 2 0 R >>');
+ obj(2,'<< /Type /Pages /Kids ['+kids+'] /Count '+pages.length+' >>');
+ pages.forEach(function(p,i){
+  var pageObj=3+i*3,imgObj=4+i*3,contObj=5+i*3;
+  var pw=p.pageW||595,ph=p.pageH||842;
+  var scale=Math.min(pw/p.w,ph/p.h),dw=p.w*scale,dh=p.h*scale;
+  var dx=(pw-dw)/2,dy=(ph-dh)/2;
+  obj(pageObj,'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 '+pw+' '+ph+
+   '] /Resources << /XObject << /Im'+i+' '+imgObj+
+   ' 0 R >> >> /Contents '+contObj+' 0 R >>');
+  obj(imgObj,function(){
+   push('<< /Type /XObject /Subtype /Image /Width '+p.w+' /Height '+p.h+
+    ' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length '+
+    p.jpeg.length+' >>\nstream\n');
+   push(p.jpeg);push('\nendstream');});
+  var content='q '+dw.toFixed(2)+' 0 0 '+dh.toFixed(2)+' '+
+   dx.toFixed(2)+' '+dy.toFixed(2)+' cm /Im'+i+' Do Q';
+  obj(contObj,'<< /Length '+content.length+' >>\nstream\n'+content+'\nendstream');
+ });
+ var xref=len;
+ push('xref\n0 '+(nObj+1)+'\n0000000000 65535 f \n');
+ for(var i2=1;i2<=nObj;i2++)
+  push(String(offsets[i2]).padStart(10,'0')+' 00000 n \n');
+ push('trailer\n<< /Size '+(nObj+1)+' /Root 1 0 R >>\nstartxref\n'+xref+'\n%%EOF');
+ var out=new Uint8Array(len),o=0;
+ parts.forEach(function(b){out.set(b,o);o+=b.length;});
+ return out;
+}
+/* sfnt name-table parser (TTF/OTF; WOFF containers report tables only) */
+function parseFontNames(b){
+ function u16(o){return (b[o]<<8)|b[o+1];}
+ function u32(o){return ((b[o]<<24)|(b[o+1]<<16)|(b[o+2]<<8)|b[o+3])>>>0;}
+ if(b.length<12)return {error:'too small'};
+ var sig=String.fromCharCode(b[0],b[1],b[2],b[3]);
+ var flavour=sig==='\x00\x01\x00\x00'||sig==='true'?'TrueType':
+  sig==='OTTO'?'OpenType/CFF':sig==='wOFF'?'WOFF':sig==='wOF2'?'WOFF2':sig;
+ var out={flavour:flavour,tables:[],names:{}};
+ if(sig==='wOFF'||sig==='wOF2')return out;
+ var num=u16(4),nameOff=0,nameLen=0;
+ for(var i=0;i<num;i++){var o=12+i*16;
+  var tag=String.fromCharCode(b[o],b[o+1],b[o+2],b[o+3]);
+  out.tables.push(tag);
+  if(tag==='name'){nameOff=u32(o+8);nameLen=u32(o+12);}}
+ if(!nameOff)return out;
+ var count=u16(nameOff+2),storage=nameOff+u16(nameOff+4);
+ var wanted={1:'family',2:'style',4:'fullName',6:'postscript',16:'preferredFamily'};
+ for(var j=0;j<count;j++){var r=nameOff+6+j*12;
+  var platform=u16(r),enc=u16(r+2),nameId=u16(r+6),
+      slen=u16(r+8),soff=storage+u16(r+10);
+  if(!wanted[nameId]||out.names[wanted[nameId]])continue;
+  var s='';
+  if(platform===3||platform===0){
+   for(var k=0;k+1<slen;k+=2)s+=String.fromCharCode(u16(soff+k));}
+  else if(platform===1){for(var k2=0;k2<slen;k2++)
+   s+=String.fromCharCode(b[soff+k2]);}
+  if(s)out.names[wanted[nameId]]=s;}
+ return out;
+}
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
+ .replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+
+/* ---------- UI ---------- */
+if(typeof document!=='undefined'){
+var $=function(id){return document.getElementById(id);};
+var TABS=[['layout','Layout'],['labels','Labels & cards'],['fonts','Fonts'],
+ ['scan','Scan → PDF'],['test','Test page'],['about','Coverage']];
+TABS.forEach(function(t,i){var b=document.createElement('button');
+ b.textContent=t[1];if(i===0)b.className='on';
+ b.onclick=function(){document.querySelectorAll('nav button').forEach(
+  function(x){x.className='';});b.className='on';
+  document.querySelectorAll('section').forEach(function(s){
+   s.className=s.id==='tab-'+t[0]?'on':'';});};
+ $('tabs').appendChild(b);});
+document.querySelector('section').className='on';
+function download(name,data,type){var blob=new Blob([data],
+ {type:type||'application/octet-stream'});var a=document.createElement('a');
+ a.href=URL.createObjectURL(blob);a.download=name;a.click();
+ setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+function num(id){return parseFloat($(id).value)||0;}
+
+/* layout */
+$('bkgo').onclick=function(){
+ var pages=Math.max(4,Math.round(num('bkpages')));
+ var r=bookletOrder(pages);
+ var lines=['Document '+pages+' pages → padded to '+r.total+
+  ' ('+r.blanks+' blank), '+r.sheets.length+' sheets of '+
+  $('bkpaper').value.replace('x','×')+'mm, landscape, 2 pages per side.',''];
+ r.sheets.forEach(function(s){
+  lines.push('Sheet '+s.sheet+':  front  '+s.front[0]+' | '+s.front[1]+
+   '    back  '+s.back[0]+' | '+s.back[1]);});
+ lines.push('','Print order (front,back per sheet): '+
+  r.sheets.map(function(s){return s.front.join(',')+','+s.back.join(',');}).join('  '));
+ lines.push('Creep: innermost sheet pushes out about '+
+  creepMm(r.sheets.length,num('bkthick')).toFixed(2)+
+  'mm — shift inner pages toward the spine by that much for a thick booklet.');
+ $('bkout').textContent=lines.join('\n');};
+$('nupgo').onclick=function(){
+ var r=nUp(num('nupw'),num('nuph'),num('sheetw'),num('sheeth'),
+  num('nupmargin'),num('nupgap'));
+ $('nupout').textContent=r.count?
+  r.cols+' × '+r.rows+' = '+r.count+' pages per sheet'+
+  (r.rotated?' (pages rotated 90°)':'')+'.':
+  'Page does not fit the sheet with those margins.';};
+$('postgo').onclick=function(){
+ var r=posterTiles(num('postw'),num('posth'),num('postmm'),210,297,
+  num('postov'),10);
+ $('postout').textContent='Print size '+num('postmm')+'×'+
+  r.printHmm.toFixed(0)+'mm at '+r.dpi.toFixed(0)+' dpi effective.\n'+
+  r.cols+' × '+r.rows+' = '+r.tiles+' A4 tiles ('+r.tileWmm+
+  '×'+r.tileHmm+'mm printable each, '+num('postov')+'mm overlap to trim/glue).';};
+function a2Html(){
+ var lines=$('a2text').value.split('\n'),pt=num('a2pt')||9;
+ var body=lines.map(function(l,i){
+  return ($('a2num').checked?String(i+1).padStart(4,' ')+'  ':'')+esc(l||' ');
+ }).join('\n');
+ return '<div style="font-family:monospace;font-size:'+pt+'pt;'+
+  ($('a2cols').value==='2'?'column-count:2;column-gap:24px;':'')+'">'+
+  ($('a2head').checked?'<div style="border-bottom:1px solid #999;margin-bottom:8px">'+
+   new Date().toLocaleString()+' — '+lines.length+' lines</div>':'')+
+  '<pre style="white-space:pre-wrap;margin:0">'+body+'</pre></div>';}
+$('a2go').onclick=function(){$('a2sheet').innerHTML=a2Html();};
+$('a2dl').onclick=function(){download('sheet.html',
+ '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Sheet</title></head><body>'+
+ a2Html()+'</body></html>','text/html');};
+$('a2print').onclick=function(){window.print();};
+$('dpigo').onclick=function(){
+ var d=dpiSize(num('dpiw'),num('dpih'),num('dpit')||300);
+ var a4=dpiSize(num('dpiw'),num('dpih'),150);
+ $('dpiout').textContent='At '+num('dpit')+' dpi: '+d.wMm.toFixed(1)+'×'+
+  d.hMm.toFixed(1)+'mm ('+d.wIn.toFixed(2)+'×'+d.hIn.toFixed(2)+'in).\n'+
+  'At 150 dpi: '+a4.wMm.toFixed(0)+'×'+a4.hMm.toFixed(0)+
+  'mm. A4 printable ≈190×277mm needs '+
+  Math.round(190/25.4*300)+'×'+Math.round(277/25.4*300)+'px at 300dpi.';};
+
+/* labels */
+$('labpreset').onchange=function(){
+ var v=this.value.split(',').map(Number);
+ var ids=['labcols','labrows','labw','labh','lablm','labtm','labhg','labvg'];
+ ids.forEach(function(id,i){$(id).value=v[i];});};
+function labelHtml(){
+ var cols=num('labcols'),rows=num('labrows'),w=num('labw'),h=num('labh');
+ var pos=labelPositions(cols,rows,w,h,num('lablm'),num('labtm'),
+  num('labhg'),num('labvg'));
+ var csv=parseCsv($('labcsv').value),items=[];
+ if(csv.length>1){var head=csv[0];
+  items=csv.slice(1).map(function(r){var vars={};
+   head.forEach(function(k,i){vars[k.trim()]=r[i]||'';});return vars;});}
+ var start=Math.max(1,Math.round(num('labstart')));
+ var sheetW=num('lablm')+cols*w+(cols-1)*num('labhg');
+ var sheetH=num('labtm')+rows*h+(rows-1)*num('labvg');
+ var html='<div style="position:relative;width:'+sheetW+'mm;height:'+
+  sheetH+'mm;background:#fff">';
+ var used=0;
+ pos.forEach(function(p,idx){
+  var text='';
+  if(idx>=start-1){
+   var k=idx-(start-1);
+   if(items.length){if(k<items.length){var vars=Object.assign({n:k+1},items[k]);
+     text=fillTemplate($('labtext').value,vars);used++;}}
+   else{text=fillTemplate($('labtext').value,{n:k+1});used++;}}
+  html+='<div style="position:absolute;left:'+p.x+'mm;top:'+p.y+
+   'mm;width:'+p.w+'mm;height:'+p.h+'mm;overflow:hidden;box-sizing:border-box;'+
+   'padding:2mm;border:1px dotted #bbb;font-size:'+num('labpt')+
+   'pt;text-align:'+$('labalign').value+';white-space:pre-wrap">'+
+   esc(text)+'</div>';});
+ html+='</div>';
+ return {html:html,used:used,total:pos.length,items:items.length,
+  sheetW:sheetW,sheetH:sheetH};}
+$('labgo').onclick=function(){var r=labelHtml();
+ $('labsheet').innerHTML=r.html;
+ $('labout').textContent=r.used+' labels filled of '+r.total+
+  ' on the sheet; used area '+r.sheetW.toFixed(1)+'×'+r.sheetH.toFixed(1)+
+  'mm. Print at 100%, check one sheet on plain paper against the light first.'+
+  (r.items&&r.items>r.used?'\n'+(r.items-r.used)+' CSV rows did not fit — print another sheet.':'');};
+$('labdl').onclick=function(){download('labels.html',
+ '<!DOCTYPE html><html><head><meta charset="utf-8"><style>@page{margin:0}body{margin:0}</style></head><body>'+
+ labelHtml().html+'</body></html>','text/html');};
+$('labprint').onclick=function(){window.print();};
+
+/* fonts */
+var fontFamily='Georgia',fontBytes=null,fontFileName='';
+function specimen(){
+ var sizes=[10,12,14,18,24,36,54,72],html='';
+ sizes.forEach(function(s){html+='<div style="font-family:\''+
+  fontFamily.replace(/'/g,'')+'\';font-size:'+s+'px;line-height:1.25">'+
+  s+'px '+esc($('fontsamp').value)+'</div>';});
+ html+='<div style="font-family:\''+fontFamily.replace(/'/g,'')+
+  '\';font-size:20px;margin-top:8px">ABCDEFGHIJKLMNOPQRSTUVWXYZ<br>'+
+  'abcdefghijklmnopqrstuvwxyz<br>0123456789 !@#$%^&amp;*()[]{}&lt;&gt;.,;:?/\\|</div>';
+ $('fontsheet').innerHTML=html;}
+$('fontsamp').oninput=specimen;
+$('fontnamed').onclick=function(){fontFamily=$('fontname').value||'serif';
+ $('fontout').textContent='Using named family “'+fontFamily+'” (falls back if not installed).';
+ specimen();};
+$('fontfile').onchange=function(){var f=this.files[0];if(!f)return;
+ fontFileName=f.name;
+ f.arrayBuffer().then(function(buf){
+  fontBytes=new Uint8Array(buf);
+  var info=parseFontNames(fontBytes);
+  var fam='PrintLoaded'+Date.now();
+  var ff=new FontFace(fam,buf);
+  return ff.load().then(function(loaded){
+   document.fonts.add(loaded);fontFamily=fam;
+   $('fontout').textContent=f.name+' — '+fontBytes.length+' bytes, '+
+    info.flavour+'\nTables: '+(info.tables.join(' ')||'(compressed container)')+
+    '\n'+Object.keys(info.names).map(function(k){
+     return k+': '+info.names[k];}).join('\n')+
+    (info.flavour==='WOFF'||info.flavour==='WOFF2'?
+     '\nName table is compressed inside WOFF — specimen below is the proof.':'');
+   specimen();});
+ }).catch(function(e){$('fontout').textContent='Could not load font: '+e.message;});};
+$('fontmap').onclick=function(){
+ var v=$('fontblock').value.split(',').map(Number),html='';
+ for(var cp=v[0];cp<=v[1];cp++){
+  html+='<span title="U+'+cp.toString(16).toUpperCase().padStart(4,'0')+
+   ' &amp;#'+cp+';" style="display:inline-block;width:1.4em;text-align:center;cursor:pointer;font-family:\''+
+   fontFamily.replace(/'/g,'')+'\'" data-cp="'+cp+'">'+
+   esc(String.fromCodePoint(cp))+'</span>';}
+ $('fontmapout').innerHTML=html+'<div class="small" style="color:#555">Hover for codepoint, click to copy the character.</div>';
+ $('fontmapout').querySelectorAll('span[data-cp]').forEach(function(sp){
+  sp.onclick=function(){var ch=String.fromCodePoint(+sp.dataset.cp);
+   if(navigator.clipboard)navigator.clipboard.writeText(ch);
+   $('fontout').textContent='Copied “'+ch+'” U+'+
+    (+sp.dataset.cp).toString(16).toUpperCase()+' (&#'+sp.dataset.cp+';)';};});};
+$('fontcheck').onclick=function(){
+ var common=['Arial','Helvetica','Times New Roman','Georgia','Verdana',
+  'Courier New','DejaVu Sans','DejaVu Serif','Liberation Sans','Liberation Serif',
+  'Noto Sans','Noto Serif','Ubuntu','Roboto','Comic Sans MS','Impact',
+  'Palatino','Garamond','Trebuchet MS','Segoe UI'];
+ var cv=document.createElement('canvas'),ctx=cv.getContext('2d');
+ function width(f){ctx.font='72px "'+f+'",monospace';
+  return ctx.measureText('mmmmmmmmmmlli').width;}
+ var base=width('__no_such_font__');
+ $('fontcheckout').textContent=common.map(function(f){
+  return (Math.abs(width(f)-base)>0.5?'✓ ':'✗ ')+f;}).join('\n')+
+  '\n(Width-probe method; a font metrically identical to the fallback can read as absent.)';};
+$('fontcss').onclick=function(){
+ if(!fontBytes){$('fontcssout').value='Load a font file first.';return;}
+ var bin='';fontBytes.forEach(function(b){bin+=String.fromCharCode(b);});
+ var ext=(fontFileName.split('.').pop()||'ttf').toLowerCase();
+ var mime=ext==='woff2'?'font/woff2':ext==='woff'?'font/woff':
+  ext==='otf'?'font/otf':'font/ttf';
+ $('fontcssout').value='@font-face {\n  font-family: "MyFont";\n  src: url(data:'+
+  mime+';base64,'+btoa(bin)+') format("'+
+  (ext==='ttf'?'truetype':ext)+'");\n}\n/* '+
+  Math.round(fontBytes.length/1024)+' KB embedded — check the font licence allows web embedding. */';};
+specimen();
+
+/* scan -> PDF */
+var scanPages=[]; /* {name,img} */
+function renderScanList(){
+ var el=$('scanlist');el.innerHTML='';
+ scanPages.forEach(function(p,i){
+  var row=document.createElement('div');
+  row.textContent=(i+1)+'. '+p.name+' ('+p.img.naturalWidth+'×'+
+   p.img.naturalHeight+') ';
+  [['↑',function(){if(i>0){scanPages.splice(i-1,0,scanPages.splice(i,1)[0]);renderScanList();}}],
+   ['↓',function(){if(i<scanPages.length-1){scanPages.splice(i+1,0,scanPages.splice(i,1)[0]);renderScanList();}}],
+   ['Remove',function(){scanPages.splice(i,1);renderScanList();}]
+  ].forEach(function(pair){var b=document.createElement('button');
+   b.className='plain';b.textContent=pair[0];b.onclick=pair[1];row.appendChild(b);});
+  el.appendChild(row);});
+ $('scanout').textContent=scanPages.length?
+  scanPages.length+' page(s) ready.':'No pages yet.';}
+$('scanfiles').onchange=function(){
+ Array.prototype.forEach.call(this.files,function(f){
+  var img=new Image();
+  img.onload=function(){scanPages.push({name:f.name,img:img});renderScanList();};
+  img.src=URL.createObjectURL(f);});};
+$('scanclear').onclick=function(){scanPages=[];renderScanList();};
+function cleanedCanvas(page,maxDim){
+ var img=page.img,scale=Math.min(1,(maxDim||2400)/Math.max(img.naturalWidth,img.naturalHeight));
+ var cv=document.createElement('canvas');
+ cv.width=Math.round(img.naturalWidth*scale);
+ cv.height=Math.round(img.naturalHeight*scale);
+ var ctx=cv.getContext('2d');ctx.drawImage(img,0,0,cv.width,cv.height);
+ var mode=$('scanclean').value;
+ if(mode!=='none'){
+  var id=ctx.getImageData(0,0,cv.width,cv.height),d=id.data;
+  var gray=new Uint8Array(cv.width*cv.height);
+  for(var i=0,j=0;i<d.length;i+=4,j++)
+   gray[j]=Math.round(0.299*d[i]+0.587*d[i+1]+0.114*d[i+2]);
+  var thr=mode.indexOf('otsu')===0?otsuThreshold(gray):0;
+  for(var i2=0,j2=0;i2<d.length;i2+=4,j2++){
+   var v=mode==='gray'?gray[j2]:(gray[j2]>thr?255:0);
+   if(mode==='otsu-inv')v=255-v;
+   d[i2]=d[i2+1]=d[i2+2]=v;}
+  ctx.putImageData(id,0,0);
+  cv.dataset.threshold=thr;}
+ return cv;}
+$('scanpdf').onclick=function(){
+ if(!scanPages.length){$('scanout').textContent='Add page images first.';return;}
+ var paper=$('scanpaper').value.split(',').map(Number);
+ var q=Math.min(100,Math.max(10,num('scanq')))/100;
+ var jobs=scanPages.map(function(p){
+  var cv=cleanedCanvas(p);
+  return new Promise(function(res){
+   cv.toBlob(function(blob){blob.arrayBuffer().then(function(buf){
+    res({w:cv.width,h:cv.height,jpeg:new Uint8Array(buf),
+     pageW:paper[0]||cv.width*72/150,pageH:paper[1]||cv.height*72/150});});
+   },'image/jpeg',q);});});
+ Promise.all(jobs).then(function(pages){
+  var pdf=buildPdf(pages);
+  download('scan.pdf',pdf,'application/pdf');
+  var prev=cleanedCanvas(scanPages[0],595);
+  var ctx=$('scancv').getContext('2d');
+  $('scancv').width=prev.width;$('scancv').height=prev.height;
+  ctx.drawImage(prev,0,0);
+  $('scanout').textContent='PDF built: '+pages.length+' page(s), '+
+   pdf.length+' bytes, cleanup='+$('scanclean').value+
+   (prev.dataset.threshold?' (Otsu threshold '+prev.dataset.threshold+')':'')+
+   '. Preview shows page 1 as embedded.';});};
+$('scanpng').onclick=function(){
+ if(!scanPages.length){$('scanout').textContent='Add page images first.';return;}
+ cleanedCanvas(scanPages[0]).toBlob(function(b){download('page1-clean.png',b,'image/png');});};
+$('ocrgo').onclick=function(){
+ $('ocrout').textContent=
+  '# No OCR engine runs in this page. On a Debian machine with tesseract-ocr installed:\n'+
+  'tesseract page1-clean.png page1 -l '+$('ocrlang').value+
+  ' --psm '+$('ocrpsm').value+'\n'+
+  '# Searchable PDF instead of text:\n'+
+  'tesseract page1-clean.png page1 -l '+$('ocrlang').value+' pdf\n'+
+  '# Batch a folder of cleaned pages:\n'+
+  'for f in *.png; do tesseract "$f" "${f%.png}" -l '+$('ocrlang').value+'; done';};
+
+/* test page */
+function drawTest(){
+ var v=$('testpaper').value.split(',').map(Number);
+ var cv=$('testcv');cv.width=v[0];cv.height=v[1];
+ var ctx=cv.getContext('2d'),W=v[0],H=v[1],dpi=W>2000?300:150;
+ ctx.fillStyle='#fff';ctx.fillRect(0,0,W,H);
+ ctx.fillStyle='#000';ctx.font='bold '+(dpi/3)+'px sans-serif';
+ ctx.fillText('Printer test page — '+new Date().toLocaleDateString(),dpi/2,dpi*0.7);
+ var cols=['#000','#f00','#0f0','#00f','#0ff','#f0f','#ff0','#888'];
+ var bw=(W-dpi)/cols.length;
+ cols.forEach(function(c,i){ctx.fillStyle=c;
+  ctx.fillRect(dpi/2+i*bw,dpi,bw-4,dpi*0.8);});
+ for(var i=0;i<256;i++){var g=i;
+  ctx.fillStyle='rgb('+g+','+g+','+g+')';
+  ctx.fillRect(dpi/2+i*(W-dpi)/256,dpi*2,(W-dpi)/256+1,dpi*0.4);}
+ [['255,0,0'],['0,200,0'],['0,0,255']].forEach(function(c,row){
+  for(var i2=0;i2<256;i2++){var t=i2/255;
+   var parts=c[0].split(',').map(Number);
+   ctx.fillStyle='rgb('+parts.map(function(p){
+    return Math.round(255-(255-p)*t);}).join(',')+')';
+   ctx.fillRect(dpi/2+i2*(W-dpi)/256,dpi*(2.6+row*0.55),(W-dpi)/256+1,dpi*0.4);}});
+ ctx.strokeStyle='#000';ctx.lineWidth=2;
+ ctx.strokeRect(dpi/2,dpi*4.4,W-dpi,H-dpi*5.4);
+ /* registration crosses */
+ [[dpi/2,dpi*4.4],[W-dpi/2,dpi*4.4],[dpi/2,H-dpi],[W-dpi/2,H-dpi]]
+ .forEach(function(p){ctx.beginPath();
+  ctx.moveTo(p[0]-dpi/4,p[1]);ctx.lineTo(p[0]+dpi/4,p[1]);
+  ctx.moveTo(p[0],p[1]-dpi/4);ctx.lineTo(p[0],p[1]+dpi/4);ctx.stroke();});
+ /* ruler: 100mm */
+ var mm=dpi/25.4,y=H-dpi*0.75;
+ ctx.fillStyle='#000';ctx.font=(dpi/8)+'px sans-serif';
+ for(var m=0;m<=100;m++){var x=dpi/2+m*mm;
+  ctx.fillRect(x,y-(m%10===0?dpi/5:dpi/10),1.5,m%10===0?dpi/5:dpi/10);
+  if(m%10===0)ctx.fillText(m/10+'cm',x-8,y+dpi/6);}
+ [4,6,8,10,12,18,24].forEach(function(pt,i){
+  ctx.font=pt/72*dpi+'px serif';ctx.fillStyle='#000';
+  ctx.fillText(pt+'pt The quick brown fox jumps over the lazy dog 0123456789',
+   dpi/2+10,dpi*4.4+(i+1)*dpi*0.42);});
+ ctx.font=(dpi/7)+'px sans-serif';
+ ctx.fillText('Measure the ruler: 10cm marks must be 100mm apart at 100% scale.',
+  dpi/2,H-dpi*0.35);}
+$('testgo').onclick=drawTest;drawTest();
+$('testdl').onclick=function(){$('testcv').toBlob(function(b){
+ download('printer-test.png',b,'image/png');});};
+$('testprint').onclick=function(){window.print();};
+$('inkfile').onchange=function(){var f=this.files[0];if(!f)return;
+ var img=new Image();
+ img.onload=function(){
+  var cv=document.createElement('canvas');
+  var s=Math.min(1,800/Math.max(img.naturalWidth,img.naturalHeight));
+  cv.width=Math.round(img.naturalWidth*s);cv.height=Math.round(img.naturalHeight*s);
+  var ctx=cv.getContext('2d');ctx.drawImage(img,0,0,cv.width,cv.height);
+  var cov=inkCoverage(ctx.getImageData(0,0,cv.width,cv.height).data);
+  $('inkout').textContent=f.name+' mean coverage:  C '+cov.c.toFixed(1)+
+   '%  M '+cov.m.toFixed(1)+'%  Y '+cov.y.toFixed(1)+'%  K '+
+   cov.k.toFixed(1)+'%  (total '+cov.total.toFixed(1)+'%)\n'+
+   'A typical text page is ~5% K. At that rate a cartridge rated 200 pages '+
+   'at 5% would last about '+Math.round(200*5/Math.max(0.1,cov.k))+
+   ' pages of this image (K only, rough).';};
+ img.src=URL.createObjectURL(f);};
+
+if('serviceWorker' in navigator){
+ navigator.serviceWorker.register('print-sw.js').catch(function(){});}
+}
+if(typeof module!=='undefined'&&module.exports){
+ module.exports={bookletOrder:bookletOrder,creepMm:creepMm,nUp:nUp,
+  posterTiles:posterTiles,dpiSize:dpiSize,labelPositions:labelPositions,
+  parseCsv:parseCsv,fillTemplate:fillTemplate,otsuThreshold:otsuThreshold,
+  inkCoverage:inkCoverage,buildPdf:buildPdf,parseFontNames:parseFontNames};}
+</script>
+</body></html>

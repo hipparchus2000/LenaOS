@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Backup</title><link rel="manifest" href="backup.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:90px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all;max-height:420px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}
+.msg{border:1px solid #2a3644;border-radius:8px;padding:10px;margin:8px 0}
+.badge{background:#2e7d5b;color:#fff;border-radius:10px;padding:1px 8px;font-size:12px}
+</style></head><body><main>
+<h1>Backup</h1>
+<p class="sub">Backup, sync and recovery toolbox: snapshot manifests with hashes, snapshot diffing, incremental backup plans you can run elsewhere, a file carver for disk images, sync conflict resolution, and a restore checklist. A browser page cannot run scheduled backups or write to your disks — it builds the manifests, plans and scripts, and verifies the files you hand it.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-snapshot"><h2>Snapshot manifest</h2>
+<p>Pick files or a folder; every file is SHA-256 hashed into a manifest JSON. Keep manifests over time: diffing two tells you exactly what an incremental backup must copy, and verifying current files against an old manifest proves a restore is intact.</p>
+<label>Files <input type="file" id="snapfiles" multiple></label>
+<label>Folder <input type="file" id="snapdir" webkitdirectory></label>
+<label>Label <input id="snaplabel" size="24" placeholder="before-upgrade"></label>
+<button class="act" id="snapgo">Build manifest</button>
+<button class="plain" id="snapdl">Download manifest</button>
+<pre id="snapout"></pre>
+<h3>Diff two manifests</h3>
+<label>Older <input type="file" id="diffold" accept=".json"></label>
+<label>Newer <input type="file" id="diffnew" accept=".json"></label>
+<button class="plain" id="diffgo">Diff</button>
+<pre id="diffout"></pre>
+<h3>Verify files against a manifest</h3>
+<label>Manifest <input type="file" id="verifymanifest" accept=".json"></label>
+<button class="plain" id="verifygo">Verify currently picked files</button>
+<pre id="verifyout"></pre>
+</section>
+
+<section id="tab-plan"><h2>Incremental backup plan builder</h2>
+<p>Describe the job; get a runnable script for rsync, Borg, restic or robocopy, a cron line, and a retention estimate. The script runs on your machine, not here — read it before you run it, especially the delete/prune lines.</p>
+<label>Source <input id="plansrc" size="40" value="/home/jeff/"></label><br>
+<label>Destination <input id="plandst" size="40" value="/mnt/backup/jeff/"></label><br>
+<label>Tool <select id="plantool"><option value="rsync">rsync (mirror + dated snapshots via --link-dest)</option><option value="borg">BorgBackup (deduplicating, encrypted option)</option><option value="restic">restic (deduplicating, encrypted)</option><option value="robocopy">robocopy (Windows)</option></select></label><br>
+<label>Excludes (one per line)</label>
+<textarea id="planexcludes" style="min-height:64px">.cache/
+*.tmp
+node_modules/</textarea><br>
+<label>Schedule <select id="plansched"><option value="daily">Daily 02:30</option><option value="weekly">Weekly Sunday 03:00</option><option value="hourly">Hourly</option><option value="manual">Manual only</option></select></label>
+<label>Keep daily <input id="keepdaily" size="3" value="7"></label>
+<label>weekly <input id="keepweekly" size="3" value="4"></label>
+<label>monthly <input id="keepmonthly" size="3" value="6"></label><br>
+<label>Data size (GB) <input id="plansize" size="6" value="50"></label>
+<label>Daily change (%) <input id="planchurn" size="5" value="2"></label>
+<button class="act" id="plango">Build plan &amp; script</button>
+<button class="plain" id="plandl">Download script</button>
+<pre id="planout"></pre>
+</section>
+
+<section id="tab-carver"><h2>File recovery carver (lite)</h2>
+<p>Scan a disk image or damaged file for embedded JPEG, PNG, GIF, PDF and ZIP signatures and extract what is found. This is signature carving: it recovers whole files that lie contiguously, and will produce false positives and truncated files from fragmented data. It cannot read a failing drive, rebuild a filesystem, or undelete from your real disk — point it at an image file (made with dd / ddrescue on the real machine).</p>
+<input type="file" id="carvefile">
+<button class="act" id="carvego">Scan for files</button>
+<div id="carvelist"></div>
+<pre id="carveout"></pre>
+</section>
+
+<section id="tab-sync"><h2>Sync conflict resolver</h2>
+<p>Load the same folder from two places (side A and side B). Files are matched by path and hashed; identical, A-only, B-only and conflicting files are listed. Choose a winner per conflict, then download the merged set as a ZIP plus a resolution report. Nothing is synced anywhere — this resolves the decision, you move the files.</p>
+<label>Side A files <input type="file" id="synca" multiple></label>
+<label>Side B files <input type="file" id="syncb" multiple></label><br>
+<button class="act" id="syncgo">Compare</button>
+<button class="plain" id="syncdl">Download merged ZIP + report</button>
+<div id="synclist"></div>
+<pre id="syncout"></pre>
+</section>
+
+<section id="tab-checklist"><h2>Restore-point checklist &amp; disaster plan</h2>
+<p>Tick off the things that make a backup real. State is saved in this browser. Then generate a one-page disaster-recovery sheet to print and keep with the backup drive.</p>
+<div id="checklist"></div>
+<pre id="checkout"></pre>
+<h3>Disaster-recovery sheet</h3>
+<label>Machine <input id="drmachine" size="30" placeholder="Pi 5 / desktop / laptop"></label>
+<label>Backup location <input id="drlocation" size="34" placeholder="USB drive in desk drawer"></label><br>
+<label>Encryption passphrase kept <input id="drpass" size="34" placeholder="password manager / sealed envelope"></label><br>
+<label>First three restore steps</label>
+<textarea id="drsteps" style="min-height:70px">1. Install OS from USB stick in drawer.
+2. Plug in backup drive, verify manifest hashes.
+3. Restore home folder, then check documents open.</textarea><br>
+<button class="act" id="drgo">Generate sheet</button>
+<button class="plain" id="drdl">Download sheet</button>
+<pre id="drout"></pre>
+<h3>Test-restore log</h3>
+<label>Date <input id="logdate" type="date"></label>
+<label>What was restored &amp; checked <input id="logwhat" size="44"></label>
+<button class="plain" id="logadd">Add log entry</button>
+<div id="loglist"></div>
+</section>
+
+<section id="tab-about"><h2>Coverage — what Backup does and does not do</h2>
+<table>
+<tr><th>Debian backup function</th><th>In Backup</th></tr>
+<tr><td>Backup tool (19: Borg, restic, Back In Time, rsnapshot-style…)</td><td>Snapshot manifests (path, size, mtime, SHA-256), manifest diff = the incremental set, verify-against-manifest, and generated rsync/Borg/restic/robocopy scripts with retention. The page itself copies nothing and runs on no schedule.</td></tr>
+<tr><td>Data recovery tool (4: testdisk, ext3grep, safecopy…)</td><td>Signature carver over an image file (JPEG/PNG/GIF/PDF/ZIP) with extraction. No filesystem reconstruction, partition recovery, or reading damaged hardware — image the drive with ddrescue first, then carve the image.</td></tr>
+<tr><td>Network backup system (4: Bacula, Amanda, BackupPC…)</td><td>Not done — client/server systems with catalogues and tape/disk pools. The plan builder covers the single-machine job those systems automate.</td></tr>
+<tr><td>Cloud storage sync client (3: Nextcloud, Syncthing, rclone…)</td><td>Conflict detection and resolution between two picked copies, merged-set export. No live sync, no cloud accounts, no watching folders.</td></tr>
+<tr><td>File synchronisation tool (3: Grsync, lsyncd…)</td><td>Two-way compare with per-file decisions and a report; rsync script generation for the real synchronisation.</td></tr>
+<tr><td>Disk cloning tool (2: partclone, dcfldd…)</td><td>Not done — cloning needs raw device access. Carving and partition reading (Files app) work on images made elsewhere.</td></tr>
+<tr><td>Disaster recovery tool (1: Relax-and-Recover)</td><td>Restore checklist, printable disaster sheet, test-restore log. No bootable rescue image creation.</td></tr>
+<tr><td>Snapshot management (1: sanoid, simplesnap)</td><td>Manifest snapshots with diff/verify and retention planning (daily/weekly/monthly counts with storage estimate). No ZFS/Btrfs snapshot control — that is OS-level.</td></tr>
+</table>
+<p class="small">Clean-room reimplementation in one HTML file. Rule of thumb it is built around: a backup you have not test-restored is a hope, not a backup — hence the checklist and log.</p>
+</section>
+</main>
+<script>
+'use strict';
+/* ---------- pure helpers ---------- */
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function fmtBytes(n){if(n<1024)return n+' B';var u=['KB','MB','GB','TB'];var i=-1;
+ do{n/=1024;i++;}while(n>=1024&&i<u.length-1);return n.toFixed(n<10?1:0)+' '+u[i];}
+function bytesToHex(b){return Array.prototype.map.call(b,function(x){
+ return x.toString(16).padStart(2,'0');}).join('');}
+var CRC_TABLE=null;
+function crc32(bytes){if(!CRC_TABLE){CRC_TABLE=[];
+  for(var n=0;n<256;n++){var c=n;for(var k=0;k<8;k++)c=(c&1)?(0xEDB88320^(c>>>1)):(c>>>1);
+   CRC_TABLE[n]=c>>>0;}}
+ var crc=0xFFFFFFFF;
+ for(var i=0;i<bytes.length;i++)crc=CRC_TABLE[(crc^bytes[i])&0xFF]^(crc>>>8);
+ return (crc^0xFFFFFFFF)>>>0;}
+function concatBytes(parts){var len=parts.reduce(function(a,p){return a+p.length;},0);
+ var out=new Uint8Array(len);var o=0;
+ parts.forEach(function(p){out.set(p,o);o+=p.length;});return out;}
+function buildZipStored(files){
+ var chunks=[],central=[];var offset=0;
+ files.forEach(function(f){
+  var nameBytes=new TextEncoder().encode(f.name);
+  var crc=crc32(f.data);
+  var local=new DataView(new ArrayBuffer(30));
+  local.setUint32(0,0x04034b50,true);local.setUint16(4,20,true);
+  local.setUint16(6,0x0800,true);
+  local.setUint32(14,crc,true);
+  local.setUint32(18,f.data.length,true);local.setUint32(22,f.data.length,true);
+  local.setUint16(26,nameBytes.length,true);
+  chunks.push(new Uint8Array(local.buffer),nameBytes,f.data);
+  var cen=new DataView(new ArrayBuffer(46));
+  cen.setUint32(0,0x02014b50,true);cen.setUint16(4,20,true);cen.setUint16(6,20,true);
+  cen.setUint16(8,0x0800,true);cen.setUint32(16,crc,true);
+  cen.setUint32(20,f.data.length,true);cen.setUint32(24,f.data.length,true);
+  cen.setUint16(28,nameBytes.length,true);cen.setUint32(42,offset,true);
+  central.push(new Uint8Array(cen.buffer),nameBytes);
+  offset+=30+nameBytes.length+f.data.length;});
+ var cdSize=central.reduce(function(a,c){return a+c.length;},0);
+ var eocd=new DataView(new ArrayBuffer(22));
+ eocd.setUint32(0,0x06054b50,true);
+ eocd.setUint16(8,files.length,true);eocd.setUint16(10,files.length,true);
+ eocd.setUint32(12,cdSize,true);eocd.setUint32(16,offset,true);
+ return concatBytes(chunks.concat(central,[new Uint8Array(eocd.buffer)]));}
+function makeManifest(label,entries){
+ return{app:'Backup (LenaOS)',version:1,label:label||'',
+  created:new Date().toISOString(),
+  fileCount:entries.length,
+  totalBytes:entries.reduce(function(a,e){return a+e.size;},0),
+  files:entries.slice().sort(function(a,b){return a.path.localeCompare(b.path);})};}
+function diffManifests(oldM,newM){
+ var oldMap={},newMap={};
+ (oldM.files||[]).forEach(function(f){oldMap[f.path]=f;});
+ (newM.files||[]).forEach(function(f){newMap[f.path]=f;});
+ var added=[],removed=[],changed=[],unchanged=0;
+ Object.keys(newMap).forEach(function(p){
+  if(!oldMap[p])added.push(newMap[p]);
+  else if(oldMap[p].sha256!==newMap[p].sha256)changed.push(newMap[p]);
+  else unchanged++;});
+ Object.keys(oldMap).forEach(function(p){if(!newMap[p])removed.push(oldMap[p]);});
+ var copyBytes=added.concat(changed).reduce(function(a,f){return a+f.size;},0);
+ return{added:added,removed:removed,changed:changed,unchanged:unchanged,
+  copyBytes:copyBytes};}
+function verifyAgainstManifest(manifest,current){
+ /* current: [{path,size,sha256}] */
+ var map={};current.forEach(function(f){map[f.path]=f;});
+ var ok=[],missing=[],different=[];
+ (manifest.files||[]).forEach(function(f){
+  if(!map[f.path])missing.push(f.path);
+  else if(map[f.path].sha256!==f.sha256)different.push(f.path);
+  else ok.push(f.path);});
+ var extra=current.filter(function(f){
+  return !(manifest.files||[]).some(function(m){return m.path===f.path;});
+ }).map(function(f){return f.path;});
+ return{ok:ok,missing:missing,different:different,extra:extra};}
+function retentionEstimate(sizeGB,churnPct,keepDaily,keepWeekly,keepMonthly){
+ /* deduplicating backup: full once + churn per retained snapshot (approx) */
+ var snapshots=keepDaily+keepWeekly+keepMonthly;
+ var dedupGB=sizeGB*(1+churnPct/100*Math.max(0,snapshots-1));
+ var fullCopiesGB=sizeGB*snapshots;
+ return{snapshots:snapshots,dedupGB:Math.round(dedupGB*10)/10,
+  fullCopiesGB:Math.round(fullCopiesGB*10)/10};}
+function buildPlanScript(o){
+ var excludes=(o.excludes||[]).filter(Boolean);
+ var cron={daily:'30 2 * * *',weekly:'0 3 * * 0',hourly:'0 * * * *',manual:''}[o.schedule];
+ var lines=[];
+ if(o.tool==='rsync'){
+  lines.push('#!/bin/sh','# Incremental snapshot backup with rsync --link-dest.',
+   '# Unchanged files are hard-linked from the previous snapshot, so each',
+   '# dated folder looks complete but only changed files take new space.',
+   'set -eu','SRC="'+o.src+'"','DST="'+o.dst+'"',
+   'STAMP=$(date +%Y-%m-%d-%H%M)','mkdir -p "$DST"',
+   'LAST=$(ls -1d "$DST"/20* 2>/dev/null | tail -1 || true)',
+   'rsync -a --delete \\');
+  excludes.forEach(function(e){lines.push('  --exclude="'+e+'" \\');});
+  lines.push('  ${LAST:+--link-dest="$LAST"} "$SRC" "$DST/$STAMP/"',
+   '# Prune: keep the newest '+(o.keepDaily+o.keepWeekly+o.keepMonthly)+' snapshots (adjust to taste).',
+   'ls -1d "$DST"/20* | head -n -'+(o.keepDaily+o.keepWeekly+o.keepMonthly)+' | xargs -r rm -rf');
+ }else if(o.tool==='borg'){
+  lines.push('#!/bin/sh','# BorgBackup: deduplicating, optional encryption.',
+   '# One-time setup:  borg init --encryption=repokey-blake2 "'+o.dst+'"',
+   'set -eu','export BORG_REPO="'+o.dst+'"',
+   '# export BORG_PASSPHRASE=...   # better: read from your password manager',
+   'borg create --stats --compression zstd,3 \\');
+  excludes.forEach(function(e){lines.push('  --exclude "'+e+'" \\');});
+  lines.push('  ::\'{hostname}-{now:%Y-%m-%d-%H%M}\' "'+o.src+'"',
+   'borg prune --keep-daily '+o.keepDaily+' --keep-weekly '+o.keepWeekly+
+   ' --keep-monthly '+o.keepMonthly,
+   'borg compact');
+ }else if(o.tool==='restic'){
+  lines.push('#!/bin/sh','# restic: deduplicating, encrypted by default.',
+   '# One-time setup:  restic -r "'+o.dst+'" init',
+   'set -eu','export RESTIC_REPOSITORY="'+o.dst+'"',
+   '# export RESTIC_PASSWORD=...   # better: a password file with 600 perms',
+   'restic backup \\');
+  excludes.forEach(function(e){lines.push('  --exclude "'+e+'" \\');});
+  lines.push('  "'+o.src+'"',
+   'restic forget --keep-daily '+o.keepDaily+' --keep-weekly '+o.keepWeekly+
+   ' --keep-monthly '+o.keepMonthly+' --prune',
+   'restic check');
+ }else{
+  lines.push('@echo off','rem robocopy mirror with dated log; /MIR deletes extras at destination.',
+   'set SRC='+o.src,'set DST='+o.dst,
+   'robocopy "%SRC%" "%DST%" /MIR /R:2 /W:5 /NP /LOG+:%DST%\\backup.log'+
+   (excludes.length?' /XD '+excludes.map(function(e){return '"'+e+'"';}).join(' '):''),
+   'rem Retention: robocopy mirrors one copy; keep dated copies by pointing',
+   'rem DST at a dated folder, or use File History / a Borg/restic job too.');
+ }
+ if(cron)lines.push('','# Schedule (crontab -e):','# '+cron+' /path/to/this-script.sh');
+ return lines.join('\n')+'\n';}
+/* carver */
+var CARVE_TYPES=[
+ {type:'JPEG',ext:'jpg',start:[0xFF,0xD8,0xFF],
+  findEnd:function(b,from){for(var i=from+3;i<b.length-1;i++)
+   if(b[i]===0xFF&&b[i+1]===0xD9)return i+2;return -1;}},
+ {type:'PNG',ext:'png',start:[0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A],
+  findEnd:function(b,from){var marker=[0x49,0x45,0x4E,0x44,0xAE,0x42,0x60,0x82];
+   var at=findSeq(b,marker,from+8);return at<0?-1:at+8;}},
+ {type:'GIF',ext:'gif',start:[0x47,0x49,0x46,0x38],
+  findEnd:function(b,from){for(var i=from+6;i<b.length;i++)
+   if(b[i]===0x3B)return i+1;return -1;}},
+ {type:'PDF',ext:'pdf',start:[0x25,0x50,0x44,0x46],
+  findEnd:function(b,from){var at=findSeq(b,[0x25,0x25,0x45,0x4F,0x46],from+4);
+   return at<0?-1:at+5;}},
+ {type:'ZIP',ext:'zip',start:[0x50,0x4B,0x03,0x04],
+  findEnd:function(b,from){var at=findSeq(b,[0x50,0x4B,0x05,0x06],from+4);
+   if(at<0||at+22>b.length)return -1;
+   var comment=b[at+20]|(b[at+21]<<8);return at+22+comment;}}];
+function findSeq(bytes,seq,from){
+ outer:for(var i=from||0;i<=bytes.length-seq.length;i++){
+  for(var j=0;j<seq.length;j++)if(bytes[i+j]!==seq[j])continue outer;
+  return i;}
+ return -1;}
+function carve(bytes,maxResults){
+ var found=[];maxResults=maxResults||200;
+ CARVE_TYPES.forEach(function(t){
+  var from=0;
+  while(found.length<maxResults){
+   var at=findSeq(bytes,t.start,from);
+   if(at<0)break;
+   var end=t.findEnd(bytes,at);
+   if(end>at&&end-at>=8)
+    found.push({type:t.type,ext:t.ext,offset:at,size:end-at,end:end,
+     complete:true});
+   else if(end<0)
+    found.push({type:t.type,ext:t.ext,offset:at,size:bytes.length-at,
+     end:bytes.length,complete:false});
+   from=at+1;}});
+ return found.sort(function(a,b){return a.offset-b.offset;});}
+function compareSides(a,b){
+ /* a,b: [{path,size,sha256,mtime}] */
+ var mapA={},mapB={};
+ a.forEach(function(f){mapA[f.path]=f;});
+ b.forEach(function(f){mapB[f.path]=f;});
+ var rows=[];
+ var paths={};Object.keys(mapA).concat(Object.keys(mapB))
+  .forEach(function(p){paths[p]=1;});
+ Object.keys(paths).sort().forEach(function(p){
+  var fa=mapA[p],fb=mapB[p];
+  var state=!fb?'a-only':!fa?'b-only':
+   fa.sha256===fb.sha256?'identical':'conflict';
+  rows.push({path:p,state:state,a:fa||null,b:fb||null,
+   newer:state==='conflict'?((fa.mtime||0)>(fb.mtime||0)?'A':'B'):null});});
+ return rows;}
+var CHECKLIST_ITEMS=[
+ 'Backup runs automatically (schedule), not only when I remember.',
+ 'At least one copy is off-site or offline (3-2-1: 3 copies, 2 media, 1 off-site).',
+ 'Backup is encrypted, and the passphrase is stored somewhere I can reach without this machine.',
+ 'I have test-restored a file in the last 3 months and opened it.',
+ 'I know how long a full restore takes (measured, not guessed).',
+ 'Retention covers the time I might take to notice a deletion or corruption.',
+ 'The backup drive is not permanently mounted writable (ransomware cannot reach it).',
+ 'Important data on phones/tablets is included, not just the computer.',
+ 'A manifest/hash check verifies the backup is not silently rotting.',
+ 'Someone else could follow my disaster sheet if I were unavailable.'];
+
+/* ---------- DOM wiring ---------- */
+if(typeof document!=='undefined'){
+var $=function(id){return document.getElementById(id);};
+function download(name,content,type){
+ var blob=content instanceof Blob?content:new Blob([content],{type:type||'text/plain'});
+ var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();
+ setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+var TABS=[['snapshot','Snapshot manifest'],['plan','Backup plan'],['carver','File carver'],
+ ['sync','Sync conflicts'],['checklist','Restore checklist'],['about','Coverage']];
+TABS.forEach(function(t,i){var b=document.createElement('button');b.textContent=t[1];
+ if(i===0)b.className='on';
+ b.onclick=function(){document.querySelectorAll('nav button').forEach(function(x){x.className='';});
+  b.className='on';document.querySelectorAll('section').forEach(function(s){s.className='';});
+  $('tab-'+t[0]).className='on';};
+ $('tabs').appendChild(b);});
+$('tab-snapshot').className='on';
+
+var pickedFiles=[],lastManifest=null;
+function setPicked(list){pickedFiles=Array.prototype.slice.call(list);
+ $('snapout').textContent=pickedFiles.length+' file(s) picked, '+
+  fmtBytes(pickedFiles.reduce(function(a,f){return a+f.size;},0))+' total.';}
+$('snapfiles').onchange=function(){setPicked(this.files);};
+$('snapdir').onchange=function(){setPicked(this.files);};
+function hashEntries(files){
+ return Promise.all(files.map(function(f){
+  return f.arrayBuffer().then(function(buf){
+   return crypto.subtle.digest('SHA-256',buf).then(function(h){
+    return{path:f.webkitRelativePath||f.name,size:f.size,
+     mtime:new Date(f.lastModified).toISOString(),
+     sha256:bytesToHex(new Uint8Array(h))};});});}));}
+$('snapgo').onclick=function(){
+ if(!pickedFiles.length){$('snapout').textContent='Pick files or a folder first.';return;}
+ $('snapout').textContent='Hashing '+pickedFiles.length+' file(s)…';
+ hashEntries(pickedFiles).then(function(entries){
+  lastManifest=makeManifest($('snaplabel').value,entries);
+  $('snapout').textContent='Manifest "'+(lastManifest.label||'(unlabelled)')+'": '+
+   lastManifest.fileCount+' files, '+fmtBytes(lastManifest.totalBytes)+', created '+
+   lastManifest.created+'\n\n'+entries.slice(0,50).map(function(e){
+    return e.sha256.slice(0,12)+'…  '+fmtBytes(e.size)+'  '+e.path;}).join('\n')+
+   (entries.length>50?'\n… and '+(entries.length-50)+' more':'');});};
+$('snapdl').onclick=function(){
+ if(!lastManifest){$('snapout').textContent='Build a manifest first.';return;}
+ download('manifest-'+(lastManifest.label||'snapshot')+'.json',
+  JSON.stringify(lastManifest,null,2),'application/json');};
+function readJsonFile(input){
+ return new Promise(function(resolve,reject){
+  var f=input.files[0];if(!f){reject(new Error('No file picked.'));return;}
+  var r=new FileReader();
+  r.onload=function(){try{resolve(JSON.parse(r.result));}
+   catch(e){reject(new Error(f.name+' is not valid JSON.'));}};
+  r.readAsText(f);});}
+$('diffgo').onclick=function(){
+ Promise.all([readJsonFile($('diffold')),readJsonFile($('diffnew'))])
+ .then(function(ms){var d=diffManifests(ms[0],ms[1]);
+  $('diffout').textContent=
+   'Added ('+d.added.length+'):\n'+d.added.map(function(f){return '  + '+f.path;}).join('\n')+
+   '\nChanged ('+d.changed.length+'):\n'+d.changed.map(function(f){return '  ~ '+f.path;}).join('\n')+
+   '\nRemoved ('+d.removed.length+'):\n'+d.removed.map(function(f){return '  - '+f.path;}).join('\n')+
+   '\nUnchanged: '+d.unchanged+
+   '\nIncremental backup must copy '+fmtBytes(d.copyBytes)+
+   ' (added + changed).';})
+ .catch(function(e){$('diffout').textContent='Error: '+e.message;});};
+$('verifygo').onclick=function(){
+ if(!pickedFiles.length){$('verifyout').textContent='Pick the files to verify first (top of this tab).';return;}
+ readJsonFile($('verifymanifest')).then(function(manifest){
+  return hashEntries(pickedFiles).then(function(current){
+   var r=verifyAgainstManifest(manifest,current);
+   $('verifyout').textContent='OK: '+r.ok.length+
+    '\nMissing: '+r.missing.length+(r.missing.length?'\n'+r.missing.map(function(p){return '  '+p;}).join('\n'):'')+
+    '\nDifferent (hash mismatch): '+r.different.length+
+    (r.different.length?'\n'+r.different.map(function(p){return '  '+p;}).join('\n'):'')+
+    '\nExtra (not in manifest): '+r.extra.length;});})
+ .catch(function(e){$('verifyout').textContent='Error: '+e.message;});};
+
+/* plan */
+var lastScript='';
+$('plango').onclick=function(){
+ var o={src:$('plansrc').value,dst:$('plandst').value,tool:$('plantool').value,
+  excludes:$('planexcludes').value.split(/\r?\n/).map(function(s){return s.trim();}),
+  schedule:$('plansched').value,
+  keepDaily:+$('keepdaily').value||7,keepWeekly:+$('keepweekly').value||4,
+  keepMonthly:+$('keepmonthly').value||6};
+ lastScript=buildPlanScript(o);
+ var est=retentionEstimate(+$('plansize').value||0,+$('planchurn').value||0,
+  o.keepDaily,o.keepWeekly,o.keepMonthly);
+ $('planout').textContent='Retention: '+est.snapshots+' snapshots. '+
+  'With deduplication/hard-links ≈ '+est.dedupGB+' GB; as full copies ≈ '+
+  est.fullCopiesGB+' GB. (Estimate: full data once + daily-change % per extra snapshot.)\n\n'+
+  lastScript;};
+$('plandl').onclick=function(){
+ if(!lastScript)$('plango').click();
+ download($('plantool').value==='robocopy'?'backup.bat':'backup.sh',lastScript);};
+
+/* carver */
+var carveBytes=null;
+$('carvego').onclick=function(){
+ var f=$('carvefile').files[0];
+ if(!f){$('carveout').textContent='Pick an image or damaged file first.';return;}
+ $('carveout').textContent='Scanning '+f.name+' ('+fmtBytes(f.size)+')…';
+ f.arrayBuffer().then(function(buf){
+  carveBytes=new Uint8Array(buf);
+  var found=carve(carveBytes);
+  $('carveout').textContent='Found '+found.length+' candidate file(s). '+
+   'Complete = end marker found; incomplete = runs to end of image (truncated or false positive).';
+  $('carvelist').innerHTML=found.map(function(c,i){
+   return '<div class="msg"><b>'+c.type+'</b> at offset '+c.offset+
+    ' <span class="small">'+fmtBytes(c.size)+' · '+(c.complete?'complete':'incomplete')+
+    '</span> <button class="plain" data-carve="'+i+'">Extract</button></div>';}).join('');
+  document.querySelectorAll('[data-carve]').forEach(function(b){
+   b.onclick=function(){var c=found[+b.getAttribute('data-carve')];
+    download('carved-'+c.offset+'.'+c.ext,
+     new Blob([carveBytes.slice(c.offset,c.end)]));};});});};
+
+/* sync */
+var syncRows=[],syncFilesA={},syncFilesB={};
+function entriesFor(files){
+ return Promise.all(Array.prototype.slice.call(files).map(function(f){
+  return f.arrayBuffer().then(function(buf){
+   return crypto.subtle.digest('SHA-256',buf).then(function(h){
+    return{path:f.webkitRelativePath||f.name,size:f.size,mtime:f.lastModified,
+     sha256:bytesToHex(new Uint8Array(h)),file:f};});});}));}
+$('syncgo').onclick=function(){
+ if(!$('synca').files.length||!$('syncb').files.length){
+  $('syncout').textContent='Pick files for both sides.';return;}
+ Promise.all([entriesFor($('synca').files),entriesFor($('syncb').files)])
+ .then(function(sides){
+  syncFilesA={};syncFilesB={};
+  sides[0].forEach(function(e){syncFilesA[e.path]=e;});
+  sides[1].forEach(function(e){syncFilesB[e.path]=e;});
+  syncRows=compareSides(sides[0],sides[1]);
+  var counts={};syncRows.forEach(function(r){counts[r.state]=(counts[r.state]||0)+1;});
+  $('syncout').textContent=syncRows.length+' paths: '+
+   Object.keys(counts).map(function(k){return k+' '+counts[k];}).join(', ')+'.';
+  $('synclist').innerHTML=syncRows.map(function(r,i){
+   var detail=r.state==='conflict'?
+    'A '+fmtBytes(r.a.size)+' '+new Date(r.a.mtime).toLocaleString()+
+    ' vs B '+fmtBytes(r.b.size)+' '+new Date(r.b.mtime).toLocaleString()+
+    ' (newer: '+r.newer+') <label>keep <select data-choice="'+i+'">'+
+    '<option value="'+r.newer.toLowerCase()+'">newer ('+r.newer+')</option>'+
+    '<option value="a">A</option><option value="b">B</option>'+
+    '<option value="both">both (rename B)</option></select></label>'
+    :r.state;
+   return '<div class="msg"><b>'+esc(r.path)+'</b> <span class="badge">'+r.state+
+    '</span> <span class="small">'+detail+'</span></div>';}).join('');});};
+$('syncdl').onclick=function(){
+ if(!syncRows.length){$('syncout').textContent='Compare two sides first.';return;}
+ var jobs=[];var report=['Sync resolution report '+new Date().toISOString()];
+ syncRows.forEach(function(r,i){
+  function add(entry,name){
+   jobs.push(entry.file.arrayBuffer().then(function(buf){
+    return{name:name,data:new Uint8Array(buf)};}));}
+  if(r.state==='identical'){add(syncFilesA[r.path],r.path);
+   report.push(r.path+': identical, kept one copy');}
+  else if(r.state==='a-only'){add(syncFilesA[r.path],r.path);
+   report.push(r.path+': only in A, kept');}
+  else if(r.state==='b-only'){add(syncFilesB[r.path],r.path);
+   report.push(r.path+': only in B, kept');}
+  else{var sel=document.querySelector('[data-choice="'+i+'"]');
+   var choice=sel?sel.value:r.newer.toLowerCase();
+   if(choice==='both'){add(syncFilesA[r.path],r.path);
+    add(syncFilesB[r.path],r.path.replace(/(\.[^.]+)?$/,' (B copy)$1'));
+    report.push(r.path+': conflict, kept both');}
+   else{add(choice==='a'?syncFilesA[r.path]:syncFilesB[r.path],r.path);
+    report.push(r.path+': conflict, kept '+choice.toUpperCase());}}});
+ Promise.all(jobs).then(function(items){
+  download('merged.zip',new Blob([buildZipStored(items)],{type:'application/zip'}));
+  download('sync-report.txt',report.join('\n')+'\n');
+  $('syncout').textContent='Downloaded merged.zip ('+items.length+
+   ' files) and sync-report.txt.';});};
+
+/* checklist */
+function loadChecks(){try{return JSON.parse(localStorage.getItem('backup-checks')||'[]');}
+ catch(e){return[];}}
+function showChecks(){
+ var state=loadChecks();
+ $('checklist').innerHTML=CHECKLIST_ITEMS.map(function(item,i){
+  return '<div class="msg"><label><input type="checkbox" data-check="'+i+'"'+
+   (state[i]?' checked':'')+'> '+esc(item)+'</label></div>';}).join('');
+ var done=state.filter(Boolean).length;
+ $('checkout').textContent=done+' of '+CHECKLIST_ITEMS.length+
+  ' in place.'+(done===CHECKLIST_ITEMS.length?' That is a real backup.':
+  ' The unticked ones are where backups usually fail.');
+ document.querySelectorAll('[data-check]').forEach(function(box){
+  box.onchange=function(){var s=loadChecks();
+   s[+box.getAttribute('data-check')]=box.checked;
+   localStorage.setItem('backup-checks',JSON.stringify(s));showChecks();};});}
+showChecks();
+var lastSheet='';
+$('drgo').onclick=function(){
+ lastSheet='DISASTER RECOVERY SHEET\n'+
+  'Generated '+new Date().toDateString()+' by Backup (LenaOS)\n\n'+
+  'Machine: '+$('drmachine').value+'\n'+
+  'Backup location: '+$('drlocation').value+'\n'+
+  'Encryption passphrase kept: '+$('drpass').value+'\n\n'+
+  'Restore steps:\n'+$('drsteps').value+'\n\n'+
+  'Checklist state: '+loadChecks().filter(Boolean).length+' of '+
+  CHECKLIST_ITEMS.length+' in place.\n'+
+  'Remember: verify hashes against the manifest before trusting the restore.\n';
+ $('drout').textContent=lastSheet;};
+$('drdl').onclick=function(){if(!lastSheet)$('drgo').click();
+ download('disaster-recovery.txt',lastSheet);};
+function loadLog(){try{return JSON.parse(localStorage.getItem('backup-log')||'[]');}
+ catch(e){return[];}}
+function showLog(){var log=loadLog();
+ $('loglist').innerHTML=log.length?log.map(function(e){
+  return '<div class="msg"><span class="small">'+esc(e.date)+'</span> '+esc(e.what)+'</div>';}).join('')
+  :'<p class="small">No test restores logged yet. That is the gap that matters most.</p>';}
+showLog();
+$('logadd').onclick=function(){var log=loadLog();
+ log.unshift({date:$('logdate').value||new Date().toISOString().slice(0,10),
+  what:$('logwhat').value});
+ localStorage.setItem('backup-log',JSON.stringify(log));showLog();};
+if('serviceWorker' in navigator){navigator.serviceWorker.register('backup-sw.js').catch(function(){});}
+}
+</script></body></html>

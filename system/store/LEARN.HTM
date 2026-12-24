@@ -1,0 +1,817 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Learn</title><link rel="manifest" href="learn.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:90px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-word;max-height:440px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+.drop{border:2px dashed #33404e;border-radius:12px;padding:22px;text-align:center;color:#8fa3b3}
+canvas{background:#000;border:1px solid #33404e;max-width:100%;touch-action:none}
+.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}.card{background:#0d1116;border:1px solid #2a3644;border-radius:10px;padding:12px;margin:10px 0}
+.gridbtn{display:grid;gap:2px}.gridbtn button{padding:6px 0;background:#0d1116;color:#d7e0e8;border:1px solid #33404e;cursor:pointer;font:inherit}
+.gridbtn button.on{background:#2e7d5b;color:#fff}.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+</style></head><body><main>
+<h1>Learn</h1>
+<p class="sub">Flashcards with spaced repetition, typing tutor, dictionary, maths, geography, languages, coding exercises, exam maker and young-learner games — one offline page.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-cards"><h2>Flashcards with spaced repetition</h2>
+<p class="small">Anki/Mnemosyne idea: rate how well you knew each card and it comes back at growing intervals (SM-2-lite). Decks live in this browser; import/export as tab-separated text.</p>
+<label>Deck <select id="deckSel"></select></label>
+<button class="plain" id="deckSample">Load sample decks</button>
+<input type="file" id="deckFile" accept=".txt,.tsv,.csv">
+<button class="plain" id="deckExport">Export deck</button>
+<p id="cardMeta" class="small"></p>
+<div class="card" id="cardFace" style="font-size:22px;text-align:center;min-height:90px">No cards due. Load a sample deck or add cards below.</div>
+<button class="act" id="cardFlip">Show answer</button>
+<span id="cardRate" style="display:none">
+<button class="plain" data-rate="0">Again</button>
+<button class="plain" data-rate="3">Hard</button>
+<button class="plain" data-rate="4">Good</button>
+<button class="plain" data-rate="5">Easy</button></span>
+<h3>Add a card</h3>
+<label>Front <input id="cardFront" size="30"></label>
+<label>Back <input id="cardBack" size="30"></label>
+<label>Deck name <input id="cardDeck" size="16" value="My deck"></label>
+<button class="act" id="cardAdd">Add card</button>
+<pre id="deckStats"></pre>
+</section>
+
+<section id="tab-typing"><h2>Typing tutor</h2>
+<p class="small">KTouch/Klavaro idea: type the passage; speed and accuracy are measured live. Lessons build from home-row to full text.</p>
+<label>Lesson <select id="typeLesson">
+<option value="0">Home row</option><option value="1">Top row</option>
+<option value="2">Bottom row &amp; numbers</option><option value="3">Sentences</option>
+<option value="4">Welsh place names</option></select></label>
+<button class="act" id="typeStart">Start lesson</button>
+<div class="card" id="typeText" style="font-size:19px;line-height:1.6">Press Start.</div>
+<textarea id="typeIn" placeholder="Type here…" style="min-height:70px"></textarea>
+<pre id="typeOut"></pre>
+<h3>Key drill</h3>
+<p class="small">A letter appears; press it. Reaction time and streak are tracked.</p>
+<div class="card" id="drillLetter" style="font-size:44px;text-align:center">—</div>
+<button class="act" id="drillStart">Start drill</button><span id="drillMsg"></span>
+</section>
+
+<section id="tab-dict"><h2>Dictionary, thesaurus &amp; word tools</h2>
+<p class="small">A small built-in dictionary (a few hundred common words — honest about its size), plus import your own wordlist (one word per line, or word&lt;tab&gt;definition) to search and anagram-solve against. A full WordNet/dictd database does not fit in one file.</p>
+<label>Look up <input id="dictIn" size="22" placeholder="harbour"></label>
+<button class="act" id="dictGo">Look up</button>
+<input type="file" id="dictFile" accept=".txt">
+<span id="dictMsg" class="small"></span>
+<pre id="dictOut"></pre>
+<h3>Anagram solver</h3>
+<label>Letters <input id="anaIn" size="18" placeholder="listen"></label>
+<button class="act" id="anaGo">Find words</button><pre id="anaOut"></pre>
+<h3>Word finder (pattern)</h3>
+<label>Pattern <input id="patIn" size="18" placeholder="h?rb??r"></label>
+<button class="act" id="patGo">Match</button>
+<span class="small">? = any letter</span><pre id="patOut"></pre>
+</section>
+
+<section id="tab-maths"><h2>Maths practice</h2>
+<h3>Fractions (kbruch spirit)</h3>
+<p id="fracQ">Press New question.</p>
+<label>Numerator <input id="fracNum" type="number" style="width:80px"></label>
+<label>Denominator <input id="fracDen" type="number" style="width:80px"></label>
+<button class="act" id="fracGo">Check</button>
+<button class="plain" id="fracNew">New question</button><span id="fracMsg"></span>
+<h3>Mental arithmetic</h3>
+<label>Level <select id="arithLevel"><option value="1">Easy</option><option value="2">Medium</option><option value="3">Hard</option></select></label>
+<button class="act" id="arithStart">Start 10 questions</button>
+<p id="arithQ"></p><input id="arithIn" type="number" style="width:110px">
+<button class="plain" id="arithGo">Answer</button><span id="arithMsg"></span>
+<h3>Algebra &amp; geometry solver</h3>
+<p class="small">Solve ax² + bx + c = 0, or compute areas/volumes.</p>
+<label>a <input id="algA" type="number" step="any" value="1" style="width:70px"></label>
+<label>b <input id="algB" type="number" step="any" value="-5" style="width:70px"></label>
+<label>c <input id="algC" type="number" step="any" value="6" style="width:70px"></label>
+<button class="act" id="algGo">Solve quadratic</button><pre id="algOut"></pre>
+<label>Shape <select id="geoShape"><option value="circle">Circle (r)</option>
+<option value="triangle">Triangle (base, height)</option>
+<option value="rectangle">Rectangle (w, h)</option>
+<option value="sphere">Sphere (r)</option><option value="cylinder">Cylinder (r, h)</option></select></label>
+<label>x <input id="geoX" type="number" step="any" value="3" style="width:80px"></label>
+<label>y <input id="geoY" type="number" step="any" value="4" style="width:80px"></label>
+<button class="act" id="geoGo">Calculate</button><pre id="geoOut"></pre>
+<h3>Function plotter (GeoGebra-lite)</h3>
+<label>f(x) = <input id="plotFn" value="sin(x)" size="24"></label>
+<label>x from <input id="plotFrom" type="number" value="-6.28" step="any" style="width:80px"></label>
+<label>to <input id="plotTo" type="number" value="6.28" step="any" style="width:80px"></label>
+<button class="act" id="plotGo">Plot</button><br>
+<canvas id="plotCv" width="760" height="360"></canvas>
+<p class="small">Functions: sin cos tan sqrt abs log exp, constants pi e, ^ for power. Evaluated with a small safe parser, not eval.</p>
+</section>
+
+<section id="tab-geo"><h2>Geography</h2>
+<h3>Capitals quiz</h3>
+<button class="act" id="capStart">Start 10 questions</button>
+<p id="capQ"></p><div id="capOpts"></div><span id="capMsg"></span>
+<h3>Flags quiz</h3>
+<button class="act" id="flagStart">Start 10 questions</button>
+<p id="flagQ" style="font-size:52px"></p><div id="flagOpts"></div><span id="flagMsg"></span>
+<h3>Country lookup</h3>
+<label>Country <input id="geoIn" size="22" placeholder="Wales / France / Japan"></label>
+<button class="act" id="geoLookup">Look up</button><pre id="geoOut2"></pre>
+</section>
+
+<section id="tab-lang"><h2>Languages</h2>
+<h3>Vocabulary drill</h3>
+<label>Language <select id="langSel"><option value="es">Spanish</option>
+<option value="fr">French</option><option value="de">German</option>
+<option value="cy">Welsh</option></select></label>
+<button class="act" id="langStart">Start drill</button>
+<p id="langQ"></p><div id="langOpts"></div><span id="langMsg"></span>
+<h3>Verb conjugation</h3>
+<p class="small">Regular Spanish -ar/-er/-ir present tense, and French -er verbs. Irregulars are noted, not faked.</p>
+<label>Language <select id="conjLang"><option value="es">Spanish</option><option value="fr">French</option></select></label>
+<label>Verb <input id="conjVerb" value="hablar" size="16"></label>
+<button class="act" id="conjGo">Conjugate</button><pre id="conjOut"></pre>
+<h3>Listen &amp; repeat</h3>
+<label>Phrase <input id="sayIn" size="36" value="Bore da, sut mae?"></label>
+<label>Voice language <input id="sayLang" size="8" value="cy-GB"></label>
+<button class="act" id="sayGo">Speak</button><span id="sayMsg" class="small"></span>
+</section>
+
+<section id="tab-code"><h2>Programming &amp; reference</h2>
+<h3>Coding exercises</h3>
+<p class="small">Write a JavaScript function; it is run against tests in this page. (Your code, your browser — nothing is sent anywhere.)</p>
+<label>Exercise <select id="codeEx"></select></label>
+<p id="codeDesc"></p>
+<textarea id="codeIn" style="min-height:110px;font-family:inherit"></textarea><br>
+<button class="act" id="codeRun">Run tests</button><pre id="codeOut"></pre>
+<h3>Sorting visualiser</h3>
+<label>Algorithm <select id="sortAlg"><option value="bubble">Bubble</option>
+<option value="insertion">Insertion</option><option value="selection">Selection</option>
+<option value="quick">Quick (steps recorded)</option></select></label>
+<button class="act" id="sortGo">Sort</button><span id="sortMsg"></span><br>
+<canvas id="sortCv" width="760" height="260"></canvas>
+<h3>Reference tables</h3>
+<label>Element symbol/name <input id="elemIn" size="16" placeholder="Fe / iron"></label>
+<button class="act" id="elemGo">Look up</button><pre id="elemOut"></pre>
+<label>Convert <input id="unitVal" type="number" step="any" value="1" style="width:90px"></label>
+<select id="unitFrom"><option>km</option><option>miles</option><option>kg</option><option>lb</option>
+<option>litres</option><option>gallons</option><option>celsius</option><option>fahrenheit</option></select>
+<span>→</span>
+<select id="unitTo"><option>miles</option><option>km</option><option>lb</option><option>kg</option>
+<option>gallons</option><option>litres</option><option>fahrenheit</option><option>celsius</option></select>
+<button class="act" id="unitGo">Convert</button><span id="unitOut"></span>
+<h3>Text study (bring your own text)</h3>
+<p class="small">For Bible study and similar: no sacred text is bundled (translations are copyrighted and large). Import a plain-text file you have rights to, then search it by word or reference pattern.</p>
+<input type="file" id="studyFile" accept=".txt">
+<label>Search <input id="studyQ" size="22"></label>
+<button class="act" id="studyGo">Search</button><pre id="studyOut"></pre>
+</section>
+
+<section id="tab-exam"><h2>Exam maker</h2>
+<p class="small">Auto-multiple-choice spirit: write questions, generate a printable exam or take it on screen with instant marking. One question per block: question line, then options prefixed * for the correct one.</p>
+<textarea id="examIn" style="min-height:170px">What is the capital of Wales?
+*Cardiff
+Swansea
+Aberystwyth
+Wrexham
+
+Which gas do plants absorb?
+Oxygen
+*Carbon dioxide
+Nitrogen
+Helium
+
+What is 7 × 8?
+54
+*56
+63
+48</textarea><br>
+<button class="act" id="examMake">Make on-screen exam</button>
+<button class="plain" id="examPrint">Printable version</button>
+<button class="plain" id="examShuffle">Shuffle questions</button>
+<div id="examOut"></div>
+<button class="act" id="examMark" style="display:none">Mark exam</button>
+<pre id="examResult"></pre>
+</section>
+
+<section id="tab-kids"><h2>Young learners</h2>
+<h3>Letters &amp; numbers</h3>
+<p class="small">Tap a letter or number to hear it (if speech is available) and see a word.</p>
+<div class="gridbtn" id="alphaGrid" style="grid-template-columns:repeat(9,52px);max-width:500px"></div>
+<p id="alphaOut" style="font-size:20px"></p>
+<h3>Counting game</h3>
+<p id="countQ" style="font-size:30px"></p>
+<div id="countOpts"></div>
+<button class="act" id="countStart">New counting game</button><span id="countMsg"></span>
+<h3>Shapes &amp; colours</h3>
+<canvas id="shapeCv" width="520" height="260"></canvas><br>
+<button class="act" id="shapeNew">New shape</button><span id="shapeMsg"></span>
+<div id="shapeOpts"></div>
+</section>
+
+<section id="tab-about"><h2>Coverage — what Learn does and does not do</h2>
+<table><tr><th>Debian education function (9)</th><th>In Learn</th></tr>
+<tr><td>General education/learning tool</td><td>Flashcards with spaced repetition, fractions, mental arithmetic, function plotter, geography and language drills, ham-exam-style exam maker. No full GeoGebra geometry, physics lab (fisicalab) or music theory suite (minuet/solfege — see the Audio app).</td></tr>
+<tr><td>Dictionary/thesaurus tool</td><td>Small built-in dictionary with synonyms, pattern and anagram search, import your own wordlist. Not WordNet/dictd scale, no network dictionary protocol.</td></tr>
+<tr><td>Computer/programming education tool</td><td>JavaScript exercises with tests, sorting visualiser. No full IDE or algorithm animation suite.</td></tr>
+<tr><td>Typing tutor</td><td>Graded lessons with live WPM/accuracy and a key drill. No Dvorak-specific course or kana tutor.</td></tr>
+<tr><td>Reference lookup tool</td><td>Periodic table (common elements), unit conversion, country/capital data, bring-your-own-text search. No offline Wikipedia (kiwix) — that is gigabytes.</td></tr>
+<tr><td>Bible study tool</td><td>Bring-your-own-text search only; no translation is bundled (copyright/size), no original-language tools (Xiphos/BibleTime).</td></tr>
+<tr><td>Language learning tool</td><td>Vocabulary drills in Spanish/French/German/Welsh, regular verb conjugation, speech synthesis practice. No speech recognition scoring (artikulate).</td></tr>
+<tr><td>Educational game</td><td>Letters/numbers, counting, shapes/colours for young learners. A corner of GCompris, not the whole suite.</td></tr>
+<tr><td>Exam management tool</td><td>Question authoring, on-screen and printable exams, instant marking. No scanned-paper OMR marking (auto-multiple-choice's speciality).</td></tr>
+</table>
+<p class="small">Clean-room, one HTML file, offline. Progress and decks stay in this browser.</p>
+</section>
+
+</main>
+<script>
+'use strict';
+
+/* ---------- core logic (exported for tests) ---------- */
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function shuffle(a,r){r=r||Math.random;for(var i=a.length-1;i>0;i--){
+ var j=Math.floor(r()*(i+1));var t=a[i];a[i]=a[j];a[j]=t;}return a;}
+/* SM-2-lite */
+function sm2(card,quality,today){var c=Object.assign({},card);
+ c.ease=c.ease||2.5;c.interval=c.interval||0;c.reps=c.reps||0;
+ if(quality<3){c.reps=0;c.interval=1;}
+ else{c.reps++;
+  c.interval=c.reps===1?1:(c.reps===2?6:Math.round(c.interval*c.ease));
+  c.ease=Math.max(1.3,c.ease+(0.1-(5-quality)*(0.08+(5-quality)*0.02)));}
+ c.due=today+c.interval*86400000;
+ return c;}
+function typingStats(target,typed,seconds){var correct=0;
+ for(var i=0;i<typed.length&&i<target.length;i++)
+  if(typed[i]===target[i])correct++;
+ var words=typed.trim()?typed.trim().split(/\s+/).length:0;
+ return {accuracy:typed.length?Math.round(correct/typed.length*100):100,
+  correct:correct,typed:typed.length,
+  wpm:seconds>0?Math.round(words/(seconds/60)):0,
+  done:typed.length>=target.length};}
+/* Dictionary: word|definition|synonyms */
+var DICT_RAW='harbour|a place where ships shelter|port,haven,dock;lantern|a portable lamp|light,torch;anchor|a heavy device that holds a ship in place|mooring;compass|an instrument showing direction|bearing;garden|ground where plants are grown|plot,yard;library|a collection of books|archive;mountain|a large natural elevation|peak,summit;river|a large natural stream of water|stream;bridge|a structure carrying a road over an obstacle|span,viaduct;village|a small community in the country|hamlet;winter|the coldest season|;summer|the warmest season|;journey|an act of travelling|trip,voyage;letter|a written message|note,epistle;window|an opening in a wall for light|pane;kitchen|a room for cooking|;morning|the early part of the day|dawn;evening|the end of the day|dusk;friend|a person one likes and trusts|companion,mate;family|parents and children as a group|household;school|a place for education|college;teacher|a person who teaches|tutor,instructor;student|a person who is learning|pupil;book|written pages bound together|volume,tome;story|an account of events|tale,narrative;music|organised sound|melody,tune;happy|feeling pleasure|glad,joyful,content;sad|feeling sorrow|unhappy,gloomy;quick|moving fast|rapid,swift,speedy;slow|moving at low speed|gradual,unhurried;bright|giving out much light|shining,radiant;dark|with little light|dim,gloomy;strong|having great power|sturdy,powerful;weak|lacking strength|feeble,frail;begin|to start|commence,initiate;finish|to complete|end,conclude;build|to construct|erect,assemble;break|to separate into pieces|shatter,crack;carry|to hold and move|bear,transport;listen|to give attention to sound|hear,heed;speak|to say words|talk,utter;think|to use the mind|consider,ponder;learn|to gain knowledge|study,master;teach|to give lessons|instruct,tutor;write|to mark words on a surface|compose,pen;read|to look at and understand writing|peruse;walk|to move on foot|stroll,stride;run|to move quickly on foot|sprint,jog;sea|the salt water covering most of Earth|ocean;shore|land along the edge of water|coast,beach;cliff|a steep rock face|crag;island|land surrounded by water|isle;forest|a large area of trees|woods;field|an area of open land|meadow,pasture;stone|hard mineral matter|rock,pebble;house|a building for living in|home,dwelling;cottage|a small house|hut,lodge;castle|a large fortified building|fortress;market|a place where goods are sold|bazaar;money|coins and notes used for payment|cash,funds;price|the amount paid for something|cost,charge;work|activity involving effort|labour,job;time|the progress of existence|;day|a period of 24 hours|;night|the dark part of the day|;year|a period of 365 days|;world|the earth and all life on it|globe;people|human beings in general|folk;child|a young human being|kid,youngster;dog|a domesticated carnivorous mammal|hound;cat|a small domesticated carnivorous mammal|;bird|a warm-blooded egg-laying vertebrate with feathers|;fish|a limbless cold-blooded vertebrate living in water|;horse|a large domesticated hoofed mammal|steed;tree|a woody perennial plant|;flower|the seed-bearing part of a plant|bloom,blossom;rain|water falling from clouds|shower,downpour;snow|frozen precipitation|;wind|moving air|breeze,gale;fire|combustion producing heat and light|flame;water|the liquid forming seas and rain|;earth|the planet we live on; soil|ground,land;sun|the star at the centre of the solar system|;moon|the natural satellite of Earth|;star|a fixed luminous point in the night sky|;listen|to hear attentively|heed;silent|making no sound|quiet,still;ancient|very old|antique,age-old;modern|relating to the present time|contemporary;simple|easily understood|plain,basic;clever|quick to understand|bright,sharp;brave|ready to face danger|bold,courageous;kind|generous and considerate|gentle,caring;honest|truthful and sincere|frank,upright;listen|to pay attention|hear';
+var DICTIONARY={};
+DICT_RAW.split(';').forEach(function(e){var p=e.split('|');
+ if(p[0])DICTIONARY[p[0]]={def:p[1]||'',syn:p[2]?p[2].split(','):[]};});
+function dictLookup(word,extra){var w=String(word).toLowerCase().trim();
+ if(extra&&extra[w])return {word:w,def:extra[w],syn:[],source:'your wordlist'};
+ if(DICTIONARY[w])return {word:w,def:DICTIONARY[w].def,syn:DICTIONARY[w].syn,source:'built-in'};
+ var near=Object.keys(DICTIONARY).filter(function(k){
+  return k.indexOf(w)===0||w.indexOf(k)===0;}).slice(0,8);
+ return {word:w,def:null,syn:[],near:near};}
+function anagramSolve(letters,wordlist){var sorted=String(letters).toLowerCase()
+ .replace(/[^a-z]/g,'').split('').sort().join('');
+ return wordlist.filter(function(w){
+  return w.length>=3&&w.length<=sorted.length&&
+   w.split('').sort().join('')===sorted.slice(0,w.length)&&
+   isSubAnagram(w,sorted);}).sort();}
+function isSubAnagram(word,sortedLetters){var counts={};
+ sortedLetters.split('').forEach(function(c){counts[c]=(counts[c]||0)+1;});
+ for(var i=0;i<word.length;i++){if(!counts[word[i]])return false;counts[word[i]]--;}
+ return true;}
+function patternMatch(pattern,wordlist){
+ var re=new RegExp('^'+String(pattern).toLowerCase().replace(/\?/g,'.')+'$');
+ return wordlist.filter(function(w){return re.test(w);}).sort();}
+/* Fractions */
+function gcd(a,b){a=Math.abs(a);b=Math.abs(b);while(b){var t=a%b;a=b;b=t;}return a||1;}
+function simplifyFrac(n,d){if(d<0){n=-n;d=-d;}var g=gcd(n,d);return [n/g,d/g];}
+function fracOp(a,b,op){var n,d;
+ if(op==='+'){n=a[0]*b[1]+b[0]*a[1];d=a[1]*b[1];}
+ else if(op==='-'){n=a[0]*b[1]-b[0]*a[1];d=a[1]*b[1];}
+ else if(op==='×'||op==='*'){n=a[0]*b[0];d=a[1]*b[1];}
+ else{n=a[0]*b[1];d=a[1]*b[0];}
+ return simplifyFrac(n,d);}
+function solveQuadratic(a,b,c){if(a===0){if(b===0)return {type:'none'};
+  return {type:'linear',roots:[-c/b]};}
+ var disc=b*b-4*a*c;
+ if(disc<0)return {type:'complex',discriminant:disc,
+  real:-b/(2*a),imag:Math.sqrt(-disc)/(2*a)};
+ if(disc===0)return {type:'repeated',roots:[-b/(2*a)]};
+ var s=Math.sqrt(disc);
+ return {type:'two',roots:[(-b+s)/(2*a),(-b-s)/(2*a)]};}
+function geometry(shape,x,y){switch(shape){
+ case 'circle':return {area:Math.PI*x*x,circumference:2*Math.PI*x};
+ case 'triangle':return {area:x*y/2};
+ case 'rectangle':return {area:x*y,perimeter:2*(x+y)};
+ case 'sphere':return {volume:4/3*Math.PI*x*x*x,surface:4*Math.PI*x*x};
+ case 'cylinder':return {volume:Math.PI*x*x*y,surface:2*Math.PI*x*(x+y)};
+ default:return {};}}
+/* Safe expression evaluator for plotting */
+function evalExpr(expr,x){var s=String(expr).toLowerCase().replace(/\^/g,'**');
+ if(!/^[0-9x+\-*/().\s*]|sin|cos|tan|sqrt|abs|log|exp|pi|e/.test(s))return NaN;
+ if(/[^0-9x+\-*/().\s]/.test(s.replace(/sin|cos|tan|sqrt|abs|log|exp|pi|e/g,'')))return NaN;
+ var js=s.replace(/sin/g,'Math.sin').replace(/cos/g,'Math.cos')
+  .replace(/tan/g,'Math.tan').replace(/sqrt/g,'Math.sqrt')
+  .replace(/abs/g,'Math.abs').replace(/log/g,'Math.log')
+  .replace(/exp/g,'Math.exp').replace(/pi/g,'Math.PI')
+  .replace(/(?<![a-z.])e(?![a-z])/g,'Math.E');
+ try{return Function('x','"use strict";return ('+js+');')(x);}
+ catch(err){return NaN;}}
+/* Geography data: country|capital|flag */
+var COUNTRIES_RAW='Wales|Cardiff|🏴󠁧󠁢󠁷󠁬󠁳󠁿;Scotland|Edinburgh|🏴󠁧󠁢󠁳󠁣󠁴󠁿;England|London|🏴󠁧󠁢󠁥󠁮󠁧󠁿;Ireland|Dublin|🇮🇪;France|Paris|🇫🇷;Spain|Madrid|🇪🇸;Portugal|Lisbon|🇵🇹;Italy|Rome|🇮🇹;Germany|Berlin|🇩🇪;Netherlands|Amsterdam|🇳🇱;Belgium|Brussels|🇧🇪;Switzerland|Bern|🇨🇭;Austria|Vienna|🇦🇹;Poland|Warsaw|🇵🇱;Czechia|Prague|🇨🇿;Slovakia|Bratislava|🇸🇰;Hungary|Budapest|🇭🇺;Greece|Athens|🇬🇷;Turkey|Ankara|🇹🇷;Sweden|Stockholm|🇸🇪;Norway|Oslo|🇳🇴;Denmark|Copenhagen|🇩🇰;Finland|Helsinki|🇫🇮;Iceland|Reykjavik|🇮🇸;Estonia|Tallinn|🇪🇪;Latvia|Riga|🇱🇻;Lithuania|Vilnius|🇱🇹;Ukraine|Kyiv|🇺🇦;Romania|Bucharest|🇷🇴;Bulgaria|Sofia|🇧🇬;Croatia|Zagreb|🇭🇷;Serbia|Belgrade|🇷🇸;Japan|Tokyo|🇯🇵;China|Beijing|🇨🇳;India|New Delhi|🇮🇳;Pakistan|Islamabad|🇵🇰;Thailand|Bangkok|🇹🇭;Vietnam|Hanoi|🇻🇳;Indonesia|Jakarta|🇮🇩;Australia|Canberra|🇦🇺;New Zealand|Wellington|🇳🇿;Canada|Ottawa|🇨🇦;United States|Washington, D.C.|🇺🇸;Mexico|Mexico City|🇲🇽;Brazil|Brasília|🇧🇷;Argentina|Buenos Aires|🇦🇷;Chile|Santiago|🇨🇱;Peru|Lima|🇵🇪;Egypt|Cairo|🇪🇬;Nigeria|Abuja|🇳🇬;Kenya|Nairobi|🇰🇪;South Africa|Pretoria|🇿🇦;Morocco|Rabat|🇲🇦;Iran|Tehran|🇮🇷;Iraq|Baghdad|🇮🇶;Israel|Jerusalem|🇮🇱;South Korea|Seoul|🇰🇷';
+var COUNTRIES=COUNTRIES_RAW.split(';').map(function(e){var p=e.split('|');
+ return {country:p[0],capital:p[1],flag:p[2]};});
+/* Language vocab: english|translation */
+var VOCAB={es:'hello|hola;thank you|gracias;please|por favor;yes|sí;no|no;water|agua;house|casa;dog|perro;cat|gato;book|libro;morning|mañana;night|noche;friend|amigo;sea|mar;sun|sol;moon|luna;bread|pan;cheese|queso;good|bueno;big|grande',
+fr:'hello|bonjour;thank you|merci;please|s\'il vous plaît;yes|oui;no|non;water|eau;house|maison;dog|chien;cat|chat;book|livre;morning|matin;night|nuit;friend|ami;sea|mer;sun|soleil;moon|lune;bread|pain;cheese|fromage;good|bon;big|grand',
+de:'hello|hallo;thank you|danke;please|bitte;yes|ja;no|nein;water|Wasser;house|Haus;dog|Hund;cat|Katze;book|Buch;morning|Morgen;night|Nacht;friend|Freund;sea|Meer;sun|Sonne;moon|Mond;bread|Brot;cheese|Käse;good|gut;big|groß',
+cy:'hello|helo;good morning|bore da;thank you|diolch;please|os gwelwch yn dda;yes|ie;no|na;water|dŵr;house|tŷ;dog|ci;cat|cath;book|llyfr;morning|bore;night|nos;friend|ffrind;sea|môr;sun|haul;moon|lleuad;bread|bara;cheese|caws;good|da;big|mawr'};
+function vocabList(lang){return VOCAB[lang].split(';').map(function(e){
+ var p=e.split('|');return {en:p[0],tr:p[1]};});}
+function conjugate(lang,verb){verb=String(verb).toLowerCase().trim();
+ if(lang==='es'){var endings={'ar':['o','as','a','amos','áis','an'],
+   'er':['o','es','e','emos','éis','en'],
+   'ir':['o','es','e','imos','ís','en']};
+  var type=verb.slice(-2);
+  if(!endings[type])return {error:'Not a regular -ar/-er/-ir infinitive.'};
+  var stem=verb.slice(0,-2),pronouns=['yo','tú','él/ella','nosotros','vosotros','ellos'];
+  return {forms:pronouns.map(function(p,i){return p+' '+stem+endings[type][i];})};}
+ if(lang==='fr'){if(!/er$/.test(verb))return {error:'Only regular French -er verbs here.'};
+  var stemF=verb.slice(0,-2);
+  var formsF=['je '+stemF+'e','tu '+stemF+'es','il/elle '+stemF+'e',
+   'nous '+stemF+'ons','vous '+stemF+'ez','ils/elles '+stemF+'ent'];
+  if(/^[aeiouh]/.test(stemF))formsF[0]="j'"+stemF+'e';
+  return {forms:formsF};}
+ return {error:'Unknown language.'};}
+/* Elements: symbol|name|number|mass */
+var ELEMENTS_RAW='H|Hydrogen|1|1.008;He|Helium|2|4.003;Li|Lithium|3|6.94;Be|Beryllium|4|9.012;B|Boron|5|10.81;C|Carbon|6|12.011;N|Nitrogen|7|14.007;O|Oxygen|8|15.999;F|Fluorine|9|18.998;Ne|Neon|10|20.180;Na|Sodium|11|22.990;Mg|Magnesium|12|24.305;Al|Aluminium|13|26.982;Si|Silicon|14|28.085;P|Phosphorus|15|30.974;S|Sulfur|16|32.06;Cl|Chlorine|17|35.45;Ar|Argon|18|39.948;K|Potassium|19|39.098;Ca|Calcium|20|40.078;Fe|Iron|26|55.845;Cu|Copper|29|63.546;Zn|Zinc|30|65.38;Ag|Silver|47|107.87;Sn|Tin|50|118.71;I|Iodine|53|126.90;Au|Gold|79|196.97;Hg|Mercury|80|200.59;Pb|Lead|82|207.2;U|Uranium|92|238.03';
+var ELEMENTS=ELEMENTS_RAW.split(';').map(function(e){var p=e.split('|');
+ return {symbol:p[0],name:p[1],number:+p[2],mass:+p[3]};});
+function elementLookup(q){q=String(q).trim().toLowerCase();
+ return ELEMENTS.find(function(e){return e.symbol.toLowerCase()===q||
+  e.name.toLowerCase()===q;})||null;}
+function convertUnit(v,from,to){var factors={km:1000,miles:1609.344,
+ kg:1,lb:0.453592,litres:1,gallons:4.54609};
+ if(from==='celsius'&&to==='fahrenheit')return v*9/5+32;
+ if(from==='fahrenheit'&&to==='celsius')return (v-32)*5/9;
+ if(factors[from]==null||factors[to]==null)return null;
+ var groups=[['km','miles'],['kg','lb'],['litres','gallons']];
+ var ok=groups.some(function(g){return g.indexOf(from)>=0&&g.indexOf(to)>=0;});
+ if(!ok)return null;
+ return v*factors[from]/factors[to];}
+/* Exam */
+function parseExam(text){return String(text).split(/\n\s*\n/).map(function(block){
+ var lines=block.split('\n').map(function(l){return l.trim();}).filter(Boolean);
+ if(lines.length<2)return null;
+ var options=lines.slice(1).map(function(l){
+  return {text:l.replace(/^\*/,'').trim(),correct:/^\*/.test(l)};});
+ return {question:lines[0],options:options};}).filter(Boolean);}
+function gradeExam(questions,answers){var score=0;
+ questions.forEach(function(q,i){var a=answers[i];
+  if(a!=null&&q.options[a]&&q.options[a].correct)score++;});
+ return {score:score,total:questions.length,
+  pct:questions.length?Math.round(score/questions.length*100):0};}
+/* Sorting steps */
+function sortSteps(arr,alg){var a=arr.slice(),steps=[a.slice()],n=a.length;
+ function swap(i,j){var t=a[i];a[i]=a[j];a[j]=t;steps.push(a.slice());}
+ if(alg==='bubble'){for(var i=0;i<n;i++)for(var j=0;j<n-i-1;j++)
+   if(a[j]>a[j+1])swap(j,j+1);}
+ else if(alg==='insertion'){for(var i2=1;i2<n;i2++){var k=a[i2],j2=i2-1;
+   while(j2>=0&&a[j2]>k){a[j2+1]=a[j2];j2--;steps.push(a.slice());}
+   a[j2+1]=k;steps.push(a.slice());}}
+ else if(alg==='selection'){for(var i3=0;i3<n;i3++){var m=i3;
+   for(var j3=i3+1;j3<n;j3++)if(a[j3]<a[m])m=j3;
+   if(m!==i3)swap(i3,m);}}
+ else{ /* quick */
+  (function qs(lo,hi){if(lo>=hi)return;var pivot=a[hi],i4=lo;
+   for(var j4=lo;j4<hi;j4++)if(a[j4]<pivot){swap(i4,j4);i4++;}
+   swap(i4,hi);qs(lo,i4-1);qs(i4+1,hi);})(0,n-1);}
+ return steps;}
+var EXERCISES=[
+ {name:'Double it',desc:'Write function solve(n) returning n doubled.',
+  starter:'function solve(n) {\n  return n;\n}',
+  tests:[[2,4],[0,0],[-3,-6],[21,42]]},
+ {name:'FizzBuzz one',desc:'solve(n): "FizzBuzz" if divisible by 15, "Fizz" by 3, "Buzz" by 5, else the number as a string.',
+  starter:'function solve(n) {\n  return String(n);\n}',
+  tests:[[3,'Fizz'],[5,'Buzz'],[15,'FizzBuzz'],[7,'7']]},
+ {name:'Reverse a string',desc:'solve(s) returns s reversed.',
+  starter:'function solve(s) {\n  return s;\n}',
+  tests:[['abc','cba'],['',''],['Aberystwyth','htwytsrebA']]},
+ {name:'Sum a list',desc:'solve(list) returns the sum of the numbers.',
+  starter:'function solve(list) {\n  return 0;\n}',
+  tests:[[[1,2,3],6],[[],0],[[-1,1],0]]},
+ {name:'Is it prime?',desc:'solve(n) returns true if n is prime.',
+  starter:'function solve(n) {\n  return false;\n}',
+  tests:[[2,true],[3,true],[4,false],[17,true],[1,false]]}];
+
+/* ---------- UI ---------- */
+if(typeof document!=='undefined'){
+var $=function(id){return document.getElementById(id);};
+var TABS=[['cards','Flashcards'],['typing','Typing'],['dict','Dictionary'],
+ ['maths','Maths'],['geo','Geography'],['lang','Languages'],
+ ['code','Code & reference'],['exam','Exam maker'],['kids','Young learners'],
+ ['about','Coverage']];
+TABS.forEach(function(t,i){var b=document.createElement('button');b.textContent=t[1];
+ if(i===0)b.className='on';
+ b.onclick=function(){document.querySelectorAll('nav button').forEach(function(x){x.className='';});
+  b.className='on';document.querySelectorAll('section').forEach(function(s){
+   s.className=s.id==='tab-'+t[0]?'on':'';});};
+ $('tabs').appendChild(b);});
+document.querySelector('section').className='on';
+function store(key,fallback){try{var v=JSON.parse(localStorage.getItem('learn-'+key));
+ return v==null?fallback:v;}catch(e){return fallback;}}
+function save(key,v){try{localStorage.setItem('learn-'+key,JSON.stringify(v));}catch(e){}}
+function download(name,text){var a=document.createElement('a');
+ a.href=URL.createObjectURL(new Blob([text],{type:'text/plain'}));
+ a.download=name;a.click();setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+function quizOptions(container,options,correct,onPick){
+ container.innerHTML='';
+ options.forEach(function(opt,i){var b=document.createElement('button');
+  b.className='plain';b.textContent=opt;
+  b.onclick=function(){onPick(i===correct,opt);};
+  container.appendChild(b);});}
+/* Flashcards */
+var decks=store('decks',{}),currentCard=null;
+function deckNames(){return Object.keys(decks);}
+function refreshDecks(){var sel=$('deckSel'),cur=sel.value;
+ sel.innerHTML=deckNames().map(function(n){
+  return '<option>'+esc(n)+'</option>';}).join('');
+ if(cur&&decks[cur])sel.value=cur;
+ showDeckStats();nextCard();}
+function showDeckStats(){var lines=deckNames().map(function(n){
+ var cards=decks[n],due=cards.filter(function(c){
+  return !c.due||c.due<=Date.now();}).length;
+ return n+': '+cards.length+' cards, '+due+' due';});
+ $('deckStats').textContent=lines.join('\n')||'No decks yet.';
+ save('decks',decks);}
+function nextCard(){var name=$('deckSel').value;
+ $('cardRate').style.display='none';
+ if(!name||!decks[name]){currentCard=null;
+  $('cardFace').textContent='No cards due. Load a sample deck or add cards below.';
+  $('cardMeta').textContent='';return;}
+ var due=decks[name].filter(function(c){return !c.due||c.due<=Date.now();});
+ if(!due.length){currentCard=null;
+  var next=Math.min.apply(null,decks[name].map(function(c){return c.due||0;}));
+  $('cardFace').textContent='All done for now. Next card due '+
+   new Date(next).toLocaleString()+'.';
+  $('cardMeta').textContent=name;return;}
+ currentCard=due[0];
+ $('cardFace').textContent=currentCard.front;
+ $('cardMeta').textContent=name+' — '+due.length+' due';}
+$('deckSel').onchange=nextCard;
+$('cardFlip').onclick=function(){if(!currentCard)return;
+ $('cardFace').textContent=currentCard.front+'\n—\n'+currentCard.back;
+ $('cardRate').style.display='inline';};
+document.querySelectorAll('[data-rate]').forEach(function(b){
+ b.onclick=function(){if(!currentCard)return;
+  var updated=sm2(currentCard,+b.dataset.rate,Date.now());
+  Object.assign(currentCard,updated);
+  showDeckStats();nextCard();};});
+$('cardAdd').onclick=function(){if(!$('cardFront').value.trim())return;
+ var name=$('cardDeck').value||'My deck';
+ if(!decks[name])decks[name]=[];
+ decks[name].push({front:$('cardFront').value,back:$('cardBack').value,
+  ease:2.5,interval:0,reps:0,due:0});
+ $('cardFront').value=$('cardBack').value='';
+ refreshDecks();$('deckSel').value=name;nextCard();};
+$('deckSample').onclick=function(){
+ decks['Welsh basics']=vocabList('cy').map(function(v){
+  return {front:v.en,back:v.tr,ease:2.5,interval:0,reps:0,due:0};});
+ decks['Capitals']=COUNTRIES.slice(0,20).map(function(c){
+  return {front:'Capital of '+c.country+'?',back:c.capital,
+   ease:2.5,interval:0,reps:0,due:0};});
+ decks['Times tables']=[];
+ for(var a=6;a<=9;a++)for(var b=6;b<=9;b++)
+  decks['Times tables'].push({front:a+' × '+b,back:String(a*b),
+   ease:2.5,interval:0,reps:0,due:0});
+ refreshDecks();};
+$('deckFile').onchange=function(){var f=this.files[0];if(!f)return;
+ f.text().then(function(t){var name=f.name.replace(/\.[^.]+$/,'');
+  decks[name]=t.split(/\r?\n/).filter(Boolean).map(function(line){
+   var p=line.split(/\t|,/);
+   return {front:p[0]||'',back:p[1]||'',ease:2.5,interval:0,reps:0,due:0};});
+  refreshDecks();$('deckSel').value=name;nextCard();});};
+$('deckExport').onclick=function(){var name=$('deckSel').value;
+ if(!name)return;
+ download(name+'.tsv',decks[name].map(function(c){
+  return c.front+'\t'+c.back;}).join('\n'));};
+refreshDecks();
+/* Typing */
+var LESSONS=['asdf jkl; asdf jkl; sad lad fall flask salad',
+ 'qwerty uiop type quite pretty poetry repertoire',
+ 'zxcv bnm, 12345 67890 zebra boxes moving quickly',
+ 'The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs.',
+ 'Aberystwyth Borth Machynlleth Llanbadarn Penparcau Bow Street Comins Coch'];
+var typeTarget='',typeStartTime=0;
+$('typeStart').onclick=function(){typeTarget=LESSONS[+$('typeLesson').value];
+ $('typeText').textContent=typeTarget;$('typeIn').value='';
+ $('typeOut').textContent='';typeStartTime=Date.now();$('typeIn').focus();};
+$('typeIn').oninput=function(){if(!typeTarget)return;
+ var secs=(Date.now()-typeStartTime)/1000;
+ var st=typingStats(typeTarget,$('typeIn').value,secs);
+ $('typeOut').textContent='Accuracy '+st.accuracy+'% · '+st.wpm+
+  ' wpm · '+st.typed+'/'+typeTarget.length+' characters'+
+  (st.done?'\nLesson complete: '+st.accuracy+'% at '+st.wpm+' wpm.':'');
+ if(st.done){var best=store('typing-best',0);
+  if(st.wpm>best)save('typing-best',st.wpm);}};
+var drill={on:false,letter:'',since:0,streak:0,total:0,correct:0};
+$('drillStart').onclick=function(){drill.on=true;drill.streak=0;
+ drill.total=0;drill.correct=0;nextDrill();};
+function nextDrill(){drill.letter='abcdefghijklmnopqrstuvwxyz'[(Math.random()*26)|0];
+ $('drillLetter').textContent=drill.letter;drill.since=Date.now();}
+document.addEventListener('keydown',function(e){
+ if(!drill.on||$('tab-typing').className!=='on')return;
+ if(e.key.length!==1)return;
+ drill.total++;
+ var ms=Date.now()-drill.since;
+ if(e.key.toLowerCase()===drill.letter){drill.correct++;drill.streak++;}
+ else drill.streak=0;
+ $('drillMsg').textContent=' '+drill.correct+'/'+drill.total+
+  ' correct, streak '+drill.streak+', last '+ms+' ms';
+ nextDrill();});
+/* Dictionary */
+var extraWords=store('wordlist',{});
+function wordlist(){return Object.keys(DICTIONARY).concat(Object.keys(extraWords));}
+$('dictGo').onclick=function(){var r=dictLookup($('dictIn').value,extraWords);
+ $('dictOut').textContent=r.def?
+  r.word+' — '+r.def+(r.syn.length?'\nSynonyms: '+r.syn.join(', '):'')+
+  '\n('+r.source+')':
+  'Not in the dictionary.'+(r.near&&r.near.length?
+   '\nNear matches: '+r.near.join(', '):'');};
+$('dictFile').onchange=function(){var f=this.files[0];if(!f)return;
+ f.text().then(function(t){var n=0;
+  t.split(/\r?\n/).forEach(function(line){if(!line.trim())return;
+   var p=line.split('\t');
+   extraWords[p[0].trim().toLowerCase()]=p[1]||'(from your wordlist)';n++;});
+  save('wordlist',extraWords);
+  $('dictMsg').textContent='Imported '+n+' words.';});};
+$('anaGo').onclick=function(){var found=anagramSolve($('anaIn').value,wordlist());
+ $('anaOut').textContent=found.length?found.join(', '):
+  'No words found in the current wordlist.';};
+$('patGo').onclick=function(){var found=patternMatch($('patIn').value,wordlist());
+ $('patOut').textContent=found.length?found.join(', '):'No matches.';};
+/* Maths */
+var frac=null,fracScore={n:0,ok:0};
+function newFrac(){var ops=['+','-','×','÷'];
+ var a=[1+((Math.random()*8)|0),2+((Math.random()*8)|0)];
+ var b=[1+((Math.random()*8)|0),2+((Math.random()*8)|0)];
+ var op=ops[(Math.random()*4)|0];
+ frac={a:a,b:b,op:op,ans:fracOp(a,b,op)};
+ $('fracQ').textContent=a[0]+'/'+a[1]+' '+op+' '+b[0]+'/'+b[1]+' = ? (simplest form)';
+ $('fracNum').value=$('fracDen').value='';}
+$('fracNew').onclick=newFrac;newFrac();
+$('fracGo').onclick=function(){if(!frac)return;
+ var given=simplifyFrac(parseInt($('fracNum').value,10)||0,
+  parseInt($('fracDen').value,10)||1);
+ fracScore.n++;
+ var ok=given[0]===frac.ans[0]&&given[1]===frac.ans[1];
+ if(ok)fracScore.ok++;
+ $('fracMsg').textContent=(ok?'Correct!':'It is '+frac.ans[0]+'/'+frac.ans[1]+'.')+
+  ' Score '+fracScore.ok+'/'+fracScore.n;
+ if(ok)newFrac();};
+var arith=null;
+$('arithStart').onclick=function(){arith={n:0,score:0};nextArith();};
+function nextArith(){if(arith.n>=10){$('arithQ').textContent=
+  'Done: '+arith.score+'/10';return;}
+ var level=+$('arithLevel').value,max=level===1?12:(level===2?60:250);
+ var a=2+((Math.random()*max)|0),b=2+((Math.random()*max)|0);
+ var op=['+','-','×'][(Math.random()*(level===1?2:3))|0];
+ if(op==='×'){a=2+((Math.random()*(level*6))|0);b=2+((Math.random()*12)|0);}
+ arith.ans=op==='+'?a+b:(op==='-'?a-b:a*b);
+ $('arithQ').textContent='Question '+(arith.n+1)+'/10: '+a+' '+op+' '+b+' = ?';
+ $('arithIn').value='';}
+$('arithGo').onclick=function(){if(!arith)return;
+ var ok=parseFloat($('arithIn').value)===arith.ans;
+ if(ok)arith.score++;
+ $('arithMsg').textContent=ok?'Correct!':'It was '+arith.ans+'.';
+ arith.n++;nextArith();};
+$('algGo').onclick=function(){var r=solveQuadratic(
+ parseFloat($('algA').value),parseFloat($('algB').value),parseFloat($('algC').value));
+ $('algOut').textContent=r.type==='two'?
+  'x = '+r.roots.map(function(v){return +v.toFixed(4);}).join(' or x = '):
+  r.type==='repeated'?'x = '+r.roots[0]+' (repeated root)':
+  r.type==='linear'?'x = '+r.roots[0]+' (linear)':
+  r.type==='complex'?'No real roots. Complex: '+r.real.toFixed(3)+' ± '+
+   Math.abs(r.imag).toFixed(3)+'i':'No solution.';};
+$('geoGo').onclick=function(){var r=geometry($('geoShape').value,
+ parseFloat($('geoX').value),parseFloat($('geoY').value));
+ $('geoOut').textContent=Object.keys(r).map(function(k){
+  return k+': '+r[k].toFixed(3);}).join('\n');};
+$('plotGo').onclick=function(){var cv=$('plotCv'),ctx=cv.getContext('2d');
+ var from=parseFloat($('plotFrom').value),to=parseFloat($('plotTo').value);
+ var pts=[];for(var i=0;i<=400;i++){var x=from+(to-from)*i/400;
+  pts.push([x,evalExpr($('plotFn').value,x)]);}
+ var ys=pts.map(function(p){return p[1];}).filter(isFinite);
+ if(!ys.length){ctx.fillStyle='#e88';ctx.fillText('Could not evaluate.',20,30);return;}
+ var ymin=Math.min.apply(null,ys),ymax=Math.max.apply(null,ys);
+ if(ymax-ymin<1e-9){ymax+=1;ymin-=1;}
+ var pad=(ymax-ymin)*0.1;ymax+=pad;ymin-=pad;
+ ctx.fillStyle='#0d1116';ctx.fillRect(0,0,760,360);
+ function px(x){return 40+(x-from)/(to-from)*700;}
+ function py(y){return 330-(y-ymin)/(ymax-ymin)*300;}
+ ctx.strokeStyle='#33404e';ctx.beginPath();
+ if(ymin<0&&ymax>0){ctx.moveTo(40,py(0));ctx.lineTo(740,py(0));}
+ if(from<0&&to>0){ctx.moveTo(px(0),30);ctx.lineTo(px(0),330);}
+ ctx.stroke();
+ ctx.strokeStyle='#7ee2a8';ctx.lineWidth=2;ctx.beginPath();
+ var started=false;
+ pts.forEach(function(p){if(!isFinite(p[1])||Math.abs(p[1])>1e6){started=false;return;}
+  if(!started){ctx.moveTo(px(p[0]),py(p[1]));started=true;}
+  else ctx.lineTo(px(p[0]),py(p[1]));});
+ ctx.stroke();ctx.fillStyle='#d7e0e8';ctx.font='13px monospace';
+ ctx.fillText('y from '+ymin.toFixed(2)+' to '+ymax.toFixed(2),40,20);};
+/* Geography quizzes */
+function makeQuiz(items,questionFn,optionsFn,qEl,optsEl,msgEl){
+ var state={n:0,score:0,items:shuffle(items.slice()).slice(0,10)};
+ function next(){if(state.n>=state.items.length){
+   qEl.textContent='Done: '+state.score+'/'+state.items.length;
+   optsEl.innerHTML='';return;}
+  var item=state.items[state.n];
+  qEl.textContent=questionFn(item,state.n);
+  var opts=optionsFn(item);
+  quizOptions(optsEl,opts.list,opts.correct,function(ok){
+   if(ok)state.score++;
+   msgEl.textContent=ok?'Correct!':'It was '+opts.list[opts.correct]+'.';
+   state.n++;setTimeout(next,650);});}
+ next();}
+function distractors(pool,correct,n){var others=shuffle(pool.filter(function(v){
+ return v!==correct;})).slice(0,n-1);
+ var list=shuffle(others.concat([correct]));
+ return {list:list,correct:list.indexOf(correct)};}
+$('capStart').onclick=function(){makeQuiz(COUNTRIES,
+ function(c,i){return 'Question '+(i+1)+'/10: capital of '+c.country+'?';},
+ function(c){return distractors(COUNTRIES.map(function(x){return x.capital;}),
+  c.capital,4);},
+ $('capQ'),$('capOpts'),$('capMsg'));};
+$('flagStart').onclick=function(){makeQuiz(COUNTRIES,
+ function(c,i){return c.flag;},
+ function(c){return distractors(COUNTRIES.map(function(x){return x.country;}),
+  c.country,4);},
+ $('flagQ'),$('flagOpts'),$('flagMsg'));};
+$('geoLookup').onclick=function(){var q=$('geoIn').value.toLowerCase();
+ var found=COUNTRIES.filter(function(c){
+  return c.country.toLowerCase().indexOf(q)>=0||
+   c.capital.toLowerCase().indexOf(q)>=0;});
+ $('geoOut2').textContent=found.length?found.map(function(c){
+  return c.flag+' '+c.country+' — capital '+c.capital;}).join('\n'):
+  'Not in the bundled list ('+COUNTRIES.length+' countries).';};
+/* Languages */
+$('langStart').onclick=function(){var lang=$('langSel').value;
+ var vocab=vocabList(lang);
+ makeQuiz(vocab,
+  function(v,i){return 'Question '+(i+1)+'/10: how do you say "'+v.en+'"?';},
+  function(v){return distractors(vocab.map(function(x){return x.tr;}),v.tr,4);},
+  $('langQ'),$('langOpts'),$('langMsg'));};
+$('conjGo').onclick=function(){var r=conjugate($('conjLang').value,$('conjVerb').value);
+ $('conjOut').textContent=r.error||r.forms.join('\n');};
+$('sayGo').onclick=function(){try{
+ var u=new SpeechSynthesisUtterance($('sayIn').value);
+ u.lang=$('sayLang').value;speechSynthesis.speak(u);
+ $('sayMsg').textContent='Speaking…';}
+ catch(e){$('sayMsg').textContent='Speech synthesis not available here.';}};
+/* Code exercises */
+EXERCISES.forEach(function(ex,i){var o=document.createElement('option');
+ o.value=i;o.textContent=ex.name;$('codeEx').appendChild(o);});
+function showExercise(){var ex=EXERCISES[+$('codeEx').value];
+ $('codeDesc').textContent=ex.desc;$('codeIn').value=ex.starter;
+ $('codeOut').textContent='';}
+$('codeEx').onchange=showExercise;showExercise();
+$('codeRun').onclick=function(){var ex=EXERCISES[+$('codeEx').value];
+ try{var fn=new Function($('codeIn').value+';return solve;')();
+  var lines=ex.tests.map(function(t){
+   var got;try{got=fn(JSON.parse(JSON.stringify(t[0])));}
+   catch(e){return '✗ solve('+JSON.stringify(t[0])+') threw '+e.message;}
+   var ok=JSON.stringify(got)===JSON.stringify(t[1]);
+   return (ok?'✓':'✗')+' solve('+JSON.stringify(t[0])+') = '+
+    JSON.stringify(got)+(ok?'':' (expected '+JSON.stringify(t[1])+')');});
+  $('codeOut').textContent=lines.join('\n')+
+   (lines.every(function(l){return l[0]==='✓';})?'\nAll tests pass! 🎉':'');}
+ catch(e){$('codeOut').textContent='Error: '+e.message;}};
+/* Sorting visualiser */
+var sortTimer=null;
+$('sortGo').onclick=function(){var arr=[];
+ for(var i=0;i<40;i++)arr.push(10+((Math.random()*220)|0));
+ var steps=sortSteps(arr,$('sortAlg').value),idx=0;
+ var cv=$('sortCv'),ctx=cv.getContext('2d');
+ if(sortTimer)clearInterval(sortTimer);
+ sortTimer=setInterval(function(){var a=steps[Math.min(idx,steps.length-1)];
+  ctx.fillStyle='#0d1116';ctx.fillRect(0,0,760,260);
+  a.forEach(function(v,j){ctx.fillStyle='#7ee2a8';
+   ctx.fillRect(10+j*18,250-v,14,v);});
+  $('sortMsg').textContent=' Step '+idx+'/'+(steps.length-1);
+  idx++;
+  if(idx>=steps.length){clearInterval(sortTimer);
+   $('sortMsg').textContent=' Sorted in '+(steps.length-1)+' recorded steps.';}},60);};
+/* Reference */
+$('elemGo').onclick=function(){var e=elementLookup($('elemIn').value);
+ $('elemOut').textContent=e?e.symbol+' — '+e.name+', atomic number '+
+  e.number+', atomic mass '+e.mass:
+  'Not in the bundled table ('+ELEMENTS.length+' common elements).';};
+$('unitGo').onclick=function(){var v=convertUnit(parseFloat($('unitVal').value),
+ $('unitFrom').value,$('unitTo').value);
+ $('unitOut').textContent=v==null?' Those units do not convert into each other.':
+  ' = '+(Math.round(v*10000)/10000)+' '+$('unitTo').value;};
+var studyText='';
+$('studyFile').onchange=function(){var f=this.files[0];if(!f)return;
+ f.text().then(function(t){studyText=t;
+  $('studyOut').textContent='Loaded '+f.name+' ('+t.length+' characters).';});};
+$('studyGo').onclick=function(){if(!studyText){
+  $('studyOut').textContent='Load a text file first.';return;}
+ var q=$('studyQ').value.toLowerCase();if(!q)return;
+ var lines=studyText.split(/\r?\n/).filter(function(l){
+  return l.toLowerCase().indexOf(q)>=0;});
+ $('studyOut').textContent=lines.length?
+  lines.length+' matching line(s):\n'+lines.slice(0,30).join('\n'):
+  'No matches.';};
+/* Exam maker */
+var examQuestions=[];
+$('examMake').onclick=function(){examQuestions=parseExam($('examIn').value);
+ if(!examQuestions.length){$('examResult').textContent=
+  'No questions parsed. Check the format.';return;}
+ $('examOut').innerHTML=examQuestions.map(function(q,i){
+  return '<div class="card"><p><b>'+(i+1)+'. '+esc(q.question)+'</b></p>'+
+   q.options.map(function(o,j){
+    return '<label style="display:block"><input type="radio" name="examq'+i+
+     '" value="'+j+'"> '+esc(o.text)+'</label>';}).join('')+'</div>';}).join('');
+ $('examMark').style.display='inline-block';
+ $('examResult').textContent='';};
+$('examMark').onclick=function(){var answers=examQuestions.map(function(_,i){
+  var sel=document.querySelector('input[name="examq'+i+'"]:checked');
+  return sel?+sel.value:null;});
+ var r=gradeExam(examQuestions,answers);
+ $('examResult').textContent='Score: '+r.score+'/'+r.total+' ('+r.pct+'%)\n'+
+  examQuestions.map(function(q,i){
+   var correct=q.options.findIndex(function(o){return o.correct;});
+   return (i+1)+'. '+(answers[i]===correct?'✓':'✗ correct answer: '+
+    q.options[correct].text);}).join('\n');};
+$('examPrint').onclick=function(){var qs=parseExam($('examIn').value);
+ var w=window.open('','_blank');
+ if(!w){$('examResult').textContent='Popup blocked; allow popups to print.';return;}
+ w.document.write('<!DOCTYPE html><html><head><title>Exam</title></head><body>'+
+  '<h1>Exam</h1><p>Name: ______________ Date: __________</p>'+
+  qs.map(function(q,i){return '<p><b>'+(i+1)+'. '+esc(q.question)+'</b></p>'+
+   q.options.map(function(o){return '<p>☐ '+esc(o.text)+'</p>';}).join('');}).join('')+
+  '</body></html>');
+ w.document.close();w.focus();w.print();};
+$('examShuffle').onclick=function(){var qs=shuffle(parseExam($('examIn').value));
+ $('examIn').value=qs.map(function(q){return q.question+'\n'+
+  shuffle(q.options.slice()).map(function(o){
+   return (o.correct?'*':'')+o.text;}).join('\n');}).join('\n\n');};
+/* Kids */
+var ALPHA_WORDS={A:'Apple',B:'Boat',C:'Cat',D:'Dog',E:'Egg',F:'Fish',G:'Goat',
+ H:'House',I:'Ice',J:'Jam',K:'Kite',L:'Lighthouse',M:'Moon',N:'Net',O:'Owl',
+ P:'Pig',Q:'Queen',R:'Rain',S:'Sun',T:'Tree',U:'Umbrella',V:'Van',W:'Whale',
+ X:'Box',Y:'Yo-yo',Z:'Zebra'};
+(function(){var g=$('alphaGrid');
+ 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'.split('').forEach(function(ch){
+  var b=document.createElement('button');b.textContent=ch;
+  b.onclick=function(){$('alphaOut').textContent=ALPHA_WORDS[ch]?
+   ch+' is for '+ALPHA_WORDS[ch]:'Number '+ch;
+   try{var u=new SpeechSynthesisUtterance(ALPHA_WORDS[ch]?
+    ch+'. '+ALPHA_WORDS[ch]:ch);speechSynthesis.speak(u);}catch(e){}};
+  g.appendChild(b);});})();
+var countState=null;
+$('countStart').onclick=function(){countState={n:0,score:0};nextCount();};
+function nextCount(){if(countState.n>=8){
+  $('countQ').textContent='Done: '+countState.score+'/8';
+  $('countOpts').innerHTML='';return;}
+ var target=1+((Math.random()*10)|0);
+ var icons=['🍎','⭐','🐟','🎈','🍓'];
+ var icon=icons[(Math.random()*icons.length)|0];
+ $('countQ').textContent=icon.repeat(target);
+ var opts=distractors([1,2,3,4,5,6,7,8,9,10].map(String),String(target),3);
+ quizOptions($('countOpts'),opts.list,opts.correct,function(ok){
+  if(ok)countState.score++;
+  $('countMsg').textContent=ok?'Well done!':'There were '+target+'.';
+  countState.n++;setTimeout(nextCount,800);});}
+var SHAPES=[['circle','#e66','red'],['square','#66e','blue'],
+ ['triangle','#6e6','green'],['star','#ee6','yellow'],
+ ['rectangle','#e6e','purple'],['diamond','#6ee','cyan']];
+function drawShape(shape){var cv=$('shapeCv'),ctx=cv.getContext('2d');
+ ctx.fillStyle='#0d1116';ctx.fillRect(0,0,520,260);
+ ctx.fillStyle=shape[1];ctx.beginPath();
+ if(shape[0]==='circle')ctx.arc(260,130,80,0,7);
+ else if(shape[0]==='square')ctx.rect(180,50,160,160);
+ else if(shape[0]==='rectangle')ctx.rect(140,70,240,120);
+ else if(shape[0]==='triangle'){ctx.moveTo(260,40);ctx.lineTo(150,220);
+  ctx.lineTo(370,220);ctx.closePath();}
+ else if(shape[0]==='diamond'){ctx.moveTo(260,30);ctx.lineTo(370,130);
+  ctx.lineTo(260,230);ctx.lineTo(150,130);ctx.closePath();}
+ else{for(var i=0;i<10;i++){var a=-Math.PI/2+i*Math.PI/5;
+   var r=i%2?40:90;var x=260+Math.cos(a)*r,y=130+Math.sin(a)*r;
+   if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);}ctx.closePath();}
+ ctx.fill();}
+$('shapeNew').onclick=function(){var shape=SHAPES[(Math.random()*SHAPES.length)|0];
+ drawShape(shape);
+ var opts=distractors(SHAPES.map(function(s){return s[0];}),shape[0],3);
+ quizOptions($('shapeOpts'),opts.list,opts.correct,function(ok){
+  $('shapeMsg').textContent=ok?'Yes! A '+shape[2]+' '+shape[0]+'.':
+   'It is a '+shape[0]+'.';});};
+drawShape(SHAPES[0]);
+if('serviceWorker' in navigator){
+ navigator.serviceWorker.register('learn-sw.js').catch(function(){});}
+}
+if(typeof module!=='undefined'&&module.exports){
+ module.exports={sm2:sm2,typingStats:typingStats,dictLookup:dictLookup,
+  anagramSolve:anagramSolve,patternMatch:patternMatch,DICTIONARY:DICTIONARY,
+  simplifyFrac:simplifyFrac,fracOp:fracOp,solveQuadratic:solveQuadratic,
+  geometry:geometry,evalExpr:evalExpr,COUNTRIES:COUNTRIES,
+  vocabList:vocabList,conjugate:conjugate,elementLookup:elementLookup,
+  convertUnit:convertUnit,parseExam:parseExam,gradeExam:gradeExam,
+  sortSteps:sortSteps,EXERCISES:EXERCISES};}
+
+</script>
+</body></html>

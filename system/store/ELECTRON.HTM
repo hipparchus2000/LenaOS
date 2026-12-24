@@ -1,0 +1,798 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Electronics</title><link rel="manifest" href="electronics.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain.on{background:#2e7d5b;color:#fff}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:90px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all;max-height:420px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+canvas{background:#000;border:1px solid #33404e;max-width:100%}.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}
+.band{display:inline-block;width:26px;height:44px;border:1px solid #33404e;margin:2px;vertical-align:middle}
+</style></head><body><main>
+<h1>Electronics</h1>
+<p class="sub">Circuit calculators, resistor codes, a logic simulator, Gerber/Excellon viewing, ham-radio tools, an audio SDR-style waterfall, and embedded hex/binary tools. All local. Where hardware is needed (programmers, SDR dongles, transceivers) this page says so plainly instead of pretending.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-calc"><h2>Circuit calculators</h2>
+<p>Engineering notation accepted: 4k7, 10u, 100n, 2M2, 0.1 etc. (k/M/G, m/u/n/p).</p>
+<h3>Ohm / power</h3>
+<label>V <input id="ov" size="8" value="5"></label>
+<label>I (A) <input id="oi" size="8" value=""></label>
+<label>R (Ω) <input id="or" size="8" value="220"></label>
+<label>P (W) <input id="op" size="8" value=""></label>
+<button class="act" id="ogo">Solve (give any two)</button><pre id="oout"></pre>
+<h3>Voltage divider</h3>
+<label>Vin <input id="dv" size="8" value="12"></label>
+<label>R1 <input id="dr1" size="8" value="10k"></label>
+<label>R2 <input id="dr2" size="8" value="3k3"></label>
+<button class="act" id="dgo">Calculate</button><pre id="dout"></pre>
+<h3>RC / RL / LC, filters</h3>
+<label>R <input id="fr" size="8" value="10k"></label>
+<label>C <input id="fc" size="8" value="100n"></label>
+<label>L <input id="fl" size="8" value="10u"></label>
+<button class="act" id="fgo">Calculate</button>
+<canvas id="fcv" width="880" height="240"></canvas><pre id="fout"></pre>
+<h3>Op-amp</h3>
+<label>Config <select id="oacfg"><option value="noninv">Non-inverting</option><option value="inv">Inverting</option><option value="diff">Differential (matched)</option></select></label>
+<label>Rf <input id="oarf" size="8" value="100k"></label>
+<label>R1 <input id="oar1" size="8" value="10k"></label>
+<label>Vin <input id="oavin" size="8" value="0.5"></label>
+<button class="act" id="oago">Calculate</button><pre id="oaout"></pre>
+<h3>LED resistor, 555 timer, parallel/series</h3>
+<label>Supply V <input id="ledv" size="6" value="5"></label>
+<label>LED Vf <input id="ledvf" size="6" value="2.0"></label>
+<label>Current mA <input id="ledi" size="6" value="10"></label>
+<button class="plain" id="ledgo">LED resistor</button>
+<label>555 R1 <input id="t555r1" size="7" value="10k"></label>
+<label>R2 <input id="t555r2" size="7" value="10k"></label>
+<label>C <input id="t555c" size="7" value="10u"></label>
+<button class="plain" id="t555go">555 astable</button><pre id="miscout"></pre>
+<label>Values (comma list) <input id="psvals" size="30" value="10k, 10k, 4k7"></label>
+<button class="plain" id="psgo">Series + parallel</button><pre id="psout"></pre>
+<h3>Resistor colour codes</h3>
+<label>Bands <select id="rcn"><option>4</option><option>5</option><option>6</option></select></label>
+<span id="rcsel"></span>
+<button class="act" id="rcgo">Decode</button>
+<div id="rcbands"></div><pre id="rcout"></pre>
+<label>Value → bands <input id="rcval" size="10" value="4k7"></label>
+<button class="plain" id="rcenc">Encode (4-band)</button><pre id="rcencout"></pre>
+<h3>SMD codes &amp; capacitor codes</h3>
+<label>Code <input id="smd" size="8" value="472"></label>
+<button class="plain" id="smdgo">Decode SMD resistor</button>
+<label>Cap code <input id="capcode" size="8" value="104"></label>
+<button class="plain" id="capgo">Decode capacitor</button><pre id="codeout"></pre>
+</section>
+
+<section id="tab-logic"><h2>Logic simulator</h2>
+<p>Build a combinational circuit from gates: pick a gate, wire its inputs to A–D or to earlier gate outputs (G1, G2…), then see the full truth table. This is a logic-level simulator (glogic/tkgate territory), not SPICE.</p>
+<label>Gate <select id="lgate"><option>AND</option><option>OR</option><option>NOT</option><option>NAND</option><option>NOR</option><option>XOR</option><option>XNOR</option></select></label>
+<label>Input 1 <select id="lin1"></select></label>
+<label>Input 2 <select id="lin2"></select></label>
+<button class="act" id="ladd">Add gate</button>
+<button class="plain" id="lclear">Clear</button>
+<button class="plain" id="ldemo">Demo: full adder sum/carry</button>
+<pre id="lout">No gates yet.</pre>
+<div id="ltable"></div>
+<h3>Boolean expression</h3>
+<label>Expression <input id="lexpr" size="34" value="(A &amp; B) | (!A &amp; C)"></label>
+<button class="act" id="lexprgo">Truth table</button>
+<p class="small">Operators: &amp; AND, | OR, ! NOT, ^ XOR, parentheses. Variables A–H.</p>
+<div id="lexprout"></div>
+<h3>Number bases &amp; bitwise</h3>
+<label>Value <input id="nbval" size="16" value="0xDEAD"></label>
+<button class="plain" id="nbgo">Convert</button><pre id="nbout"></pre>
+</section>
+
+<section id="tab-pcb"><h2>PCB — Gerber &amp; Excellon viewer-lite</h2>
+<p>Parses RS-274X Gerber (apertures, D01 draws, D02 moves, D03 flashes, regions G36/G37, common aperture macros are drawn as circles and flagged) and Excellon drill files, renders to canvas, reports bounds and feature counts. A viewer, not an EDA suite: no editing, no DRC, no netlist.</p>
+<input type="file" id="gfile" accept=".gbr,.ger,.gtl,.gbl,.gts,.gbs,.gto,.gbo,.drl,.xln,.txt">
+<button class="act" id="gdemo">Demo Gerber</button>
+<label>Colour <input type="color" id="gcol" value="#2e7d5b"></label><br>
+<canvas id="gcv" width="880" height="560" style="background:#0d1116"></canvas>
+<pre id="gout">No file loaded.</pre>
+<h3>Trace width / current (IPC-2221 approx.)</h3>
+<label>Current A <input id="twi" size="6" value="2"></label>
+<label>Copper oz <input id="twcu" size="6" value="1"></label>
+<label>Temp rise °C <input id="twdt" size="6" value="10"></label>
+<button class="plain" id="twgo">Calculate</button><pre id="twout"></pre>
+</section>
+
+<section id="tab-radio"><h2>Ham radio</h2>
+<h3>Band plan (UK / IARU Region 1, summary)</h3>
+<div id="bands"></div>
+<h3>Antenna &amp; RF calculators</h3>
+<label>Frequency MHz <input id="afreq" size="9" value="14.1"></label>
+<button class="act" id="ago">Dipole / vertical / wavelength</button><pre id="aout"></pre>
+<label>Power W <input id="rfp" size="7" value="100"></label>
+<label>Feedline loss dB <input id="rfloss" size="7" value="1.5"></label>
+<label>Antenna gain dBi <input id="rfgain" size="7" value="2.15"></label>
+<button class="plain" id="rfgo">EIRP / dBm</button><pre id="rfout"></pre>
+<label>Grid locator <input id="grid" size="9" value="IO72"></label>
+<button class="plain" id="gridgo">Locator → lat/lon</button>
+<label>Lat <input id="glat" size="9" value="52.41"></label>
+<label>Lon <input id="glon" size="9" value="-4.09"></label>
+<button class="plain" id="gridgo2">Lat/lon → locator</button><pre id="gridout"></pre>
+<h3>Morse trainer (beyond the store Morse app: Koch-style drills)</h3>
+<label>Speed WPM <input id="mwpm" size="4" value="18"></label>
+<label>Characters <input id="mchars" size="16" value="KMRSUAPTLOWI"></label>
+<button class="act" id="mplay">Play 5 groups of 5</button>
+<label>Copy <input id="mcopy" size="30"></label>
+<button class="plain" id="mcheck">Check copy</button><pre id="mout"></pre>
+<h3>QSO log (local)</h3>
+<label>Call <input id="qcall" size="10"></label>
+<label>Band <input id="qband" size="7" value="20m"></label>
+<label>Mode <input id="qmode" size="7" value="SSB"></label>
+<label>RST sent <input id="qrsts" size="5" value="59"></label>
+<label>RST rcvd <input id="qrstr" size="5" value="59"></label>
+<button class="act" id="qadd">Log QSO (UTC now)</button>
+<button class="plain" id="qadif">Export ADIF</button>
+<pre id="qout"></pre>
+<h3>Digital modes note</h3>
+<p class="small">FT8/JS8/PSK decoding (wsjtx, fldigi) needs a real DSP chain and precise timing; this page does not fake it. The SDR tab gives you an audio waterfall/spectrum you can point at a receiver's audio output, which is the honest browser-sized piece.</p>
+</section>
+
+<section id="tab-sdr"><h2>SDR-style spectrum &amp; waterfall (audio)</h2>
+<p>Microphone/line-in FFT spectrum and scrolling waterfall — feed it receiver audio, or whistle. A browser cannot talk to an RTL-SDR/Airspy dongle without WebUSB drivers per device, so this is audio-frequency analysis, not RF reception. Also a tone generator and a frequency counter for the loudest peak.</p>
+<button class="act" id="sdrgo">Start microphone</button>
+<button class="plain" id="sdrstop">Stop</button>
+<label>Tone Hz <input id="tonehz" size="8" value="700"></label>
+<button class="plain" id="tonego">Play tone 2s</button><br>
+<canvas id="sdrcv" width="880" height="180"></canvas><br>
+<canvas id="wfcv" width="880" height="300"></canvas>
+<pre id="sdrout"></pre>
+</section>
+
+<section id="tab-embedded"><h2>Embedded — hex/bin, disassembly-lite, serial</h2>
+<h3>Intel HEX / binary converter</h3>
+<input type="file" id="hexfile" accept=".hex,.bin,.ihx">
+<textarea id="hexin" placeholder=":10010000214601360121470136007EFE09D2190140&#10;:00000001FF"></textarea><br>
+<button class="act" id="hexparse">Parse Intel HEX</button>
+<button class="plain" id="hexdlbin">Download .bin</button>
+<button class="plain" id="hexdlhex">Re-emit .hex</button>
+<pre id="hexout"></pre>
+<h3>Disassembly-lite (6502 / Z80 / AVR subset)</h3>
+<label>CPU <select id="dcpu"><option value="6502">6502</option><option value="z80">Z80</option><option value="avr">AVR</option></select></label>
+<label>Hex bytes <input id="dbytes" size="44" value="A9 01 8D 00 02 4C 00 06"></label>
+<button class="act" id="dgo">Disassemble</button><pre id="dout"></pre>
+<h3>CRC / checksum</h3>
+<label>Text <input id="crctext" size="30" value="123456789"></label>
+<button class="plain" id="crcgo">CRC16/32, sums</button><pre id="crcout"></pre>
+<h3>Serial / USB</h3>
+<p>WebSerial is used only if your browser exposes it (Chromium, secure context, you pick the port). Nothing is sent without you typing it.</p>
+<button class="act" id="sergo">Connect serial port</button>
+<label>Baud <input id="serbaud" size="8" value="115200"></label>
+<label>Send <input id="sersend" size="24"></label>
+<button class="plain" id="sersendbtn">Send line</button>
+<button class="plain" id="serstop">Disconnect</button>
+<pre id="serout"></pre>
+<p class="small">Microcontroller programmers (avrdude, esptool, stm32flash, flashrom), FPGA toolchains (yosys/nextpnr), HDL simulators (ghdl/iverilog) and CNC control need native hardware access and large toolchains — not honestly doable in one page. This tab covers the file formats and inspection side.</p>
+</section>
+
+<section id="tab-about"><h2>Coverage — what Electronics does and does not do</h2>
+<p>Debian area: Electronics, embedded &amp; radio — 168 families, 20 functions.</p>
+<table>
+<tr><th>Debian function</th><th>In Electronics</th></tr>
+<tr><td>EDA/circuit design tool (24)</td><td>Gerber/Excellon viewer, trace-width calc, circuit calculators. No schematic/PCB editing, autorouting or DRC (KiCad, horizon-eda, lepton-eda).</td></tr>
+<tr><td>Embedded development tool (23)</td><td>Intel HEX/bin conversion, CRCs, disassembly-lite, WebSerial terminal. No compilers/debuggers (sdcc, arduino, mspdebug) or instrument control (lxi-tools).</td></tr>
+<tr><td>Hardware device control tool (20)</td><td>WebSerial only, guarded. No GPIO, USB-relay, lighting or home-automation control from a page.</td></tr>
+<tr><td>Microcontroller programmer (16)</td><td>No: flashing needs USB/serial protocols per chip and bootloader timing (avrdude, esptool, dfu-programmer). Files can be inspected/converted here first.</td></tr>
+<tr><td>Digital voice/data mode tool (11)</td><td>No FT8/PSK/RTTY decode or AX.25 packet — real DSP stacks (wsjtx, fldigi, direwolf). Morse training and audio waterfall only.</td></tr>
+<tr><td>CPU/microcontroller simulator (9)</td><td>Logic-gate simulator and disassembly-lite only. No cycle-accurate MCU simulation (simavr, gpsim, spim); see Retro for 6502/CHIP-8.</td></tr>
+<tr><td>Firmware flashing tool (8)</td><td>No flashing. HEX/bin inspection and conversion only.</td></tr>
+<tr><td>Software-defined radio tool (8)</td><td>No dongle drivers (gnuradio, soapysdr, uhd). Audio-frequency spectrum/waterfall from mic/line-in.</td></tr>
+<tr><td>Circuit simulator (7)</td><td>Analytic calculators (RC/RL/LC response plotted, op-amp gain, divider) and logic truth tables. No SPICE nodal analysis (ngspice, gnucap).</td></tr>
+<tr><td>FPGA development tool (6)</td><td>No synthesis/place-and-route (yosys, nextpnr, arachne-pnr) — far beyond a single page.</td></tr>
+<tr><td>Satellite/AIS/aircraft tracking tool (6)</td><td>Grid locator conversion only. No orbit propagation, AIS or ADS-B decode (gpredict, readsb, satdump).</td></tr>
+<tr><td>Signal/waveform analysis tool (6)</td><td>Audio FFT spectrum/waterfall, peak frequency. No logic-analyser capture (pulseview/sigrok), VNA (nanovna-saver) or 433 MHz decode (rtl-433).</td></tr>
+<tr><td>Antenna/RF propagation analysis tool (4)</td><td>Dipole/vertical dimensions, wavelength, EIRP/dBm. No NEC modelling or propagation prediction (xnec2c, voacapl, splat).</td></tr>
+<tr><td>HDL compiler/simulator (4)</td><td>No (ghdl, iverilog, verilator). Logic truth tables are the small honest subset.</td></tr>
+<tr><td>Ham radio logbook/DX tool (3)</td><td>Yes, lite: local QSO log with ADIF export. No DX cluster, awards or LoTW signing (cqrlog, trustedqsl).</td></tr>
+<tr><td>Radio configuration/programming tool (3)</td><td>No codeplug programming (chirp, qdmr) — needs per-radio serial protocols.</td></tr>
+<tr><td>Software-defined radio receiver (3)</td><td>Audio waterfall only; no RF tuning/demodulation (gqrx, cubicsdr, dablin).</td></tr>
+<tr><td>Transceiver control tool (3)</td><td>No CAT control (grig, wfview). WebSerial terminal could talk to a rig manually if you know its protocol.</td></tr>
+<tr><td>CNC/machine control tool (2)</td><td>No machine control — safety and realtime step generation are not browser jobs (bcnc, linuxcnc).</td></tr>
+<tr><td>Radio transmitter/broadcast encoder tool (2)</td><td>No transmission of any kind. Tone generator for testing only.</td></tr>
+</table>
+</section>
+</main>
+<script>
+'use strict';
+function $(id){return document.getElementById(id);}
+function download(name,data,type){var blob=(data instanceof Blob)?data:new Blob([data],{type:type||'application/octet-stream'});var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+function parseEng(s){if(s===null||s===undefined||s==='')return NaN;
+ s=String(s).trim().replace(/Ω|ohm/gi,'');
+ var m=/^(-?[\d.]+)\s*([kKmMgGuUnNpP])?\s*(\d+)?$/.exec(s);
+ if(!m)return parseFloat(s);
+ var mult={k:1e3,K:1e3,M:1e6,G:1e9,m:1e-3,u:1e-6,U:1e-6,n:1e-9,p:1e-12}[m[2]]||1;
+ if(m[3]!==undefined&&m[2])return (parseFloat(m[1])+parseFloat('0.'+m[3]))*mult;
+ return parseFloat(m[1])*mult;}
+function fmtEng(v,unit){if(!isFinite(v))return '?';
+ var units=[[1e12,'T'],[1e9,'G'],[1e6,'M'],[1e3,'k'],[1,''],[1e-3,'m'],[1e-6,'µ'],[1e-9,'n'],[1e-12,'p']];
+ var a=Math.abs(v);if(a===0)return '0 '+(unit||'');
+ for(var i=0;i<units.length;i++)if(a>=units[i][0])
+  return (v/units[i][0]).toPrecision(4).replace(/\.?0+$/,'')+' '+units[i][1]+(unit||'');
+ return v.toExponential(3)+' '+(unit||'');}
+function ohmSolve(o){var V=o.V,I=o.I,R=o.R,P=o.P;
+ if(isFinite(V)&&isFinite(R)){I=V/R;P=V*I;}
+ else if(isFinite(V)&&isFinite(I)){R=V/I;P=V*I;}
+ else if(isFinite(I)&&isFinite(R)){V=I*R;P=V*I;}
+ else if(isFinite(V)&&isFinite(P)){I=P/V;R=V/I;}
+ else if(isFinite(I)&&isFinite(P)){V=P/I;R=V/I;}
+ else if(isFinite(R)&&isFinite(P)){I=Math.sqrt(P/R);V=I*R;}
+ else return null;
+ return {V:V,I:I,R:R,P:P};}
+function divider(vin,r1,r2){var vout=vin*r2/(r1+r2),i=vin/(r1+r2);
+ return {vout:vout,i:i,p1:i*i*r1,p2:i*i*r2};}
+function rcInfo(r,c,l){var out={};
+ if(isFinite(r)&&isFinite(c)&&c>0){out.fcRC=1/(2*Math.PI*r*c);out.tau=r*c;}
+ if(isFinite(l)&&isFinite(c)&&l>0&&c>0){out.fLC=1/(2*Math.PI*Math.sqrt(l*c));
+  out.zLC=Math.sqrt(l/c);}
+ if(isFinite(r)&&isFinite(l)&&r>0)out.fcRL=r/(2*Math.PI*l);
+ return out;}
+function opamp(cfg,rf,r1,vin){
+ if(cfg==='noninv')return {gain:1+rf/r1,vout:vin*(1+rf/r1)};
+ if(cfg==='inv')return {gain:-rf/r1,vout:-vin*rf/r1};
+ return {gain:rf/r1,vout:vin*rf/r1};}
+function ledResistor(vs,vf,ma){var r=(vs-vf)/(ma/1000);
+ return {r:r,p:(vs-vf)*ma/1000};}
+function timer555(r1,r2,c){var f=1.44/((r1+2*r2)*c);
+ return {f:f,period:1/f,thigh:0.693*(r1+r2)*c,tlow:0.693*r2*c,
+  duty:(r1+r2)/(r1+2*r2)};}
+function seriesParallel(vals){var s=vals.reduce(function(a,b){return a+b;},0);
+ var p=1/vals.reduce(function(a,b){return a+1/b;},0);return {series:s,parallel:p};}
+var BAND_COLOURS=['black','brown','red','orange','yellow','green','blue','violet','grey','white'];
+var BAND_HEX={black:'#000',brown:'#7b3f00',red:'#c00',orange:'#f80',yellow:'#fd0',green:'#0a0',
+ blue:'#00c',violet:'#90c',grey:'#888',white:'#fff',gold:'#c9a227',silver:'#c0c0c0'};
+var TOL={brown:1,red:2,green:0.5,blue:0.25,violet:0.1,grey:0.05,gold:5,silver:10};
+function resistorDecode(bands){ /* array of colour names */
+ var n=bands.length,digits=n>=5?3:2,val=0;
+ for(var i=0;i<digits;i++){var d=BAND_COLOURS.indexOf(bands[i]);
+  if(d<0)return null;val=val*10+d;}
+ var multColour=bands[digits],mult;
+ if(multColour==='gold')mult=0.1;else if(multColour==='silver')mult=0.01;
+ else mult=Math.pow(10,BAND_COLOURS.indexOf(multColour));
+ var tol=TOL[bands[digits+1]]||20;
+ var out={ohms:val*mult,tolerance:tol};
+ if(n===6)out.tempco=bands[5];
+ return out;}
+function resistorEncode(ohms){
+ var exp=Math.floor(Math.log10(ohms))-1;if(exp<-2)exp=-2;
+ var sig=Math.round(ohms/Math.pow(10,exp));
+ if(sig>=100){sig=Math.round(sig/10);exp++;}
+ var d1=Math.floor(sig/10),d2=sig%10;
+ var mult=exp===-1?'gold':exp===-2?'silver':BAND_COLOURS[exp];
+ return [BAND_COLOURS[d1],BAND_COLOURS[d2],mult,'gold'];}
+function smdDecode(code){code=String(code).trim().toUpperCase();
+ if(/^\d{3}$/.test(code))return (+code.slice(0,2))*Math.pow(10,+code[2]);
+ if(/^\d{4}$/.test(code))return (+code.slice(0,3))*Math.pow(10,+code[3]);
+ var m=/^(\d+)R(\d*)$/.exec(code);if(m)return parseFloat(m[1]+'.'+(m[2]||'0'));
+ m=/^R(\d+)$/.exec(code);if(m)return parseFloat('0.'+m[1]);
+ var eia={'01':100,'02':102,'03':105};return null;}
+function capDecode(code){code=String(code).trim();
+ if(/^\d{3}$/.test(code))return (+code.slice(0,2))*Math.pow(10,+code[2])*1e-12;
+ return NaN;}
+/* logic */
+var GATES={AND:function(a,b){return a&b;},OR:function(a,b){return a|b;},
+ NOT:function(a){return a?0:1;},NAND:function(a,b){return (a&b)?0:1;},
+ NOR:function(a,b){return (a|b)?0:1;},XOR:function(a,b){return a^b;},
+ XNOR:function(a,b){return (a^b)?0:1;}};
+function evalCircuit(gates,inputs){ /* gates:[{type,in1,in2}] names A-D or G1.. */
+ var vals={};Object.keys(inputs).forEach(function(k){vals[k]=inputs[k]?1:0;});
+ gates.forEach(function(g,i){
+  vals['G'+(i+1)]=GATES[g.type](vals[g.in1]||0,vals[g.in2]||0);});
+ return vals;}
+function truthTable(gates){
+ var vars=['A','B','C','D'],rows=[];
+ for(var n=0;n<16;n++){var inp={};
+  vars.forEach(function(v,i){inp[v]=(n>>(3-i))&1;});
+  var vals=evalCircuit(gates,inp);
+  rows.push({inputs:inp,outputs:gates.map(function(g,i){return vals['G'+(i+1)];})});}
+ return rows;}
+function evalExpr(expr,vars){
+ var tokens=expr.match(/[A-H]|[&|^!()]/g)||[],pos=0;
+ function peek(){return tokens[pos];}
+ function parseOr(){var v=parseXor();while(peek()==='|'){pos++;v=v|parseXor();}return v;}
+ function parseXor(){var v=parseAnd();while(peek()==='^'){pos++;v=v^parseAnd();}return v;}
+ function parseAnd(){var v=parseUnary();while(peek()==='&'){pos++;v=v&parseUnary();}return v;}
+ function parseUnary(){if(peek()==='!'){pos++;return parseUnary()?0:1;}
+  if(peek()==='('){pos++;var v=parseOr();if(peek()===')')pos++;return v;}
+  var t=tokens[pos++];return vars[t]?1:0;}
+ var r=parseOr();
+ if(pos!==tokens.length)throw new Error('trailing tokens in expression');
+ return r;}
+function exprTruth(expr){
+ var vars=Array.from(new Set(expr.match(/[A-H]/g)||[])).sort(),rows=[];
+ for(var n=0;n<(1<<vars.length);n++){var inp={};
+  vars.forEach(function(v,i){inp[v]=(n>>(vars.length-1-i))&1;});
+  rows.push({inputs:inp,out:evalExpr(expr,inp)});}
+ return {vars:vars,rows:rows};}
+/* Gerber */
+function parseGerber(text){
+ var apertures={},cur=null,x=0,y=0,draws=[],flashes=[],region=false,regionPts=[];
+ var intDigits=4,decDigits=6,unit='mm',macro=false;
+ function coord(s){var neg=s[0]==='-';var v=parseInt(s,10);
+  return v/Math.pow(10,decDigits);}
+ var blocks=text.replace(/\r/g,'').split('*');
+ blocks.forEach(function(raw){var b=raw.trim();if(!b)return;
+  if(b[0]==='%'){ /* parameter block */
+   var m;
+   if((m=/FS[LT][AI]X(\d)(\d)Y(\d)(\d)/.exec(b))){intDigits=+m[1];decDigits=+m[2];}
+   if(/MOIN/.test(b))unit='inch';if(/MOMM/.test(b))unit='mm';
+   if((m=/ADD(\d+)([A-Za-z][^,]*),?([-\d.X]*)/.exec(b))){
+    var params=m[3]?m[3].split('X').map(Number):[];
+    apertures[+m[1]]={shape:m[2],params:params};
+    if(['C','R','O'].indexOf(m[2])<0)macro=true;}
+   return;}
+  var m2;
+  if((m2=/G54D(\d+)/.exec(b))||(m2=/^D(\d+)$/.exec(b))){
+   if(+m2[1]>=10){cur=+m2[1];return;}}
+  if(/G36/.test(b)){region=true;regionPts=[];}
+  if(/G37/.test(b)){region=false;
+   if(regionPts.length>2)draws.push({type:'region',pts:regionPts.slice()});regionPts=[];}
+  var xm=/X(-?\d+)/.exec(b),ym=/Y(-?\d+)/.exec(b),dm=/D0([123])/.exec(b);
+  if(xm||ym){var nx=xm?coord(xm[1]):x,ny=ym?coord(ym[1]):y;
+   var op=dm?+dm[1]:1;
+   if(region){regionPts.push([nx,ny]);}
+   else if(op===1)draws.push({type:'line',x1:x,y1:y,x2:nx,y2:ny,ap:cur});
+   else if(op===3)flashes.push({x:nx,y:ny,ap:cur});
+   x=nx;y=ny;}
+  else if(dm&&+dm[1]===3)flashes.push({x:x,y:y,ap:cur});});
+ var pts=[];
+ draws.forEach(function(d){if(d.type==='line'){pts.push([d.x1,d.y1],[d.x2,d.y2]);}
+  else d.pts.forEach(function(p){pts.push(p);});});
+ flashes.forEach(function(f){pts.push([f.x,f.y]);});
+ var bounds=null;
+ if(pts.length){bounds={minX:Math.min.apply(null,pts.map(function(p){return p[0];})),
+  maxX:Math.max.apply(null,pts.map(function(p){return p[0];})),
+  minY:Math.min.apply(null,pts.map(function(p){return p[1];})),
+  maxY:Math.max.apply(null,pts.map(function(p){return p[1];}))};}
+ return {apertures:apertures,draws:draws,flashes:flashes,unit:unit,
+  bounds:bounds,hasMacro:macro};}
+function parseExcellon(text){
+ var holes=[],tool=null,tools={},metric=/METRIC/.test(text);
+ text.split('\n').forEach(function(line){line=line.trim();
+  var m=/^T(\d+)C([\d.]+)/.exec(line);
+  if(m){tools[+m[1]]=+m[2];return;}
+  m=/^T(\d+)$/.exec(line);if(m){tool=+m[1];return;}
+  m=/X(-?[\d.]+)Y(-?[\d.]+)/.exec(line);
+  if(m)holes.push({x:+m[1],y:+m[2],tool:tool,dia:tools[tool]||null});});
+ return {holes:holes,tools:tools,metric:metric};}
+function traceWidth(amps,copperOz,dt,internal){
+ var k=internal?0.024:0.048,area=Math.pow(amps/(k*Math.pow(dt,0.44)),1/0.725);
+ var thickMil=copperOz*1.378,widthMil=area/thickMil;
+ return {widthMil:widthMil,widthMm:widthMil*0.0254,areaMil2:area};}
+/* radio */
+var BANDS=[['160m','1.810–2.000 MHz'],['80m','3.500–4.000 MHz'],['60m','5.258–5.406 MHz (UK channels)'],
+ ['40m','7.000–7.200 MHz'],['30m','10.100–10.150 MHz'],['20m','14.000–14.350 MHz'],
+ ['17m','18.068–18.168 MHz'],['15m','21.000–21.450 MHz'],['12m','24.890–24.990 MHz'],
+ ['10m','28.000–29.700 MHz'],['6m','50–52 MHz'],['4m','70.0–70.5 MHz'],
+ ['2m','144–146 MHz'],['70cm','430–440 MHz'],['23cm','1240–1325 MHz']];
+function antenna(freqMHz){var lambda=299.792458/freqMHz;
+ return {lambda:lambda,dipole:lambda*0.95/2,quarter:lambda*0.95/4,
+  eachLeg:lambda*0.95/4};}
+function locatorToLatLon(loc){loc=loc.toUpperCase();
+ if(!/^[A-R]{2}\d\d([A-X]{2})?$/.test(loc))return null;
+ var lon=(loc.charCodeAt(0)-65)*20-180+(+loc[2])*2;
+ var lat=(loc.charCodeAt(1)-65)*10-90+(+loc[3]);
+ if(loc.length>=6){lon+=(loc.charCodeAt(4)-65)*(2/24)+1/24;
+  lat+=(loc.charCodeAt(5)-65)*(1/24)+0.5/24;}
+ else{lon+=1;lat+=0.5;}
+ return {lat:lat,lon:lon};}
+function latLonToLocator(lat,lon){
+ var lo=lon+180,la=lat+90;
+ return String.fromCharCode(65+Math.floor(lo/20))+String.fromCharCode(65+Math.floor(la/10))+
+  Math.floor((lo%20)/2)+Math.floor(la%10)+
+  String.fromCharCode(65+Math.floor((lo%2)*12))+String.fromCharCode(65+Math.floor((la%1)*24));}
+var MORSE={A:'.-',B:'-...',C:'-.-.',D:'-..',E:'.',F:'..-.',G:'--.',H:'....',I:'..',
+ J:'.---',K:'-.-',L:'.-..',M:'--',N:'-.',O:'---',P:'.--.',Q:'--.-',R:'.-.',S:'...',
+ T:'-',U:'..-',V:'...-',W:'.--',X:'-..-',Y:'-.--',Z:'--..',
+ '1':'.----','2':'..---','3':'...--','4':'....-','5':'.....','6':'-....','7':'--...',
+ '8':'---..','9':'----.','0':'-----'};
+function adif(qsos){return 'ADIF export from Electronics\n<ADIF_VER:5>3.1.0\n<EOH>\n'+
+ qsos.map(function(q){function f(n,v){return '<'+n+':'+String(v).length+'>'+v;}
+  return f('CALL',q.call)+' '+f('QSO_DATE',q.date)+' '+f('TIME_ON',q.time)+' '+
+   f('BAND',q.band)+' '+f('MODE',q.mode)+' '+f('RST_SENT',q.rsts)+' '+
+   f('RST_RCVD',q.rstr)+' <EOR>';}).join('\n')+'\n';}
+/* embedded */
+function parseIntelHex(text){
+ var data={},min=Infinity,max=-Infinity,base=0,errors=[];
+ text.split('\n').forEach(function(line,ln){line=line.trim();
+  if(!line)return;
+  if(line[0]!==':'){errors.push('line '+(ln+1)+': no colon');return;}
+  var bytes=[];for(var i=1;i+1<line.length;i+=2)bytes.push(parseInt(line.substr(i,2),16));
+  var count=bytes[0],addr=(bytes[1]<<8)|bytes[2],type=bytes[3];
+  var sum=bytes.reduce(function(a,b){return a+b;},0)&0xFF;
+  if(sum!==0)errors.push('line '+(ln+1)+': checksum error');
+  if(type===0){for(var j=0;j<count;j++){var a=base+addr+j;
+    data[a]=bytes[4+j];min=Math.min(min,a);max=Math.max(max,a);}}
+  else if(type===4)base=((bytes[4]<<8)|bytes[5])<<16;
+  else if(type===2)base=((bytes[4]<<8)|bytes[5])<<4;});
+ if(max<0)return {data:new Uint8Array(0),base:0,errors:errors};
+ var out=new Uint8Array(max-min+1).fill(0xFF);
+ Object.keys(data).forEach(function(a){out[a-min]=data[a];});
+ return {data:out,base:min,errors:errors};}
+function toIntelHex(data,base){
+ var lines=[];
+ for(var o=0;o<data.length;o+=16){var chunk=data.slice(o,o+16);
+  var addr=(base+o)&0xFFFF;
+  if(((base+o)>>16)!==((base)>>16)&&o===0){}
+  var rec=[chunk.length,(addr>>8)&255,addr&255,0].concat(Array.from(chunk));
+  var sum=rec.reduce(function(a,b){return a+b;},0);
+  rec.push((-sum)&0xFF);
+  lines.push(':'+rec.map(function(v){return v.toString(16).toUpperCase().padStart(2,'0');}).join(''));}
+ lines.push(':00000001FF');return lines.join('\n')+'\n';}
+function crc16(bytes){var crc=0xFFFF;
+ bytes.forEach(function(b){crc^=b<<8;
+  for(var i=0;i<8;i++)crc=(crc&0x8000)?((crc<<1)^0x1021):(crc<<1);crc&=0xFFFF;});
+ return crc;}
+function crc32(bytes){var crc=0xFFFFFFFF;
+ bytes.forEach(function(b){crc^=b;
+  for(var i=0;i<8;i++)crc=(crc&1)?((crc>>>1)^0xEDB88320):(crc>>>1);});
+ return (crc^0xFFFFFFFF)>>>0;}
+var OPS6502={0xA9:['LDA #',2],0xA5:['LDA zp',2],0xAD:['LDA abs',3],0x85:['STA zp',2],
+ 0x8D:['STA abs',3],0x4C:['JMP',3],0x20:['JSR',3],0x60:['RTS',1],0xEA:['NOP',1],
+ 0xE8:['INX',1],0xC8:['INY',1],0xCA:['DEX',1],0x88:['DEY',1],0x69:['ADC #',2],
+ 0xE9:['SBC #',2],0xC9:['CMP #',2],0xD0:['BNE',2],0xF0:['BEQ',2],0x10:['BPL',2],
+ 0x30:['BMI',2],0xA2:['LDX #',2],0xA0:['LDY #',2],0x8E:['STX abs',3],0x8C:['STY abs',3],
+ 0xAA:['TAX',1],0xA8:['TAY',1],0x8A:['TXA',1],0x98:['TYA',1],0x48:['PHA',1],0x68:['PLA',1]};
+var OPSZ80={0x00:['NOP',1],0x3E:['LD A,',2],0x06:['LD B,',2],0x0E:['LD C,',2],
+ 0xC3:['JP',3],0xCD:['CALL',3],0xC9:['RET',1],0x18:['JR',2],0x20:['JR NZ,',2],
+ 0x28:['JR Z,',2],0x3C:['INC A',1],0x3D:['DEC A',1],0xAF:['XOR A',1],0x76:['HALT',1],
+ 0x21:['LD HL,',3],0x32:['LD (nn),A',3],0x3A:['LD A,(nn)',3],0xF3:['DI',1],0xFB:['EI',1]};
+function disassemble(cpu,bytes){
+ var table=cpu==='z80'?OPSZ80:OPS6502,lines=[],pc=0;
+ if(cpu==='avr'){for(var i=0;i+1<bytes.length;i+=2){
+   var w=bytes[i]|(bytes[i+1]<<8);
+   var name='DW 0x'+w.toString(16).toUpperCase().padStart(4,'0');
+   if(w===0x0000)name='NOP';
+   else if((w&0xF000)===0xE000)name='LDI r'+(16+((w>>4)&0xF))+', 0x'+(((w>>4)&0xF0)|(w&0xF)).toString(16).toUpperCase();
+   else if((w&0xFE0F)===0x940C||(w&0xFE0E)===0x940C)name='JMP/CALL (32-bit)';
+   else if((w&0xFF00)===0x9600)name='ADIW';
+   else if(w===0x9508)name='RET';
+   else if((w&0xF800)===0xC000)name='RJMP '+(w&0x7FF);
+   else if((w&0xF800)===0xD000)name='RCALL '+(w&0x7FF);
+   lines.push((i).toString(16).padStart(4,'0')+': '+name);}
+  return lines;}
+ while(pc<bytes.length){var op=bytes[pc],info=table[op];
+  var hexs=Array.from(bytes.slice(pc,pc+(info?info[1]:1)))
+   .map(function(v){return v.toString(16).toUpperCase().padStart(2,'0');}).join(' ');
+  if(!info){lines.push(pc.toString(16).padStart(4,'0')+': '+hexs+'  DB (unknown opcode)');pc++;}
+  else{var operand='';
+   if(info[1]===2)operand='$'+bytes[pc+1].toString(16).toUpperCase().padStart(2,'0');
+   if(info[1]===3){var addr=cpu==='z80'?(bytes[pc+1]|(bytes[pc+2]<<8)):
+     (bytes[pc+1]|(bytes[pc+2]<<8));
+    operand='$'+addr.toString(16).toUpperCase().padStart(4,'0');}
+   lines.push(pc.toString(16).padStart(4,'0')+': '+hexs.padEnd(9)+' '+info[0]+(operand?' '+operand:''));
+   pc+=info[1];}}
+ return lines;}
+if(typeof document!=='undefined'){
+var TABS=[['calc','Calculators'],['logic','Logic'],['pcb','PCB / Gerber'],['radio','Ham radio'],['sdr','SDR waterfall'],['embedded','Embedded'],['about','Coverage']];
+var nav=$('tabs');
+TABS.forEach(function(t,i){var b=document.createElement('button');b.textContent=t[1];if(!i)b.className='on';
+ b.onclick=function(){nav.querySelectorAll('button').forEach(function(x){x.classList.remove('on');});b.classList.add('on');
+  document.querySelectorAll('section').forEach(function(s){s.classList.remove('on');});
+  $('tab-'+t[0]).classList.add('on');};nav.appendChild(b);});
+$('tab-calc').classList.add('on');
+$('ogo').onclick=function(){var r=ohmSolve({V:parseEng($('ov').value),I:parseEng($('oi').value),
+  R:parseEng($('or').value),P:parseEng($('op').value)});
+ $('oout').textContent=r?('V = '+fmtEng(r.V,'V')+'\nI = '+fmtEng(r.I,'A')+
+  '\nR = '+fmtEng(r.R,'Ω')+'\nP = '+fmtEng(r.P,'W')):'Give any two values.';};
+$('dgo').onclick=function(){var r=divider(parseEng($('dv').value),parseEng($('dr1').value),parseEng($('dr2').value));
+ $('dout').textContent='Vout = '+r.vout.toFixed(4)+' V\ncurrent '+fmtEng(r.i,'A')+
+  '\nP in R1 '+fmtEng(r.p1,'W')+', R2 '+fmtEng(r.p2,'W');};
+$('fgo').onclick=function(){var R=parseEng($('fr').value),C=parseEng($('fc').value),L=parseEng($('fl').value);
+ var info=rcInfo(R,C,L),lines=[];
+ if(info.fcRC)lines.push('RC low-pass/high-pass -3dB: '+fmtEng(info.fcRC,'Hz')+', tau = '+fmtEng(info.tau,'s'));
+ if(info.fcRL)lines.push('RL corner: '+fmtEng(info.fcRL,'Hz'));
+ if(info.fLC)lines.push('LC resonance: '+fmtEng(info.fLC,'Hz')+', Z0 = '+fmtEng(info.zLC,'Ω'));
+ $('fout').textContent=lines.join('\n')||'Give R and C (and/or L).';
+ /* Bode magnitude for RC low-pass */
+ var cv=$('fcv'),x=cv.getContext('2d');x.fillStyle='#000';x.fillRect(0,0,cv.width,cv.height);
+ if(info.fcRC){x.strokeStyle='#7ee2a8';x.beginPath();
+  for(var px=0;px<cv.width;px++){var f=info.fcRC*Math.pow(10,(px/cv.width-0.5)*6);
+   var db=-10*Math.log10(1+Math.pow(f/info.fcRC,2));
+   var py=30+(-db/70)*(cv.height-50);px?x.lineTo(px,py):x.moveTo(px,py);}
+  x.stroke();x.strokeStyle='#445';x.beginPath();
+  x.moveTo(cv.width/2,10);x.lineTo(cv.width/2,cv.height-10);x.stroke();
+  x.fillStyle='#8fa3b3';x.fillText('RC low-pass |H| dB vs log f; centre = fc = '+fmtEng(info.fcRC,'Hz'),10,18);}};
+$('oago').onclick=function(){var r=opamp($('oacfg').value,parseEng($('oarf').value),
+  parseEng($('oar1').value),parseEng($('oavin').value));
+ $('oaout').textContent='gain '+r.gain.toFixed(3)+' ('+(20*Math.log10(Math.abs(r.gain))).toFixed(1)+
+  ' dB)\nVout = '+r.vout.toFixed(4)+' V (before supply-rail clipping)';};
+$('ledgo').onclick=function(){var r=ledResistor(parseFloat($('ledv').value),
+  parseFloat($('ledvf').value),parseFloat($('ledi').value));
+ $('miscout').textContent='LED series resistor '+fmtEng(r.r,'Ω')+
+  ' (use next E12 up), dissipates '+fmtEng(r.p,'W');};
+$('t555go').onclick=function(){var r=timer555(parseEng($('t555r1').value),
+  parseEng($('t555r2').value),parseEng($('t555c').value));
+ $('miscout').textContent='555 astable: '+fmtEng(r.f,'Hz')+', period '+fmtEng(r.period,'s')+
+  '\nhigh '+fmtEng(r.thigh,'s')+', low '+fmtEng(r.tlow,'s')+', duty '+(r.duty*100).toFixed(1)+'%';};
+$('psgo').onclick=function(){var vals=$('psvals').value.split(',').map(parseEng).filter(isFinite);
+ var r=seriesParallel(vals);
+ $('psout').textContent=vals.map(function(v){return fmtEng(v,'Ω');}).join(', ')+
+  '\nseries '+fmtEng(r.series,'Ω')+'\nparallel '+fmtEng(r.parallel,'Ω');};
+/* resistor bands UI */
+function buildBandSelectors(){var n=+$('rcn').value,box=$('rcsel');box.innerHTML='';
+ var defaults=['yellow','violet','red','gold','brown','brown'];
+ for(var i=0;i<n;i++){(function(i){var sel=document.createElement('select');
+   sel.id='rcband'+i;
+   var opts=BAND_COLOURS.concat(['gold','silver']);
+   opts.forEach(function(c){var o=document.createElement('option');o.value=c;o.textContent=c;
+    if(c===defaults[i])o.selected=true;sel.appendChild(o);});
+   box.appendChild(sel);})(i);}}
+$('rcn').onchange=buildBandSelectors;buildBandSelectors();
+$('rcgo').onclick=function(){var n=+$('rcn').value,bands=[];
+ for(var i=0;i<n;i++)bands.push($('rcband'+i).value);
+ var r=resistorDecode(bands);
+ $('rcbands').innerHTML=bands.map(function(c){
+  return '<span class="band" style="background:'+BAND_HEX[c]+'" title="'+c+'"></span>';}).join('');
+ $('rcout').textContent=r?(fmtEng(r.ohms,'Ω')+' ±'+r.tolerance+'%  ('+
+  fmtEng(r.ohms*(1-r.tolerance/100),'Ω')+' … '+fmtEng(r.ohms*(1+r.tolerance/100),'Ω')+')'+
+  (r.tempco?'\ntempco band: '+r.tempco:'')):'Invalid bands.';};
+$('rcenc').onclick=function(){var bands=resistorEncode(parseEng($('rcval').value));
+ $('rcencout').textContent=bands.join(', ')+'  = '+fmtEng(resistorDecode(bands).ohms,'Ω')+' ±5%';};
+$('smdgo').onclick=function(){var v=smdDecode($('smd').value);
+ $('codeout').textContent=v===null?'Unrecognised SMD code (try 472, 4701, 4R7, R47).':
+  $('smd').value+' = '+fmtEng(v,'Ω');};
+$('capgo').onclick=function(){var v=capDecode($('capcode').value);
+ $('codeout').textContent=isFinite(v)?$('capcode').value+' = '+fmtEng(v,'F'):
+  'Unrecognised capacitor code (3 digits, pF base: 104 = 100nF).';};
+/* logic */
+var gates=[];
+function refreshLogicInputs(){['lin1','lin2'].forEach(function(id){var sel=$(id),keep=sel.value;
+  sel.innerHTML='';
+  ['A','B','C','D'].concat(gates.map(function(g,i){return 'G'+(i+1);})).forEach(function(n){
+   var o=document.createElement('option');o.value=n;o.textContent=n;sel.appendChild(o);});
+  if(keep)sel.value=keep;});}
+function renderLogic(){
+ $('lout').textContent=gates.length?gates.map(function(g,i){
+  return 'G'+(i+1)+' = '+g.type+'('+g.in1+(g.type==='NOT'?'':', '+g.in2)+')';}).join('\n'):'No gates yet.';
+ if(!gates.length){$('ltable').innerHTML='';refreshLogicInputs();return;}
+ var rows=truthTable(gates);
+ var html='<table><tr><th>A</th><th>B</th><th>C</th><th>D</th>'+
+  gates.map(function(g,i){return '<th>G'+(i+1)+'</th>';}).join('')+'</tr>';
+ rows.forEach(function(r){html+='<tr>'+['A','B','C','D'].map(function(v){
+   return '<td>'+r.inputs[v]+'</td>';}).join('')+
+   r.outputs.map(function(o){return '<td>'+o+'</td>';}).join('')+'</tr>';});
+ $('ltable').innerHTML=html+'</table>';refreshLogicInputs();}
+$('ladd').onclick=function(){gates.push({type:$('lgate').value,in1:$('lin1').value,in2:$('lin2').value});
+ renderLogic();};
+$('lclear').onclick=function(){gates=[];renderLogic();};
+$('ldemo').onclick=function(){gates=[
+ {type:'XOR',in1:'A',in2:'B'},{type:'XOR',in1:'G1',in2:'C'},
+ {type:'AND',in1:'A',in2:'B'},{type:'AND',in1:'G1',in2:'C'},
+ {type:'OR',in1:'G3',in2:'G4'}];
+ renderLogic();
+ $('lout').textContent+='\nG2 = sum, G5 = carry of A+B+C (C = carry in, D unused).';};
+renderLogic();
+$('lexprgo').onclick=function(){try{var r=exprTruth($('lexpr').value);
+  var html='<table><tr>'+r.vars.map(function(v){return '<th>'+v+'</th>';}).join('')+'<th>out</th></tr>';
+  r.rows.forEach(function(row){html+='<tr>'+r.vars.map(function(v){
+    return '<td>'+row.inputs[v]+'</td>';}).join('')+'<td>'+row.out+'</td></tr>';});
+  $('lexprout').innerHTML=html+'</table>';}
+ catch(e){$('lexprout').textContent='Error: '+e.message;}};
+$('nbgo').onclick=function(){var s=$('nbval').value.trim(),v;
+ if(/^0x/i.test(s))v=parseInt(s,16);else if(/^0b/i.test(s))v=parseInt(s.slice(2),2);
+ else v=parseInt(s,10);
+ if(!isFinite(v)){$('nbout').textContent='Not a number.';return;}
+ v=v>>>0;
+ $('nbout').textContent='dec '+v+'\nhex 0x'+v.toString(16).toUpperCase()+
+  '\noct 0o'+v.toString(8)+'\nbin '+v.toString(2).padStart(16,'0')+
+  '\n~x = 0x'+((~v)>>>0).toString(16).toUpperCase()+'  popcount '+
+  v.toString(2).split('1').length-1;};
+/* PCB */
+var DEMO_GERBER='%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.5*%\n%ADD11R,1.6X0.8*%\n'+
+ 'D10*\nX10000000Y10000000D02*\nX90000000Y10000000D01*\nX90000000Y60000000D01*\n'+
+ 'X10000000Y60000000D01*\nX10000000Y10000000D01*\nD11*\nX30000000Y35000000D03*\n'+
+ 'X70000000Y35000000D03*\nG36*\nX40000000Y20000000D02*\nX60000000Y20000000D01*\n'+
+ 'X60000000Y30000000D01*\nX40000000Y30000000D01*\nG37*\nM02*\n';
+function drawGerber(g,name){var cv=$('gcv'),x=cv.getContext('2d');
+ x.fillStyle='#0d1116';x.fillRect(0,0,cv.width,cv.height);
+ if(!g.bounds){$('gout').textContent=name+': nothing drawable parsed.';return;}
+ var b=g.bounds,w=Math.max(b.maxX-b.minX,1),h=Math.max(b.maxY-b.minY,1);
+ var sc=Math.min((cv.width-40)/w,(cv.height-40)/h);
+ function px(v){return 20+(v-b.minX)*sc;}
+ function py(v){return cv.height-20-(v-b.minY)*sc;}
+ x.strokeStyle=$('gcol').value;x.fillStyle=$('gcol').value;
+ g.draws.forEach(function(d){
+  if(d.type==='region'){x.beginPath();
+   d.pts.forEach(function(p,i){i?x.lineTo(px(p[0]),py(p[1])):x.moveTo(px(p[0]),py(p[1]));});
+   x.closePath();x.globalAlpha=0.5;x.fill();x.globalAlpha=1;}
+  else{var ap=g.apertures[d.ap];
+   x.lineWidth=ap&&ap.params[0]?Math.max(1,ap.params[0]*sc):2;
+   x.beginPath();x.moveTo(px(d.x1),py(d.y1));x.lineTo(px(d.x2),py(d.y2));x.stroke();}});
+ g.flashes.forEach(function(f){var ap=g.apertures[f.ap];
+  var r=ap&&ap.params[0]?Math.max(2,ap.params[0]*sc/2):4;
+  if(ap&&ap.shape==='R'){x.fillRect(px(f.x)-r,py(f.y)-r*(ap.params[1]/ap.params[0]||1),
+    2*r,2*r*(ap.params[1]/ap.params[0]||1));}
+  else{x.beginPath();x.arc(px(f.x),py(f.y),r,0,7);x.fill();}});
+ $('gout').textContent=name+'\nunit '+g.unit+', apertures '+
+  Object.keys(g.apertures).length+', draws '+g.draws.length+', flashes '+g.flashes.length+
+  '\nboard extent '+(b.maxX-b.minX).toFixed(2)+' × '+(b.maxY-b.minY).toFixed(2)+' '+g.unit+
+  (g.hasMacro?'\nnote: aperture macros present — drawn approximately as circles.':'');}
+$('gdemo').onclick=function(){drawGerber(parseGerber(DEMO_GERBER),'Demo Gerber');};
+$('gfile').onchange=function(){var f=this.files[0];if(!f)return;
+ f.text().then(function(t){
+  if(/\.drl$|\.xln$/i.test(f.name)||/M48/.test(t.slice(0,200))){
+   var ex=parseExcellon(t);
+   $('gout').textContent=f.name+' (Excellon, '+(ex.metric?'metric':'inch')+')\n'+
+    ex.holes.length+' holes, tools: '+Object.keys(ex.tools).map(function(k){
+     return 'T'+k+' = '+ex.tools[k];}).join(', ');
+   var g={apertures:{},draws:[],flashes:ex.holes.map(function(h){
+     return {x:h.x,y:h.y,ap:null};}),unit:ex.metric?'mm':'inch',hasMacro:false,
+    bounds:ex.holes.length?{minX:Math.min.apply(null,ex.holes.map(function(h){return h.x;})),
+     maxX:Math.max.apply(null,ex.holes.map(function(h){return h.x;})),
+     minY:Math.min.apply(null,ex.holes.map(function(h){return h.y;})),
+     maxY:Math.max.apply(null,ex.holes.map(function(h){return h.y;}))}:null};
+   drawGerber(g,f.name+' drill');}
+  else drawGerber(parseGerber(t),f.name);});};
+$('twgo').onclick=function(){var ext=traceWidth(parseFloat($('twi').value),
+   parseFloat($('twcu').value),parseFloat($('twdt').value),false);
+ var intl=traceWidth(parseFloat($('twi').value),parseFloat($('twcu').value),
+   parseFloat($('twdt').value),true);
+ $('twout').textContent='external layer: '+ext.widthMm.toFixed(2)+' mm ('+
+  ext.widthMil.toFixed(1)+' mil)\ninternal layer: '+intl.widthMm.toFixed(2)+' mm ('+
+  intl.widthMil.toFixed(1)+' mil)\nIPC-2221 approximation — allow margin.';};
+/* radio */
+$('bands').innerHTML='<table><tr><th>Band</th><th>Allocation (summary — check your licence)</th></tr>'+
+ BANDS.map(function(b){return '<tr><td>'+b[0]+'</td><td>'+b[1]+'</td></tr>';}).join('')+'</table>';
+$('ago').onclick=function(){var f=parseFloat($('afreq').value),a=antenna(f);
+ $('aout').textContent='λ = '+a.lambda.toFixed(3)+' m at '+f+' MHz'+
+  '\nhalf-wave dipole ≈ '+a.dipole.toFixed(3)+' m total, each leg '+a.eachLeg.toFixed(3)+
+  ' m (0.95 velocity/end factor)\nquarter-wave vertical ≈ '+a.quarter.toFixed(3)+' m';};
+$('rfgo').onclick=function(){var p=parseFloat($('rfp').value);
+ var dbm=10*Math.log10(p*1000);
+ var eirpDbm=dbm-parseFloat($('rfloss').value)+parseFloat($('rfgain').value);
+ $('rfout').textContent=p+' W = '+dbm.toFixed(1)+' dBm\nEIRP '+eirpDbm.toFixed(1)+
+  ' dBm = '+Math.pow(10,(eirpDbm-30)/10).toFixed(2)+' W';};
+$('gridgo').onclick=function(){var r=locatorToLatLon($('grid').value);
+ $('gridout').textContent=r?$('grid').value.toUpperCase()+' centre ≈ '+
+  r.lat.toFixed(4)+', '+r.lon.toFixed(4):'Bad locator (e.g. IO72 or IO72AB).';};
+$('gridgo2').onclick=function(){$('gridout').textContent=
+ latLonToLocator(parseFloat($('glat').value),parseFloat($('glon').value));};
+var morseAnswer='';
+$('mplay').onclick=function(){var chars=$('mchars').value.toUpperCase().replace(/[^A-Z0-9]/g,'')||'KM';
+ var groups=[];
+ for(var g=0;g<5;g++){var s='';for(var i=0;i<5;i++)s+=chars[Math.floor(Math.random()*chars.length)];
+  groups.push(s);}
+ morseAnswer=groups.join(' ');
+ var wpm=parseFloat($('mwpm').value)||18,unit=1.2/wpm;
+ var ctx=new (window.AudioContext||window.webkitAudioContext)(),t=ctx.currentTime+0.1;
+ morseAnswer.split('').forEach(function(ch){
+  if(ch===' '){t+=7*unit;return;}
+  (MORSE[ch]||'').split('').forEach(function(sym){
+   var dur=(sym==='-'?3:1)*unit,osc=ctx.createOscillator(),gain=ctx.createGain();
+   osc.frequency.value=650;gain.gain.setValueAtTime(0.0001,t);
+   gain.gain.exponentialRampToValueAtTime(0.25,t+0.005);
+   gain.gain.setValueAtTime(0.25,t+dur-0.005);
+   gain.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+   osc.connect(gain);gain.connect(ctx.destination);
+   osc.start(t);osc.stop(t+dur);t+=dur+unit;});
+  t+=2*unit;});
+ $('mout').textContent='Playing 5×5 at '+wpm+' WPM from set '+chars+'. Type your copy, then Check.';};
+$('mcheck').onclick=function(){var got=$('mcopy').value.toUpperCase().replace(/\s+/g,' ').trim();
+ var want=morseAnswer.replace(/\s+/g,'');
+ var gotFlat=got.replace(/\s+/g,''),correct=0;
+ for(var i=0;i<Math.min(gotFlat.length,want.length);i++)if(gotFlat[i]===want[i])correct++;
+ $('mout').textContent='Sent: '+morseAnswer+'\nCopy: '+got+'\n'+correct+'/'+want.length+
+  ' characters correct ('+(want.length?Math.round(100*correct/want.length):0)+'%).';};
+function getQSOs(){try{return JSON.parse(localStorage.getItem('electronics-qso')||'[]');}catch(e){return[];}}
+function renderQSOs(){var q=getQSOs();
+ $('qout').textContent=q.length?q.map(function(x){
+  return x.date+' '+x.time+' '+x.call+' '+x.band+' '+x.mode+' '+x.rsts+'/'+x.rstr;}).join('\n'):
+  'Log empty.';}
+$('qadd').onclick=function(){var now=new Date(),q=getQSOs();
+ q.push({call:$('qcall').value.toUpperCase()||'?',band:$('qband').value,mode:$('qmode').value,
+  rsts:$('qrsts').value,rstr:$('qrstr').value,
+  date:now.toISOString().slice(0,10).replace(/-/g,''),
+  time:now.toISOString().slice(11,16).replace(':','')});
+ localStorage.setItem('electronics-qso',JSON.stringify(q));renderQSOs();};
+$('qadif').onclick=function(){download('log.adi',adif(getQSOs()),'text/plain');};
+renderQSOs();
+/* SDR */
+var audioCtx=null,analyser=null,sdrStream=null,sdrTimer=null;
+$('sdrgo').onclick=function(){
+ if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+  $('sdrout').textContent='Microphone not available (secure context / permission).';return;}
+ navigator.mediaDevices.getUserMedia({audio:true}).then(function(s){
+  sdrStream=s;audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+  var src=audioCtx.createMediaStreamSource(s);
+  analyser=audioCtx.createAnalyser();analyser.fftSize=4096;
+  src.connect(analyser);
+  var bins=new Uint8Array(analyser.frequencyBinCount);
+  var wf=$('wfcv'),wx=wf.getContext('2d');
+  wx.fillStyle='#000';wx.fillRect(0,0,wf.width,wf.height);
+  clearInterval(sdrTimer);
+  sdrTimer=setInterval(function(){analyser.getByteFrequencyData(bins);
+   var cv=$('sdrcv'),x=cv.getContext('2d');
+   x.fillStyle='#000';x.fillRect(0,0,cv.width,cv.height);
+   x.strokeStyle='#7ee2a8';x.beginPath();
+   var peak=0,peakBin=0,show=Math.min(bins.length,1024);
+   for(var i=0;i<show;i++){var px=i/show*cv.width,py=cv.height-bins[i]/255*cv.height;
+    i?x.lineTo(px,py):x.moveTo(px,py);
+    if(bins[i]>peak){peak=bins[i];peakBin=i;}}
+   x.stroke();
+   var hz=peakBin*audioCtx.sampleRate/analyser.fftSize;
+   $('sdrout').textContent='sample rate '+audioCtx.sampleRate+' Hz, showing 0–'+
+    Math.round(show*audioCtx.sampleRate/analyser.fftSize)+' Hz, loudest peak ≈ '+
+    Math.round(hz)+' Hz';
+   wx.drawImage(wf,0,1);
+   var row=wx.createImageData(wf.width,1);
+   for(var j=0;j<wf.width;j++){var v=bins[Math.floor(j/wf.width*show)];
+    row.data[j*4]=v;row.data[j*4+1]=Math.max(0,v-80);row.data[j*4+2]=255-v;row.data[j*4+3]=255;}
+   wx.putImageData(row,0,0);},80);
+ }).catch(function(e){$('sdrout').textContent='Microphone refused: '+e.message;});};
+$('sdrstop').onclick=function(){clearInterval(sdrTimer);
+ if(sdrStream)sdrStream.getTracks().forEach(function(t){t.stop();});
+ $('sdrout').textContent='Stopped.';};
+$('tonego').onclick=function(){var ctx=new (window.AudioContext||window.webkitAudioContext)();
+ var osc=ctx.createOscillator(),g=ctx.createGain();
+ osc.frequency.value=parseFloat($('tonehz').value)||700;g.gain.value=0.15;
+ osc.connect(g);g.connect(ctx.destination);osc.start();osc.stop(ctx.currentTime+2);};
+/* embedded */
+var hexData=null,hexBase=0;
+$('hexfile').onchange=function(){var f=this.files[0];if(!f)return;
+ if(/\.bin$/i.test(f.name)){f.arrayBuffer().then(function(ab){
+   hexData=new Uint8Array(ab);hexBase=0;
+   $('hexout').textContent=f.name+': '+hexData.length+' bytes binary loaded.';});}
+ else f.text().then(function(t){$('hexin').value=t;$('hexparse').onclick();});};
+$('hexparse').onclick=function(){var r=parseIntelHex($('hexin').value);
+ hexData=r.data;hexBase=r.base;
+ var preview=Array.from(hexData.slice(0,64)).map(function(v){
+  return v.toString(16).toUpperCase().padStart(2,'0');}).join(' ');
+ $('hexout').textContent=hexData.length+' bytes from 0x'+hexBase.toString(16).toUpperCase()+
+  (r.errors.length?'\nerrors: '+r.errors.join('; '):'\nchecksums OK')+'\n'+preview+
+  (hexData.length>64?' …':'');};
+$('hexdlbin').onclick=function(){if(hexData)download('firmware.bin',hexData);};
+$('hexdlhex').onclick=function(){if(hexData)download('firmware.hex',toIntelHex(hexData,hexBase),'text/plain');};
+$('dgo').onclick=function(){var bytes=$('dbytes').value.trim().split(/[\s,]+/)
+  .map(function(s){return parseInt(s,16);}).filter(function(v){return isFinite(v);});
+ $('dout').textContent=disassemble($('dcpu').value,new Uint8Array(bytes)).join('\n')+
+  '\n(subset disassembler — unknown opcodes shown as DB/DW)';};
+$('crcgo').onclick=function(){var bytes=new TextEncoder().encode($('crctext').value);
+ var sum=Array.from(bytes).reduce(function(a,b){return a+b;},0);
+ $('crcout').textContent='"'+$('crctext').value+'" ('+bytes.length+' bytes)\n'+
+  'CRC-16/CCITT 0x'+crc16(bytes).toString(16).toUpperCase().padStart(4,'0')+
+  '\nCRC-32 0x'+crc32(bytes).toString(16).toUpperCase().padStart(8,'0')+
+  '\nsum '+sum+' (mod 256 = '+(sum&255)+'), XOR '+
+  Array.from(bytes).reduce(function(a,b){return a^b;},0);};
+var serPort=null,serReader=null;
+$('sergo').onclick=function(){
+ if(!('serial' in navigator)){$('serout').textContent=
+  'WebSerial not available in this browser (Chromium + secure context needed). No fake connection made.';return;}
+ navigator.serial.requestPort().then(function(p){serPort=p;
+  return p.open({baudRate:parseInt($('serbaud').value)||115200});})
+ .then(function(){$('serout').textContent='Serial open at '+$('serbaud').value+' baud. Reading…';
+  var dec=new TextDecoder();
+  (function read(){serReader=serPort.readable.getReader();
+   serReader.read().then(function(r){serReader.releaseLock();
+    if(r.done)return;
+    $('serout').textContent+=dec.decode(r.value);read();})
+   .catch(function(e){$('serout').textContent+='\nread error: '+e.message;});})();})
+ .catch(function(e){$('serout').textContent='Serial: '+e.message;});};
+$('sersendbtn').onclick=function(){if(!serPort||!serPort.writable){
+   $('serout').textContent='Not connected.';return;}
+ var w=serPort.writable.getWriter();
+ w.write(new TextEncoder().encode($('sersend').value+'\r\n'))
+  .then(function(){w.releaseLock();});};
+$('serstop').onclick=function(){if(serPort)serPort.close().catch(function(){});
+ serPort=null;$('serout').textContent='Disconnected.';};
+if('serviceWorker' in navigator){navigator.serviceWorker.register('electronics-sw.js').catch(function(){});}
+}
+if(typeof module!=='undefined'&&module.exports){
+ module.exports={parseEng:parseEng,fmtEng:fmtEng,ohmSolve:ohmSolve,divider:divider,
+  rcInfo:rcInfo,opamp:opamp,ledResistor:ledResistor,timer555:timer555,
+  seriesParallel:seriesParallel,resistorDecode:resistorDecode,resistorEncode:resistorEncode,
+  smdDecode:smdDecode,capDecode:capDecode,evalCircuit:evalCircuit,truthTable:truthTable,
+  evalExpr:evalExpr,exprTruth:exprTruth,parseGerber:parseGerber,parseExcellon:parseExcellon,
+  traceWidth:traceWidth,antenna:antenna,locatorToLatLon:locatorToLatLon,
+  latLonToLocator:latLonToLocator,adif:adif,parseIntelHex:parseIntelHex,
+  toIntelHex:toIntelHex,crc16:crc16,crc32:crc32,disassemble:disassemble,BANDS:BANDS};}
+</script>
+</body></html>

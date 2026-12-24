@@ -1,0 +1,616 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Virtualisation</title><link rel="manifest" href="virtualisation.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:110px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all;max-height:440px}
+table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+</style></head><body><main>
+<h1>Virtualisation</h1>
+<p class="sub">Builders, linters, planners and analysers for containers, VMs and cloud. Honest boundary: nothing here runs a hypervisor, container or cloud account — a browser page cannot. It produces correct artefacts (Dockerfiles, Compose, QEMU commands, Kubernetes YAML) for you to run where those tools live. See Coverage.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-dockerfile" data-t="Dockerfile" class="on"><h2>Dockerfile builder</h2>
+<div class="row">
+<label>Base image <input id="dfbase" size="24" value="node:22-alpine"></label>
+<label>Workdir <input id="dfworkdir" size="14" value="/app"></label>
+<label>Port <input id="dfport" size="7" value="3000"></label>
+<label>Install command <input id="dfinstall" size="30" value="npm ci --omit=dev"></label>
+<label>Start command <input id="dfcmd" size="26" value="node server.js"></label>
+<label>User <input id="dfuser" size="12" value="node"></label>
+<label><input type="checkbox" id="dfmulti"> multi-stage build</label>
+<button class="act" id="dfbuild">Build Dockerfile</button>
+<button class="plain" id="dfdl">Download</button></div>
+<pre id="dfout"></pre>
+<h3>Lint a Dockerfile</h3>
+<textarea id="dflintin" placeholder="Paste a Dockerfile"></textarea>
+<button class="act" id="dflint">Lint</button><pre id="dflintout"></pre></section>
+
+<section id="tab-compose" data-t="Compose"><h2>docker-compose builder</h2>
+<p class="small">One service per line: <code>name image ports env volumes depends_on</code> — use <code>-</code> for empty fields, comma-separate lists. Example below.</p>
+<textarea id="composein">web nginx:1.27-alpine 8080:80 - ./site:/usr/share/nginx/html:ro api
+api node:22-alpine 3000:3000 NODE_ENV=production,PORT=3000 - db
+db postgres:16-alpine - POSTGRES_PASSWORD=change-me,POSTGRES_DB=app dbdata:/var/lib/postgresql/data -</textarea>
+<button class="act" id="composebuild">Build compose.yaml</button>
+<button class="plain" id="composedl">Download</button>
+<pre id="composeout"></pre>
+<h3>Lint a compose file</h3>
+<textarea id="composelintin" placeholder="Paste compose YAML"></textarea>
+<button class="plain" id="composelint">Lint</button><pre id="composelintout"></pre></section>
+
+<section id="tab-vm" data-t="VM / QEMU"><h2>QEMU command generator</h2>
+<div class="row">
+<label>Arch <select id="vmarch"><option value="x86_64">x86_64</option><option value="aarch64">aarch64 (ARM64)</option><option value="riscv64">riscv64</option><option value="arm">arm (32-bit)</option></select></label>
+<label>Machine <input id="vmmachine" size="14" value="q35"></label>
+<label>CPUs <input id="vmcpus" size="5" value="2"></label>
+<label>RAM MB <input id="vmram" size="8" value="4096"></label>
+<label>Disk image <input id="vmdisk" size="20" value="disk.qcow2"></label>
+<label>Disk GB (create) <input id="vmdisksize" size="6" value="20"></label>
+<label>ISO <input id="vmiso" size="20" placeholder="installer.iso"></label>
+<label>Network <select id="vmnet"><option value="user">user (NAT + port fwd)</option><option value="bridge">bridge (br0)</option><option value="none">none</option></select></label>
+<label>Forward host port <input id="vmfwd" size="18" value="2222:22"></label>
+<label>Display <select id="vmdisplay"><option value="gtk">gtk window</option><option value="vnc">VNC :1</option><option value="nographic">headless serial</option><option value="spice">SPICE</option></select></label>
+<label><input type="checkbox" id="vmkvm" checked> KVM acceleration (same-arch Linux host)</label>
+<label><input type="checkbox" id="vmuefi"> UEFI firmware (OVMF)</label>
+<button class="act" id="vmgo">Generate commands</button></div>
+<pre id="vmout"></pre>
+<h3>libvirt domain XML + Vagrantfile</h3>
+<label>VM name <input id="vmname" size="16" value="testvm"></label>
+<label>Box (Vagrant) <input id="vmbox" size="24" value="debian/bookworm64"></label>
+<button class="plain" id="vmxml">Generate both (uses CPU/RAM/disk above)</button>
+<pre id="vmxmlout"></pre>
+<h3>cloud-init user-data</h3>
+<label>Hostname <input id="cihost" size="16" value="vm1"></label>
+<label>User <input id="ciuser" size="12" value="jeff"></label>
+<label>SSH public key <input id="cikey" size="40" placeholder="ssh-ed25519 AAAA..."></label>
+<label>Packages <input id="cipkgs" size="26" value="htop, curl, git"></label>
+<button class="plain" id="cigo">Generate user-data</button><pre id="ciout"></pre></section>
+
+<section id="tab-cloud" data-t="Cloud cost"><h2>Cloud cost calculator</h2>
+<p class="small">Prices change and vary by region — enter your own figures (from the provider's calculator) and this does the arithmetic honestly, including the egress trap.</p>
+<div class="row">
+<label>Instance £/hour <input id="clhourly" size="8" value="0.04"></label>
+<label>Hours/month <input id="clhours" size="7" value="730"></label>
+<label>Storage GB <input id="clstorage" size="8" value="100"></label>
+<label>Storage £/GB-month <input id="clstorageprice" size="8" value="0.08"></label>
+<label>Egress GB/month <input id="clegress" size="8" value="200"></label>
+<label>Egress £/GB <input id="clegressprice" size="8" value="0.09"></label>
+<label>Reserved/committed discount % <input id="cldiscount" size="6" value="0"></label>
+<button class="act" id="clgo">Calculate</button></div>
+<pre id="clout"></pre>
+<h3>Compare: cloud vs own hardware</h3>
+<label>Hardware cost £ <input id="hwcost" size="9" value="600"></label>
+<label>Power W <input id="hwwatts" size="7" value="65"></label>
+<label>Electricity £/kWh <input id="hwkwh" size="7" value="0.25"></label>
+<label>Lifetime years <input id="hwyears" size="6" value="5"></label>
+<button class="plain" id="hwgo">Compare with cloud figure above</button><pre id="hwout"></pre></section>
+
+<section id="tab-image" data-t="Image layers"><h2>Container image layer analyser</h2>
+<p class="small">Paste a Docker/OCI manifest or image config JSON (from <code>docker manifest inspect</code>, <code>docker image inspect</code>, or a registry), or open a <code>docker save</code> tar to list its contents.</p>
+<textarea id="imgjson" placeholder='{"layers":[{"digest":"sha256:...","size":1234567}], "config":{...}}'></textarea>
+<input type="file" id="imgtar">
+<button class="act" id="imggo">Analyse JSON</button>
+<button class="plain" id="imgtargo">List tar contents</button>
+<pre id="imgout"></pre></section>
+
+<section id="tab-k8s" data-t="Kubernetes"><h2>Kubernetes YAML builder (lite)</h2>
+<div class="row">
+<label>App name <input id="kname" size="16" value="web"></label>
+<label>Image <input id="kimage" size="26" value="nginx:1.27-alpine"></label>
+<label>Replicas <input id="kreplicas" size="5" value="3"></label>
+<label>Container port <input id="kport" size="7" value="80"></label>
+<label>CPU request <input id="kcpu" size="9" value="100m"></label>
+<label>Memory request <input id="kmem" size="9" value="128Mi"></label>
+<label>Hostname (ingress, optional) <input id="khost" size="24" placeholder="web.example.org"></label>
+<button class="act" id="kgo">Build YAML</button>
+<button class="plain" id="kdl">Download</button></div>
+<pre id="kout"></pre>
+<h3>Lint Kubernetes YAML</h3>
+<textarea id="klintin" placeholder="Paste manifests"></textarea>
+<button class="plain" id="klint">Lint</button><pre id="klintout"></pre>
+<h3>Resource &amp; availability calculator</h3>
+<label>Nodes <input id="knodes" size="5" value="3"></label>
+<label>CPU/node <input id="knodecpu" size="6" value="4"></label>
+<label>RAM GB/node <input id="knoderam" size="7" value="16"></label>
+<label>Pod CPU <input id="kpodcpu" size="7" value="0.5"></label>
+<label>Pod RAM GB <input id="kpodram" size="7" value="1"></label>
+<button class="plain" id="kcapgo">How many pods fit?</button><pre id="kcapout"></pre></section>
+
+<section id="tab-planner" data-t="Capacity planner"><h2>Capacity &amp; storage planner</h2>
+<h3>Host overcommit</h3>
+<label>Host cores <input id="plcores" size="6" value="8"></label>
+<label>Host RAM GB <input id="plram" size="7" value="64"></label>
+<label>VMs (name:cpus:ramGB per line)</label>
+<textarea id="plvms" style="min-height:70px">web:2:4
+db:4:16
+build:4:8
+test:2:4</textarea>
+<button class="act" id="plgo">Check fit</button><pre id="plout"></pre>
+<h3>RAID usable capacity</h3>
+<label>Level <select id="raidlevel"><option>0</option><option>1</option><option selected>5</option><option>6</option><option>10</option></select></label>
+<label>Disks <input id="raiddisks" size="5" value="4"></label>
+<label>Disk TB <input id="raiddisksize" size="7" value="4"></label>
+<button class="plain" id="raidgo">Calculate</button><pre id="raidout"></pre>
+<h3>Snapshot / backup retention</h3>
+<label>VM disk GB <input id="snapdisk" size="8" value="100"></label>
+<label>Daily change % <input id="snapchange" size="6" value="3"></label>
+<label>Keep snapshots <input id="snapkeep" size="6" value="14"></label>
+<button class="plain" id="snapgo">Estimate storage</button><pre id="snapout"></pre>
+<h3>Job queue simulator</h3>
+<div class="row"><label>Workers <input id="jqworkers" size="5" value="3"></label>
+<label>Jobs (seconds each, comma list) <input id="jqjobs" size="30" value="10,4,7,3,12,5"></label>
+<button class="plain" id="jqgo">Simulate schedule</button></div>
+<pre id="jqout"></pre></section>
+
+<section id="tab-about" data-t="Coverage"><h2>Coverage — what Virtualisation does and does not do</h2>
+<table>
+<tr><th>Debian virtualisation function</th><th>In Virtualisation</th></tr>
+<tr><td>Virtual machine manager (13)</td><td>QEMU command, libvirt XML and Vagrantfile generation, capacity planning. No VM is started, stopped or viewed here.</td></tr>
+<tr><td>Container manager/runtime (10)</td><td>Dockerfile/Compose builders and linters, image layer analysis. No container runs in a browser page.</td></tr>
+<tr><td>Grid/cluster computing (6)</td><td>Job-queue schedule simulator only. No BOINC/HTCondor/grid submission.</td></tr>
+<tr><td>Virtual machine emulator (5)</td><td>QEMU invocation generation for x86_64/aarch64/riscv64/arm. The emulation itself needs QEMU/Bochs natively. (Retro covers small-machine emulation in-page.)</td></tr>
+<tr><td>Virtual networking (4)</td><td>Network options in generated configs (user/bridge) explained. No bridges, vSwitch or network simulation.</td></tr>
+<tr><td>Cloud management client (3)</td><td>Cost calculator with your own prices. No AWS/Azure/GCP API calls, no credentials handled.</td></tr>
+<tr><td>VM disk image tool (3)</td><td>qemu-img commands generated; tar listing for docker-save archives. Disk images are not mounted or edited.</td></tr>
+<tr><td>Cloud infrastructure platform (2)</td><td>Not included — OpenStack-scale platforms are datacentre software.</td></tr>
+<tr><td>Remote desktop/terminal (2)</td><td>SPICE/VNC options in generated QEMU commands. No remote display client.</td></tr>
+<tr><td>Windows compatibility (2)</td><td>Not included. Wine/Proton need a native runtime; nothing here runs Windows binaries.</td></tr>
+<tr><td>Container orchestration (1)</td><td>Kubernetes YAML builder/linter and capacity maths. No kubectl, no cluster connection.</td></tr>
+<tr><td>Job queue/scheduler (1)</td><td>Schedule simulator (workers, job times, makespan). No real job execution.</td></tr>
+</table>
+<p class="small">Debian area: Virtualisation, containers &amp; cloud — 52 families, 12 functions.</p>
+</section>
+</main>
+<script>
+"use strict";
+function el(id){return document.getElementById(id);}
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});}
+function dl(name,content,type){var b=content instanceof Blob?content:new Blob([content],{type:type||"application/octet-stream"});var a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=name;a.click();setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+
+/* ---- pure logic ---- */
+function buildDockerfile(o){
+  var lines=[];
+  if(o.multi){
+    lines.push("FROM "+o.base+" AS build","WORKDIR "+o.workdir,
+      "COPY package*.json ./",
+      o.install?("RUN "+o.install):"# (no install step)",
+      "COPY . .","","FROM "+o.base,"WORKDIR "+o.workdir,
+      "COPY --from=build "+o.workdir+" "+o.workdir);
+  }else{
+    lines.push("FROM "+o.base,"WORKDIR "+o.workdir,
+      "# Copy dependency manifests first so the install layer caches",
+      "COPY package*.json ./");
+    if(o.install)lines.push("RUN "+o.install);
+    lines.push("COPY . .");
+  }
+  if(o.port)lines.push("EXPOSE "+o.port);
+  lines.push("ENV NODE_ENV=production");
+  if(o.user)lines.push("USER "+o.user);
+  if(o.cmd){
+    var parts=o.cmd.trim().split(/\s+/);
+    lines.push("CMD ["+parts.map(function(p){return'"'+p+'"';}).join(", ")+"]");
+  }
+  lines.push("","# Build:  docker build -t myapp .","# Run:    docker run --rm -p "+(o.port||8080)+":"+(o.port||8080)+" myapp");
+  return lines.join("\n");
+}
+function lintDockerfile(text){
+  var findings=[],lines=String(text).split("\n");
+  var hasUser=false,hasFrom=false;
+  lines.forEach(function(raw,i){
+    var line=raw.trim(),n=i+1;
+    if(!line||line[0]==="#")return;
+    var instr=(line.split(/\s+/)[0]||"").toUpperCase();
+    if(instr==="FROM"){
+      hasFrom=true;
+      var image=line.split(/\s+/)[1]||"";
+      if(!image.includes(":")||image.endsWith(":latest"))
+        findings.push({line:n,level:"warn",msg:"base image '"+image+"' is unpinned/latest — pin a version (and ideally a digest) for reproducible builds"});
+    }
+    if(instr==="USER")hasUser=true;
+    if(instr==="ADD"&&!/^ADD\s+https?:/.test(line)&&!/\.(tar|tgz|gz|bz2|xz)\b/.test(line))
+      findings.push({line:n,level:"warn",msg:"ADD used where COPY suffices — ADD's auto-extract/URL magic surprises people"});
+    if(instr==="COPY"&&/^COPY\s+\.\s+\./.test(line))
+      findings.push({line:n,level:"info",msg:"COPY . . copies everything — make sure .dockerignore excludes .git, node_modules and secrets"});
+    if(instr==="RUN"&&/apt(-get)?\s+install/.test(line)&&!/rm -rf \/var\/lib\/apt\/lists/.test(text))
+      findings.push({line:n,level:"warn",msg:"apt install without cleaning /var/lib/apt/lists/* in the same layer bloats the image"});
+    if(instr==="RUN"&&/apt-get\s+update\s*$/.test(line))
+      findings.push({line:n,level:"warn",msg:"apt-get update in its own layer goes stale in cache — combine update && install in one RUN"});
+    if(instr==="ENV"&&/(PASSWORD|SECRET|TOKEN|API_KEY)\s*=/.test(line))
+      findings.push({line:n,level:"error",msg:"secret baked into ENV — it ships in the image history; use build secrets or runtime env"});
+    if(instr==="CMD"&&!/^CMD\s+\[/.test(line))
+      findings.push({line:n,level:"info",msg:"shell-form CMD runs via /bin/sh -c; exec form [\"cmd\",\"arg\"] gives PID 1 signal handling"});
+    if(instr==="RUN"&&/curl[^|]*\|\s*(sh|bash)/.test(line))
+      findings.push({line:n,level:"error",msg:"curl | sh executes unreviewed remote code at build time"});
+    if(instr==="RUN"&&/chmod\s+777/.test(line))
+      findings.push({line:n,level:"warn",msg:"chmod 777 — world-writable files in an image are rarely intended"});
+  });
+  if(!hasFrom)findings.push({line:0,level:"error",msg:"no FROM instruction"});
+  if(!hasUser)findings.push({line:0,level:"warn",msg:"no USER — container runs as root; add a non-root user"});
+  var runCount=lines.filter(function(l){return/^\s*RUN\b/.test(l);}).length;
+  findings.push({line:0,level:"info",msg:runCount+" RUN layers; each is a filesystem layer in the final image"});
+  return findings;
+}
+function parseComposeSpec(text){
+  var services=[];
+  String(text).split("\n").forEach(function(line){
+    line=line.trim();if(!line||line[0]==="#")return;
+    var p=line.split(/\s+/);
+    if(p.length<2)throw new Error("service line needs at least name and image: "+line);
+    function field(i){return p[i]&&p[i]!=="-"?p[i]:null;}
+    services.push({name:p[0],image:p[1],
+      ports:field(2)?field(2).split(","):[],
+      env:field(3)?field(3).split(","):[],
+      volumes:field(4)?field(4).split(","):[],
+      depends:field(5)?field(5).split(","):[]});
+  });
+  if(!services.length)throw new Error("no services");
+  return services;
+}
+function buildCompose(services){
+  var lines=["services:"],namedVolumes={};
+  services.forEach(function(s){
+    lines.push("  "+s.name+":","    image: "+s.image,"    restart: unless-stopped");
+    if(s.ports.length){lines.push("    ports:");
+      s.ports.forEach(function(p){lines.push("      - \""+p+"\"");});}
+    if(s.env.length){lines.push("    environment:");
+      s.env.forEach(function(e){var i=e.indexOf("=");
+        lines.push("      "+(i>0?e.slice(0,i)+": "+e.slice(i+1):e+": \"\""));});}
+    if(s.volumes.length){lines.push("    volumes:");
+      s.volumes.forEach(function(v){lines.push("      - "+v);
+        var src=v.split(":")[0];
+        if(src&&src[0]!=="."&&src[0]!=="/"&&src[0]!=="~")namedVolumes[src]=1;});}
+    if(s.depends.length){lines.push("    depends_on:");
+      s.depends.forEach(function(d){lines.push("      - "+d);});}
+  });
+  var vols=Object.keys(namedVolumes);
+  if(vols.length){lines.push("","volumes:");vols.forEach(function(v){lines.push("  "+v+":");});}
+  lines.push("","# Start: docker compose up -d    Stop: docker compose down");
+  return lines.join("\n");
+}
+function lintCompose(text){
+  var findings=[];
+  if(/privileged:\s*true/.test(text))findings.push({level:"error",msg:"privileged: true — container gets near-host access; almost never needed"});
+  if(/network_mode:\s*["']?host/.test(text))findings.push({level:"warn",msg:"network_mode: host — no network isolation, port conflicts with the host"});
+  if(/image:\s*\S+:latest\b/.test(text)||/image:\s*[^\s:]+\s*$/m.test(text))
+    findings.push({level:"warn",msg:"an image is unpinned/latest — pin versions for reproducible deploys"});
+  if(!/restart:/.test(text))findings.push({level:"info",msg:"no restart policy — services will not come back after a reboot"});
+  if(!/healthcheck:/.test(text))findings.push({level:"info",msg:"no healthchecks — depends_on only waits for start, not readiness"});
+  if(/(PASSWORD|SECRET|TOKEN)\s*[:=]\s*(?!\\$\\{)[^\s"']+/i.test(text)&&!/change-me/i.test(text))
+    findings.push({level:"warn",msg:"a literal secret appears in the file — use an .env file (gitignored) or secrets"});
+  if(/-\s*["']?\d+:\d+["']?/.test(text)&&/0\.0\.0\.0/.test(text))
+    findings.push({level:"info",msg:"ports bound on 0.0.0.0 are LAN/internet reachable — bind 127.0.0.1 for local-only services"});
+  if(/volumes:[\s\S]*?-\s*\/:\//.test(text))findings.push({level:"error",msg:"host root filesystem mounted into a container"});
+  if(!findings.length)findings.push({level:"info",msg:"no common problems found by this short rule list"});
+  return findings;
+}
+function qemuCommand(o){
+  var bin="qemu-system-"+o.arch,args=[bin];
+  if(o.machine)args.push("-machine "+o.machine);
+  if(o.kvm)args.push("-accel kvm -cpu host");
+  else if(o.arch==="aarch64")args.push("-cpu cortex-a72");
+  args.push("-smp "+o.cpus,"-m "+o.ram);
+  if(o.uefi)args.push("-drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd",
+    "-drive if=pflash,format=raw,file=OVMF_VARS.fd");
+  if(o.disk)args.push("-drive file="+o.disk+",format=qcow2,if=virtio");
+  if(o.iso)args.push("-cdrom "+o.iso,"-boot d");
+  if(o.net==="user"){
+    var fwd=o.fwd?(",hostfwd=tcp::"+o.fwd.split(":")[0]+"-:"+o.fwd.split(":")[1]):"";
+    args.push("-netdev user,id=net0"+fwd,"-device virtio-net-pci,netdev=net0");
+  }else if(o.net==="bridge"){
+    args.push("-netdev bridge,id=net0,br=br0","-device virtio-net-pci,netdev=net0");
+  }else args.push("-nic none");
+  if(o.display==="gtk")args.push("-display gtk");
+  else if(o.display==="vnc")args.push("-vnc :1");
+  else if(o.display==="nographic")args.push("-nographic");
+  else if(o.display==="spice")args.push("-spice port=5930,disable-ticketing=on","-device qxl-vga");
+  var lines=[];
+  if(o.disk&&o.diskSize)lines.push("# create the disk first (thin-provisioned qcow2):",
+    "qemu-img create -f qcow2 "+o.disk+" "+o.diskSize+"G","");
+  lines.push("# run the VM:",args.join(" \\\n  "));
+  if(o.kvm)lines.push("","# KVM needs: same-architecture Linux host, /dev/kvm access (kvm group), VT-x/AMD-V enabled.");
+  if(o.net==="user"&&o.fwd)lines.push("# user networking: guest reachable at localhost:"+o.fwd.split(":")[0]+" → guest:"+o.fwd.split(":")[1]+"; guest can reach out via NAT.");
+  return lines.join("\n");
+}
+function libvirtXml(o){
+  return["<domain type='kvm'>","  <name>"+o.name+"</name>",
+  "  <memory unit='MiB'>"+o.ram+"</memory>","  <vcpu>"+o.cpus+"</vcpu>",
+  "  <os>","    <type arch='x86_64' machine='q35'>hvm</type>","    <boot dev='hd'/>","  </os>",
+  "  <devices>","    <disk type='file' device='disk'>",
+  "      <driver name='qemu' type='qcow2'/>","      <source file='/var/lib/libvirt/images/"+o.disk+"'/>",
+  "      <target dev='vda' bus='virtio'/>","    </disk>",
+  "    <interface type='network'>","      <source network='default'/>","      <model type='virtio'/>","    </interface>",
+  "    <graphics type='spice' autoport='yes'/>","    <console type='pty'/>","  </devices>","</domain>",
+  "","# Define and start:  virsh define "+o.name+".xml && virsh start "+o.name].join("\n");
+}
+function vagrantfile(o){
+  return["Vagrant.configure(\"2\") do |config|",
+  "  config.vm.box = \""+o.box+"\"",
+  "  config.vm.hostname = \""+o.name+"\"",
+  "  config.vm.network \"forwarded_port\", guest: 22, host: 2222, id: \"ssh\"",
+  "  config.vm.provider \"virtualbox\" do |vb|",
+  "    vb.memory = "+o.ram,"    vb.cpus = "+o.cpus,"  end","end",
+  "","# vagrant up   /   vagrant ssh   /   vagrant halt"].join("\n");
+}
+function cloudInit(o){
+  var lines=["#cloud-config","hostname: "+o.hostname,"manage_etc_hosts: true",
+    "users:","  - name: "+o.user,"    sudo: ALL=(ALL) NOPASSWD:ALL","    shell: /bin/bash"];
+  if(o.key)lines.push("    ssh_authorized_keys:","      - "+o.key);
+  lines.push("ssh_pwauth: false","package_update: true");
+  if(o.packages.length){lines.push("packages:");o.packages.forEach(function(p){lines.push("  - "+p);});}
+  lines.push("runcmd:","  - systemctl enable --now ssh");
+  return lines.join("\n");
+}
+function cloudCost(o){
+  var compute=o.hourly*o.hours*(1-o.discount/100);
+  var storage=o.storageGb*o.storagePrice;
+  var egress=o.egressGb*o.egressPrice;
+  var monthly=compute+storage+egress;
+  return{compute:compute,storage:storage,egress:egress,monthly:monthly,yearly:monthly*12,
+    egressShare:monthly?egress/monthly*100:0};
+}
+function analyseImageJson(obj){
+  var lines=[];
+  var layers=obj.layers||(obj.rootfs&&obj.rootfs.diff_ids?obj.rootfs.diff_ids.map(function(d){return{digest:d,size:null};}):null);
+  if(obj.config&&obj.config.Image)lines.push("image: "+obj.config.Image);
+  if(obj.architecture)lines.push("architecture: "+obj.architecture+(obj.os?"/"+obj.os:""));
+  if(obj.created)lines.push("created: "+obj.created);
+  if(layers){
+    var total=0;
+    lines.push("layers: "+layers.length);
+    layers.forEach(function(l,i){
+      if(l.size)total+=l.size;
+      lines.push("  "+(i+1)+". "+String(l.digest||"").slice(0,19)+"…  "+
+        (l.size?(l.size/1e6).toFixed(2)+" MB":"size not in this JSON"));
+    });
+    if(total)lines.push("total layer size: "+(total/1e6).toFixed(1)+" MB ("+(total/1e9).toFixed(2)+" GB)");
+  }
+  var history=obj.history||(obj.config&&obj.config.history);
+  if(history){
+    lines.push("","build history:");
+    history.forEach(function(h){lines.push("  "+(h.empty_layer?"(metadata) ":"")+String(h.created_by||"").slice(0,120));});
+  }
+  var cfg=obj.config||{};
+  if(cfg.Cmd)lines.push("Cmd: "+JSON.stringify(cfg.Cmd));
+  if(cfg.Entrypoint)lines.push("Entrypoint: "+JSON.stringify(cfg.Entrypoint));
+  if(cfg.ExposedPorts)lines.push("Exposed ports: "+Object.keys(cfg.ExposedPorts).join(", "));
+  if(cfg.User)lines.push("User: "+cfg.User);
+  else if(obj.config)lines.push("User: (unset — runs as root)");
+  if(!lines.length)lines.push("No layers/history/config recognised — paste a manifest or image-inspect JSON object.");
+  return lines;
+}
+function listTar(u){
+  var entries=[],off=0;
+  function str(o,len){var s="";for(var i=0;i<len&&u[o+i];i++)s+=String.fromCharCode(u[o+i]);return s;}
+  while(off+512<=u.length){
+    var name=str(off,100);
+    if(!name)break;
+    var prefix=str(off+345,155);
+    var sizeStr=str(off+124,12).trim();
+    var size=parseInt(sizeStr,8)||0;
+    var type=String.fromCharCode(u[off+156]||48);
+    entries.push({name:(prefix?prefix+"/":"")+name,size:size,type:type});
+    off+=512+Math.ceil(size/512)*512;
+    if(entries.length>5000)break;
+  }
+  return entries;
+}
+function buildK8s(o){
+  var lines=["apiVersion: apps/v1","kind: Deployment","metadata:","  name: "+o.name,
+  "spec:","  replicas: "+o.replicas,"  selector:","    matchLabels:","      app: "+o.name,
+  "  template:","    metadata:","      labels:","        app: "+o.name,
+  "    spec:","      containers:","        - name: "+o.name,"          image: "+o.image,
+  "          ports:","            - containerPort: "+o.port,
+  "          resources:","            requests:","              cpu: \""+o.cpu+"\"","              memory: \""+o.mem+"\"",
+  "            limits:","              cpu: \""+o.cpu+"\"","              memory: \""+o.mem+"\"",
+  "          readinessProbe:","            httpGet:","              path: /","              port: "+o.port,
+  "            initialDelaySeconds: 5","---",
+  "apiVersion: v1","kind: Service","metadata:","  name: "+o.name,"spec:",
+  "  selector:","    app: "+o.name,"  ports:","    - port: 80","      targetPort: "+o.port];
+  if(o.host)lines=lines.concat(["---","apiVersion: networking.k8s.io/v1","kind: Ingress",
+    "metadata:","  name: "+o.name,"spec:","  rules:","    - host: "+o.host,
+    "      http:","        paths:","          - path: /","            pathType: Prefix",
+    "            backend:","              service:","                name: "+o.name,
+    "                port:","                  number: 80"]);
+  lines.push("","# Apply: kubectl apply -f "+o.name+".yaml");
+  return lines.join("\n");
+}
+function lintK8s(text){
+  var findings=[];
+  if(/image:\s*\S+:latest\b/.test(text))findings.push({level:"warn",msg:"image pinned to :latest — deploys become non-reproducible"});
+  if(!/resources:/.test(text))findings.push({level:"warn",msg:"no resource requests/limits — one pod can starve the node; scheduler is guessing"});
+  if(!/readinessProbe:/.test(text))findings.push({level:"info",msg:"no readinessProbe — traffic may hit pods that are not ready"});
+  if(!/livenessProbe:/.test(text))findings.push({level:"info",msg:"no livenessProbe — hung containers will not be restarted"});
+  if(/replicas:\s*1\b/.test(text))findings.push({level:"info",msg:"replicas: 1 — a node failure or rollout means downtime"});
+  if(/privileged:\s*true/.test(text))findings.push({level:"error",msg:"privileged container — effectively root on the node"});
+  if(/hostNetwork:\s*true/.test(text))findings.push({level:"warn",msg:"hostNetwork: true — pod shares the node's network namespace"});
+  if(/runAsUser:\s*0\b/.test(text))findings.push({level:"warn",msg:"runAsUser: 0 — running as root in the container"});
+  if(!/namespace:/.test(text))findings.push({level:"info",msg:"no namespace set — objects land in 'default'"});
+  if(!findings.length)findings.push({level:"info",msg:"no common problems found by this short rule list"});
+  return findings;
+}
+function raidCapacity(level,disks,sizeTb){
+  if(level===0)return{usable:disks*sizeTb,fault:0,note:"striping only: any disk loss loses everything"};
+  if(level===1)return{usable:sizeTb,fault:disks-1,note:"mirroring: usable = one disk (2-disk mirror assumed for capacity)"};
+  if(level===5){if(disks<3)throw new Error("RAID5 needs at least 3 disks");
+    return{usable:(disks-1)*sizeTb,fault:1,note:"single parity: survives 1 disk failure; rebuild is slow and risky with big disks"};}
+  if(level===6){if(disks<4)throw new Error("RAID6 needs at least 4 disks");
+    return{usable:(disks-2)*sizeTb,fault:2,note:"dual parity: survives 2 disk failures"};}
+  if(level===10){if(disks%2)throw new Error("RAID10 needs an even disk count");
+    return{usable:disks/2*sizeTb,fault:1,note:"mirrored stripes: survives 1 failure per mirror pair (sometimes more)"};}
+  throw new Error("unknown RAID level");
+}
+function scheduleJobs(workers,jobs){
+  var loads=new Array(workers).fill(0),assign=[];
+  jobs.forEach(function(job,i){
+    var w=loads.indexOf(Math.min.apply(null,loads));
+    assign.push({job:i+1,worker:w+1,start:loads[w],end:loads[w]+job});
+    loads[w]+=job;
+  });
+  return{assign:assign,makespan:Math.max.apply(null,loads),loads:loads};
+}
+if(typeof module!=="undefined"&&module.exports){
+  module.exports={buildDockerfile:buildDockerfile,lintDockerfile:lintDockerfile,parseComposeSpec:parseComposeSpec,buildCompose:buildCompose,lintCompose:lintCompose,qemuCommand:qemuCommand,libvirtXml:libvirtXml,vagrantfile:vagrantfile,cloudInit:cloudInit,cloudCost:cloudCost,analyseImageJson:analyseImageJson,listTar:listTar,buildK8s:buildK8s,lintK8s:lintK8s,raidCapacity:raidCapacity,scheduleJobs:scheduleJobs};
+}
+
+/* ---- browser wiring ---- */
+if(typeof document!=="undefined"){
+function initTabs(){
+  var nav=el("tabs"),secs=document.querySelectorAll("section[data-t]");
+  secs.forEach(function(s,i){
+    var b=document.createElement("button");b.textContent=s.getAttribute("data-t");
+    if(i===0)b.className="on";
+    b.onclick=function(){secs.forEach(function(x){x.classList.remove("on");});
+      nav.querySelectorAll("button").forEach(function(x){x.classList.remove("on");});
+      s.classList.add("on");b.classList.add("on");};
+    nav.appendChild(b);
+  });
+}
+function showFindings(out,findings){
+  el(out).textContent=findings.map(function(f){
+    return"["+f.level.toUpperCase()+"]"+(f.line?" line "+f.line+":":" ")+f.msg;}).join("\n");
+}
+var lastDockerfile="",lastCompose="",lastK8s="";
+el("dfbuild").onclick=function(){
+  lastDockerfile=buildDockerfile({base:el("dfbase").value.trim(),workdir:el("dfworkdir").value.trim()||"/app",
+    port:el("dfport").value.trim(),install:el("dfinstall").value.trim(),cmd:el("dfcmd").value.trim(),
+    user:el("dfuser").value.trim(),multi:el("dfmulti").checked});
+  el("dfout").textContent=lastDockerfile;
+  el("dflintin").value=lastDockerfile;
+};
+el("dfdl").onclick=function(){if(lastDockerfile)dl("Dockerfile",lastDockerfile,"text/plain");};
+el("dflint").onclick=function(){showFindings("dflintout",lintDockerfile(el("dflintin").value));};
+el("composebuild").onclick=function(){
+  try{
+    lastCompose=buildCompose(parseComposeSpec(el("composein").value));
+    el("composeout").textContent=lastCompose;
+    el("composelintin").value=lastCompose;
+  }catch(e){el("composeout").textContent="Error: "+e.message;}
+};
+el("composedl").onclick=function(){if(lastCompose)dl("compose.yaml",lastCompose,"text/plain");};
+el("composelint").onclick=function(){showFindings("composelintout",lintCompose(el("composelintin").value));};
+function vmOpts(){
+  return{arch:el("vmarch").value,machine:el("vmmachine").value.trim(),cpus:+el("vmcpus").value||2,
+    ram:+el("vmram").value||4096,disk:el("vmdisk").value.trim(),diskSize:+el("vmdisksize").value||0,
+    iso:el("vmiso").value.trim(),net:el("vmnet").value,fwd:el("vmfwd").value.trim(),
+    display:el("vmdisplay").value,kvm:el("vmkvm").checked,uefi:el("vmuefi").checked,
+    name:el("vmname").value.trim()||"testvm",box:el("vmbox").value.trim()};
+}
+el("vmgo").onclick=function(){el("vmout").textContent=qemuCommand(vmOpts());};
+el("vmxml").onclick=function(){
+  var o=vmOpts();
+  el("vmxmlout").textContent="libvirt XML:\n"+libvirtXml(o)+"\n\nVagrantfile:\n"+vagrantfile(o);
+};
+el("cigo").onclick=function(){
+  el("ciout").textContent=cloudInit({hostname:el("cihost").value.trim(),user:el("ciuser").value.trim(),
+    key:el("cikey").value.trim(),
+    packages:el("cipkgs").value.split(",").map(function(s){return s.trim();}).filter(Boolean)})+
+    "\n\n# Deliver via a seed ISO:  cloud-localds seed.iso user-data meta-data\n# then add to QEMU:  -cdrom seed.iso";
+};
+var lastCloudMonthly=null;
+el("clgo").onclick=function(){
+  var r=cloudCost({hourly:+el("clhourly").value,hours:+el("clhours").value||730,
+    storageGb:+el("clstorage").value,storagePrice:+el("clstorageprice").value,
+    egressGb:+el("clegress").value,egressPrice:+el("clegressprice").value,
+    discount:+el("cldiscount").value||0});
+  lastCloudMonthly=r.monthly;
+  el("clout").textContent="Compute:  £"+r.compute.toFixed(2)+"/month\n"+
+    "Storage:  £"+r.storage.toFixed(2)+"/month\n"+
+    "Egress:   £"+r.egress.toFixed(2)+"/month ("+r.egressShare.toFixed(0)+"% of the bill)\n"+
+    "Total:    £"+r.monthly.toFixed(2)+"/month  =  £"+r.yearly.toFixed(2)+"/year\n"+
+    (r.egressShare>30?"Egress is a large share — a provider with cheap/free egress, or caching, changes the picture.\n":"")+
+    "Excluded: load balancers, snapshots, support plans, VAT treatment, your time. Check the provider's own calculator before committing.";
+};
+el("hwgo").onclick=function(){
+  if(lastCloudMonthly===null){el("hwout").textContent="Calculate the cloud figure first.";return;}
+  var cost=+el("hwcost").value,watts=+el("hwwatts").value,kwh=+el("hwkwh").value,years=+el("hwyears").value;
+  var powerYear=watts/1000*24*365*kwh;
+  var hwMonthly=(cost/(years*12))+(powerYear/12);
+  el("hwout").textContent="Own hardware: £"+cost+" over "+years+" years = £"+(cost/(years*12)).toFixed(2)+"/month amortised, "+
+    "plus power "+watts+"W ≈ £"+powerYear.toFixed(0)+"/year (£"+(powerYear/12).toFixed(2)+"/month).\n"+
+    "Total ≈ £"+hwMonthly.toFixed(2)+"/month vs cloud £"+lastCloudMonthly.toFixed(2)+"/month.\n"+
+    "Break-even on purchase price alone: "+(lastCloudMonthly>powerYear/12?
+      Math.ceil(cost/(lastCloudMonthly-powerYear/12))+" months.":"never at these figures (power alone exceeds cloud).")+
+    "\nNot counted: your maintenance time, redundancy, bandwidth at home, noise/heat, resale value.";
+};
+el("imggo").onclick=function(){
+  try{
+    var obj=JSON.parse(el("imgjson").value);
+    if(Array.isArray(obj))obj=obj[0]||{};
+    el("imgout").textContent=analyseImageJson(obj).join("\n");
+  }catch(e){el("imgout").textContent="JSON parse failed: "+e.message;}
+};
+el("imgtargo").onclick=async function(){
+  var f=el("imgtar").files[0];
+  if(!f){el("imgout").textContent="Pick a tar file (e.g. from docker save).";return;}
+  var entries=listTar(new Uint8Array(await f.arrayBuffer()));
+  if(!entries.length){el("imgout").textContent="No tar entries found (gzip-compressed? decompress first).";return;}
+  var total=entries.reduce(function(a,e){return a+e.size;},0);
+  el("imgout").textContent=entries.length+" entries, "+(total/1e6).toFixed(1)+" MB uncompressed:\n"+
+    entries.slice(0,200).map(function(e){
+      return (e.type==="5"?"[dir] ":"      ")+e.name+"  "+(e.size?(e.size/1024).toFixed(0)+" KB":"");}).join("\n");
+};
+el("kgo").onclick=function(){
+  lastK8s=buildK8s({name:el("kname").value.trim(),image:el("kimage").value.trim(),
+    replicas:+el("kreplicas").value||1,port:+el("kport").value||80,
+    cpu:el("kcpu").value.trim(),mem:el("kmem").value.trim(),host:el("khost").value.trim()});
+  el("kout").textContent=lastK8s;
+  el("klintin").value=lastK8s;
+};
+el("kdl").onclick=function(){if(lastK8s)dl(el("kname").value.trim()+".yaml",lastK8s,"text/plain");};
+el("klint").onclick=function(){showFindings("klintout",lintK8s(el("klintin").value));};
+el("kcapgo").onclick=function(){
+  var nodes=+el("knodes").value,nodeCpu=+el("knodecpu").value,nodeRam=+el("knoderam").value,
+      podCpu=+el("kpodcpu").value,podRam=+el("kpodram").value;
+  var byCpu=Math.floor(nodes*nodeCpu*0.9/podCpu),byRam=Math.floor(nodes*nodeRam*0.9/podRam);
+  el("kcapout").textContent="Cluster: "+nodes+" nodes × "+nodeCpu+" CPU / "+nodeRam+" GB (90% usable after system pods).\n"+
+    "Pods fit by CPU: "+byCpu+", by RAM: "+byRam+" → limit is "+Math.min(byCpu,byRam)+" pods ("+
+    (byCpu<byRam?"CPU-bound":"RAM-bound")+").\n"+
+    "Surviving one node loss: "+Math.floor(Math.min(byCpu,byRam)*(nodes-1)/nodes)+" pods. Keep headroom for rollouts (surge pods).";
+};
+el("plgo").onclick=function(){
+  var cores=+el("plcores").value,ram=+el("plram").value,vms=[];
+  el("plvms").value.split("\n").forEach(function(line){
+    var p=line.trim().split(":");
+    if(p.length===3)vms.push({name:p[0],cpus:+p[1],ram:+p[2]});
+  });
+  var usedCpu=vms.reduce(function(a,v){return a+v.cpus;},0);
+  var usedRam=vms.reduce(function(a,v){return a+v.ram;},0);
+  el("plout").textContent=vms.length+" VMs: "+usedCpu+" vCPUs on "+cores+" cores ("+(usedCpu/cores).toFixed(1)+":1 overcommit), "+
+    usedRam+" GB RAM of "+ram+" GB ("+Math.round(usedRam/ram*100)+"%).\n"+
+    (usedRam>ram?"RAM OVERCOMMITTED — VMs will swap/balloon/OOM; RAM is the hard limit.\n":"RAM fits.\n")+
+    (usedCpu/cores>4?"CPU overcommit above 4:1 — fine for idle VMs, painful if all get busy.\n":
+     usedCpu/cores>1?"CPU overcommit is normal for mixed workloads.\n":"No CPU overcommit.\n")+
+    "Leave the host itself 1-2 cores and a few GB.";
+};
+el("raidgo").onclick=function(){
+  try{
+    var r=raidCapacity(+el("raidlevel").value,+el("raiddisks").value,+el("raiddisksize").value);
+    el("raidout").textContent="Usable: "+r.usable.toFixed(1)+" TB, tolerates "+r.fault+" disk failure(s).\n"+r.note+
+      "\nRAID is not a backup — it protects uptime, not against deletion, ransomware or fire.";
+  }catch(e){el("raidout").textContent="Error: "+e.message;}
+};
+el("snapgo").onclick=function(){
+  var disk=+el("snapdisk").value,change=+el("snapchange").value/100,keep=+el("snapkeep").value;
+  var perSnap=disk*change;
+  el("snapout").textContent="Each daily snapshot ≈ "+perSnap.toFixed(1)+" GB of changed blocks.\n"+
+    keep+" snapshots ≈ "+(disk+perSnap*keep).toFixed(0)+" GB total (base "+disk+" GB + deltas), before compression/dedup.\n"+
+    "Snapshots on the same storage are not backups; copy at least one off-host.";
+};
+el("jqgo").onclick=function(){
+  var jobs=el("jqjobs").value.split(",").map(function(s){return parseFloat(s)||0;}).filter(function(n){return n>0;});
+  var r=scheduleJobs(Math.max(1,+el("jqworkers").value||1),jobs);
+  el("jqout").textContent=r.assign.map(function(a){
+    return"job "+a.job+" → worker "+a.worker+": "+a.start+"s–"+a.end+"s";}).join("\n")+
+    "\nMakespan: "+r.makespan+"s (greedy list scheduling; optimal packing can be better).";
+};
+initTabs();
+if("serviceWorker" in navigator)navigator.serviceWorker.register("virtualisation-sw.js").catch(function(){});
+}
+</script></body></html>

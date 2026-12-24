@@ -1,0 +1,880 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TextTools</title><link rel="manifest" href="text-tools.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:110px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all;max-height:420px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}
+.msg{border:1px solid #2a3644;border-radius:8px;padding:10px;margin:8px 0}
+mark{background:#2e7d5b;color:#fff}.del{background:#5b2e2e}.add{background:#1e4634}
+.preview{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:14px;overflow:auto;max-height:460px}
+</style></head><body><main>
+<h1>TextTools</h1>
+<p class="sub">Text, markup and structured-data toolbox: editor, regex, diff, JSON/YAML/TOML/XML/CSV, Markdown and LaTeX-lite preview, encoding, statistics, templates and spell-check. One offline page, no libraries; converters cover the common subsets and say where they stop.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-editor"><h2>Plain-text editor</h2>
+<input type="file" id="edfile">
+<label>File name <input id="edname" value="untitled.txt" size="24"></label>
+<button class="act" id="edsave">Download</button>
+<span id="edstats" class="small"></span>
+<textarea id="edtext" style="min-height:240px" placeholder="Type or open a text file…"></textarea><br>
+<label>Find <input id="edfind" size="24"></label>
+<label>Replace <input id="edreplace" size="24"></label>
+<label><input type="checkbox" id="edregex"> regex</label>
+<button class="plain" id="edreplaceall">Replace all</button><br>
+<button class="plain" id="edsort">Sort lines</button>
+<button class="plain" id="edrsort">Sort reverse</button>
+<button class="plain" id="eddedupe">Remove duplicate lines</button>
+<button class="plain" id="edtrim">Trim trailing space</button>
+<button class="plain" id="edupper">UPPERCASE</button>
+<button class="plain" id="edlower">lowercase</button>
+<button class="plain" id="edtitle">Title Case</button>
+<label>Wrap at <input id="edwrapn" size="4" value="72"></label>
+<button class="plain" id="edwrap">Wrap</button>
+<button class="plain" id="eddos">To CRLF (DOS)</button>
+<button class="plain" id="edunix">To LF (Unix)</button>
+<pre id="edout"></pre>
+<h3>ASCII banner</h3>
+<label>Text <input id="bannerin" size="30" value="HELLO"></label>
+<button class="plain" id="bannergo">Make banner</button>
+<button class="plain" id="boxgo">Box it</button>
+<pre id="bannerout"></pre>
+</section>
+
+<section id="tab-regex"><h2>Regex tester</h2>
+<label>Pattern <input id="rxpattern" size="52" value="(\w+)@([\w.]+)"></label>
+<label>Flags <input id="rxflags" size="6" value="g"></label><br>
+<textarea id="rxtext" style="min-height:80px">Contact jeff@example.org or penny@test.co.uk for details.</textarea><br>
+<button class="act" id="rxgo">Test</button>
+<label>Replace with <input id="rxreplace" size="26" value="$1 at $2"></label>
+<button class="plain" id="rxreplacego">Replace</button>
+<select id="rxlib">
+<option value="">Common patterns…</option>
+<option value="email">Email address</option><option value="url">URL</option>
+<option value="ipv4">IPv4 address</option><option value="date">ISO date</option>
+<option value="hexcolour">Hex colour</option><option value="postcode">UK postcode</option>
+<option value="number">Number</option><option value="quoted">Quoted string</option>
+</select>
+<div id="rxhighlight" class="msg"></div>
+<pre id="rxout"></pre>
+</section>
+
+<section id="tab-diff"><h2>Diff &amp; merge</h2>
+<label>Original (A)</label><textarea id="diffa" style="min-height:100px">the quick brown fox
+jumps over
+the lazy dog</textarea>
+<label>Changed (B)</label><textarea id="diffb" style="min-height:100px">the quick red fox
+jumps over
+the very lazy dog
+and runs off</textarea><br>
+<button class="act" id="diffgo">Unified diff</button>
+<button class="plain" id="diffword">Word diff</button>
+<button class="plain" id="diffdl">Download .patch</button>
+<pre id="diffout"></pre>
+<h3>Three-way merge check</h3>
+<p class="small">Paste a common base above as A, your version as B, and theirs below. Lines changed on only one side merge cleanly; lines changed on both sides are reported as conflicts. This is line-based and simple — a real merge tool (kdiff3) understands more.</p>
+<textarea id="diffc" style="min-height:80px" placeholder="Their version"></textarea><br>
+<button class="plain" id="mergego">Merge A(base) + B(mine) + theirs</button>
+<pre id="mergeout"></pre>
+</section>
+
+<section id="tab-data"><h2>Structured data: JSON / YAML / TOML / XML / CSV</h2>
+<label>From <select id="datafrom"><option>json</option><option>yaml</option><option>toml</option><option>xml</option><option>csv</option></select></label>
+<label>To <select id="datato"><option>yaml</option><option>json</option><option>toml</option><option>xml</option><option>csv</option></select></label>
+<button class="act" id="datago">Convert</button>
+<button class="plain" id="datavalidate">Validate only</button>
+<button class="plain" id="dataformat">Pretty-print (same format)</button>
+<button class="plain" id="datadl">Download result</button>
+<textarea id="datain">{"name": "LenaOS", "version": 1.1, "tags": ["os", "rust"], "author": {"name": "Jeff", "place": "Aberystwyth"}}</textarea>
+<textarea id="dataout" placeholder="Result"></textarea>
+<pre id="datamsg"></pre>
+<h3>Query (JSONPath-lite)</h3>
+<label>Path <input id="qpath" size="36" value="$.author.name" placeholder="$.a[0].b or $.items[*].id"></label>
+<button class="plain" id="qgo">Query the input (parsed as From format)</button>
+<pre id="qout"></pre>
+<p class="small">YAML support: nested maps, lists, scalars, quoted strings, flow [a, b] / {k: v} — no anchors, tags or multi-line block scalars. TOML: sections, strings, numbers, booleans, arrays, dotted keys — no dates-as-dates or inline tables on output. XML: elements, attributes, text. CSV: quoted fields, commas in quotes, CRLF.</p>
+</section>
+
+<section id="tab-markup"><h2>Markdown / LaTeX-lite preview</h2>
+<label>Format <select id="mkformat"><option value="md">Markdown</option><option value="tex">LaTeX-lite</option></select></label>
+<button class="act" id="mkgo">Preview</button>
+<button class="plain" id="mkhtml">Download HTML</button>
+<textarea id="mkin"># Title
+
+Some **bold** and *italic* text, a [link](https://example.org), and `code`.
+
+- one
+- two
+
+| A | B |
+|---|---|
+| 1 | 2 |
+
+&gt; A quote.</textarea>
+<div id="mkout" class="preview"></div>
+<pre id="mkstats"></pre>
+</section>
+
+<section id="tab-encoding"><h2>Encoding &amp; text statistics</h2>
+<textarea id="encin" style="min-height:80px" placeholder="Text to encode / analyse">Hello, Aberystwyth!</textarea><br>
+<button class="plain" data-enc="b64e">Base64 encode</button>
+<button class="plain" data-enc="b64d">Base64 decode</button>
+<button class="plain" data-enc="hexe">Hex encode</button>
+<button class="plain" data-enc="hexd">Hex decode</button>
+<button class="plain" data-enc="urle">URL encode</button>
+<button class="plain" data-enc="urld">URL decode</button>
+<button class="plain" data-enc="htmle">HTML entities</button>
+<button class="plain" data-enc="rot13">ROT13</button>
+<button class="plain" data-enc="reverse">Reverse</button>
+<button class="act" id="statsgo">Statistics</button>
+<pre id="encout"></pre>
+<h3>Byte/charset inspector</h3>
+<input type="file" id="encfile">
+<pre id="encfileout">Open a file to see its BOM, guessed encoding and first bytes.</pre>
+</section>
+
+<section id="tab-template"><h2>Template / data merge</h2>
+<p>Template with <code>{{field}}</code> placeholders, merged with JSON records or CSV rows. One output per record.</p>
+<textarea id="tplin" style="min-height:80px">Dear {{name}},
+
+Your order {{order}} ships to {{place}}.</textarea>
+<label>Data format <select id="tplformat"><option value="json">JSON array</option><option value="csv">CSV</option></select></label>
+<textarea id="tpldata" style="min-height:80px">[{"name":"Jeff","order":"A1","place":"Aberystwyth"},{"name":"Penny","order":"A2","place":"Borth"}]</textarea><br>
+<button class="act" id="tplgo">Merge</button>
+<button class="plain" id="tpldl">Download all (.txt)</button>
+<pre id="tplout"></pre>
+</section>
+
+<section id="tab-spell"><h2>Spell &amp; grammar check (lite)</h2>
+<p>A small built-in word list plus your own dictionary (saved in this browser). It will flag real words it does not know — add them once and it remembers. Suggestions are edit-distance neighbours. Grammar checks: repeated words, a/an, sentence capitals, double spaces, space before punctuation. This is not Hunspell with a full dictionary; it is honest about that.</p>
+<textarea id="spellin" style="min-height:110px">The quik brown fox jumps over the the lazy dog. An apple a day keeps teh doctor away.</textarea><br>
+<button class="act" id="spellgo">Check</button>
+<label>Add word <input id="spelladd" size="20"></label>
+<button class="plain" id="spelladdgo">Add to my dictionary</button>
+<button class="plain" id="speldict">Show my dictionary</button>
+<pre id="spellout"></pre>
+<h3>Search in text (full-text lite)</h3>
+<label>Query <input id="ftquery" size="30" placeholder="words to find, -exclude"></label>
+<button class="plain" id="ftgo">Search the editor text + spell text</button>
+<pre id="ftout"></pre>
+</section>
+
+<section id="tab-about"><h2>Coverage — what TextTools does and does not do</h2>
+<table>
+<tr><th>Debian text function</th><th>In TextTools</th></tr>
+<tr><td>Plain-text editor (47: Vim, Emacs, nano, Kate…)</td><td>Open/edit/download, find-replace (plain or regex), sort, dedupe, case, wrap, line-ending conversion, live stats. No syntax highlighting, macros, plugins or terminal — LenaWord/notes cover documents; this is the utility editor.</td></tr>
+<tr><td>Hex/binary editor (11: hexedit, wxHexEditor, poke…)</td><td>Byte/charset inspector here (BOM, encoding guess, hex dump of file head); full hex view/patch lives in the Files app.</td></tr>
+<tr><td>Language/NLP analysis (8: apertium, mecab…)</td><td>Word frequency, readability (Flesch), sentence/word statistics. No morphological analysis or language-pair data.</td></tr>
+<tr><td>Structured-data tool (7: xmlstarlet, jq-like tools, xsltproc…)</td><td>JSON/YAML/TOML/XML/CSV parse, validate, convert, pretty-print; JSONPath-lite queries; schema-by-example type inference in statistics. No XSLT, XPath beyond the lite path syntax, or RDF.</td></tr>
+<tr><td>Diff/merge tool (5: kdiff3, diffuse, wdiff…)</td><td>Line LCS unified diff (downloadable .patch), word diff, simple three-way merge with conflict report. No directory diff or graphical merge.</td></tr>
+<tr><td>Translation/localisation (5: poedit, OmegaT…)</td><td>Not done — no translation memory or PO editing. Template merge covers the placeholder-substitution slice.</td></tr>
+<tr><td>Character encoding converter (4: recode, enca, nkf…)</td><td>Base64/hex/URL/HTML-entity/ROT13, UTF-8 handling, BOM/encoding detection, CRLF/LF. Legacy single-byte encodings are decoded by the browser when opening files; no iconv-style table of 100 charsets.</td></tr>
+<tr><td>Spell/grammar checker (4: hunspell, aspell, diction…)</td><td>Small built-in word list + persistent user dictionary, edit-distance suggestions, basic grammar/style checks. Far smaller dictionary than Hunspell — expect false flags until you teach it.</td></tr>
+<tr><td>Markup processor/renderer (3: cmark, discount, lowdown…)</td><td>Markdown renderer (headings, emphasis, links, images, code, lists, tables, quotes, rules) and LaTeX-lite (sections, emphasis, lists, maths shown styled, not typeset). Not CommonMark-complete; no TeX engine.</td></tr>
+<tr><td>ASCII-art/banner generator (2: figlet, toilet, boxes…)</td><td>Block-letter banner (A–Z, 0–9, basic punctuation) and box drawing around text. One font, not figlet's library.</td></tr>
+<tr><td>Collaborative text editor (2: gobby…)</td><td>Not done — needs a server and other editors. Single-user, offline by design.</td></tr>
+<tr><td>Command-line text utility (2: dos2unix, uniutils…)</td><td>The editor's sort/dedupe/trim/wrap/case/line-ending operations are those utilities, in a page.</td></tr>
+<tr><td>Machine translation (2: apertium, translate-shell)</td><td>Not done — needs language data or a network service; neither is bundled.</td></tr>
+<tr><td>Full-text search (1: glimpse/namazu/sgrep…)</td><td>Boolean-ish search (all words, -exclude) over text in the page with context lines. No persistent index over a filesystem — a page only sees what you paste/open.</td></tr>
+</table>
+<p class="small">Clean-room reimplementation in one HTML file, no libraries. Subset parsers state their limits in the UI rather than failing silently.</p>
+</section>
+</main>
+<script>
+'use strict';
+/* ---------- pure helpers ---------- */
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function textStats(text){
+ var words=(String(text).match(/\S+/g)||[]);
+ var sentences=(String(text).match(/[.!?]+(\s|$)/g)||[]).length||(words.length?1:0);
+ var syllables=0;words.forEach(function(w){syllables+=countSyllables(w);});
+ var flesch=words.length?206.835-1.015*(words.length/sentences)-84.6*(syllables/words.length):0;
+ var freq={};words.forEach(function(w){var k=w.toLowerCase().replace(/[^a-z'-]/g,'');
+  if(k)freq[k]=(freq[k]||0)+1;});
+ var top=Object.keys(freq).map(function(k){return[k,freq[k]];})
+  .sort(function(a,b){return b[1]-a[1];}).slice(0,15);
+ return{chars:String(text).length,words:words.length,sentences:sentences,
+  lines:String(text).split('\n').length,syllables:syllables,
+  flesch:Math.round(flesch*10)/10,readingMinutes:Math.round(words.length/200*10)/10,top:top};}
+function countSyllables(w){w=w.toLowerCase().replace(/[^a-z]/g,'');if(!w)return 0;
+ if(w.length<=3)return 1;
+ w=w.replace(/(?:[^laeiouy]e|ed|es)$/,'').replace(/^y/,'');
+ var m=w.match(/[aeiouy]{1,2}/g);return m?m.length:1;}
+function sortLines(text,reverse){var l=String(text).split('\n').sort();
+ if(reverse)l.reverse();return l.join('\n');}
+function dedupeLines(text){var seen={};return String(text).split('\n')
+ .filter(function(l){if(seen[l])return false;seen[l]=1;return true;}).join('\n');}
+function wrapText(text,width){
+ return String(text).split('\n').map(function(para){
+  if(para.length<=width)return para;
+  var words=para.split(/\s+/),lines=[],cur='';
+  words.forEach(function(w){if(cur&&cur.length+1+w.length>width){lines.push(cur);cur=w;}
+   else cur=cur?cur+' '+w:w;});
+  if(cur)lines.push(cur);return lines.join('\n');}).join('\n');}
+var BANNER_FONT={
+A:[' ### ','#   #','#####','#   #','#   #'],B:['#### ','#   #','#### ','#   #','#### '],
+C:[' ####','#    ','#    ','#    ',' ####'],D:['#### ','#   #','#   #','#   #','#### '],
+E:['#####','#    ','#### ','#    ','#####'],F:['#####','#    ','#### ','#    ','#    '],
+G:[' ####','#    ','#  ##','#   #',' ####'],H:['#   #','#   #','#####','#   #','#   #'],
+I:['#####','  #  ','  #  ','  #  ','#####'],J:['#####','    #','    #','#   #',' ### '],
+K:['#   #','#  # ','###  ','#  # ','#   #'],L:['#    ','#    ','#    ','#    ','#####'],
+M:['#   #','## ##','# # #','#   #','#   #'],N:['#   #','##  #','# # #','#  ##','#   #'],
+O:[' ### ','#   #','#   #','#   #',' ### '],P:['#### ','#   #','#### ','#    ','#    '],
+Q:[' ### ','#   #','# # #','#  # ',' ## #'],R:['#### ','#   #','#### ','#  # ','#   #'],
+S:[' ####','#    ',' ### ','    #','#### '],T:['#####','  #  ','  #  ','  #  ','  #  '],
+U:['#   #','#   #','#   #','#   #',' ### '],V:['#   #','#   #','#   #',' # # ','  #  '],
+W:['#   #','#   #','# # #','## ##','#   #'],X:['#   #',' # # ','  #  ',' # # ','#   #'],
+Y:['#   #','#   #',' # # ','  #  ','  #  '],Z:['#####','   # ','  #  ',' #   ','#####'],
+'0':[' ### ','#  ##','# # #','##  #',' ### '],'1':['  #  ',' ##  ','  #  ','  #  ','#####'],
+'2':[' ### ','#   #','   # ','  #  ','#####'],'3':['#### ','    #',' ### ','    #','#### '],
+'4':['   # ','  ## ',' # # ','#####','   # '],'5':['#####','#    ','#### ','    #','#### '],
+'6':[' ### ','#    ','#### ','#   #',' ### '],'7':['#####','    #','   # ','  #  ','  #  '],
+'8':[' ### ','#   #',' ### ','#   #',' ### '],'9':[' ### ','#   #',' ####','    #',' ### '],
+' ':['     ','     ','     ','     ','     '],'!':['  #  ','  #  ','  #  ','     ','  #  '],
+'.':['     ','     ','     ','     ','  #  '],'-':['     ','     ','#####','     ','     ']};
+function banner(text){
+ var rows=['','','','',''];
+ String(text).toUpperCase().split('').forEach(function(ch){
+  var glyph=BANNER_FONT[ch]||BANNER_FONT[' '];
+  for(var i=0;i<5;i++)rows[i]+=glyph[i]+' ';});
+ return rows.map(function(r){return r.replace(/\s+$/,'');}).join('\n');}
+function boxText(text){
+ var lines=String(text).split('\n');
+ var w=Math.max.apply(null,lines.map(function(l){return l.length;}).concat([0]));
+ var top='┌'+'─'.repeat(w+2)+'┐',bottom='└'+'─'.repeat(w+2)+'┘';
+ return[top].concat(lines.map(function(l){return '│ '+l.padEnd(w)+' │';}),[bottom]).join('\n');}
+var RX_LIBRARY={
+ email:'[\\w.+-]+@[\\w-]+\\.[\\w.]+',url:'https?://[^\\s<>"\']+',
+ ipv4:'\\b(?:\\d{1,3}\\.){3}\\d{1,3}\\b',date:'\\b\\d{4}-\\d{2}-\\d{2}\\b',
+ hexcolour:'#[0-9a-fA-F]{3,8}\\b',
+ postcode:'\\b[A-Z]{1,2}\\d[A-Z\\d]?\\s*\\d[A-Z]{2}\\b',
+ number:'-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?',quoted:'"([^"\\\\]|\\\\.)*"'};
+function regexTest(pattern,flags,text){
+ var re=new RegExp(pattern,flags.indexOf('g')>=0?flags:flags+'g');
+ var matches=[];var m;var guard=0;
+ while((m=re.exec(text))&&guard++<1000){
+  matches.push({match:m[0],index:m.index,groups:Array.prototype.slice.call(m,1)});
+  if(m[0]==='')re.lastIndex++;}
+ return matches;}
+/* diff: LCS on lines */
+function diffLines(a,b){
+ var A=String(a).split('\n'),B=String(b).split('\n');
+ var n=A.length,m=B.length;
+ var dp=[];for(var i=0;i<=n;i++){dp.push(new Array(m+1).fill(0));}
+ for(i=n-1;i>=0;i--)for(var j=m-1;j>=0;j--)
+  dp[i][j]=A[i]===B[j]?dp[i+1][j+1]+1:Math.max(dp[i+1][j],dp[i][j+1]);
+ var ops=[];i=0;j=0;
+ while(i<n&&j<m){
+  if(A[i]===B[j]){ops.push({type:' ',text:A[i]});i++;j++;}
+  else if(dp[i+1][j]>=dp[i][j+1]){ops.push({type:'-',text:A[i]});i++;}
+  else{ops.push({type:'+',text:B[j]});j++;}}
+ while(i<n)ops.push({type:'-',text:A[i++]});
+ while(j<m)ops.push({type:'+',text:B[j++]});
+ return ops;}
+function unifiedDiff(a,b,nameA,nameB){
+ var ops=diffLines(a,b);
+ var out=['--- '+(nameA||'a'),'+++ '+(nameB||'b')];
+ ops.forEach(function(op){out.push(op.type+op.text);});
+ return out.join('\n');}
+function wordDiff(a,b){
+ var A=String(a).split(/(\s+)/),B=String(b).split(/(\s+)/);
+ var ops=diffLines(A.join('\n'),B.join('\n'));
+ return ops.map(function(op){
+  if(op.type===' ')return esc(op.text);
+  return '<span class="'+(op.type==='-'?'del':'add')+'">'+esc(op.text)+'</span>';}).join('');}
+function merge3(base,mine,theirs){
+ var baseLines=String(base).split('\n');var n=baseLines.length;
+ function analyse(other){
+  var ops=diffLines(base,other);
+  var replace=new Array(n).fill(null);var insert={};var bi=0;var i=0;
+  while(i<ops.length){
+   if(ops[i].type===' '){bi++;i++;continue;}
+   var deleted=[],added=[];
+   while(i<ops.length&&ops[i].type!==' '){
+    if(ops[i].type==='-')deleted.push(bi++);
+    else added.push(ops[i].text);
+    i++;}
+   if(deleted.length){
+    replace[deleted[0]]=added;
+    for(var k=1;k<deleted.length;k++)replace[deleted[k]]=[];
+   }else insert[bi]=added;}
+  return{replace:replace,insert:insert};}
+ var cm=analyse(mine),ct=analyse(theirs);
+ var out=[],conflicts=0;
+ function sameArr(a,b){return JSON.stringify(a)===JSON.stringify(b);}
+ for(var i=0;i<=n;i++){
+  var insM=cm.insert[i],insT=ct.insert[i];
+  if(insM&&insT&&!sameArr(insM,insT)){conflicts++;
+   out.push('<<<<<<< mine');out.push.apply(out,insM);
+   out.push('=======');out.push.apply(out,insT);out.push('>>>>>>> theirs');}
+  else if(insM||insT)out.push.apply(out,insM||insT);
+  if(i===n)break;
+  var rm=cm.replace[i],rt=ct.replace[i];
+  if(rm===null&&rt===null)out.push(baseLines[i]);
+  else if(rt===null)out.push.apply(out,rm);
+  else if(rm===null)out.push.apply(out,rt);
+  else if(sameArr(rm,rt))out.push.apply(out,rm);
+  else{conflicts++;
+   out.push('<<<<<<< mine');out.push.apply(out,rm.length?rm:['(deleted)']);
+   out.push('=======');out.push.apply(out,rt.length?rt:['(deleted)']);
+   out.push('>>>>>>> theirs');}}
+ return{text:out.join('\n'),conflicts:conflicts};}
+/* CSV */
+function parseCsv(text){
+ var rows=[];var row=[],field='',inQ=false;var s=String(text);
+ for(var i=0;i<s.length;i++){var ch=s[i];
+  if(inQ){if(ch==='"'){if(s[i+1]==='"'){field+='"';i++;}else inQ=false;}
+   else field+=ch;}
+  else if(ch==='"')inQ=true;
+  else if(ch===','){row.push(field);field='';}
+  else if(ch==='\n'||ch==='\r'){if(ch==='\r'&&s[i+1]==='\n')i++;
+   row.push(field);field='';if(row.length>1||row[0]!=='')rows.push(row);row=[];}
+  else field+=ch;}
+ if(field!==''||row.length){row.push(field);rows.push(row);}
+ if(!rows.length)return[];
+ var head=rows[0];
+ return rows.slice(1).map(function(r){var o={};
+  head.forEach(function(h,i){o[h]=r[i]!==undefined?r[i]:'';});return o;});}
+function toCsv(records){
+ if(!Array.isArray(records)||!records.length)return'';
+ var head=[];records.forEach(function(r){Object.keys(r).forEach(function(k){
+  if(head.indexOf(k)<0)head.push(k);});});
+ function cell(v){v=v==null?'':String(v);
+  return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;}
+ return[head.join(',')].concat(records.map(function(r){
+  return head.map(function(h){return cell(r[h]);}).join(',');})).join('\n');}
+/* YAML subset */
+function yamlScalar(s){
+ s=s.trim();
+ if(s===''||s==='~'||s==='null')return null;
+ if(s==='true')return true;if(s==='false')return false;
+ if(/^-?\d+$/.test(s))return parseInt(s,10);
+ if(/^-?\d+\.\d+$/.test(s))return parseFloat(s);
+ if(/^".*"$/.test(s))return JSON.parse(s);
+ if(/^'.*'$/.test(s))return s.slice(1,-1).replace(/''/g,"'");
+ if(/^\[.*\]$/.test(s)){var inner=s.slice(1,-1).trim();
+  return inner?inner.split(',').map(yamlScalar):[];}
+ if(/^\{.*\}$/.test(s)){var o={};s.slice(1,-1).split(',').forEach(function(p){
+  var i=p.indexOf(':');if(i>0)o[p.slice(0,i).trim()]=yamlScalar(p.slice(i+1));});return o;}
+ return s;}
+function parseYaml(text){
+ var lines=String(text).split('\n')
+  .map(function(l){return l.replace(/\s+#.*$/,'');})
+  .filter(function(l){return l.trim()&&l.trim()!=='---';})
+  .map(function(l){return{indent:l.match(/^ */)[0].length,text:l.trim()};});
+ var pos=0;
+ function parseBlock(indent){
+  if(pos>=lines.length)return null;
+  if(lines[pos].text.indexOf('- ')===0||lines[pos].text==='-'){
+   var arr=[];
+   while(pos<lines.length&&lines[pos].indent===indent&&
+    (lines[pos].text.indexOf('- ')===0||lines[pos].text==='-')){
+    var rest=lines[pos].text.slice(1).trim();pos++;
+    if(!rest){arr.push(parseBlock(lines[pos]?lines[pos].indent:indent+2));}
+    else if(/^[^:]+:\s/.test(rest)||/^[^:]+:$/.test(rest)){
+     /* inline first key of a map item */
+     var obj={};var kv=rest.match(/^([^:]+):\s?(.*)$/);
+     obj[kv[1].trim()]=kv[2]?yamlScalar(kv[2]):
+      (pos<lines.length&&lines[pos].indent>indent?parseBlock(lines[pos].indent):null);
+     if(pos<lines.length&&lines[pos].indent>indent){
+      var more=parseBlock(lines[pos].indent);
+      if(more&&typeof more==='object')Object.keys(more).forEach(function(k){obj[k]=more[k];});}
+     arr.push(obj);}
+    else arr.push(yamlScalar(rest));}
+   return arr;}
+  var obj2={};
+  while(pos<lines.length&&lines[pos].indent===indent&&
+   lines[pos].text.indexOf('- ')!==0){
+   var m=lines[pos].text.match(/^([^:]+):\s?(.*)$/);
+   if(!m)throw new Error('YAML: cannot parse line "'+lines[pos].text+'"');
+   pos++;
+   if(m[2])obj2[m[1].trim()]=yamlScalar(m[2]);
+   else if(pos<lines.length&&lines[pos].indent>indent)
+    obj2[m[1].trim()]=parseBlock(lines[pos].indent);
+   else obj2[m[1].trim()]=null;}
+  return obj2;}
+ return lines.length?parseBlock(lines[0].indent):null;}
+function toYaml(v,indent){
+ indent=indent||0;var pad='  '.repeat(indent);
+ if(v===null||v===undefined)return'null';
+ if(Array.isArray(v)){
+  if(!v.length)return'[]';
+  return v.map(function(item){
+   if(item&&typeof item==='object')
+    return pad+'-\n'+toYaml(item,indent+1);
+   return pad+'- '+yamlOutScalar(item);}).join('\n');}
+ if(typeof v==='object'){
+  var keys=Object.keys(v);if(!keys.length)return'{}';
+  return keys.map(function(k){var val=v[k];
+   if(val&&typeof val==='object')
+    return pad+k+':\n'+toYaml(val,indent+1);
+   return pad+k+': '+yamlOutScalar(val);}).join('\n');}
+ return pad+yamlOutScalar(v);}
+function yamlOutScalar(v){
+ if(v===null)return'null';if(typeof v==='boolean'||typeof v==='number')return String(v);
+ var s=String(v);
+ return /^[\w][\w .@/-]*$/.test(s)&&!/^(true|false|null|~)$/.test(s)?s:JSON.stringify(s);}
+/* TOML subset */
+function parseToml(text){
+ var root={},cur=root;
+ String(text).split('\n').forEach(function(raw){
+  var line=raw.replace(/#.*$/,'').trim();if(!line)return;
+  var sec=line.match(/^\[([^\]]+)\]$/);
+  if(sec){cur=root;sec[1].split('.').forEach(function(p){p=p.trim();
+   if(!cur[p]||typeof cur[p]!=='object')cur[p]={};cur=cur[p];});return;}
+  var kv=line.match(/^([\w.-]+)\s*=\s*(.+)$/);
+  if(!kv)throw new Error('TOML: cannot parse line "'+raw.trim()+'"');
+  var val=kv[2].trim();var parsed;
+  if(/^".*"$/.test(val))parsed=JSON.parse(val);
+  else if(/^'.*'$/.test(val))parsed=val.slice(1,-1);
+  else if(val==='true')parsed=true;else if(val==='false')parsed=false;
+  else if(/^-?\d+$/.test(val))parsed=parseInt(val,10);
+  else if(/^-?[\d.]+([eE][+-]?\d+)?$/.test(val))parsed=parseFloat(val);
+  else if(/^\[.*\]$/.test(val)){var inner=val.slice(1,-1).trim();
+   parsed=inner?inner.split(',').map(function(x){return yamlScalar(x.trim());}):[];}
+  else parsed=val;
+  var parts=kv[1].split('.');var target=cur;
+  parts.slice(0,-1).forEach(function(p){if(!target[p])target[p]={};target=target[p];});
+  target[parts[parts.length-1]]=parsed;});
+ return root;}
+function toToml(obj){
+ var lines=[];var sections=[];
+ function scalar(v){if(typeof v==='string')return JSON.stringify(v);
+  if(Array.isArray(v))return'['+v.map(scalar).join(', ')+']';
+  return String(v);}
+ function walk(o,prefix){
+  Object.keys(o).forEach(function(k){var v=o[k];
+   if(v&&typeof v==='object'&&!Array.isArray(v))sections.push([prefix?prefix+'.'+k:k,v]);
+   else lines.push(k+' = '+scalar(v));});
+  while(sections.length){var s=sections.shift();
+   lines.push('');lines.push('['+s[0]+']');walk(s[1],s[0]);}}
+ walk(obj,'');return lines.join('\n');}
+/* XML subset */
+function parseXml(text){
+ var s=String(text).replace(/<\?[\s\S]*?\?>/g,'').replace(/<!--[\s\S]*?-->/g,'');
+ var pos=0;
+ function parseElement(){
+  var m=s.slice(pos).match(/^<([\w:.-]+)((?:\s+[\w:.-]+="[^"]*")*)\s*(\/?)>/);
+  if(!m)throw new Error('XML: expected element at position '+pos);
+  pos+=m[0].length;
+  var node={};var attrs={};
+  var am;var re=/([\w:.-]+)="([^"]*)"/g;
+  while((am=re.exec(m[2])))attrs[am[1]]=am[2];
+  if(Object.keys(attrs).length)node['@attrs']=attrs;
+  if(m[3]==='/')return{tag:m[1],value:Object.keys(node).length?node:''};
+  var textParts=[];
+  while(pos<s.length){
+   if(s.slice(pos,pos+2)==='</'){
+    var close=s.slice(pos).match(/^<\/([\w:.-]+)\s*>/);
+    if(!close||close[1]!==m[1])throw new Error('XML: mismatched close tag near position '+pos);
+    pos+=close[0].length;break;}
+   if(s[pos]==='<'){var child=parseElement();
+    if(node[child.tag]===undefined)node[child.tag]=child.value;
+    else{if(!Array.isArray(node[child.tag]))node[child.tag]=[node[child.tag]];
+     node[child.tag].push(child.value);}}
+   else{var next=s.indexOf('<',pos);if(next<0)next=s.length;
+    textParts.push(s.slice(pos,next));pos=next;}}
+  var txt=textParts.join('').trim()
+   .replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&amp;/g,'&');
+  var keys=Object.keys(node);
+  if(!keys.length)return{tag:m[1],value:txt};
+  if(txt)node['#text']=txt;
+  return{tag:m[1],value:node};}
+ var first=s.indexOf('<');if(first<0)throw new Error('XML: no element found');
+ pos=first;var root=parseElement();var out={};out[root.tag]=root.value;return out;}
+function toXml(obj,rootName){
+ function render(tag,v,indent){
+  var pad='  '.repeat(indent);
+  if(Array.isArray(v))return v.map(function(x){return render(tag,x,indent);}).join('\n');
+  if(v===null||typeof v!=='object')
+   return pad+'<'+tag+'>'+esc(v==null?'':v)+'</'+tag+'>';
+  var attrs='';var children=[];
+  Object.keys(v).forEach(function(k){
+   if(k==='@attrs')Object.keys(v[k]).forEach(function(a){
+    attrs+=' '+a+'="'+esc(v[k][a])+'"';});
+   else if(k==='#text')children.push(pad+'  '+esc(v[k]));
+   else children.push(render(k,v[k],indent+1));});
+  if(!children.length)return pad+'<'+tag+attrs+'/>';
+  return pad+'<'+tag+attrs+'>\n'+children.join('\n')+'\n'+pad+'</'+tag+'>';}
+ if(rootName)return render(rootName,obj,0);
+ var keys=Object.keys(obj);
+ if(keys.length===1)return render(keys[0],obj[keys[0]],0);
+ return render('root',obj,0);}
+function parseData(text,format){
+ if(format==='json')return JSON.parse(text);
+ if(format==='yaml')return parseYaml(text);
+ if(format==='toml')return parseToml(text);
+ if(format==='xml')return parseXml(text);
+ if(format==='csv')return parseCsv(text);
+ throw new Error('Unknown format '+format);}
+function emitData(value,format){
+ if(format==='json')return JSON.stringify(value,null,2);
+ if(format==='yaml')return toYaml(value);
+ if(format==='toml'){
+  if(!value||typeof value!=='object'||Array.isArray(value))
+   throw new Error('TOML needs a table (object) at the top level.');
+  return toToml(value);}
+ if(format==='xml')return toXml(value);
+ if(format==='csv'){
+  if(!Array.isArray(value))throw new Error('CSV needs an array of records.');
+  return toCsv(value);}
+ throw new Error('Unknown format '+format);}
+function queryPath(value,path){
+ var tokens=String(path).replace(/^\$/,'').match(/\.[\w-]+|\[\d+\]|\[\*\]/g)||[];
+ var current=[value];
+ tokens.forEach(function(t){
+  var next=[];
+  current.forEach(function(v){
+   if(t==='[*]'){if(Array.isArray(v))next=next.concat(v);}
+   else if(t[0]==='['){var i=+t.slice(1,-1);if(Array.isArray(v)&&v[i]!==undefined)next.push(v[i]);}
+   else{var k=t.slice(1);if(v&&typeof v==='object'&&v[k]!==undefined)next.push(v[k]);}});
+  current=next;});
+ return current;}
+function typeOf(v){if(v===null)return'null';if(Array.isArray(v))return'array';return typeof v;}
+function inferSchema(v,depth){
+ depth=depth||0;if(depth>4)return typeOf(v);
+ if(Array.isArray(v))return{type:'array',length:v.length,
+  items:v.length?inferSchema(v[0],depth+1):'unknown'};
+ if(v&&typeof v==='object'){var o={};
+  Object.keys(v).forEach(function(k){o[k]=inferSchema(v[k],depth+1);});
+  return{type:'object',fields:o};}
+ return typeOf(v);}
+/* Markdown subset */
+function mdInline(s){
+ return esc(s)
+  .replace(/`([^`]+)`/g,'<code>$1</code>')
+  .replace(/!\[([^\]]*)\]\(([^)]+)\)/g,'<img alt="$1" src="$2">')
+  .replace(/\[([^\]]+)\]\(([^)]+)\)/g,'<a href="$2">$1</a>')
+  .replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>')
+  .replace(/\*([^*]+)\*/g,'<em>$1</em>')
+  .replace(/~~([^~]+)~~/g,'<del>$1</del>');}
+function renderMarkdown(text){
+ var lines=String(text).split('\n');var out=[];var i=0;
+ while(i<lines.length){var line=lines[i];var m;
+  if(/^```/.test(line)){var code=[];i++;
+   while(i<lines.length&&!/^```/.test(lines[i]))code.push(lines[i++]);
+   i++;out.push('<pre>'+esc(code.join('\n'))+'</pre>');continue;}
+  if((m=line.match(/^(#{1,6})\s+(.*)$/))){
+   out.push('<h'+m[1].length+'>'+mdInline(m[2])+'</h'+m[1].length+'>');i++;continue;}
+  if(/^\s*(-{3,}|\*{3,})\s*$/.test(line)){out.push('<hr>');i++;continue;}
+  if(/^\|.*\|$/.test(line.trim())&&i+1<lines.length&&/^\|[\s:|-]+\|$/.test(lines[i+1].trim())){
+   var head=line.trim().slice(1,-1).split('|').map(function(c){return c.trim();});
+   i+=2;var rows=[];
+   while(i<lines.length&&/^\|.*\|$/.test(lines[i].trim())){
+    rows.push(lines[i].trim().slice(1,-1).split('|').map(function(c){return c.trim();}));i++;}
+   out.push('<table><tr>'+head.map(function(h){return'<th>'+mdInline(h)+'</th>';}).join('')+'</tr>'+
+    rows.map(function(r){return'<tr>'+r.map(function(c){return'<td>'+mdInline(c)+'</td>';}).join('')+'</tr>';}).join('')+'</table>');
+   continue;}
+  if(/^\s*[-*]\s+/.test(line)){var items=[];
+   while(i<lines.length&&/^\s*[-*]\s+/.test(lines[i]))
+    items.push('<li>'+mdInline(lines[i++].replace(/^\s*[-*]\s+/,''))+'</li>');
+   out.push('<ul>'+items.join('')+'</ul>');continue;}
+  if(/^\s*\d+\.\s+/.test(line)){var items2=[];
+   while(i<lines.length&&/^\s*\d+\.\s+/.test(lines[i]))
+    items2.push('<li>'+mdInline(lines[i++].replace(/^\s*\d+\.\s+/,''))+'</li>');
+   out.push('<ol>'+items2.join('')+'</ol>');continue;}
+  if(/^>\s?/.test(line)){var quote=[];
+   while(i<lines.length&&/^>\s?/.test(lines[i]))quote.push(lines[i++].replace(/^>\s?/,''));
+   out.push('<blockquote>'+mdInline(quote.join(' '))+'</blockquote>');continue;}
+  if(!line.trim()){i++;continue;}
+  var para=[line];i++;
+  while(i<lines.length&&lines[i].trim()&&!/^(#{1,6}\s|```|>\s?|\s*[-*]\s|\s*\d+\.\s)/.test(lines[i]))
+   para.push(lines[i++]);
+  out.push('<p>'+mdInline(para.join(' '))+'</p>');}
+ return out.join('\n');}
+function renderLatexLite(text){
+ var s=String(text);
+ s=s.replace(/\\(section|subsection|subsubsection)\*?\{([^}]*)\}/g,function(m,cmd,t){
+  var lvl=cmd==='section'?2:cmd==='subsection'?3:4;
+  return '\n<h'+lvl+'>'+esc(t)+'</h'+lvl+'>\n';});
+ s=s.replace(/\\textbf\{([^}]*)\}/g,'<strong>$1</strong>')
+    .replace(/\\textit\{([^}]*)\}/g,'<em>$1</em>')
+    .replace(/\\emph\{([^}]*)\}/g,'<em>$1</em>')
+    .replace(/\\texttt\{([^}]*)\}/g,'<code>$1</code>')
+    .replace(/\\href\{([^}]*)\}\{([^}]*)\}/g,'<a href="$1">$2</a>')
+    .replace(/\\begin\{itemize\}([\s\S]*?)\\end\{itemize\}/g,function(m,body){
+     return '<ul>'+body.split(/\\item/).slice(1)
+      .map(function(it){return '<li>'+esc(it.trim())+'</li>';}).join('')+'</ul>';})
+    .replace(/\\begin\{enumerate\}([\s\S]*?)\\end\{enumerate\}/g,function(m,body){
+     return '<ol>'+body.split(/\\item/).slice(1)
+      .map(function(it){return '<li>'+esc(it.trim())+'</li>';}).join('')+'</ol>';})
+    .replace(/\$\$([^$]+)\$\$/g,'<p class="small" style="text-align:center;font-style:italic">$1</p>')
+    .replace(/\$([^$]+)\$/g,'<span style="font-style:italic">$1</span>')
+    .replace(/\\(documentclass|usepackage|begin\{document\}|end\{document\}|maketitle|title|author|date)(\[[^\]]*\])?(\{[^}]*\})?/g,'')
+    .replace(/%.*$/gm,'');
+ return s.split(/\n{2,}/).map(function(p){
+  p=p.trim();if(!p)return '';
+  return /^<h\d|^<ul|^<ol|^<p /.test(p)?p:'<p>'+p.replace(/\n/g,' ')+'</p>';}).join('\n');}
+/* encoding */
+function b64EncodeText(s){var bytes=new TextEncoder().encode(s);var bin='';
+ bytes.forEach(function(b){bin+=String.fromCharCode(b);});return btoa(bin);}
+function b64DecodeText(s){var bin=atob(String(s).replace(/\s+/g,''));
+ var bytes=new Uint8Array(bin.length);
+ for(var i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
+ return new TextDecoder().decode(bytes);}
+function hexEncodeText(s){return Array.prototype.map.call(new TextEncoder().encode(s),
+ function(b){return b.toString(16).padStart(2,'0');}).join(' ');}
+function hexDecodeText(s){var clean=String(s).replace(/[^0-9a-fA-F]/g,'');
+ var bytes=new Uint8Array(clean.length/2);
+ for(var i=0;i<bytes.length;i++)bytes[i]=parseInt(clean.substr(i*2,2),16);
+ return new TextDecoder().decode(bytes);}
+function rot13(s){return String(s).replace(/[a-zA-Z]/g,function(c){
+ var base=c<='Z'?65:97;return String.fromCharCode((c.charCodeAt(0)-base+13)%26+base);});}
+function detectEncoding(bytes){
+ if(bytes.length>=3&&bytes[0]===0xEF&&bytes[1]===0xBB&&bytes[2]===0xBF)return'UTF-8 (BOM)';
+ if(bytes.length>=2&&bytes[0]===0xFF&&bytes[1]===0xFE)return'UTF-16LE (BOM)';
+ if(bytes.length>=2&&bytes[0]===0xFE&&bytes[1]===0xFF)return'UTF-16BE (BOM)';
+ var utf8=true,high=0;
+ for(var i=0;i<bytes.length;i++){var b=bytes[i];
+  if(b>127){high++;
+   if((b&0xE0)===0xC0)i+=1;else if((b&0xF0)===0xE0)i+=2;
+   else if((b&0xF8)===0xF0)i+=3;else{utf8=false;break;}}}
+ if(!high)return'ASCII (plain)';
+ return utf8?'UTF-8 (no BOM)':'Likely a legacy 8-bit encoding (e.g. Windows-1252 / Latin-1)';}
+/* template */
+function mergeTemplate(template,records){
+ return records.map(function(r){
+  return String(template).replace(/\{\{\s*([\w.-]+)\s*\}\}/g,function(m,k){
+   return r[k]!==undefined?String(r[k]):m;});});}
+/* spell */
+var WORDLIST=('the of and a an to in is you that it he was for on are as with his they i at be this have from or one had by word but not what all were we when your can said there use each which she do how their if will up other about out many then them these so some her would make like him into time has look two more write go see number no way could people my than first water been call who oil its now find long down day did get come made may part over new sound take only little work know place year live me back give most very after thing our just name good sentence man think say great where help through much before line right too mean old any same tell boy follow came want show also around form three small set put end does another well large must big even such because turn here why ask went men read need land different home us move try kind hand picture again change off play spell air away animal house point page letter mother answer found study still learn should world high every near add food between own below country plant last school father keep tree never start city earth eye light thought head under story saw left few while along might close something seem next hard open example begin life always those both paper together got group often run dog cat fox quick brown jumps lazy doctor apple keeps day away doctor hello world text file data user system program computer software hardware network server client browser page book read write code test check list table form field value name title body head foot note notes time date year month week today tomorrow morning evening night people person man woman child friend family home house room door window table chair water food bread cheese milk tea coffee beer wine fish meat fruit garden road street town village city country sea river mountain hill walk run swim cycle drive train bus car boat plane travel holiday work job money price shop market buy sell pay free open close start stop begin end first last next new old young big small long short high low good bad happy sad hot cold warm cool wet dry light dark easy hard fast slow early late young able about above across again against all almost alone along already also although always among another answer any anyone anything around ask asked away back because become been before began begin behind below between book both bring build busy call came cannot car care carry catch cause certain change check child children city class clear close cold come common complete contain course cover create cross cry cut dark day decide deep develop different done door down draw dry during each early earth easy eat edge effect egg eight either else end enough english even evening every example face fact family far farm fast father fear feel feet few field fig file fill final find fine finger fire first fish five floor fly follow food foot form found four fraction free friend front full game garden general get girl give glad glass go gold gone good govern grass great green ground group grow guess gun hair half hand happen happy hard has hat have head hear heart heat heavy held hello help her here high hill him his history hit hold hole home hope horse hot hour house how huge human hundred hunt hurry ice idea inch include indicate industry insect instrument interest invent iron island it job join joy jump keep key kill king knew know lady lake land language large last late laugh law lay lead learn least leave led left leg length less let letter level lie life lift light like line list listen little live locate log lone long look lost lot love low machine made main major make man many map mark market master match material matter may mean measure meet melody member men metal method middle might mile milk mind mine minute miss modern molecule moment money month moon more morning most mother motion mount mountain mouth move much multiply must name nation natural near necessary neck need neighbour never new next night no north note nothing notice noun now number object observe occur ocean of off offer office often oh oil old on once one only open operate opposite or order organ original other our out over own oxygen page pair paper paragraph parent park part particular party pass pattern pay people perhaps period person phrase pick picture piece pitch place plain plan plane planet plural poem point poor popular port pose position possible pound power practice prepare present press pretty print probable problem process produce product proper property protect prove pull push put quart question quick quiet quite quotient race radio rail rain raise ran range rather reach read ready real reason receive recent record red region remember repeat reply represent rest result rich ride right ring rise river road rock roll room rope rose round row rub rule run safe said sail same sand save saw say scale school science score sea search season seat second section segment select self sell send sense sent separate serve set settle seven several shall shape share sharp she sheet shell shine ship shoe shop short should shout show side sight sign silent silver similar simple since sing sister sit six size skill skin sleep slip slow small smell smile snow so soft soil soldier solution some son song soon sound south space speak special speed spell spot spread spring square stand star state station stay steam steel step stick still stone stood stop store story straight strange stream street string strong student study subject substance success such sudden suffix sugar suggest suit summer sun supply surface symbol system table tail take talk tall teach team tell temperature ten term test than thank that the their them then there these they thick thin thing think third this those though thought thousand three through throw thus tie time tiny tire to together told tone too top total touch toward town track trade train travel tree triangle trip trouble truck true try tube turn two type under unit until up us use usual valley value various verb view village visit voice vowel wait walk wall want war wash watch water wave way we wear weather week weight well went were west wet wheel when where which while white who whole whose why wide wife wild will win window wing winter wire wish with woman women wonder wood word work world would write written wrong yard year yellow yes yet you young your zero zone aberystwyth wales welsh lenaos jeff penny').split(/\s+/);
+var WORDSET={};WORDLIST.forEach(function(w){WORDSET[w]=1;});
+function levenshtein(a,b){
+ var dp=[];for(var i=0;i<=a.length;i++)dp.push([i]);
+ for(var j=1;j<=b.length;j++)dp[0].push(j);
+ for(i=1;i<=a.length;i++)for(j=1;j<=b.length;j++)
+  dp[i][j]=Math.min(dp[i-1][j]+1,dp[i][j-1]+1,dp[i-1][j-1]+(a[i-1]===b[j-1]?0:1));
+ return dp[a.length][b.length];}
+function spellCheck(text,userDict){
+ var dict={};Object.keys(WORDSET).forEach(function(k){dict[k]=1;});
+ (userDict||[]).forEach(function(w){dict[w.toLowerCase()]=1;});
+ var unknown={};
+ (String(text).match(/[A-Za-z][A-Za-z'-]*/g)||[]).forEach(function(w){
+  var lw=w.toLowerCase().replace(/'s$/,'');
+  if(!dict[lw]&&!/^[A-Z]/.test(w))unknown[lw]=(unknown[lw]||0)+1;
+  else if(!dict[lw]&&/^[A-Z][a-z]+$/.test(w)&&!dict[lw])unknown[lw]=(unknown[lw]||0)+1;});
+ return Object.keys(unknown).sort().map(function(w){
+  var sugg=Object.keys(dict).filter(function(d){return Math.abs(d.length-w.length)<=2;})
+   .map(function(d){return[d,levenshtein(w,d)];})
+   .filter(function(p){return p[1]<=2;})
+   .sort(function(a,b){return a[1]-b[1];}).slice(0,5)
+   .map(function(p){return p[0];});
+  return{word:w,count:unknown[w],suggestions:sugg};});}
+function grammarCheck(text){
+ var issues=[];var s=String(text);
+ var m;var re=/\b(\w+)\s+\1\b/gi;
+ while((m=re.exec(s)))issues.push('Repeated word: "'+m[1]+' '+m[1]+'"');
+ re=/\ba\s+([aeiou]\w*)/gi;
+ while((m=re.exec(s)))issues.push('"a '+m[1]+'" should probably be "an '+m[1]+'"');
+ re=/\ban\s+([^aeiou\s]\w*)/gi;
+ while((m=re.exec(s)))if(!/^(hour|honest|heir)/i.test(m[1]))
+  issues.push('"an '+m[1]+'" should probably be "a '+m[1]+'"');
+ if(/  +/.test(s))issues.push('Double spaces present.');
+ if(/\s+[,.!?;:]/.test(s))issues.push('Space before punctuation.');
+ re=/(^|[.!?]\s+)([a-z])/g;
+ while((m=re.exec(s)))issues.push('Sentence starts lowercase: "'+m[2]+'…"');
+ return issues;}
+function fullTextSearch(text,query){
+ var terms=String(query).split(/\s+/).filter(Boolean);
+ var include=terms.filter(function(t){return t[0]!=='-';}).map(function(t){return t.toLowerCase();});
+ var exclude=terms.filter(function(t){return t[0]==='-';}).map(function(t){return t.slice(1).toLowerCase();});
+ return String(text).split('\n').map(function(line,i){return{line:i+1,text:line};})
+  .filter(function(r){var low=r.text.toLowerCase();
+   return include.every(function(t){return low.indexOf(t)>=0;})&&
+    exclude.every(function(t){return low.indexOf(t)<0;});});}
+
+/* ---------- DOM wiring ---------- */
+if(typeof document!=='undefined'){
+var $=function(id){return document.getElementById(id);};
+function download(name,content,type){var blob=new Blob([content],{type:type||'text/plain'});
+ var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();
+ setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+var TABS=[['editor','Editor'],['regex','Regex'],['diff','Diff & merge'],
+ ['data','Structured data'],['markup','Markup'],['encoding','Encoding & stats'],
+ ['template','Template merge'],['spell','Spell & search'],['about','Coverage']];
+TABS.forEach(function(t,i){var b=document.createElement('button');b.textContent=t[1];
+ if(i===0)b.className='on';
+ b.onclick=function(){document.querySelectorAll('nav button').forEach(function(x){x.className='';});
+  b.className='on';document.querySelectorAll('section').forEach(function(s){s.className='';});
+  $('tab-'+t[0]).className='on';};
+ $('tabs').appendChild(b);});
+$('tab-editor').className='on';
+
+function edStats(){var s=textStats($('edtext').value);
+ $('edstats').textContent=s.words+' words · '+s.chars+' chars · '+s.lines+' lines';}
+$('edtext').oninput=edStats;edStats();
+$('edfile').onchange=function(){var f=this.files[0];if(!f)return;
+ var r=new FileReader();r.onload=function(){$('edtext').value=r.result;
+  $('edname').value=f.name;edStats();
+  $('edout').textContent='Opened '+f.name+' ('+f.size+' bytes).';};r.readAsText(f);};
+$('edsave').onclick=function(){download($('edname').value||'untitled.txt',$('edtext').value);};
+$('edreplaceall').onclick=function(){
+ var find=$('edfind').value;if(!find)return;var count=0;
+ if($('edregex').checked){
+  try{var re=new RegExp(find,'g');
+   $('edtext').value=$('edtext').value.replace(re,function(){count++;return $('edreplace').value;});}
+  catch(e){$('edout').textContent='Bad regex: '+e.message;return;}}
+ else{var parts=$('edtext').value.split(find);count=parts.length-1;
+  $('edtext').value=parts.join($('edreplace').value);}
+ edStats();$('edout').textContent='Replaced '+count+' occurrence(s).';};
+function edTransform(fn){$('edtext').value=fn($('edtext').value);edStats();}
+$('edsort').onclick=function(){edTransform(function(t){return sortLines(t,false);});};
+$('edrsort').onclick=function(){edTransform(function(t){return sortLines(t,true);});};
+$('eddedupe').onclick=function(){edTransform(dedupeLines);};
+$('edtrim').onclick=function(){edTransform(function(t){
+ return t.split('\n').map(function(l){return l.replace(/[ \t]+$/,'');}).join('\n');});};
+$('edupper').onclick=function(){edTransform(function(t){return t.toUpperCase();});};
+$('edlower').onclick=function(){edTransform(function(t){return t.toLowerCase();});};
+$('edtitle').onclick=function(){edTransform(function(t){
+ return t.replace(/\b\w/g,function(c){return c.toUpperCase();});});};
+$('edwrap').onclick=function(){edTransform(function(t){
+ return wrapText(t,Math.max(20,+$('edwrapn').value||72));});};
+$('eddos').onclick=function(){edTransform(function(t){
+ return t.replace(/\r\n/g,'\n').replace(/\n/g,'\r\n');});};
+$('edunix').onclick=function(){edTransform(function(t){return t.replace(/\r\n/g,'\n');});};
+$('bannergo').onclick=function(){$('bannerout').textContent=banner($('bannerin').value);};
+$('boxgo').onclick=function(){$('bannerout').textContent=boxText($('bannerin').value);};
+
+$('rxlib').onchange=function(){if(this.value)$('rxpattern').value=RX_LIBRARY[this.value];};
+function runRegex(){
+ try{var matches=regexTest($('rxpattern').value,$('rxflags').value,$('rxtext').value);
+  var text=$('rxtext').value;var html='';var last=0;
+  matches.forEach(function(m){html+=esc(text.slice(last,m.index))+'<mark>'+esc(m.match)+'</mark>';
+   last=m.index+m.match.length;});
+  html+=esc(text.slice(last));
+  $('rxhighlight').innerHTML=html||'<span class="small">No text.</span>';
+  $('rxout').textContent=matches.length+' match(es)\n'+matches.map(function(m,i){
+   return (i+1)+'. "'+m.match+'" at '+m.index+
+    (m.groups.length?'  groups: '+m.groups.map(function(g){return JSON.stringify(g);}).join(', '):'');
+  }).join('\n');
+  return matches;
+ }catch(e){$('rxout').textContent='Regex error: '+e.message;return[];}}
+$('rxgo').onclick=runRegex;
+$('rxreplacego').onclick=function(){
+ try{var re=new RegExp($('rxpattern').value,
+   $('rxflags').value.indexOf('g')>=0?$('rxflags').value:$('rxflags').value+'g');
+  $('rxout').textContent=$('rxtext').value.replace(re,$('rxreplace').value);}
+ catch(e){$('rxout').textContent='Regex error: '+e.message;}};
+
+var lastPatch='';
+$('diffgo').onclick=function(){lastPatch=unifiedDiff($('diffa').value,$('diffb').value,'a','b');
+ var ops=diffLines($('diffa').value,$('diffb').value);
+ var added=ops.filter(function(o){return o.type==='+';}).length;
+ var removed=ops.filter(function(o){return o.type==='-';}).length;
+ $('diffout').textContent=lastPatch+'\n\n+'+added+' / -'+removed+' lines';};
+$('diffword').onclick=function(){
+ $('diffout').innerHTML=wordDiff($('diffa').value,$('diffb').value);};
+$('diffdl').onclick=function(){if(!lastPatch)$('diffgo').click();
+ download('change.patch',lastPatch+'\n');};
+$('mergego').onclick=function(){
+ var r=merge3($('diffa').value,$('diffb').value,$('diffc').value);
+ $('mergeout').textContent=r.text+'\n\n'+r.conflicts+' conflict(s).';};
+
+$('datago').onclick=function(){
+ try{var v=parseData($('datain').value,$('datafrom').value);
+  $('dataout').value=emitData(v,$('datato').value);
+  $('datamsg').textContent='Converted '+$('datafrom').value+' → '+$('datato').value+
+   '. Schema: '+JSON.stringify(inferSchema(v));}
+ catch(e){$('datamsg').textContent='Error: '+e.message;}};
+$('datavalidate').onclick=function(){
+ try{var v=parseData($('datain').value,$('datafrom').value);
+  $('datamsg').textContent='Valid '+$('datafrom').value+'. Schema: '+JSON.stringify(inferSchema(v));}
+ catch(e){$('datamsg').textContent='Invalid '+$('datafrom').value+': '+e.message;}};
+$('dataformat').onclick=function(){
+ try{var v=parseData($('datain').value,$('datafrom').value);
+  $('dataout').value=emitData(v,$('datafrom').value);
+  $('datamsg').textContent='Pretty-printed as '+$('datafrom').value+'.';}
+ catch(e){$('datamsg').textContent='Error: '+e.message;}};
+$('datadl').onclick=function(){
+ var ext={json:'json',yaml:'yaml',toml:'toml',xml:'xml',csv:'csv'}[$('datato').value];
+ download('data.'+ext,$('dataout').value);};
+$('qgo').onclick=function(){
+ try{var v=parseData($('datain').value,$('datafrom').value);
+  var r=queryPath(v,$('qpath').value);
+  $('qout').textContent=r.length?r.map(function(x){
+   return typeof x==='object'?JSON.stringify(x,null,2):String(x);}).join('\n'):'No matches.';}
+ catch(e){$('qout').textContent='Error: '+e.message;}};
+
+var lastMarkupHtml='';
+$('mkgo').onclick=function(){
+ lastMarkupHtml=$('mkformat').value==='tex'?renderLatexLite($('mkin').value)
+  :renderMarkdown($('mkin').value);
+ $('mkout').innerHTML=lastMarkupHtml;
+ var s=textStats($('mkin').value);
+ $('mkstats').textContent=s.words+' words · '+s.sentences+' sentences · reading time ~'+
+  s.readingMinutes+' min · Flesch reading ease '+s.flesch;};
+$('mkhtml').onclick=function(){if(!lastMarkupHtml)$('mkgo').click();
+ download('document.html','<!DOCTYPE html><html><head><meta charset="utf-8"><title>Document</title></head><body>\n'+
+  lastMarkupHtml+'\n</body></html>','text/html');};
+
+document.querySelectorAll('[data-enc]').forEach(function(b){
+ b.onclick=function(){var s=$('encin').value;var op=b.getAttribute('data-enc');
+  try{
+   if(op==='b64e')$('encout').textContent=b64EncodeText(s);
+   else if(op==='b64d')$('encout').textContent=b64DecodeText(s);
+   else if(op==='hexe')$('encout').textContent=hexEncodeText(s);
+   else if(op==='hexd')$('encout').textContent=hexDecodeText(s);
+   else if(op==='urle')$('encout').textContent=encodeURIComponent(s);
+   else if(op==='urld')$('encout').textContent=decodeURIComponent(s);
+   else if(op==='htmle')$('encout').textContent=esc(s);
+   else if(op==='rot13')$('encout').textContent=rot13(s);
+   else if(op==='reverse')$('encout').textContent=s.split('').reverse().join('');
+  }catch(e){$('encout').textContent='Error: '+e.message;}};});
+$('statsgo').onclick=function(){var s=textStats($('encin').value);
+ $('encout').textContent='Characters: '+s.chars+'\nWords: '+s.words+
+  '\nSentences: '+s.sentences+'\nLines: '+s.lines+'\nSyllables: '+s.syllables+
+  '\nFlesch reading ease: '+s.flesch+' (90+ very easy, 60 plain English, <30 academic)'+
+  '\nReading time: ~'+s.readingMinutes+' min at 200 wpm'+
+  '\nMost frequent words: '+s.top.map(function(p){return p[0]+'×'+p[1];}).join(', ');};
+$('encfile').onchange=function(){var f=this.files[0];if(!f)return;
+ var r=new FileReader();r.onload=function(){
+  var bytes=new Uint8Array(r.result);
+  var head=Array.prototype.map.call(bytes.slice(0,128),function(b){
+   return b.toString(16).padStart(2,'0');}).join(' ');
+  $('encfileout').textContent=f.name+': '+f.size+' bytes\nEncoding guess: '+
+   detectEncoding(bytes)+'\nFirst bytes (hex): '+head;};
+ r.readAsArrayBuffer(f);};
+
+var lastMerged=[];
+$('tplgo').onclick=function(){
+ try{var records=$('tplformat').value==='csv'?parseCsv($('tpldata').value)
+   :JSON.parse($('tpldata').value);
+  if(!Array.isArray(records))records=[records];
+  lastMerged=mergeTemplate($('tplin').value,records);
+  $('tplout').textContent=lastMerged.join('\n---\n');}
+ catch(e){$('tplout').textContent='Error: '+e.message;}};
+$('tpldl').onclick=function(){if(!lastMerged.length)$('tplgo').click();
+ download('merged.txt',lastMerged.join('\n---\n')+'\n');};
+
+function userDict(){try{return JSON.parse(localStorage.getItem('texttools-dict')||'[]');}catch(e){return[];}}
+$('spellgo').onclick=function(){
+ var unknown=spellCheck($('spellin').value,userDict());
+ var grammar=grammarCheck($('spellin').value);
+ $('spellout').textContent=
+  (unknown.length?'Unknown words ('+unknown.length+'):\n'+unknown.map(function(u){
+   return '  '+u.word+(u.count>1?' ×'+u.count:'')+
+    (u.suggestions.length?'  →  '+u.suggestions.join(', '):'  (no close suggestion)');}).join('\n')
+   :'No unknown words (against the small built-in list + your dictionary).')+
+  '\n\nGrammar/style:\n'+(grammar.length?grammar.map(function(g){return '  '+g;}).join('\n'):'  Nothing flagged.');};
+$('spelladdgo').onclick=function(){var w=$('spelladd').value.trim().toLowerCase();if(!w)return;
+ var d=userDict();if(d.indexOf(w)<0)d.push(w);
+ localStorage.setItem('texttools-dict',JSON.stringify(d));
+ $('spellout').textContent='Added "'+w+'" to your dictionary ('+d.length+' words).';};
+$('speldict').onclick=function(){var d=userDict();
+ $('spellout').textContent=d.length?d.sort().join(', '):'Your dictionary is empty.';};
+$('ftgo').onclick=function(){
+ var text=$('edtext').value+'\n'+$('spellin').value;
+ var hits=fullTextSearch(text,$('ftquery').value);
+ $('ftout').textContent=hits.length?hits.map(function(h){
+  return h.line+': '+h.text;}).join('\n'):'No lines match all terms.';};
+if('serviceWorker' in navigator){navigator.serviceWorker.register('text-tools-sw.js').catch(function(){});}
+}
+</script></body></html>

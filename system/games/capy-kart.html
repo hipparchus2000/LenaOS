@@ -650,10 +650,10 @@ function renderRace(){
   if(p.boost>0){ /* speed lines */
     ctx.strokeStyle='rgba(255,255,255,0.55)';ctx.lineWidth=3;
     for(i=0;i<10;i++){
-      var a=rand(i*7+Math.floor(G.t*14))*Math.PI*2;
-      var x1=W/2+Math.cos(a)*W*0.36,y1=H/2+Math.sin(a)*H*0.36;
+      var ang=rand(i*7+Math.floor(G.t*14))*Math.PI*2;
+      var x1=W/2+Math.cos(ang)*W*0.36,y1=H/2+Math.sin(ang)*H*0.36;
       ctx.beginPath();ctx.moveTo(x1,y1);
-      ctx.lineTo(W/2+Math.cos(a)*W*0.48,H/2+Math.sin(a)*H*0.48);ctx.stroke();
+      ctx.lineTo(W/2+Math.cos(ang)*W*0.48,H/2+Math.sin(ang)*H*0.48);ctx.stroke();
     }
   }
   drawHUD();

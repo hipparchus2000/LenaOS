@@ -1,0 +1,749 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Desktop</title><link rel="manifest" href="desktop.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:80px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-word;max-height:420px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+canvas{background:#0d1116;border:1px solid #33404e;max-width:100%}.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}
+#desk{position:relative;height:440px;background:#0d1116;border:1px solid #33404e;border-radius:10px;overflow:hidden}
+.win{position:absolute;background:#1c242e;border:1px solid #4a5a6a;border-radius:8px;min-width:140px;min-height:90px;box-shadow:0 6px 18px rgba(0,0,0,.5)}
+.win.focus{border-color:#2e7d5b}
+.win .bar{display:flex;justify-content:space-between;align-items:center;background:#243040;border-radius:8px 8px 0 0;padding:5px 9px;cursor:move;user-select:none}
+.win.focus .bar{background:#2e7d5b;color:#fff}
+.win .body{padding:9px;font-size:13px;color:#aebfcd}
+.win .bar button{background:none;border:0;color:inherit;cursor:pointer;font:inherit;padding:0 3px}
+.keys button{min-width:38px;padding:9px 0}
+</style></head><body><main>
+<h1>Desktop</h1>
+<p class="sub">Desktop, window management and accessibility tools in one page: a window-manager playground, a launcher/menu builder that exports real .desktop files, contrast/magnifier/reader/braille tools, a screenshot annotator, clipboard history and a theme builder. It plays at being a desktop inside the browser — it cannot manage your real windows or read your screen without your permission.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-windows"><h2>Window-manager playground</h2>
+<p>Drag title bars, click to focus, ☐ maximises, _ minimises to the taskbar, ✕ closes. Try the tiling layouts a real WM (i3, dwm, bspwm) would apply, and switch workspaces.</p>
+<button class="act" id="winadd">Open window</button>
+<label>Layout <select id="winlayout">
+<option value="float">Floating</option><option value="master">Master + stack</option>
+<option value="columns">Columns</option><option value="grid">Grid</option>
+<option value="monocle">Monocle (one full)</option></select></label>
+<label>Gap px <input id="wingap" type="number" value="8" min="0" max="40"></label>
+<label>Master % <input id="winmaster" type="number" value="55" min="20" max="85"></label>
+<button class="plain" id="winapply">Apply layout</button>
+<span id="winws"></span>
+<div id="desk"></div>
+<div id="taskbar" style="margin-top:6px"></div>
+<pre id="winout"></pre>
+<h3>What would the config look like?</h3>
+<label>WM <select id="wmcfg"><option value="i3">i3</option><option value="sway">sway</option><option value="openbox">Openbox</option></select></label>
+<button class="plain" id="wmcfggo">Generate config snippet</button>
+<textarea id="wmcfgout"></textarea>
+</section>
+
+<section id="tab-launcher"><h2>Launcher &amp; menu builder</h2>
+<p>Build a menu of applications, search it like a launcher (fuzzy match), then export proper freedesktop <code>.desktop</code> files and an autostart list. Entries are kept in this browser.</p>
+<label>Name <input id="appname" size="18" placeholder="Terminal"></label>
+<label>Command <input id="appcmd" size="26" placeholder="xterm"></label>
+<label>Category <select id="appcat"><option>Utility</option><option>Development</option><option>Office</option><option>Graphics</option><option>AudioVideo</option><option>Network</option><option>Game</option><option>System</option></select></label>
+<label>Icon <input id="appicon" size="12" placeholder="utilities-terminal"></label>
+<label><input type="checkbox" id="appterm"> run in terminal</label>
+<label><input type="checkbox" id="appauto"> autostart</label>
+<button class="act" id="appadd">Add entry</button>
+<button class="plain" id="appseed">Load examples</button>
+<br><label>Launcher search <input id="appsearch" size="24" placeholder="type to fuzzy-search…"></label>
+<div id="applist"></div>
+<button class="plain" id="appexport">Download all .desktop files (one text bundle)</button>
+<button class="plain" id="appmenu">Generate menu XML (Openbox style)</button>
+<textarea id="appout" placeholder="Exported files appear here too"></textarea>
+<h3>Pie / radial menu sketch</h3>
+<p class="small">The gnome-pie idea: entries arranged in a ring. Click a slice.</p>
+<canvas id="piecv" width="360" height="360"></canvas>
+<pre id="pieout">Add entries, then click the ring.</pre>
+</section>
+
+<section id="tab-access"><h2>Accessibility tools</h2>
+<h3>Contrast checker (WCAG)</h3>
+<label>Text <input type="color" id="fgcol" value="#d7e0e8"></label>
+<label>Background <input type="color" id="bgcol" value="#101418"></label>
+<button class="act" id="contrastgo">Check</button>
+<button class="plain" id="contrastswap">Swap</button>
+<div id="contrastprev" style="padding:14px;border-radius:8px;margin:8px 0">The quick brown fox — normal text. <b>Bold text.</b> <span style="font-size:24px">Large text.</span></div>
+<pre id="contrastout"></pre>
+<h3>Large-text reader + speech</h3>
+<textarea id="readtext">Paste text here to read it large, or have it spoken. Speech uses your browser's built-in voice; nothing leaves the machine.</textarea><br>
+<label>Size px <input id="readsize" type="number" value="34" min="14" max="120"></label>
+<label>Spacing <input id="readspace" type="number" value="1.6" step="0.1" min="1" max="3"></label>
+<label>Rate <input id="readrate" type="number" value="1" step="0.1" min="0.5" max="2"></label>
+<button class="act" id="readgo">Show large</button>
+<button class="plain" id="readspeak">Speak</button>
+<button class="plain" id="readstop">Stop</button>
+<div id="readout" style="background:#000;color:#fff;padding:18px;border-radius:10px;margin-top:8px"></div>
+<h3>Magnifier</h3>
+<p class="small">Load an image (or a screenshot) and move the pointer over it; the lens follows at the chosen zoom.</p>
+<input type="file" id="magfile" accept="image/*">
+<label>Zoom <input id="magzoom" type="number" value="3" min="1.5" max="10" step="0.5"></label><br>
+<canvas id="magcv" width="640" height="360"></canvas>
+<h3>Braille translator (Grade 1, uncontracted)</h3>
+<textarea id="braillein" placeholder="Type text to turn into Unicode braille">Hello 123</textarea><br>
+<button class="act" id="braillego">Translate</button>
+<pre id="brailleout" style="font-size:26px"></pre>
+<p class="small">Grade 1 only — contracted (Grade 2) braille and embosser drivers (brltty, liblouis) are not reproduced.</p>
+<h3>Keyboard tester &amp; on-screen keyboard</h3>
+<p class="small">Click the box, press keys: names, codes and modifiers are shown. Below is a clickable keyboard that types into the box (the onboard/caribou idea).</p>
+<input id="keybox" size="44" placeholder="click here, then type">
+<pre id="keyout">No key yet.</pre>
+<div class="keys" id="osk"></div>
+<h3>Break / RSI reminder (Workrave style)</h3>
+<label>Work minutes <input id="breakwork" type="number" value="25" min="1"></label>
+<label>Break minutes <input id="breakrest" type="number" value="5" min="1"></label>
+<button class="act" id="breakgo">Start</button>
+<button class="plain" id="breakstop">Stop</button>
+<pre id="breakout">Not running.</pre>
+</section>
+
+<section id="tab-shot"><h2>Screenshot annotator</h2>
+<p>Open an image, or capture your screen with the browser's permission picker (you choose what to share; nothing is captured silently). Then draw, box, pixelate private bits, add text, and download a PNG.</p>
+<input type="file" id="shotfile" accept="image/*">
+<button class="plain" id="shotcap">Capture screen…</button>
+<label>Tool <select id="shottool"><option value="pen">Pen</option><option value="rect">Box</option><option value="arrow">Arrow</option><option value="pixel">Pixelate</option><option value="text">Text</option></select></label>
+<label>Colour <input type="color" id="shotcol" value="#ff3333"></label>
+<label>Width <input id="shotw" type="number" value="4" min="1" max="30"></label>
+<label>Text <input id="shottext" size="16" placeholder="label"></label>
+<button class="plain" id="shotundo">Undo</button>
+<button class="act" id="shotdl">Download PNG</button>
+<pre id="shotout">No image yet — a sample desktop is drawn for practice.</pre>
+<canvas id="shotcv" width="800" height="500"></canvas>
+</section>
+
+<section id="tab-clip"><h2>Clipboard history, theme &amp; display</h2>
+<h3>Clipboard history (guarded)</h3>
+<p class="small">Browsers only let a page read the clipboard after you grant permission and click. Paste into the box, or use the button; history is stored only in this browser.</p>
+<textarea id="clipin" placeholder="Paste or type something to keep"></textarea><br>
+<button class="act" id="clipadd">Add to history</button>
+<button class="plain" id="clipread">Read clipboard (asks permission)</button>
+<label>Search <input id="clipsearch" size="18"></label>
+<div id="cliplist"></div>
+<h3>Theme builder</h3>
+<label>Background <input type="color" id="thbg" value="#101418"></label>
+<label>Surface <input type="color" id="thsurf" value="#1c242e"></label>
+<label>Text <input type="color" id="thtext" value="#d7e0e8"></label>
+<label>Accent <input type="color" id="thaccent" value="#2e7d5b"></label>
+<label>Radius px <input id="thradius" type="number" value="10"></label>
+<button class="act" id="thgo">Preview + export CSS</button>
+<div id="thprev" style="padding:16px;border-radius:10px;margin:8px 0"></div>
+<textarea id="thout"></textarea>
+<h3>Night colour temperature (redshift style)</h3>
+<label>Temperature K <input id="tempk" type="number" value="3400" min="1000" max="12000" step="100"></label>
+<button class="plain" id="tempgo">Show tint</button>
+<div id="tempout" style="padding:14px;border-radius:8px;margin-top:8px;background:#fff;color:#111">White page under this tint. A browser cannot retint your whole screen — this shows what redshift/f.lux would do, and gives the command.</div>
+<pre id="tempcmd"></pre>
+<h3>Notification tester</h3>
+<label>Title <input id="notiftitle" value="Desktop" size="16"></label>
+<label>Body <input id="notifbody" value="Hello from the page" size="26"></label>
+<button class="plain" id="notifgo">Send notification (asks permission)</button>
+<pre id="notifout"></pre>
+</section>
+
+<section id="tab-about"><h2>Coverage — what Desktop does and does not do</h2>
+<table>
+<tr><th>Debian desktop function</th><th>In Desktop</th></tr>
+<tr><td>Window manager (28: i3, dwm, Fluxbox…)</td><td>Playground with dragging, focus, minimise/maximise, workspaces and master/stack, columns, grid and monocle tiling, plus i3/sway/Openbox config snippets. It manages windows drawn in the page, not real application windows.</td></tr>
+<tr><td>Input method &amp; keyboard tool</td><td>Keyboard tester (key/code/modifiers) and a clickable on-screen keyboard. No input-method engines (fcitx, anthy), no key remapping of the real keyboard.</td></tr>
+<tr><td>Accessibility tool (brltty, Orca, espeakup…)</td><td>WCAG contrast checker, magnifier lens, large-text reader with browser speech, Grade-1 braille translator. No screen reader, no braille display driver, no contracted braille.</td></tr>
+<tr><td>Application launcher &amp; menu editor</td><td>Entry builder with fuzzy launcher search, .desktop export, autostart flags, Openbox-style menu XML, radial pie menu sketch. It writes the files; your real desktop must install them.</td></tr>
+<tr><td>Remote &amp; automation control</td><td>Not included: no remote desktop, no macro/autokey engine — a page automating other applications would be a security hole.</td></tr>
+<tr><td>Display configuration</td><td>Colour-temperature tint preview + redshift command. Cannot set resolution, brightness or gamma of the real display.</td></tr>
+<tr><td>Notification &amp; status tool</td><td>Browser notification tester (permission-gated). No system tray or status bar for other apps.</td></tr>
+<tr><td>Desktop environment / dock &amp; panel / settings &amp; tweak</td><td>Theme builder exporting CSS variables, taskbar in the playground. Not a desktop environment and cannot change GNOME/Xfce/KDE settings.</td></tr>
+<tr><td>Desktop utility; display/login manager; session/kiosk</td><td>Not included: no lock screen, login manager or session management from a web page, by design.</td></tr>
+<tr><td>Break/RSI reminder (Workrave)</td><td>Work/break timer with optional notification. It cannot lock your screen or enforce a break.</td></tr>
+<tr><td>Clipboard manager (gpaste)</td><td>History list with search and pinning, stored locally; reading the system clipboard needs your click and permission each time. It cannot watch the clipboard in the background.</td></tr>
+</table>
+<p class="small">Clean-room single HTML file, in the spirit of the Debian packages above without copying their code.</p>
+</section>
+</main>
+<script>
+'use strict';
+/* ---------- pure logic ---------- */
+function tileLayout(kind,count,W,H,gap,masterPct){
+ var out=[],i;
+ if(count<=0)return out;
+ if(kind==='monocle'){for(i=0;i<count;i++)
+  out.push({x:gap,y:gap,w:W-2*gap,h:H-2*gap});return out;}
+ if(kind==='columns'){var cw=(W-gap*(count+1))/count;
+  for(i=0;i<count;i++)out.push({x:gap+i*(cw+gap),y:gap,w:cw,h:H-2*gap});
+  return out;}
+ if(kind==='grid'){var cols=Math.ceil(Math.sqrt(count)),
+   rows=Math.ceil(count/cols);
+  var gw=(W-gap*(cols+1))/cols,gh=(H-gap*(rows+1))/rows;
+  for(i=0;i<count;i++){var c=i%cols,r=Math.floor(i/cols);
+   out.push({x:gap+c*(gw+gap),y:gap+r*(gh+gap),w:gw,h:gh});}
+  return out;}
+ /* master + stack */
+ if(count===1)return [{x:gap,y:gap,w:W-2*gap,h:H-2*gap}];
+ var mw=(W-3*gap)*(masterPct||55)/100;
+ out.push({x:gap,y:gap,w:mw,h:H-2*gap});
+ var sh=(H-gap*count)/(count-1);
+ for(i=1;i<count;i++)out.push({x:2*gap+mw,y:gap+(i-1)*(sh+gap),
+  w:W-3*gap-mw,h:sh});
+ return out;
+}
+function hexToRgb(hex){var m=/^#?([0-9a-f]{6})$/i.exec(hex||'');
+ if(!m)return null;var n=parseInt(m[1],16);
+ return {r:(n>>16)&255,g:(n>>8)&255,b:n&255};}
+function relLuminance(rgb){
+ function f(c){c/=255;return c<=0.03928?c/12.92:Math.pow((c+0.055)/1.055,2.4);}
+ return 0.2126*f(rgb.r)+0.7152*f(rgb.g)+0.0722*f(rgb.b);}
+function contrastRatio(fg,bg){
+ var a=relLuminance(hexToRgb(fg)),b=relLuminance(hexToRgb(bg));
+ var hi=Math.max(a,b),lo=Math.min(a,b);
+ return (hi+0.05)/(lo+0.05);}
+function wcagVerdict(ratio){
+ return {aaNormal:ratio>=4.5,aaLarge:ratio>=3,
+  aaaNormal:ratio>=7,aaaLarge:ratio>=4.5};}
+function fuzzyScore(query,target){
+ query=(query||'').toLowerCase();target=(target||'').toLowerCase();
+ if(!query)return 0;
+ var qi=0,score=0,last=-2;
+ for(var i=0;i<target.length&&qi<query.length;i++){
+  if(target[i]===query[qi]){score+=1+(i===last+1?2:0)+
+   (i===0||target[i-1]===' '||target[i-1]==='-'?3:0);
+   last=i;qi++;}}
+ return qi===query.length?score:-1;}
+function desktopFile(app){
+ var lines=['[Desktop Entry]','Type=Application','Name='+app.name,
+  'Exec='+app.cmd,'Icon='+(app.icon||'application-x-executable'),
+  'Categories='+(app.cat||'Utility')+';',
+  'Terminal='+(app.term?'true':'false')];
+ if(app.auto)lines.push('X-GNOME-Autostart-enabled=true');
+ return lines.join('\n')+'\n';}
+function openboxMenu(apps){
+ var out=['<?xml version="1.0" encoding="UTF-8"?>',
+  '<openbox_menu xmlns="http://openbox.org/3.4/menu">',
+  ' <menu id="root-menu" label="Applications">'];
+ apps.forEach(function(a){
+  out.push('  <item label="'+a.name.replace(/&/g,'&amp;').replace(/"/g,'&quot;')+
+   '"><action name="Execute"><command>'+
+   a.cmd.replace(/&/g,'&amp;').replace(/</g,'&lt;')+
+   '</command></action></item>');});
+ out.push(' </menu>','</openbox_menu>');
+ return out.join('\n');}
+var BRAILLE={a:'⠁',b:'⠃',c:'⠉',d:'⠙',e:'⠑',f:'⠋',g:'⠛',h:'⠓',
+ i:'⠊',j:'⠚',k:'⠅',l:'⠇',m:'⠍',n:'⠝',o:'⠕',p:'⠏',q:'⠟',
+ r:'⠗',s:'⠎',t:'⠞',u:'⠥',v:'⠧',w:'⠺',x:'⠭',y:'⠽',z:'⠵',
+ ' ':'⠀',',':'⠂','.':'⠲','?':'⠦','!':'⠖',"'":'⠄','-':'⠤',
+ ':':'⠒',';':'⠆','(':'⠐⠣',')':'⠐⠜','/':'⠸⠌'};
+function toBraille(text){
+ var out='',numMode=false;
+ for(var i=0;i<text.length;i++){var ch=text[i];
+  if(ch>='0'&&ch<='9'){
+   if(!numMode){out+='⠼';numMode=true;}
+   out+=BRAILLE['abcdefghij'[ch==='0'?9:+ch-1]];continue;}
+  if(ch===' '){numMode=false;out+='⠀';continue;}
+  if(ch>='A'&&ch<='Z'){out+='⠠';ch=ch.toLowerCase();}
+  numMode=false;
+  out+=BRAILLE[ch]||ch;}
+ return out;}
+function kelvinToRgb(k){
+ var t=k/100,r,g,b;
+ r=t<=66?255:329.698727446*Math.pow(t-60,-0.1332047592);
+ g=t<=66?99.4708025861*Math.log(t)-161.1195681661:
+  288.1221695283*Math.pow(t-60,-0.0755148492);
+ b=t>=66?255:(t<=19?0:138.5177312231*Math.log(t-10)-305.0447927307);
+ function cl(v){return Math.max(0,Math.min(255,Math.round(v)));}
+ return {r:cl(r),g:cl(g),b:cl(b)};}
+function themeCss(t){
+ return ':root {\n  --bg: '+t.bg+';\n  --surface: '+t.surface+
+  ';\n  --text: '+t.text+';\n  --accent: '+t.accent+
+  ';\n  --radius: '+t.radius+'px;\n}\nbody { background: var(--bg); '+
+  'color: var(--text); }\n.card { background: var(--surface); '+
+  'border-radius: var(--radius); }\nbutton { background: var(--accent); }';}
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
+ .replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+
+/* ---------- UI ---------- */
+if(typeof document!=='undefined'){
+var $=function(id){return document.getElementById(id);};
+var TABS=[['windows','Windows'],['launcher','Launcher'],['access','Accessibility'],
+ ['shot','Screenshot'],['clip','Clipboard & theme'],['about','Coverage']];
+TABS.forEach(function(t,i){var b=document.createElement('button');
+ b.textContent=t[1];if(i===0)b.className='on';
+ b.onclick=function(){document.querySelectorAll('nav button').forEach(
+  function(x){x.className='';});b.className='on';
+  document.querySelectorAll('section').forEach(function(s){
+   s.className=s.id==='tab-'+t[0]?'on':'';});};
+ $('tabs').appendChild(b);});
+document.querySelector('section').className='on';
+function download(name,data,type){var blob=new Blob([data],
+ {type:type||'text/plain'});var a=document.createElement('a');
+ a.href=URL.createObjectURL(blob);a.download=name;a.click();
+ setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+function store(k,v){try{if(v===undefined)return JSON.parse(
+ localStorage.getItem('desktop-'+k)||'null');
+ localStorage.setItem('desktop-'+k,JSON.stringify(v));}catch(e){return null;}}
+
+/* window playground */
+var wins=[],winSeq=0,workspace=1,zTop=10;
+var WIN_KINDS=[['Terminal','$ uname -a\nLenaOS playground 1.0'],
+ ['Files','Documents/  Pictures/\nDownloads/  Music/'],
+ ['Editor','The quick brown fox…'],
+ ['Browser','about:playground'],
+ ['Music','♪ now playing (silently)'],
+ ['Calendar','Today: build things']];
+function renderTaskbar(){
+ var tb=$('taskbar');tb.innerHTML='';
+ wins.forEach(function(w){
+  var b=document.createElement('button');b.className='plain';
+  b.textContent=(w.ws===workspace?'':'['+w.ws+'] ')+w.title+
+   (w.min?' (min)':'');
+  b.onclick=function(){workspace=w.ws;w.min=false;focusWin(w);renderWins();};
+  tb.appendChild(b);});
+ var ws=$('winws');ws.innerHTML=' Workspaces: ';
+ [1,2,3,4].forEach(function(n){var b=document.createElement('button');
+  b.className=n===workspace?'act':'plain';b.textContent=n;
+  b.onclick=function(){workspace=n;renderWins();};
+  ws.appendChild(b);});}
+function focusWin(w){wins.forEach(function(x){x.focus=false;});
+ w.focus=true;w.z=++zTop;}
+function renderWins(){
+ var desk=$('desk');
+ desk.querySelectorAll('.win').forEach(function(el){el.remove();});
+ wins.filter(function(w){return w.ws===workspace&&!w.min;})
+ .forEach(function(w){
+  var el=document.createElement('div');
+  el.className='win'+(w.focus?' focus':'');
+  el.style.left=w.x+'px';el.style.top=w.y+'px';
+  el.style.width=w.w+'px';el.style.height=w.h+'px';el.style.zIndex=w.z;
+  var bar=document.createElement('div');bar.className='bar';
+  var title=document.createElement('span');title.textContent=w.title;
+  var btns=document.createElement('span');
+  [['_',function(){w.min=true;renderWins();}],
+   ['☐',function(){w.max=!w.max;
+     if(w.max){w.saved={x:w.x,y:w.y,w:w.w,h:w.h};
+      w.x=4;w.y=4;w.w=desk.clientWidth-10;w.h=desk.clientHeight-10;}
+     else if(w.saved){w.x=w.saved.x;w.y=w.saved.y;w.w=w.saved.w;w.h=w.saved.h;}
+     renderWins();}],
+   ['✕',function(){wins=wins.filter(function(x){return x!==w;});renderWins();}]
+  ].forEach(function(pair){var b=document.createElement('button');
+   b.textContent=pair[0];
+   b.onclick=function(e){e.stopPropagation();pair[1]();};
+   btns.appendChild(b);});
+  bar.appendChild(title);bar.appendChild(btns);
+  var body=document.createElement('div');body.className='body';
+  body.style.whiteSpace='pre-wrap';body.textContent=w.body;
+  el.appendChild(bar);el.appendChild(body);
+  el.onpointerdown=function(){focusWin(w);renderWins();};
+  bar.onpointerdown=function(e){
+   if(e.target.tagName==='BUTTON')return;
+   var sx=e.clientX-w.x,sy=e.clientY-w.y;
+   function mv(ev){w.x=Math.max(0,Math.min(desk.clientWidth-60,ev.clientX-sx));
+    w.y=Math.max(0,Math.min(desk.clientHeight-30,ev.clientY-sy));
+    el.style.left=w.x+'px';el.style.top=w.y+'px';}
+   function up(){document.removeEventListener('pointermove',mv);
+    document.removeEventListener('pointerup',up);renderWins();}
+   document.addEventListener('pointermove',mv);
+   document.addEventListener('pointerup',up);};
+  desk.appendChild(el);});
+ renderTaskbar();
+ var vis=wins.filter(function(w){return w.ws===workspace&&!w.min;}).length;
+ $('winout').textContent=wins.length+' window(s), '+vis+
+  ' visible on workspace '+workspace+', layout='+$('winlayout').value+'.';}
+function addWin(){
+ var kind=WIN_KINDS[winSeq%WIN_KINDS.length];winSeq++;
+ var w={title:kind[0]+' '+winSeq,body:kind[1],ws:workspace,min:false,
+  focus:false,z:++zTop,x:30+((winSeq*37)%300),y:24+((winSeq*29)%200),
+  w:280,h:170};
+ wins.push(w);focusWin(w);
+ if($('winlayout').value!=='float')applyLayout();else renderWins();}
+function applyLayout(){
+ var desk=$('desk');
+ var vis=wins.filter(function(w){return w.ws===workspace&&!w.min;});
+ var rects=tileLayout($('winlayout').value,vis.length,
+  desk.clientWidth,desk.clientHeight,
+  Math.max(0,parseInt($('wingap').value)||0),
+  parseInt($('winmaster').value)||55);
+ vis.forEach(function(w,i){if(rects[i]){w.x=rects[i].x;w.y=rects[i].y;
+  w.w=rects[i].w;w.h=rects[i].h;}});
+ renderWins();}
+$('winadd').onclick=addWin;
+$('winapply').onclick=function(){
+ if($('winlayout').value==='float')renderWins();else applyLayout();};
+$('winlayout').onchange=$('winapply').onclick;
+addWin();addWin();addWin();
+$('wmcfggo').onclick=function(){
+ var gap=$('wingap').value,wm=$('wmcfg').value;
+ $('wmcfgout').value=wm==='openbox'?
+  '<!-- ~/.config/openbox/rc.xml (fragment) -->\n<theme><name>Clearlooks</name></theme>\n'+
+  '<desktops><number>4</number></desktops>\n'+
+  '<keyboard><keybind key="W-Return"><action name="Execute"><command>xterm</command></action></keybind></keyboard>':
+  '# ~/.config/'+wm+'/config (fragment)\nset $mod Mod4\n'+
+  'font pango:monospace 10\ngaps inner '+gap+'\ngaps outer '+gap+'\n'+
+  'bindsym $mod+Return exec xterm\nbindsym $mod+d exec dmenu_run\n'+
+  'bindsym $mod+1 workspace number 1\nbindsym $mod+2 workspace number 2\n'+
+  'bindsym $mod+Shift+q kill\nbindsym $mod+f fullscreen toggle';};
+
+/* launcher */
+var apps=store('apps')||[];
+function saveApps(){store('apps',apps);}
+function renderApps(){
+ var q=$('appsearch').value;
+ var list=apps.map(function(a,i){return {a:a,i:i,
+   s:fuzzyScore(q,a.name+' '+a.cmd)};})
+  .filter(function(x){return x.s>=0;})
+  .sort(function(x,y){return y.s-x.s;});
+ var el=$('applist');el.innerHTML='';
+ if(!list.length){el.textContent=apps.length?
+  'No matches.':'No entries yet — add one or load examples.';}
+ list.forEach(function(x){
+  var row=document.createElement('div');
+  row.innerHTML='<b>'+esc(x.a.name)+'</b> <span class="small">'+
+   esc(x.a.cmd)+' · '+esc(x.a.cat)+(x.a.auto?' · autostart':'')+'</span> ';
+  var dl=document.createElement('button');dl.className='plain';
+  dl.textContent='.desktop';
+  dl.onclick=function(){download(x.a.name.toLowerCase().replace(/\W+/g,'-')+
+   '.desktop',desktopFile(x.a));};
+  var del=document.createElement('button');del.className='plain';
+  del.textContent='Delete';
+  del.onclick=function(){apps.splice(x.i,1);saveApps();renderApps();drawPie();};
+  row.appendChild(dl);row.appendChild(del);el.appendChild(row);});}
+$('appadd').onclick=function(){
+ if(!$('appname').value.trim()||!$('appcmd').value.trim())return;
+ apps.push({name:$('appname').value.trim(),cmd:$('appcmd').value.trim(),
+  cat:$('appcat').value,icon:$('appicon').value.trim(),
+  term:$('appterm').checked,auto:$('appauto').checked});
+ saveApps();renderApps();drawPie();};
+$('appseed').onclick=function(){
+ apps=[{name:'Terminal',cmd:'xterm',cat:'System',icon:'utilities-terminal'},
+  {name:'Files',cmd:'pcmanfm',cat:'Utility',icon:'system-file-manager'},
+  {name:'Editor',cmd:'gedit',cat:'Utility',icon:'accessories-text-editor'},
+  {name:'Browser',cmd:'firefox',cat:'Network',icon:'web-browser'},
+  {name:'Music Player',cmd:'audacious',cat:'AudioVideo',icon:'multimedia-player'},
+  {name:'System Monitor',cmd:'htop',cat:'System',icon:'utilities-system-monitor',term:true,auto:true}];
+ saveApps();renderApps();drawPie();};
+$('appsearch').oninput=renderApps;
+$('appexport').onclick=function(){
+ var bundle=apps.map(function(a){
+  return '# ===== '+a.name.toLowerCase().replace(/\W+/g,'-')+
+   '.desktop =====\n'+desktopFile(a);}).join('\n');
+ var auto=apps.filter(function(a){return a.auto;});
+ bundle+='\n# Autostart: copy those .desktop files to ~/.config/autostart/\n'+
+  '# ('+auto.length+' marked autostart)\n';
+ $('appout').value=bundle;download('desktop-files.txt',bundle);};
+$('appmenu').onclick=function(){
+ $('appout').value=openboxMenu(apps);
+ download('menu.xml',openboxMenu(apps),'application/xml');};
+function drawPie(){
+ var cv=$('piecv'),ctx=cv.getContext('2d');
+ ctx.clearRect(0,0,360,360);
+ var n=Math.max(1,apps.length);
+ for(var i=0;i<n;i++){
+  var a0=(i/n)*Math.PI*2-Math.PI/2,a1=((i+1)/n)*Math.PI*2-Math.PI/2;
+  ctx.beginPath();ctx.moveTo(180,180);
+  ctx.arc(180,180,160,a0,a1);ctx.closePath();
+  ctx.fillStyle='hsl('+(i*47%360)+',45%,'+(i%2?32:40)+'%)';ctx.fill();
+  ctx.strokeStyle='#101418';ctx.stroke();
+  var mid=(a0+a1)/2;
+  ctx.fillStyle='#fff';ctx.font='13px monospace';ctx.textAlign='center';
+  ctx.fillText(apps[i]?apps[i].name:'(empty)',
+   180+Math.cos(mid)*105,180+Math.sin(mid)*105);}
+ ctx.beginPath();ctx.arc(180,180,44,0,Math.PI*2);
+ ctx.fillStyle='#101418';ctx.fill();
+ ctx.fillStyle='#d7e0e8';ctx.fillText('menu',180,184);}
+$('piecv').onclick=function(e){
+ if(!apps.length)return;
+ var r=this.getBoundingClientRect();
+ var x=(e.clientX-r.left)*(360/r.width)-180;
+ var y=(e.clientY-r.top)*(360/r.height)-180;
+ var dist=Math.hypot(x,y);
+ if(dist<44||dist>160){$('pieout').textContent='Click a slice of the ring.';return;}
+ var ang=Math.atan2(y,x)+Math.PI/2;
+ if(ang<0)ang+=Math.PI*2;
+ var idx=Math.floor(ang/(Math.PI*2)*apps.length)%apps.length;
+ $('pieout').textContent='Would launch: '+apps[idx].name+
+  '  ('+apps[idx].cmd+') — in the playground nothing runs.';};
+renderApps();drawPie();
+
+/* accessibility */
+function doContrast(){
+ var fg=$('fgcol').value,bg=$('bgcol').value;
+ var ratio=contrastRatio(fg,bg),v=wcagVerdict(ratio);
+ var prev=$('contrastprev');
+ prev.style.background=bg;prev.style.color=fg;
+ $('contrastout').textContent='Ratio '+ratio.toFixed(2)+':1\n'+
+  'AA normal text (≥4.5): '+(v.aaNormal?'pass':'FAIL')+'\n'+
+  'AA large text (≥3): '+(v.aaLarge?'pass':'FAIL')+'\n'+
+  'AAA normal (≥7): '+(v.aaaNormal?'pass':'fail')+'\n'+
+  'AAA large (≥4.5): '+(v.aaaLarge?'pass':'fail');}
+$('contrastgo').onclick=doContrast;
+$('contrastswap').onclick=function(){var t=$('fgcol').value;
+ $('fgcol').value=$('bgcol').value;$('bgcol').value=t;doContrast();};
+doContrast();
+$('readgo').onclick=function(){
+ var out=$('readout');
+ out.style.fontSize=($('readsize').value||34)+'px';
+ out.style.lineHeight=$('readspace').value||1.6;
+ out.textContent=$('readtext').value;};
+$('readgo').onclick();
+$('readspeak').onclick=function(){
+ if(!('speechSynthesis' in window)){
+  $('readout').textContent='Speech synthesis is not available in this browser.';return;}
+ speechSynthesis.cancel();
+ var u=new SpeechSynthesisUtterance($('readtext').value);
+ u.rate=parseFloat($('readrate').value)||1;
+ speechSynthesis.speak(u);};
+$('readstop').onclick=function(){
+ if('speechSynthesis' in window)speechSynthesis.cancel();};
+var magImg=null;
+function magDraw(mx,my){
+ var cv=$('magcv'),ctx=cv.getContext('2d');
+ ctx.fillStyle='#222';ctx.fillRect(0,0,cv.width,cv.height);
+ if(!magImg){ctx.fillStyle='#8fa3b3';ctx.font='16px monospace';
+  ctx.fillText('Load an image to magnify it.',20,40);return;}
+ var s=Math.min(cv.width/magImg.naturalWidth,cv.height/magImg.naturalHeight);
+ var w=magImg.naturalWidth*s,h=magImg.naturalHeight*s;
+ ctx.drawImage(magImg,0,0,w,h);
+ if(mx===undefined)return;
+ var zoom=parseFloat($('magzoom').value)||3,lens=110;
+ ctx.save();ctx.beginPath();ctx.arc(mx,my,lens,0,Math.PI*2);ctx.clip();
+ ctx.imageSmoothingEnabled=false;
+ ctx.drawImage(magImg,(mx-lens/zoom)/s,(my-lens/zoom)/s,
+  (2*lens/zoom)/s,(2*lens/zoom)/s,mx-lens,my-lens,2*lens,2*lens);
+ ctx.restore();
+ ctx.strokeStyle='#2e7d5b';ctx.lineWidth=3;
+ ctx.beginPath();ctx.arc(mx,my,lens,0,Math.PI*2);ctx.stroke();}
+magDraw();
+$('magfile').onchange=function(){var f=this.files[0];if(!f)return;
+ var img=new Image();img.onload=function(){magImg=img;magDraw();};
+ img.src=URL.createObjectURL(f);};
+$('magcv').onpointermove=function(e){
+ var r=this.getBoundingClientRect();
+ magDraw((e.clientX-r.left)*(this.width/r.width),
+  (e.clientY-r.top)*(this.height/r.height));};
+$('braillego').onclick=function(){
+ $('brailleout').textContent=toBraille($('braillein').value);};
+$('braillego').onclick();
+$('keybox').addEventListener('keydown',function(e){
+ $('keyout').textContent='key="'+e.key+'"  code="'+e.code+
+  '"  keyCode='+e.keyCode+'  modifiers:'+
+  (e.ctrlKey?' Ctrl':'')+(e.altKey?' Alt':'')+
+  (e.shiftKey?' Shift':'')+(e.metaKey?' Meta':'')+
+  (e.repeat?'  (repeat)':'');});
+(function(){var rows=['1234567890','qwertyuiop','asdfghjkl','zxcvbnm'];
+ var osk=$('osk');
+ rows.forEach(function(row){var div=document.createElement('div');
+  row.split('').forEach(function(ch){var b=document.createElement('button');
+   b.className='plain';b.textContent=ch;
+   b.onclick=function(){$('keybox').value+=ch;$('keybox').focus();};
+   div.appendChild(b);});
+  osk.appendChild(div);});
+ var div2=document.createElement('div');
+ [['space',' '],['⌫',''],['clear','']].forEach(function(pair){
+  var b=document.createElement('button');b.className='plain';
+  b.textContent=pair[0];b.style.minWidth='90px';
+  b.onclick=function(){
+   if(pair[0]==='⌫')$('keybox').value=$('keybox').value.slice(0,-1);
+   else if(pair[0]==='clear')$('keybox').value='';
+   else $('keybox').value+=' ';};
+  div2.appendChild(b);});
+ osk.appendChild(div2);})();
+var breakTimer=null,breakPhase='work',breakLeft=0;
+function breakTick(){
+ breakLeft--;
+ if(breakLeft<=0){
+  breakPhase=breakPhase==='work'?'break':'work';
+  breakLeft=(breakPhase==='work'?$('breakwork').value:$('breakrest').value)*60;
+  if('Notification' in window&&Notification.permission==='granted')
+   new Notification(breakPhase==='break'?'Time for a break':'Back to work');
+ }
+ $('breakout').textContent=(breakPhase==='work'?'Working':'On a break')+
+  ' — '+Math.floor(breakLeft/60)+':'+String(breakLeft%60).padStart(2,'0')+
+  ' left. (This page cannot lock your screen; it can only nag.)';}
+$('breakgo').onclick=function(){
+ clearInterval(breakTimer);breakPhase='work';
+ breakLeft=($('breakwork').value||25)*60;
+ breakTimer=setInterval(breakTick,1000);breakTick();};
+$('breakstop').onclick=function(){clearInterval(breakTimer);
+ $('breakout').textContent='Stopped.';};
+
+/* screenshot annotator */
+var shotUndoStack=[],shotStart=null,shotBase=null;
+function shotSample(){
+ var cv=$('shotcv'),ctx=cv.getContext('2d');
+ ctx.fillStyle='#1c242e';ctx.fillRect(0,0,800,500);
+ ctx.fillStyle='#243040';ctx.fillRect(0,460,800,40);
+ ctx.fillStyle='#d7e0e8';ctx.font='15px monospace';
+ ctx.fillText('Sample desktop — annotate me',16,485);
+ [['#2e7d5b',60,60,'Files'],['#33506e',330,110,'Editor'],
+  ['#5e3333',180,260,'Browser']].forEach(function(w){
+  ctx.fillStyle=w[0];ctx.fillRect(w[1],w[1]===60?60:w[2],240,150);
+  ctx.fillStyle='#fff';ctx.fillText(w[3],w[1]+10,(w[1]===60?60:w[2])+22);});
+ ctx.fillStyle='#aebfcd';
+ ctx.fillText('password: hunter2  ← try pixelating this',70,330);}
+shotSample();
+function shotPushUndo(){
+ shotUndoStack.push($('shotcv').toDataURL());
+ if(shotUndoStack.length>20)shotUndoStack.shift();}
+$('shotfile').onchange=function(){var f=this.files[0];if(!f)return;
+ var img=new Image();
+ img.onload=function(){shotPushUndo();
+  var cv=$('shotcv');
+  var s=Math.min(1,1100/img.naturalWidth);
+  cv.width=Math.round(img.naturalWidth*s);
+  cv.height=Math.round(img.naturalHeight*s);
+  cv.getContext('2d').drawImage(img,0,0,cv.width,cv.height);
+  $('shotout').textContent='Loaded '+f.name+' ('+cv.width+'×'+cv.height+').';};
+ img.src=URL.createObjectURL(f);};
+$('shotcap').onclick=function(){
+ if(!navigator.mediaDevices||!navigator.mediaDevices.getDisplayMedia){
+  $('shotout').textContent='Screen capture is not available in this browser.';return;}
+ navigator.mediaDevices.getDisplayMedia({video:true}).then(function(stream){
+  var video=document.createElement('video');
+  video.srcObject=stream;video.play();
+  video.onloadedmetadata=function(){
+   setTimeout(function(){shotPushUndo();
+    var cv=$('shotcv');
+    cv.width=video.videoWidth;cv.height=video.videoHeight;
+    cv.getContext('2d').drawImage(video,0,0);
+    stream.getTracks().forEach(function(t){t.stop();});
+    $('shotout').textContent='Captured '+cv.width+'×'+cv.height+
+     ' — the share has ended.';},300);};
+ }).catch(function(e){
+  $('shotout').textContent='Capture cancelled or refused: '+e.message;});};
+function shotPos(e){var cv=$('shotcv'),r=cv.getBoundingClientRect();
+ return {x:(e.clientX-r.left)*(cv.width/r.width),
+  y:(e.clientY-r.top)*(cv.height/r.height)};}
+$('shotcv').onpointerdown=function(e){
+ var p=shotPos(e),tool=$('shottool').value,ctx=this.getContext('2d');
+ shotPushUndo();
+ if(tool==='text'){
+  ctx.fillStyle=$('shotcol').value;
+  ctx.font='bold '+Math.max(14,$('shotw').value*6)+'px sans-serif';
+  ctx.fillText($('shottext').value||'label',p.x,p.y);return;}
+ shotStart=p;shotBase=this.toDataURL();
+ if(tool==='pen'){ctx.strokeStyle=$('shotcol').value;
+  ctx.lineWidth=$('shotw').value;ctx.lineCap='round';
+  ctx.beginPath();ctx.moveTo(p.x,p.y);}};
+$('shotcv').onpointermove=function(e){
+ if(!shotStart)return;
+ var p=shotPos(e),tool=$('shottool').value,ctx=this.getContext('2d');
+ if(tool==='pen'){ctx.lineTo(p.x,p.y);ctx.stroke();return;}
+ var img=new Image(),cv=this;
+ img.onload=function(){ctx.drawImage(img,0,0);
+  ctx.strokeStyle=$('shotcol').value;ctx.lineWidth=$('shotw').value;
+  if(tool==='rect')ctx.strokeRect(shotStart.x,shotStart.y,
+   p.x-shotStart.x,p.y-shotStart.y);
+  else if(tool==='arrow'){ctx.beginPath();
+   ctx.moveTo(shotStart.x,shotStart.y);ctx.lineTo(p.x,p.y);ctx.stroke();
+   var ang=Math.atan2(p.y-shotStart.y,p.x-shotStart.x);
+   ctx.beginPath();ctx.moveTo(p.x,p.y);
+   ctx.lineTo(p.x-14*Math.cos(ang-0.45),p.y-14*Math.sin(ang-0.45));
+   ctx.moveTo(p.x,p.y);
+   ctx.lineTo(p.x-14*Math.cos(ang+0.45),p.y-14*Math.sin(ang+0.45));
+   ctx.stroke();}
+  else if(tool==='pixel'){
+   ctx.strokeStyle='#ff0';ctx.lineWidth=1;
+   ctx.strokeRect(shotStart.x,shotStart.y,p.x-shotStart.x,p.y-shotStart.y);}};
+ img.src=shotBase;};
+$('shotcv').onpointerup=function(e){
+ if(!shotStart)return;
+ var p=shotPos(e),tool=$('shottool').value,ctx=this.getContext('2d');
+ if(tool==='pixel'){
+  var x=Math.min(shotStart.x,p.x),y=Math.min(shotStart.y,p.y);
+  var w=Math.abs(p.x-shotStart.x),h=Math.abs(p.y-shotStart.y);
+  if(w>4&&h>4){var block=14;
+   var tmp=document.createElement('canvas');
+   tmp.width=Math.max(1,Math.round(w/block));
+   tmp.height=Math.max(1,Math.round(h/block));
+   tmp.getContext('2d').drawImage(this,x,y,w,h,0,0,tmp.width,tmp.height);
+   ctx.imageSmoothingEnabled=false;
+   ctx.drawImage(tmp,0,0,tmp.width,tmp.height,x,y,w,h);
+   ctx.imageSmoothingEnabled=true;}}
+ shotStart=null;shotBase=null;};
+$('shotundo').onclick=function(){
+ var last=shotUndoStack.pop();if(!last)return;
+ var img=new Image(),cv=$('shotcv');
+ img.onload=function(){cv.width=img.naturalWidth;cv.height=img.naturalHeight;
+  cv.getContext('2d').drawImage(img,0,0);};
+ img.src=last;};
+$('shotdl').onclick=function(){$('shotcv').toBlob(function(b){
+ download('screenshot.png',b,'image/png');});};
+
+/* clipboard & theme */
+var clips=store('clips')||[];
+function renderClips(){
+ var q=($('clipsearch').value||'').toLowerCase();
+ var el=$('cliplist');el.innerHTML='';
+ clips.forEach(function(c,i){
+  if(q&&c.text.toLowerCase().indexOf(q)<0)return;
+  var row=document.createElement('div');
+  row.innerHTML=(c.pin?'📌 ':'')+'<span>'+esc(c.text.slice(0,120))+
+   (c.text.length>120?'…':'')+'</span> ';
+  [['Copy',function(){
+     if(navigator.clipboard)navigator.clipboard.writeText(c.text);}],
+   [c.pin?'Unpin':'Pin',function(){c.pin=!c.pin;
+     clips.sort(function(a,b){return (b.pin?1:0)-(a.pin?1:0);});
+     store('clips',clips);renderClips();}],
+   ['Delete',function(){clips.splice(i,1);store('clips',clips);renderClips();}]
+  ].forEach(function(pair){var b=document.createElement('button');
+   b.className='plain';b.textContent=pair[0];b.onclick=pair[1];
+   row.appendChild(b);});
+  el.appendChild(row);});
+ if(!clips.length)el.textContent='History is empty.';}
+$('clipadd').onclick=function(){
+ var t=$('clipin').value;if(!t)return;
+ clips.unshift({text:t,pin:false,at:Date.now()});
+ clips=clips.slice(0,100);store('clips',clips);renderClips();};
+$('clipread').onclick=function(){
+ if(!navigator.clipboard||!navigator.clipboard.readText){
+  $('clipin').value='Clipboard reading is not available here — paste manually.';
+  return;}
+ navigator.clipboard.readText().then(function(t){
+  $('clipin').value=t;$('clipadd').onclick();
+ }).catch(function(e){
+  $('clipin').value='Permission refused ('+e.message+') — paste manually instead.';});};
+$('clipsearch').oninput=renderClips;renderClips();
+$('thgo').onclick=function(){
+ var t={bg:$('thbg').value,surface:$('thsurf').value,
+  text:$('thtext').value,accent:$('thaccent').value,
+  radius:$('thradius').value};
+ var prev=$('thprev');
+ prev.style.background=t.bg;prev.style.color=t.text;
+ prev.style.borderRadius=t.radius+'px';
+ prev.innerHTML='<div style="background:'+t.surface+';padding:12px;'+
+  'border-radius:'+t.radius+'px">Card on surface. '+
+  '<button style="background:'+t.accent+';color:#fff;border:0;'+
+  'padding:7px 14px;border-radius:'+t.radius+'px">Accent button</button></div>';
+ var ratio=contrastRatio(t.text,t.bg);
+ $('thout').value=themeCss(t)+'\n/* text/background contrast '+
+  ratio.toFixed(2)+':1 '+(ratio>=4.5?'(AA pass)':'(below AA 4.5 — lighten text or darken bg)')+' */';};
+$('thgo').onclick();
+$('tempgo').onclick=function(){
+ var k=parseInt($('tempk').value)||3400,rgb=kelvinToRgb(k);
+ $('tempout').style.background='rgb('+rgb.r+','+rgb.g+','+rgb.b+')';
+ $('tempcmd').textContent=k+'K ≈ rgb('+rgb.r+','+rgb.g+','+rgb.b+')\n'+
+  'On Debian:  redshift -O '+k+'    (one-shot)  or  redshift -l 52.4:-4.1  (Aberystwyth, follows the sun)';};
+$('tempgo').onclick();
+$('notifgo').onclick=function(){
+ if(!('Notification' in window)){
+  $('notifout').textContent='Notifications are not supported in this browser.';return;}
+ Notification.requestPermission().then(function(p){
+  if(p==='granted'){new Notification($('notiftitle').value,
+   {body:$('notifbody').value});
+   $('notifout').textContent='Sent.';}
+  else $('notifout').textContent='Permission: '+p;});};
+
+if('serviceWorker' in navigator){
+ navigator.serviceWorker.register('desktop-sw.js').catch(function(){});}
+}
+if(typeof module!=='undefined'&&module.exports){
+ module.exports={tileLayout:tileLayout,contrastRatio:contrastRatio,
+  wcagVerdict:wcagVerdict,fuzzyScore:fuzzyScore,desktopFile:desktopFile,
+  openboxMenu:openboxMenu,toBraille:toBraille,kelvinToRgb:kelvinToRgb,
+  themeCss:themeCss};}
+</script>
+</body></html>

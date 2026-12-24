@@ -1,0 +1,969 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Retro</title><link rel="manifest" href="retro.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:90px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all;max-height:420px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left}
+.drop{border:2px dashed #33404e;border-radius:12px;padding:22px;text-align:center;color:#8fa3b3}
+.drop.over{border-color:#2e7d5b;color:#fff}canvas{image-rendering:pixelated;background:#000;border:1px solid #33404e;max-width:100%}
+.keys{display:grid;grid-template-columns:repeat(4,52px);gap:6px;margin-top:10px}.keys button{padding:12px 0}
+.grid8{display:grid;grid-template-columns:repeat(8,34px);gap:2px}.grid8 button{height:34px;background:#0d1116;border:1px solid #33404e;cursor:pointer}
+.grid8 button.on{background:#7ee2a8}.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}
+</style></head><body><main>
+<h1>Retro</h1>
+<p class="sub">One clean-room retro toolbox: disk images, emulators, terminals, BASIC, charsets, ROM identification and Fidonet. Everything runs locally in this page; no ROMs are bundled — bring your own files.</p>
+<div class="drop" id="drop">Drop any retro file here to identify it, or <input type="file" id="anyfile"></div>
+<pre id="identify">Nothing loaded yet.</pre>
+<nav id="tabs"></nav>
+
+<section id="tab-disks"><h2>Disk images</h2>
+<p>Open a disk image to list and extract files. Supported: FAT12/FAT16 (DOS, Atari ST, MSX), Commodore D64, Amiga ADF (experimental scan), Apple II DOS 3.3 .dsk, ZX Spectrum .tap/.tzx blocks, Atari .atr header. Anything else gets a hex view.</p>
+<input type="file" id="diskfile"><div id="diskout"></div>
+<h3>Hex view / edit</h3>
+<label>Offset <input id="hexoff" value="0" size="8"></label>
+<button class="plain" id="hexprev">◀ 512</button><button class="plain" id="hexnext">512 ▶</button>
+<label>Find text <input id="hexfind" size="14"></label><button class="plain" id="hexfindbtn">Find</button>
+<pre id="hexout">No image loaded.</pre>
+<label>Patch byte at offset <input id="patchoff" size="8"></label><label>value (hex) <input id="patchval" size="4"></label>
+<button class="plain" id="patchbtn">Patch</button><button class="act" id="diskdl">Download image</button>
+<h3>Create a DOS floppy image</h3>
+<label>Size <select id="fatsize"><option value="1440">1.44 MB</option><option value="720">720 KB</option></select></label>
+<label>Label <input id="fatlabel" value="RETRO" maxlength="11"></label>
+<label>Add files <input type="file" id="fatfiles" multiple></label>
+<button class="act" id="fatmake">Create FAT12 image</button>
+<p class="small">Files are stored 8.3 uppercase in the root directory, like a real DOS floppy. The image boots nowhere by itself — put DOS.SYS / COMMAND.COM on it with your own copies if you want it bootable.</p>
+</section>
+
+<section id="tab-emu"><h2>Emulators</h2>
+<h3>CHIP-8 (complete)</h3>
+<p>Load a CHIP-8 ROM (.ch8) or run the built-in demo. Keys 1-4 Q-R A-F Z-V map to the hex keypad.</p>
+<input type="file" id="ch8file"><button class="act" id="ch8demo">Run demo</button>
+<button class="plain" id="ch8pause">Pause</button><button class="plain" id="ch8reset">Reset</button>
+<br><canvas id="ch8cv" width="640" height="320"></canvas>
+<div class="keys" id="ch8keys"></div><pre id="ch8out"></pre>
+<h3>6502 emulator + monitor</h3>
+<p>Load a .prg (load address in first two bytes) or raw binary, then step or run. Built-in demo counts up in memory at $0200.</p>
+<input type="file" id="cpufile"><label>Load address (hex, raw only) <input id="cpuaddr" value="0600" size="6"></label>
+<button class="act" id="cpudemo">Load demo</button><button class="plain" id="cpustep">Step</button>
+<button class="plain" id="cpurun">Run 100k</button><button class="plain" id="cpureset">Reset</button>
+<pre id="cpuout">No program loaded.</pre>
+</section>
+
+<section id="tab-term"><h2>Terminal</h2>
+<p>ANSI/VT100-style terminal screen (80×25, colours, cursor movement). Paste ANSI art or BBS screens, or play with the simulated BBS. This is a screen emulator, not a network connection.</p>
+<textarea id="ansiin" placeholder="Paste text with ANSI escape codes here"></textarea><br>
+<button class="act" id="ansigo">Render</button><button class="plain" id="bbsgo">Simulated BBS</button>
+<pre id="termout" style="line-height:1.15"></pre>
+</section>
+
+<section id="tab-basic"><h2>BASIC tools</h2>
+<h3>Commodore BASIC detokeniser</h3>
+<p>Open a C64 .prg BASIC program to get a readable listing.</p>
+<input type="file" id="basfile"><pre id="basout"></pre>
+<h3>Character sets</h3>
+<label>Convert <input id="cstext" value="HELLO, WORLD!" size="30"></label>
+<select id="csfrom"><option value="ascii">ASCII</option><option value="petscii">PETSCII</option><option value="atascii">ATASCII</option><option value="zx">ZX Spectrum</option></select>
+<span>→</span>
+<select id="csto"><option value="petscii">PETSCII</option><option value="ascii">ASCII</option><option value="atascii">ATASCII</option><option value="zx">ZX Spectrum</option></select>
+<button class="act" id="csgo">Convert</button><pre id="csout"></pre>
+<h3>Sprite / character editor (8×8)</h3>
+<div class="grid8" id="sprite"></div>
+<button class="plain" id="sprclear">Clear</button><button class="plain" id="sprinv">Invert</button>
+<pre id="sprout"></pre>
+<h3>ZX Spectrum tape audio</h3>
+<p>Turn a .tap file into a loading WAV you can play into a real Spectrum.</p>
+<input type="file" id="tapfile"><button class="act" id="tapwav">Make WAV</button><pre id="tapout"></pre>
+</section>
+
+<section id="tab-rom"><h2>ROM &amp; snapshot identification</h2>
+<p>Drop files at the top, or pick one here. Recognises iNES, Game Boy, C64 .prg/.crt, ZX .sna/.z80/.tap/.tzx, Atari .atr/.xex, ADF, D64, Apple .dsk, FAT images and CHIP-8, with sizes and CRC32. Identification only — no copyrighted ROMs are included or fetched.</p>
+<input type="file" id="romfile"><pre id="romout"></pre>
+</section>
+
+<section id="tab-fido"><h2>Fidonet</h2>
+<p>Read a Fido .msg or .pkt, or compose a .msg to download.</p>
+<input type="file" id="fidofile"><pre id="fidoout"></pre>
+<label>From <input id="fidofrom" size="18"></label><label>To <input id="fidoto" size="18"></label>
+<label>Subject <input id="fidosubj" size="28"></label><br>
+<textarea id="fidobody" placeholder="Message body"></textarea><br>
+<button class="act" id="fidomake">Download .msg</button>
+</section>
+
+<section id="tab-adv"><h2>Text adventure</h2>
+<p>A tiny adventure engine with a built-in game. Commands: look, go north/south/east/west, take, drop, inventory, examine, use, help. You can also load your own story as JSON ({rooms:{id:{name,desc,exits:{north:id},items:[]}},start:id}).</p>
+<input type="file" id="advfile"><pre id="advout"></pre>
+<input id="advin" size="40" placeholder="> type a command"><button class="act" id="advgo">Go</button>
+</section>
+
+<section id="tab-about"><h2>Coverage — what Retro does and does not do</h2>
+<table>
+<tr><th>Debian retro function</th><th>In Retro</th></tr>
+<tr><td>Retro disk/boot/partition tools</td><td>FAT12/16 list+extract+create, D64, ADF scan, Apple II DOS 3.3, TAP/TZX blocks, ATR header, hex view/edit/patch. No partition editing, no writing to real floppies (a browser cannot).</td></tr>
+<tr><td>8-bit emulators (C64, Spectrum, MSX…)</td><td>CHIP-8 complete; 6502 CPU+monitor. Full machines need copyrighted ROMs and large cores — not bundled; their disks/tapes are readable above.</td></tr>
+<tr><td>16/32-bit (Amiga, Mac)</td><td>ADF/FAT disk reading only. No 68000 machine emulation.</td></tr>
+<tr><td>Consoles / DOS / mainframe</td><td>ROM/snapshot identification and headers only. No console, x86/DOS or IBM mainframe emulation — use DOSBox/Hercules for those.</td></tr>
+<tr><td>Terminal (3270, Minitel)</td><td>ANSI/VT100 screen + simulated BBS. No 3270 data stream or network login.</td></tr>
+<tr><td>ROM/firmware</td><td>Identification, sizes, CRC32. Nothing copyrighted included.</td></tr>
+<tr><td>Fidonet mail</td><td>.msg read/compose, .pkt header read.</td></tr>
+<tr><td>Text adventures</td><td>Built-in engine + JSON stories. Not a Z-machine; .z5 files are identified, not run.</td></tr>
+</table>
+<p class="small">Clean-room reimplementation in one HTML file, in the spirit of the Debian retro packages (cpmtools, VICE, Fuse, DOSBox, x3270, crashmail, dmagnetic…) without copying their code or any ROMs.</p>
+</section>
+</main>
+<script>
+'use strict';
+/* ---------- utilities ---------- */
+function u16le(b,o){return b[o]|(b[o+1]<<8);}
+function u32le(b,o){return (b[o]|(b[o+1]<<8)|(b[o+2]<<16)|(b[o+3]<<24))>>>0;}
+function hex(n,w){return n.toString(16).toUpperCase().padStart(w||2,'0');}
+var CRC_TABLE=null;
+function crc32(b){if(!CRC_TABLE){CRC_TABLE=[];for(var n=0;n<256;n++){var c=n;for(var k=0;k<8;k++)c=(c&1)?(0xEDB88320^(c>>>1)):(c>>>1);CRC_TABLE[n]=c>>>0;}}
+var crc=0xFFFFFFFF;for(var i=0;i<b.length;i++)crc=CRC_TABLE[(crc^b[i])&0xFF]^(crc>>>8);return (crc^0xFFFFFFFF)>>>0;}
+function ascii(b,o,len){var s='';for(var i=0;i<len&&o+i<b.length;i++){var c=b[o+i];s+=(c>=32&&c<127)?String.fromCharCode(c):'.';}return s;}
+function download(name,bytes,type){var blob=new Blob([bytes],{type:type||'application/octet-stream'});var a=document.createElement('a');
+a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+
+/* ---------- identification ---------- */
+function identify(name,b){
+ var out=[name+' — '+b.length+' bytes, CRC32 '+hex(crc32(b),8)];
+ var ext=(name.split('.').pop()||'').toLowerCase();
+ if(b.length>=4&&b[0]===0x4E&&b[1]===0x45&&b[2]===0x53&&b[3]===0x1A)
+   out.push('iNES ROM: '+b[4]+'×16K PRG, '+b[5]+'×8K CHR, mapper '+((b[6]>>4)|(b[7]&0xF0)));
+ else if(b.length>0x150&&ascii(b,0x134,11).trim())out.push('Possibly Game Boy ROM, title "'+ascii(b,0x134,16).trim()+'", cartridge type '+hex(b[0x147])+', ROM size code '+b[0x148]);
+ if(ascii(b,0,16).indexOf('C64 CARTRIDGE')===0)out.push('C64 cartridge (.crt), type '+hex(u16le(b,0x16))+' (big-endian fields in file)');
+ if(ext==='prg'&&b.length>2)out.push('C64 .prg, load address $'+hex(u16le(b,0),4)+', '+(b.length-2)+' program bytes');
+ if(ext==='sna')out.push('ZX Spectrum snapshot ('+(b.length>40000?'128K':'48K')+' class, '+b.length+' bytes)');
+ if(ext==='z80'&&b.length>30)out.push('ZX Spectrum .z80 snapshot, PC $'+hex(u16le(b,6),4)+(u16le(b,6)===0?' (v2/v3 header)':''));
+ if(ext==='xex')out.push('Atari 8-bit executable (.xex), first segment $'+hex(u16le(b,2),4));
+ if(b.length>=2&&u16le(b,0)===0x0296)out.push('Atari disk image (.atr), '+(u16le(b,2)*16)+' bytes of disk data, sector size '+u16le(b,4));
+ if(b.length===174848||b.length===175531)out.push('Commodore 1541 disk image (.d64)');
+ if(b.length===901120)out.push('Amiga floppy image (.adf), '+(ascii(b,0,3)==='DOS'?('DOS\\'+b[3]+(b[3]&1?' FFS':' OFS')):'no DOS bootblock signature'));
+ if(b.length===143360)out.push('Apple II 5.25" disk image (.dsk/.do, 35 tracks × 16 sectors)');
+ if(ascii(b,0,7)==='ZXTape!')out.push('ZX Spectrum .tzx tape image, version '+b[8]+'.'+b[9]);
+ if(ext==='tap')out.push('ZX Spectrum .tap tape image, '+tapBlocks(b).length+' blocks');
+ if(ext==='ch8'||(b.length<=3584&&b.length%2===0))out.push('CHIP-8 ROM candidate ('+b.length+' bytes) — load it in the Emulators tab');
+ var fat=parseFAT(b,true);
+ if(fat)out.push('FAT'+fat.bits+' filesystem, label "'+fat.label+'", '+fat.files.length+' root entries');
+ if(out.length===1)out.push('Unrecognised — hex view is in the Disk images tab.');
+ return out.join('\n');
+}
+
+/* ---------- FAT12/16 ---------- */
+function parseFAT(b,quiet){
+ if(b.length<512||b[510]!==0x55||b[511]!==0xAA)return null;
+ var bps=u16le(b,11),spc=b[13],res=u16le(b,14),nfats=b[16],rootN=u16le(b,17),total=u16le(b,19)||u32le(b,32),spf=u16le(b,22);
+ if(bps!==512||!spc||!nfats||!spf||!total)return null;
+ var rootSecs=Math.ceil(rootN*32/bps),fatStart=res*bps,rootStart=(res+nfats*spf)*bps,dataStart=rootStart+rootSecs*bps;
+ var clusters=Math.floor((total-(res+nfats*spf+rootSecs))/spc);
+ var bits=clusters<4085?12:16;
+ function fatEntry(n){var off=fatStart+(bits===12?Math.floor(n*3/2):n*2);
+   if(bits===12){var v=u16le(b,off);return (n&1)?(v>>4):(v&0xFFF);}return u16le(b,off);}
+ function chain(start){var out=[],n=start,guard=0,eoc=bits===12?0xFF8:0xFFF8;
+   while(n>=2&&n<eoc&&guard++<100000){out.push(n);n=fatEntry(n);}return out;}
+ function clusterBytes(start,size){var parts=[],got=0;
+   chain(start).forEach(function(c){var off=dataStart+(c-2)*spc*bps;
+     for(var i=0;i<spc*bps&&got<size;i++,got++)parts.push(b[off+i]||0);});
+   return new Uint8Array(parts.slice(0,size));}
+ function readDir(off,count,prefix,depth){var files=[];
+   for(var i=0;i<count;i++){var o=off+i*32;if(o+32>b.length)break;
+     if(b[o]===0x00)break;if(b[o]===0xE5)continue;var attr=b[o+11];
+     if(attr===0x0F)continue; /* LFN */
+     var nm=ascii(b,o,8).trim(),ex=ascii(b,o+8,3).trim();
+     var name=prefix+nm+(ex?'.'+ex:'');
+     var start=u16le(b,o+26),size=u32le(b,o+28);
+     if(attr&0x10){if(nm!=='.'&&nm!=='..'&&depth<4)
+       files=files.concat(readDir(dataStart+(start-2)*spc*bps,spc*bps/32,name+'/',depth+1));}
+     else if(!(attr&0x08))files.push({name:name,size:size,start:start,
+       data:function(s,z){return function(){return clusterBytes(s,z);};}(start,size)});}
+   return files;}
+ var label=ascii(b,43,11).trim()||ascii(b,0x2B,11).trim();
+ return {bits:bits,label:label,files:readDir(rootStart,rootN,'',0),total:total*bps};
+}
+function makeFAT12(sizeKB,label,files){
+ var total=sizeKB*2,spf=sizeKB===1440?9:3,rootN=sizeKB===1440?224:112,media=sizeKB===1440?0xF0:0xF9;
+ var img=new Uint8Array(total*512);
+ img[0]=0xEB;img[1]=0x3C;img[2]=0x90;
+ var oem='RETRO   ';for(var i=0;i<8;i++)img[3+i]=oem.charCodeAt(i);
+ function w16(o,v){img[o]=v&255;img[o+1]=(v>>8)&255;}
+ w16(11,512);img[13]=1;w16(14,1);img[16]=2;w16(17,rootN);w16(19,total);img[21]=media;w16(22,spf);
+ w16(24,18);w16(26,2);img[36]=0;img[38]=0x29;w16(39,0x1234);w16(41,0x5678);
+ var lab=(label||'RETRO').toUpperCase().padEnd(11,' ').slice(0,11);
+ for(i=0;i<11;i++)img[43+i]=lab.charCodeAt(i);
+ var fs='FAT12   ';for(i=0;i<8;i++)img[54+i]=fs.charCodeAt(i);
+ img[510]=0x55;img[511]=0xAA;
+ var fatStart=512,rootStart=(1+2*spf)*512,dataStart=rootStart+rootN*32;
+ function setFat(n,v){for(var f=0;f<2;f++){var off=fatStart+f*spf*512+Math.floor(n*3/2);
+   var cur=img[off]|(img[off+1]<<8);
+   cur=(n&1)?((cur&0x000F)|(v<<4)):((cur&0xF000)|v);
+   img[off]=cur&255;img[off+1]=(cur>>8)&255;}}
+ setFat(0,0xF00|media);setFat(1,0xFFF);
+ var nextCluster=2,dirIdx=0;
+ function name83(n){var p=n.toUpperCase().replace(/[^A-Z0-9. _-]/g,'').split('.');
+   var base=(p[0]||'FILE').replace(/ /g,'').slice(0,8).padEnd(8,' ');
+   var ext=(p[1]||'').slice(0,3).padEnd(3,' ');return base+ext;}
+ files.forEach(function(f){
+   var data=f.data,clusters=Math.max(1,Math.ceil(data.length/512)),start=nextCluster;
+   for(var c=0;c<clusters;c++){var cl=nextCluster++;
+     img.set(data.subarray(c*512,(c+1)*512),dataStart+(cl-2)*512);
+     setFat(cl,c===clusters-1?0xFFF:cl+1);}
+   var o=rootStart+dirIdx++*32,nm=name83(f.name);
+   for(var i=0;i<11;i++)img[o+i]=nm.charCodeAt(i);
+   img[o+11]=0x20;w16(o+26,start);
+   img[o+28]=data.length&255;img[o+29]=(data.length>>8)&255;
+   img[o+30]=(data.length>>16)&255;img[o+31]=(data.length>>24)&255;});
+ return img;
+}
+
+/* ---------- D64 ---------- */
+function d64Sector(b,t,s){var zones=[[1,17,21],[18,24,19],[25,30,18],[31,35,17]],off=0;
+ for(var i=0;i<zones.length;i++){var a=zones[i];
+   if(t>=a[0]&&t<=a[1])return off+((t-a[0])*a[2]+s)*256;
+   off+=(a[1]-a[0]+1)*a[2]*256;}return -1;}
+function parseD64(b){
+ if(b.length<174848)return null;
+ var types=['DEL','SEQ','PRG','USR','REL','CBM'],files=[];
+ var t=18,s=1,guard=0;
+ while(t&&guard++<20){var off=d64Sector(b,t,s);if(off<0)break;
+   for(var i=0;i<8;i++){var o=off+i*32;if(!b[o+2])continue;
+     var name='';for(var j=0;j<16;j++){var c=b[o+5+j];if(c===0xA0)break;
+       name+=String.fromCharCode(c&0x7F);}
+     (function(ft,fs,blocks,nm,ty){files.push({name:nm.trim()||'(unnamed)',size:blocks*254,
+       note:types[ty&7]||'?',data:function(){var parts=[],tt=ft,ss=fs,g=0;
+         while(tt&&g++<1000){var oo=d64Sector(b,tt,ss);if(oo<0)break;
+           var nt=b[oo],ns=b[oo+1],end=nt?256:ns+1;
+           for(var k=2;k<end;k++)parts.push(b[oo+k]);tt=nt;ss=ns;}
+         return new Uint8Array(parts);}});})(b[o+3],b[o+4],u16le(b,o+30),name,b[o+2]);}
+   t=b[off];s=b[off+1];}
+ var bam=d64Sector(b,18,0),free=0;
+ for(var tr=1;tr<=35;tr++)free+=b[bam+tr*4];
+ var dname='';for(var j2=0;j2<16;j2++){var c2=b[bam+144+j2];if(c2===0xA0)break;dname+=String.fromCharCode(c2&0x7F);}
+ return {label:dname.trim(),freeBlocks:free,files:files};
+}
+/* ---------- Amiga ADF (scan) ---------- */
+function parseADF(b){
+ if(b.length!==901120)return null;
+ var ffs=(b[3]&1)===1,files=[];
+ function longAt(o){return ((b[o]<<24)|(b[o+1]<<16)|(b[o+2]<<8)|b[o+3])>>>0;}
+ for(var blk=2;blk<1760;blk++){var o=blk*512;
+   if(longAt(o)!==2)continue;
+   if(longAt(o+508)!==0xFFFFFFFD)continue; /* secondary: file header */
+   var nl=b[o+432];if(!nl||nl>30)continue;
+   var name=ascii(b,o+433,nl);if(/[^\x20-\x7E]/.test(name))continue;
+   var size=longAt(o+324);
+   (function(oo,sz,nm){files.push({name:nm,size:sz,note:ffs?'FFS':'OFS',data:function(){
+     var parts=[];
+     for(var i=71;i>=0&&parts.length<sz;i--){var db=longAt(oo+24+i*4);
+       if(!db||db>=1760)continue;var doff=db*512;
+       if(ffs){for(var k=0;k<512&&parts.length<sz;k++)parts.push(b[doff+k]);}
+       else{var dn=longAt(doff+12);for(var k2=0;k2<dn&&parts.length<sz;k2++)parts.push(b[doff+24+k2]);}}
+     return new Uint8Array(parts.slice(0,sz));}});})(o,size,name);}
+ return {label:ascii(b,0,4),files:files,experimental:true};
+}
+/* ---------- Apple II DOS 3.3 ---------- */
+function parseApple(b){
+ if(b.length!==143360)return null;
+ function sec(t,s){return (t*16+s)*256;}
+ var vtoc=sec(17,0),t=b[vtoc+1],s=b[vtoc+2],files=[],guard=0;
+ var types={0:'TXT',1:'INT',2:'APP',4:'BIN',8:'S',16:'REL',32:'A',64:'B'};
+ while(t&&guard++<20){var off=sec(t,s);
+   for(var i=0;i<7;i++){var o=off+11+i*35;
+     if(b[o]===0||b[o]===0xFF)continue;
+     var name='';for(var j=0;j<30;j++)name+=String.fromCharCode(b[o+3+j]&0x7F);
+     (function(tt,ss,nm,ty,sectors){files.push({name:nm.trim(),size:sectors*256,
+       note:types[ty]||hex(ty),data:function(){var parts=[],lt=tt,ls=ss,g=0;
+         while(lt&&g++<100){var lo=sec(lt,ls);
+           for(var p=0;p<122;p++){var dt=b[lo+12+p*2],ds=b[lo+13+p*2];
+             if(!dt)continue;var doff=sec(dt,ds);
+             for(var k=0;k<256;k++)parts.push(b[doff+k]);}
+           lt=b[lo+1];ls=b[lo+2];}
+         return new Uint8Array(parts);}});})(b[o],b[o+1],name,b[o+2],u16le(b,o+33));}
+   t=b[off+1];s=b[off+2];}
+ return {label:'DOS 3.3 catalog',files:files};
+}
+/* ---------- TAP / TZX ---------- */
+function tapBlocks(b){var blocks=[],o=0;
+ while(o+2<=b.length){var len=u16le(b,o);if(!len||o+2+len>b.length)break;
+   var flag=b[o+2],info='data';
+   if(flag===0&&len>=19){var types=['Program','Number array','Character array','Bytes'];
+     info=(types[b[o+3]]||'Header')+' "'+ascii(b,o+4,10).trim()+'" '+u16le(b,o+14)+' bytes';}
+   blocks.push({offset:o,length:len,flag:flag,info:info,
+     data:b.subarray(o+2,o+2+len)});
+   o+=2+len;}
+ return blocks;}
+function tapToWav(b){
+ var rate=44100,samples=[];
+ function tone(hz,secs){var n=Math.floor(rate*secs);
+   for(var i=0;i<n;i++)samples.push(Math.sin(i/rate*hz*2*Math.PI)>0?200:-200);}
+ function pulse(tstates){var n=Math.max(1,Math.round(tstates/3500000*rate));
+   var v=samples.length&&samples[samples.length-1]>0?-200:200;
+   for(var i=0;i<n;i++)samples.push(v);}
+ tapBlocks(b).forEach(function(blk){
+   var pilot=blk.flag===0?8063:3223;
+   for(var i=0;i<pilot;i++)pulse(2168);
+   pulse(667);pulse(735);
+   for(var j=0;j<blk.data.length;j++)for(var bit=7;bit>=0;bit--){
+     var t=(blk.data[j]>>bit)&1?1710:855;pulse(t);pulse(t);}
+   for(var s=0;s<rate/2;s++)samples.push(0);});
+ var wav=new Uint8Array(44+samples.length);
+ function wstr(o,s){for(var i=0;i<s.length;i++)wav[o+i]=s.charCodeAt(i);}
+ function w32(o,v){wav[o]=v&255;wav[o+1]=(v>>8)&255;wav[o+2]=(v>>16)&255;wav[o+3]=(v>>24)&255;}
+ function w16(o,v){wav[o]=v&255;wav[o+1]=(v>>8)&255;}
+ wstr(0,'RIFF');w32(4,36+samples.length);wstr(8,'WAVEfmt ');w32(16,16);
+ w16(20,1);w16(22,1);w32(24,rate);w32(28,rate);w16(32,1);w16(34,8);
+ wstr(36,'data');w32(40,samples.length);
+ samples.forEach(function(v,i){wav[44+i]=128+v/2;});
+ return wav;
+}
+/* ---------- CHIP-8 ---------- */
+function Chip8(){this.reset();}
+Chip8.prototype.reset=function(){this.mem=new Uint8Array(4096);
+ var font=[0xF0,0x90,0x90,0x90,0xF0,0x20,0x60,0x20,0x20,0x70,0xF0,0x10,0xF0,0x80,0xF0,
+ 0xF0,0x10,0xF0,0x10,0xF0,0x90,0x90,0xF0,0x10,0x10,0xF0,0x80,0xF0,0x10,0xF0,
+ 0xF0,0x80,0xF0,0x90,0xF0,0xF0,0x10,0x20,0x40,0x40,0xF0,0x90,0xF0,0x90,0xF0,
+ 0xF0,0x90,0xF0,0x10,0xF0,0xF0,0x90,0xF0,0x90,0x90,0xE0,0x90,0xE0,0x90,0xE0,
+ 0xF0,0x80,0x80,0x80,0xF0,0xE0,0x90,0x90,0x90,0xE0,0xF0,0x80,0xF0,0x80,0xF0,
+ 0xF0,0x80,0xF0,0x80,0x80];
+ this.mem.set(font,0x50);
+ this.V=new Uint8Array(16);this.I=0;this.pc=0x200;this.stack=[];this.sp=0;
+ this.delay=0;this.sound=0;this.keys=new Uint8Array(16);
+ this.screen=new Uint8Array(64*32);this.waitKey=-1;this.halted=false;};
+Chip8.prototype.load=function(rom){this.reset();this.mem.set(rom.subarray(0,3584),0x200);};
+Chip8.prototype.step=function(){
+ if(this.waitKey>=0){for(var k=0;k<16;k++)if(this.keys[k]){this.V[this.waitKey]=k;this.waitKey=-1;break;}
+   if(this.waitKey>=0)return;}
+ var op=(this.mem[this.pc]<<8)|this.mem[this.pc+1];this.pc+=2;
+ var x=(op>>8)&15,y=(op>>4)&15,n=op&15,kk=op&255,nnn=op&0xFFF,V=this.V;
+ switch(op&0xF000){
+  case 0x0000:if(op===0x00E0)this.screen.fill(0);
+    else if(op===0x00EE)this.pc=this.stack[--this.sp];break;
+  case 0x1000:this.pc=nnn;break;
+  case 0x2000:this.stack[this.sp++]=this.pc;this.pc=nnn;break;
+  case 0x3000:if(V[x]===kk)this.pc+=2;break;
+  case 0x4000:if(V[x]!==kk)this.pc+=2;break;
+  case 0x5000:if(V[x]===V[y])this.pc+=2;break;
+  case 0x6000:V[x]=kk;break;
+  case 0x7000:V[x]=(V[x]+kk)&255;break;
+  case 0x8000:switch(n){
+    case 0:V[x]=V[y];break;case 1:V[x]|=V[y];break;case 2:V[x]&=V[y];break;
+    case 3:V[x]^=V[y];break;
+    case 4:{var s=V[x]+V[y];V[15]=s>255?1:0;V[x]=s&255;break;}
+    case 5:V[15]=V[x]>=V[y]?1:0;V[x]=(V[x]-V[y])&255;break;
+    case 6:V[15]=V[x]&1;V[x]>>=1;break;
+    case 7:V[15]=V[y]>=V[x]?1:0;V[x]=(V[y]-V[x])&255;break;
+    case 0xE:V[15]=(V[x]>>7)&1;V[x]=(V[x]<<1)&255;break;}break;
+  case 0x9000:if(V[x]!==V[y])this.pc+=2;break;
+  case 0xA000:this.I=nnn;break;
+  case 0xB000:this.pc=nnn+V[0];break;
+  case 0xC000:V[x]=Math.floor(Math.random()*256)&kk;break;
+  case 0xD000:{V[15]=0;for(var row=0;row<n;row++){var bits=this.mem[this.I+row];
+      for(var col=0;col<8;col++)if(bits&(0x80>>col)){
+        var px=(V[x]+col)%64,py=(V[y]+row)%32,idx=py*64+px;
+        if(this.screen[idx])V[15]=1;this.screen[idx]^=1;}}break;}
+  case 0xE000:if(kk===0x9E){if(this.keys[V[x]&15])this.pc+=2;}
+    else if(kk===0xA1){if(!this.keys[V[x]&15])this.pc+=2;}break;
+  case 0xF000:switch(kk){
+    case 0x07:V[x]=this.delay;break;
+    case 0x0A:this.waitKey=x;break;
+    case 0x15:this.delay=V[x];break;
+    case 0x18:this.sound=V[x];break;
+    case 0x1E:this.I=(this.I+V[x])&0xFFF;break;
+    case 0x29:this.I=0x50+(V[x]&15)*5;break;
+    case 0x33:this.mem[this.I]=Math.floor(V[x]/100);
+      this.mem[this.I+1]=Math.floor(V[x]/10)%10;this.mem[this.I+2]=V[x]%10;break;
+    case 0x55:for(var i=0;i<=x;i++)this.mem[this.I+i]=V[i];break;
+    case 0x65:for(var j=0;j<=x;j++)V[j]=this.mem[this.I+j];break;}break;
+ }};
+var CHIP8_DEMO=new Uint8Array([0x00,0xE0,0x60,0x1C,0x61,0x0C,0xA2,0x12,0xD0,0x15,
+ 0x12,0x0A,0,0,0,0,0,0,0xF0,0x90,0x90,0x90,0xF0]);
+
+/* ---------- 6502 ---------- */
+var OPS={};
+(function(){
+ var alu=['ORA','AND','EOR','ADC','STA','LDA','CMP','SBC'];
+ var modes=['izx','zp','imm','abs','izy','zpx','aby','abx'];
+ alu.forEach(function(m,i){modes.forEach(function(mode,j){
+   if(m==='STA'&&mode==='imm')return;OPS[i*32+j*4+1]={m:m,mode:mode};});});
+ ['ASL','ROL','LSR','ROR'].forEach(function(m,i){var base=i*32+6;
+   OPS[base]={m:m,mode:'zp'};OPS[base+4]={m:m,mode:'acc'};OPS[base+8]={m:m,mode:'abs'};
+   OPS[base+16]={m:m,mode:'zpx'};OPS[base+24]={m:m,mode:'abx'};});
+ OPS[0xE6]={m:'INC',mode:'zp'};OPS[0xEE]={m:'INC',mode:'abs'};
+ OPS[0xF6]={m:'INC',mode:'zpx'};OPS[0xFE]={m:'INC',mode:'abx'};
+ OPS[0xC6]={m:'DEC',mode:'zp'};OPS[0xCE]={m:'DEC',mode:'abs'};
+ OPS[0xD6]={m:'DEC',mode:'zpx'};OPS[0xDE]={m:'DEC',mode:'abx'};
+ OPS[0x24]={m:'BIT',mode:'zp'};OPS[0x2C]={m:'BIT',mode:'abs'};
+ OPS[0x4C]={m:'JMP',mode:'abs'};OPS[0x6C]={m:'JMP',mode:'ind'};
+ OPS[0x20]={m:'JSR',mode:'abs'};OPS[0x60]={m:'RTS',mode:'imp'};
+ OPS[0x40]={m:'RTI',mode:'imp'};OPS[0x00]={m:'BRK',mode:'imp'};
+ [[0x10,'BPL'],[0x30,'BMI'],[0x50,'BVC'],[0x70,'BVS'],[0x90,'BCC'],
+  [0xB0,'BCS'],[0xD0,'BNE'],[0xF0,'BEQ']].forEach(function(p){
+   OPS[p[0]]={m:p[1],mode:'rel'};});
+ [[0xA2,'LDX'],[0xA0,'LDY'],[0xE0,'CPX'],[0xC0,'CPY']].forEach(function(p){
+   OPS[p[0]]={m:p[1],mode:'imm'};OPS[p[0]+4]={m:p[1],mode:'zp'};
+   OPS[p[0]+12]={m:p[1],mode:'abs'};});
+ OPS[0xB6]={m:'LDX',mode:'zpy'};OPS[0xBE]={m:'LDX',mode:'aby'};
+ OPS[0xB4]={m:'LDY',mode:'zpx'};OPS[0xBC]={m:'LDY',mode:'abx'};
+ OPS[0x86]={m:'STX',mode:'zp'};OPS[0x8E]={m:'STX',mode:'abs'};OPS[0x96]={m:'STX',mode:'zpy'};
+ OPS[0x84]={m:'STY',mode:'zp'};OPS[0x8C]={m:'STY',mode:'abs'};OPS[0x94]={m:'STY',mode:'zpx'};
+ [[0xAA,'TAX'],[0xA8,'TAY'],[0x8A,'TXA'],[0x98,'TYA'],[0xBA,'TSX'],[0x9A,'TXS'],
+  [0x48,'PHA'],[0x68,'PLA'],[0x08,'PHP'],[0x28,'PLP'],[0xE8,'INX'],[0xC8,'INY'],
+  [0xCA,'DEX'],[0x88,'DEY'],[0x18,'CLC'],[0x38,'SEC'],[0x58,'CLI'],[0x78,'SEI'],
+  [0xB8,'CLV'],[0xD8,'CLD'],[0xF8,'SED'],[0xEA,'NOP']].forEach(function(p){
+   OPS[p[0]]={m:p[1],mode:'imp'};});
+})();
+function opLen(mode){return {imp:1,acc:1,imm:2,zp:2,zpx:2,zpy:2,izx:2,izy:2,rel:2,
+ abs:3,abx:3,aby:3,ind:3}[mode]||1;}
+function dis6502(mem,pc){
+ var op=mem[pc],info=OPS[op];
+ if(!info)return {text:'$'+hex(pc,4)+'  .BYTE $'+hex(op),len:1};
+ var len=opLen(info.mode),bytes=[];
+ for(var i=0;i<len;i++)bytes.push(hex(mem[(pc+i)&0xFFFF]));
+ var a1=mem[(pc+1)&0xFFFF],a2=a1|(mem[(pc+2)&0xFFFF]<<8),operand='';
+ switch(info.mode){
+  case 'imm':operand='#$'+hex(a1);break;
+  case 'zp':operand='$'+hex(a1);break;
+  case 'zpx':operand='$'+hex(a1)+',X';break;
+  case 'zpy':operand='$'+hex(a1)+',Y';break;
+  case 'abs':operand='$'+hex(a2,4);break;
+  case 'abx':operand='$'+hex(a2,4)+',X';break;
+  case 'aby':operand='$'+hex(a2,4)+',Y';break;
+  case 'izx':operand='($'+hex(a1)+',X)';break;
+  case 'izy':operand='($'+hex(a1)+'),Y';break;
+  case 'ind':operand='($'+hex(a2,4)+')';break;
+  case 'acc':operand='A';break;
+  case 'rel':operand='$'+hex((pc+2+(a1<128?a1:a1-256))&0xFFFF,4);break;}
+ return {text:'$'+hex(pc,4)+'  '+bytes.join(' ').padEnd(9)+' '+info.m+' '+operand,len:len};
+}
+function CPU6502(){this.mem=new Uint8Array(65536);this.reset(0x0600);}
+CPU6502.prototype.reset=function(pc){this.a=0;this.x=0;this.y=0;this.sp=0xFD;
+ this.pc=pc||0;this.c=0;this.z=0;this.i=1;this.d=0;this.v=0;this.n=0;this.cycles=0;};
+CPU6502.prototype.load=function(addr,data){this.mem.set(data,addr);this.reset(addr);};
+CPU6502.prototype.setZN=function(v){this.z=v===0?1:0;this.n=(v&0x80)?1:0;return v&255;};
+CPU6502.prototype.push=function(v){this.mem[0x100+this.sp]=v;this.sp=(this.sp-1)&255;};
+CPU6502.prototype.pull=function(){this.sp=(this.sp+1)&255;return this.mem[0x100+this.sp];};
+CPU6502.prototype.step=function(){
+ var mem=this.mem,pc=this.pc,op=mem[pc],info=OPS[op];
+ if(!info){this.pc=(pc+1)&0xFFFF;return 'unknown opcode $'+hex(op);}
+ var len=opLen(info.mode),a1=mem[(pc+1)&0xFFFF],a2=a1|(mem[(pc+2)&0xFFFF]<<8);
+ var addr=0;
+ switch(info.mode){
+  case 'zp':addr=a1;break;
+  case 'zpx':addr=(a1+this.x)&255;break;
+  case 'zpy':addr=(a1+this.y)&255;break;
+  case 'abs':addr=a2;break;
+  case 'abx':addr=(a2+this.x)&0xFFFF;break;
+  case 'aby':addr=(a2+this.y)&0xFFFF;break;
+  case 'izx':{var p=(a1+this.x)&255;addr=mem[p]|(mem[(p+1)&255]<<8);break;}
+  case 'izy':addr=((mem[a1]|(mem[(a1+1)&255]<<8))+this.y)&0xFFFF;break;
+  case 'ind':addr=mem[a2]|(mem[(a2&0xFF00)|((a2+1)&255)]<<8);break;}
+ var val=info.mode==='imm'?a1:mem[addr];
+ this.pc=(pc+len)&0xFFFF;this.cycles+=2;
+ var self=this;
+ function cmp(reg,v){var r=(reg-v)&255;self.c=reg>=v?1:0;self.setZN(r);}
+ switch(info.m){
+  case 'LDA':this.a=this.setZN(val);break;
+  case 'LDX':this.x=this.setZN(val);break;
+  case 'LDY':this.y=this.setZN(val);break;
+  case 'STA':mem[addr]=this.a;break;
+  case 'STX':mem[addr]=this.x;break;
+  case 'STY':mem[addr]=this.y;break;
+  case 'TAX':this.x=this.setZN(this.a);break;
+  case 'TAY':this.y=this.setZN(this.a);break;
+  case 'TXA':this.a=this.setZN(this.x);break;
+  case 'TYA':this.a=this.setZN(this.y);break;
+  case 'TSX':this.x=this.setZN(this.sp);break;
+  case 'TXS':this.sp=this.x;break;
+  case 'PHA':this.push(this.a);break;
+  case 'PHP':this.push(this.flags()|0x30);break;
+  case 'PLA':this.a=this.setZN(this.pull());break;
+  case 'PLP':this.setFlags(this.pull());break;
+  case 'AND':this.a=this.setZN(this.a&val);break;
+  case 'ORA':this.a=this.setZN(this.a|val);break;
+  case 'EOR':this.a=this.setZN(this.a^val);break;
+  case 'ADC':{var s=this.a+val+this.c;
+    this.v=((this.a^s)&(val^s)&0x80)?1:0;this.c=s>255?1:0;
+    this.a=this.setZN(s&255);break;}
+  case 'SBC':{var s2=this.a-val-(1-this.c);
+    this.v=((this.a^s2)&(this.a^val)&0x80)?1:0;this.c=s2>=0?1:0;
+    this.a=this.setZN(s2&255);break;}
+  case 'CMP':cmp(this.a,val);break;
+  case 'CPX':cmp(this.x,val);break;
+  case 'CPY':cmp(this.y,val);break;
+  case 'BIT':this.z=(this.a&val)===0?1:0;this.n=(val&0x80)?1:0;
+    this.v=(val&0x40)?1:0;break;
+  case 'ASL':case 'ROL':case 'LSR':case 'ROR':{
+    var src=info.mode==='acc'?this.a:val,out;
+    if(info.m==='ASL'){this.c=(src>>7)&1;out=(src<<1)&255;}
+    if(info.m==='ROL'){var oc=this.c;this.c=(src>>7)&1;out=((src<<1)|oc)&255;}
+    if(info.m==='LSR'){this.c=src&1;out=src>>1;}
+    if(info.m==='ROR'){var oc2=this.c;this.c=src&1;out=(src>>1)|(oc2<<7);}
+    this.setZN(out);
+    if(info.mode==='acc')this.a=out;else mem[addr]=out;break;}
+  case 'INC':mem[addr]=this.setZN((val+1)&255);break;
+  case 'DEC':mem[addr]=this.setZN((val-1)&255);break;
+  case 'INX':this.x=this.setZN((this.x+1)&255);break;
+  case 'INY':this.y=this.setZN((this.y+1)&255);break;
+  case 'DEX':this.x=this.setZN((this.x-1)&255);break;
+  case 'DEY':this.y=this.setZN((this.y-1)&255);break;
+  case 'JMP':this.pc=addr;break;
+  case 'JSR':{var ret=(pc+2)&0xFFFF;this.push(ret>>8);this.push(ret&255);
+    this.pc=a2;break;}
+  case 'RTS':{var lo=this.pull(),hi=this.pull();
+    this.pc=(((hi<<8)|lo)+1)&0xFFFF;break;}
+  case 'RTI':this.setFlags(this.pull());
+    {var lo2=this.pull(),hi2=this.pull();this.pc=(hi2<<8)|lo2;}break;
+  case 'BRK':this.pc=(pc+2)&0xFFFF;return 'BRK';
+  case 'BPL':case 'BMI':case 'BVC':case 'BVS':
+  case 'BCC':case 'BCS':case 'BNE':case 'BEQ':{
+    var take={'BPL':!this.n,'BMI':this.n,'BVC':!this.v,'BVS':this.v,
+      'BCC':!this.c,'BCS':this.c,'BNE':!this.z,'BEQ':this.z}[info.m];
+    if(take)this.pc=(pc+2+(a1<128?a1:a1-256))&0xFFFF;break;}
+  case 'CLC':this.c=0;break;case 'SEC':this.c=1;break;
+  case 'CLI':this.i=0;break;case 'SEI':this.i=1;break;
+  case 'CLV':this.v=0;break;case 'CLD':this.d=0;break;case 'SED':this.d=1;break;
+  case 'NOP':break;
+ }
+ return null;};
+CPU6502.prototype.flags=function(){return this.c|(this.z<<1)|(this.i<<2)|
+ (this.d<<3)|(this.v<<6)|(this.n<<7);};
+CPU6502.prototype.setFlags=function(f){this.c=f&1;this.z=(f>>1)&1;
+ this.i=(f>>2)&1;this.d=(f>>3)&1;this.v=(f>>6)&1;this.n=(f>>7)&1;};
+var CPU_DEMO=new Uint8Array([0xA9,0x00,0x69,0x01,0x8D,0x00,0x02,0x4C,0x02,0x06]);
+
+/* ---------- C64 BASIC detokeniser ---------- */
+var C64_TOKENS=['END','FOR','NEXT','DATA','INPUT#','INPUT','DIM','READ','LET',
+ 'GOTO','RUN','IF','RESTORE','GOSUB','RETURN','REM','STOP','ON','WAIT','LOAD',
+ 'SAVE','VERIFY','DEF','POKE','PRINT#','PRINT','CONT','LIST','CLR','CMD','SYS',
+ 'OPEN','CLOSE','GET','NEW','TAB(','TO','FN','SPC(','THEN','NOT','STEP','+','-',
+ '*','/','^','AND','OR','>','=','<','SGN','INT','ABS','USR','FRE','POS','SQR',
+ 'RND','LOG','EXP','COS','SIN','TAN','ATN','PEEK','LEN','STR$','VAL','ASC',
+ 'CHR$','LEFT$','RIGHT$','MID$','GO'];
+function detokeniseC64(b){
+ var load=u16le(b,0),o=2,lines=[];
+ while(o+4<=b.length){var link=u16le(b,o);if(!link)break;
+   var num=u16le(b,o+2);o+=4;var line=num+' ',inStr=false;
+   while(o<b.length&&b[o]!==0){var c=b[o++];
+     if(c===34)inStr=!inStr;
+     if(!inStr&&c>=0x80&&c<0x80+C64_TOKENS.length)line+=C64_TOKENS[c-0x80];
+     else line+=(c>=32&&c<127)?String.fromCharCode(c):'{'+hex(c)+'}';}
+   o++;lines.push(line);}
+ return 'Load address $'+hex(load,4)+'\n'+lines.join('\n');
+}
+/* ---------- character sets ---------- */
+function charsetConvert(text,from,to){
+ function toAsciiCodes(s,cs){var out=[];
+   for(var i=0;i<s.length;i++){var c=s.charCodeAt(i);
+     if(cs==='ascii')out.push(c);
+     else if(cs==='petscii'){if(c>=65&&c<=90)out.push(c+32);
+       else if(c>=97&&c<=122)out.push(c-32);else out.push(c);}
+     else if(cs==='atascii')out.push(c);
+     else if(cs==='zx'){out.push(c>=32&&c<=127?c:32);}}
+   return out;}
+ function fromAsciiCodes(codes,cs){var out='';
+   codes.forEach(function(c){
+     if(cs==='petscii'){if(c>=65&&c<=90)out+=String.fromCharCode(c+32);
+       else if(c>=97&&c<=122)out+=String.fromCharCode(c-32);
+       else out+=String.fromCharCode(c);}
+     else out+=String.fromCharCode(c);});
+   return out;}
+ var codes;
+ if(from==='ascii')codes=toAsciiCodes(text,'ascii');
+ else if(from==='petscii')codes=toAsciiCodes(text,'petscii');
+ else codes=toAsciiCodes(text,from);
+ return {text:fromAsciiCodes(codes,to),codes:codes};
+}
+/* ---------- Fidonet ---------- */
+function parseFidoMsg(b){
+ function field(o,len){var out='';for(var i=0;i<len&&b[o+i];i++)out+=String.fromCharCode(b[o+i]&0x7F);return out.trim();}
+ if(b.length<190)return null;
+ return {from:field(0,36),to:field(36,36),subject:field(72,72),
+   date:field(144,20),timesRead:u16le(b,164),destNode:u16le(b,166),
+   origNode:u16le(b,168),cost:u16le(b,170),origNet:u16le(b,172),
+   destNet:u16le(b,174),body:ascii(b,190,b.length-190).replace(/\r/g,'\n')};
+}
+function makeFidoMsg(from,to,subject,body){
+ var b=new Uint8Array(190+body.length+1);
+ function put(o,s,len){for(var i=0;i<Math.min(len-1,s.length);i++)
+   b[o+i]=s.charCodeAt(i)&0x7F;}
+ put(0,from,36);put(36,to,36);put(72,subject,72);
+ var d=new Date(),months=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug',
+   'Sep','Oct','Nov','Dec'];
+ put(144,hex(d.getDate())+' '+months[d.getMonth()]+' '+
+   String(d.getFullYear()).slice(2)+'  '+
+   String(d.getHours()).padStart(2,'0')+':'+
+   String(d.getMinutes()).padStart(2,'0')+':00',20);
+ for(var i=0;i<body.length;i++)b[190+i]=body.charCodeAt(i)==='\n'.charCodeAt(0)?
+   13:body.charCodeAt(i)&0x7F;
+ return b;
+}
+function parseFidoPkt(b){
+ if(b.length<58)return null;
+ return {origNode:u16le(b,0),destNode:u16le(b,2),year:u16le(b,4),
+   month:u16le(b,6)+1,day:u16le(b,8),origNet:u16le(b,20),
+   destNet:u16le(b,22),product:b[24],origZone:u16le(b,34),
+   destZone:u16le(b,36)};
+}
+
+/* ---------- text adventure ---------- */
+var BUILTIN_STORY={start:'hall',rooms:{
+ hall:{name:'Stone Hall',desc:'A cold stone hall. A torch guttering in a bracket. Passages lead north and east.',
+   exits:{north:'library',east:'cellar'},items:['torch']},
+ library:{name:'Library',desc:'Dusty shelves. One book is chained to a lectern. South returns to the hall.',
+   exits:{south:'hall'},items:['brass key']},
+ cellar:{name:'Cellar',desc:'Barrels and a locked iron door to the east. West returns to the hall.',
+   exits:{west:'hall',east:'vault'},items:[],locked:{east:'brass key'}},
+ vault:{name:'Vault',desc:'A small vault. On a plinth: the F00 chip, first of its kind. You win — type restart to play again.',
+   exits:{west:'cellar'},items:['F00 chip']}}};
+function Adventure(story){this.story=story;this.reset();}
+Adventure.prototype.reset=function(){this.room=this.story.start;
+ this.inv=[];this.taken={};this.dropped={};this.unlocked={};};
+Adventure.prototype.itemsHere=function(){var self=this;
+ var base=(this.story.rooms[this.room].items||[]).filter(function(i){
+   return !self.taken[self.room+':'+i];});
+ return base.concat(this.dropped[this.room]||[]);};
+Adventure.prototype.look=function(){var r=this.story.rooms[this.room];
+ var exits=Object.keys(r.exits||{}).join(', ');
+ var items=this.itemsHere();
+ return r.name+'\n'+r.desc+'\nExits: '+exits+
+   (items.length?'\nYou see: '+items.join(', '):'');};
+Adventure.prototype.command=function(raw){
+ var s=raw.trim().toLowerCase();if(!s)return '';
+ var parts=s.split(/\s+/),verb=parts[0],rest=parts.slice(1).join(' ');
+ var r=this.story.rooms[this.room];
+ if(verb==='help')return 'look, go <dir> (or just n/s/e/w), take <item>, drop <item>, inventory, examine <item>, restart';
+ if(verb==='look'||verb==='l')return this.look();
+ if(verb==='inventory'||verb==='i')return this.inv.length?
+   'Carrying: '+this.inv.join(', '):'Carrying nothing.';
+ if(verb==='restart'){this.reset();return this.look();}
+ var dirs={n:'north',s:'south',e:'east',w:'west',north:'north',
+   south:'south',east:'east',west:'west'};
+ var dir=dirs[verb==='go'?rest:verb];
+ if(dir){var dest=(r.exits||{})[dir];
+   if(!dest)return 'No exit that way.';
+   var need=(r.locked||{})[dir];
+   if(need&&!this.unlocked[this.room+':'+dir]){
+     if(this.inv.indexOf(need)>=0){this.unlocked[this.room+':'+dir]=true;
+       this.room=dest;return 'You unlock the door with the '+need+'.\n'+this.look();}
+     return 'Locked. You need the '+need+'.';}
+   this.room=dest;return this.look();}
+ if(verb==='take'||verb==='get'){var here=this.itemsHere();
+   var found=here.filter(function(i){return i.indexOf(rest)>=0&&rest;})[0];
+   if(!found)return 'No such thing here.';
+   this.taken[this.room+':'+found]=true;
+   this.dropped[this.room]=(this.dropped[this.room]||[]).filter(
+     function(i){return i!==found;});
+   this.inv.push(found);return 'Taken: '+found;}
+ if(verb==='drop'){var idx=this.inv.findIndex(function(i){
+     return i.indexOf(rest)>=0&&rest;});
+   if(idx<0)return 'Not carrying that.';
+   var item=this.inv.splice(idx,1)[0];
+   (this.dropped[this.room]=this.dropped[this.room]||[]).push(item);
+   return 'Dropped: '+item;}
+ if(verb==='examine'||verb==='x')return rest?
+   'It is exactly what it appears to be: '+rest+'.':'Examine what?';
+ if(verb==='use')return 'Try: go, take, drop. Locked doors open if you carry the key.';
+ return 'I do not understand "'+raw+'". Type help.';};
+/* ---------- ANSI terminal ---------- */
+function renderAnsi(text){
+ var rows=25,cols=80,grid=[],row=0,col=0,fg=null,bg=null,bold=false;
+ for(var r=0;r<rows;r++){grid.push([]);for(var c=0;c<cols;c++)
+   grid[r].push({ch:' ',fg:null,bg:null,bold:false});}
+ var colours=['#000','#c00','#0c0','#cc0','#00c','#c0c','#0cc','#ccc'];
+ var i=0;
+ while(i<text.length){var ch=text[i];
+   if(ch==='\x1b'&&text[i+1]==='['){var j=i+2,params='';
+     while(j<text.length&&!/[A-Za-z]/.test(text[j]))params+=text[j++];
+     var cmd=text[j],nums=params.split(';').map(function(x){
+       return x===''?0:parseInt(x,10);});
+     if(cmd==='m'){nums.forEach(function(n){
+       if(n===0){fg=null;bg=null;bold=false;}
+       else if(n===1)bold=true;
+       else if(n>=30&&n<=37)fg=colours[n-30];
+       else if(n>=40&&n<=47)bg=colours[n-40];
+       else if(n===39)fg=null;else if(n===49)bg=null;});}
+     else if(cmd==='H'||cmd==='f'){row=Math.max(0,(nums[0]||1)-1);
+       col=Math.max(0,(nums[1]||1)-1);}
+     else if(cmd==='A')row=Math.max(0,row-(nums[0]||1));
+     else if(cmd==='B')row=Math.min(rows-1,row+(nums[0]||1));
+     else if(cmd==='C')col=Math.min(cols-1,col+(nums[0]||1));
+     else if(cmd==='D')col=Math.max(0,col-(nums[0]||1));
+     else if(cmd==='J'){if((nums[0]||0)===2)grid.forEach(function(rr){
+       rr.forEach(function(cell){cell.ch=' ';cell.fg=null;cell.bg=null;});});}
+     else if(cmd==='K'){for(var k=col;k<cols;k++)grid[row][k].ch=' ';}
+     i=j+1;continue;}
+   if(ch==='\n'){row=Math.min(rows-1,row+1);col=0;i++;continue;}
+   if(ch==='\r'){col=0;i++;continue;}
+   if(ch==='\t'){col=Math.min(cols-1,col+8-(col%8));i++;continue;}
+   if(row<rows&&col<cols){grid[row][col]={ch:ch,fg:fg,bg:bg,bold:bold};col++;}
+   i++;}
+ function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;');}
+ return grid.map(function(rr){var html='',cur=null,buf='';
+   function flush(){if(!buf)return;
+     if(cur)html+='<span style="'+cur+'">'+esc(buf)+'</span>';
+     else html+=esc(buf);buf='';}
+   rr.forEach(function(cell){var style='';
+     if(cell.fg)style+='color:'+cell.fg+';';
+     if(cell.bg)style+='background:'+cell.bg+';';
+     if(cell.bold)style+='font-weight:bold;';
+     style=style||null;
+     if(style!==cur){flush();cur=style;}buf+=cell.ch;});
+   flush();return html.replace(/\s+$/,'');}).join('\n');
+}
+var BBS_TEXT='\x1b[2J\x1b[H\x1b[1;36m  ____  _____ _____ ____   ___  \x1b[0m\n'+
+ '\x1b[1;36m |  _ \\| ____|_   _|  _ \\ / _ \\ \x1b[0m\n'+
+ '\x1b[1;36m | |_) |  _|   | | | |_) | | | |\x1b[0m\n'+
+ '\x1b[1;36m |  _ <| |___  | | |  _ <| |_| |\x1b[0m\n'+
+ '\x1b[1;36m |_| \\_\\_____| |_| |_| \\_\\\\___/ \x1b[0m\n\n'+
+ '\x1b[33mWelcome to the Retro BBS (simulated).\x1b[0m\n'+
+ 'Node 2:250/1  •  Aberystwyth  •  2400 baud, mind\n\n'+
+ '\x1b[32m[M]\x1b[0m Messages   \x1b[32m[F]\x1b[0m Files   '+
+ '\x1b[32m[D]\x1b[0m Doors   \x1b[32m[G]\x1b[0m Goodbye\n\n'+
+ 'No carrier was harmed in this simulation.';
+
+/* ---------- UI ---------- */
+if(typeof document!=='undefined'){
+var $=function(id){return document.getElementById(id);};
+var TABS=[['disks','Disks'],['emu','Emulators'],['term','Terminal'],
+ ['basic','BASIC & tools'],['rom','ROM ID'],['fido','Fidonet'],
+ ['adv','Adventure'],['about','Coverage']];
+TABS.forEach(function(t,i){var b=document.createElement('button');
+ b.textContent=t[1];if(i===0)b.className='on';
+ b.onclick=function(){document.querySelectorAll('nav button').forEach(
+   function(x){x.className='';});b.className='on';
+   document.querySelectorAll('section').forEach(function(s){
+     s.className=s.id==='tab-'+t[0]?'on':'';});};
+ $('tabs').appendChild(b);});
+document.querySelector('section').className='on';
+
+var currentImage=null,currentName='disk.img';
+function readFile(file,cb){var r=new FileReader();
+ r.onload=function(){cb(new Uint8Array(r.result),file.name);};
+ r.readAsArrayBuffer(file);}
+function showIdentify(bytes,name){
+ $('identify').textContent=identify(name,bytes);}
+$('anyfile').onchange=function(){if(this.files[0])
+ readFile(this.files[0],function(b,n){showIdentify(b,n);
+   loadDisk(b,n);});};
+var drop=$('drop');
+drop.ondragover=function(e){e.preventDefault();drop.className='drop over';};
+drop.ondragleave=function(){drop.className='drop';};
+drop.ondrop=function(e){e.preventDefault();drop.className='drop';
+ var f=e.dataTransfer.files[0];if(f)readFile(f,function(b,n){
+   showIdentify(b,n);loadDisk(b,n);});};
+
+function fileTable(title,files,extra){
+ var html='<h3>'+title+'</h3>'+(extra?'<p class="small">'+extra+'</p>':'');
+ if(!files.length)return html+'<p>No files found.</p>';
+ html+='<table><tr><th>Name</th><th>Size</th><th></th><th></th></tr>';
+ files.forEach(function(f,i){html+='<tr><td>'+f.name+'</td><td>'+f.size+
+   '</td><td>'+(f.note||'')+'</td><td><button class="plain" data-extract="'+
+   i+'">Extract</button></td></tr>';});
+ html+='</table>';
+ setTimeout(function(){document.querySelectorAll('[data-extract]').forEach(
+   function(btn){btn.onclick=function(){var f=files[+btn.dataset.extract];
+     download(f.name.split('/').pop(),f.data());};});},0);
+ return html;}
+function loadDisk(b,name){
+ currentImage=new Uint8Array(b);currentName=name;showHex(0);
+ var out='',fat=parseFAT(b),d64=parseD64(b),adf=parseADF(b),
+     apple=parseApple(b);
+ if(fat)out=fileTable('FAT'+fat.bits+' — "'+fat.label+'"',fat.files);
+ else if(d64)out=fileTable('D64 — "'+d64.label+'"',d64.files,
+   d64.freeBlocks+' blocks free');
+ else if(adf)out=fileTable('ADF ('+adf.label+')',adf.files,
+   'Experimental block scan — names/sizes from file headers.');
+ else if(apple)out=fileTable('Apple II — '+apple.label,apple.files);
+ else if(name.toLowerCase().endsWith('.tap')){
+   var blocks=tapBlocks(b);
+   out='<h3>TAP blocks</h3><pre>'+blocks.map(function(x,i){
+     return i+': flag '+hex(x.flag)+' '+x.length+' bytes — '+x.info;
+   }).join('\n')+'</pre>';}
+ else out='<p>Format not recognised for listing. Hex view below; '+
+   'identification at the top.</p>';
+ $('diskout').innerHTML=out;}
+$('diskfile').onchange=function(){if(this.files[0])
+ readFile(this.files[0],function(b,n){showIdentify(b,n);loadDisk(b,n);});};
+var hexOffset=0;
+function showHex(off){if(!currentImage)return;
+ hexOffset=Math.max(0,Math.min(off,Math.max(0,currentImage.length-1)));
+ $('hexoff').value=hexOffset;var lines=[];
+ for(var r=0;r<32;r++){var o=hexOffset+r*16;if(o>=currentImage.length)break;
+   var hexpart='',asc='';
+   for(var i=0;i<16;i++){if(o+i<currentImage.length){
+     hexpart+=hex(currentImage[o+i])+' ';
+     var c=currentImage[o+i];
+     asc+=(c>=32&&c<127)?String.fromCharCode(c):'.';}
+     else hexpart+='   ';}
+   lines.push(hex(o,6)+'  '+hexpart+' '+asc);}
+ $('hexout').textContent=lines.join('\n');}
+$('hexprev').onclick=function(){showHex(hexOffset-512);};
+$('hexnext').onclick=function(){showHex(hexOffset+512);};
+$('hexoff').onchange=function(){showHex(parseInt(this.value,10)||0);};
+$('hexfindbtn').onclick=function(){if(!currentImage)return;
+ var needle=$('hexfind').value;if(!needle)return;
+ outer:for(var i=hexOffset+1;i<currentImage.length-needle.length;i++){
+   for(var j=0;j<needle.length;j++)
+     if(currentImage[i+j]!==needle.charCodeAt(j))continue outer;
+   showHex(i);return;}
+ $('hexout').textContent='Not found after offset '+hexOffset+'.';};
+$('patchbtn').onclick=function(){if(!currentImage)return;
+ var o=parseInt($('patchoff').value,10),v=parseInt($('patchval').value,16);
+ if(isNaN(o)||isNaN(v)||o<0||o>=currentImage.length)return;
+ currentImage[o]=v&255;showHex(hexOffset);};
+$('diskdl').onclick=function(){if(currentImage)
+ download(currentName,currentImage);};
+$('fatmake').onclick=function(){
+ var chosen=[].slice.call($('fatfiles').files),pending=chosen.length,files=[];
+ function done(){var img=makeFAT12(+$('fatsize').value,$('fatlabel').value,files);
+   download('retro-'+$('fatsize').value+'k.img',img);
+   loadDisk(img,'retro-'+$('fatsize').value+'k.img');}
+ if(!pending){done();return;}
+ chosen.forEach(function(f){readFile(f,function(b,n){
+   files.push({name:n,data:b});if(--pending===0)done();});});};
+
+/* CHIP-8 UI */
+var ch8=new Chip8(),ch8Timer=null,ch8Rom=CHIP8_DEMO;
+function drawCh8(){var cv=$('ch8cv'),ctx=cv.getContext('2d');
+ ctx.fillStyle='#0a140d';ctx.fillRect(0,0,640,320);ctx.fillStyle='#7ee2a8';
+ for(var y=0;y<32;y++)for(var x=0;x<64;x++)
+   if(ch8.screen[y*64+x])ctx.fillRect(x*10,y*10,9,9);
+ $('ch8out').textContent='PC $'+hex(ch8.pc,3)+' I $'+hex(ch8.I,3)+
+   ' V: '+[].map.call(ch8.V,function(v){return hex(v);}).join(' ');}
+function runCh8(){clearInterval(ch8Timer);
+ ch8Timer=setInterval(function(){for(var i=0;i<12;i++)ch8.step();
+   if(ch8.delay>0)ch8.delay--;if(ch8.sound>0)ch8.sound--;drawCh8();},16);}
+$('ch8demo').onclick=function(){ch8Rom=CHIP8_DEMO;ch8.load(ch8Rom);runCh8();};
+$('ch8pause').onclick=function(){clearInterval(ch8Timer);};
+$('ch8reset').onclick=function(){ch8.load(ch8Rom);drawCh8();};
+$('ch8file').onchange=function(){if(this.files[0])
+ readFile(this.files[0],function(b){ch8Rom=b;ch8.load(b);runCh8();});};
+var KEYMAP={'1':1,'2':2,'3':3,'4':12,'q':4,'w':5,'e':6,'r':13,
+ 'a':7,'s':8,'d':9,'f':14,'z':10,'x':0,'c':11,'v':15};
+document.addEventListener('keydown',function(e){
+ var k=KEYMAP[e.key.toLowerCase()];if(k!==undefined)ch8.keys[k]=1;});
+document.addEventListener('keyup',function(e){
+ var k=KEYMAP[e.key.toLowerCase()];if(k!==undefined)ch8.keys[k]=0;});
+[1,2,3,12,4,5,6,13,7,8,9,14,10,0,11,15].forEach(function(k){
+ var b=document.createElement('button');b.textContent=hex(k);
+ b.onpointerdown=function(){ch8.keys[k]=1;};
+ b.onpointerup=b.onpointerleave=function(){ch8.keys[k]=0;};
+ $('ch8keys').appendChild(b);});
+ch8.load(CHIP8_DEMO);drawCh8();
+
+/* 6502 UI */
+var cpu=new CPU6502(),cpuStart=0x0600;
+function showCpu(msg){var lines=[];
+ if(msg)lines.push(msg);
+ lines.push('A $'+hex(cpu.a)+' X $'+hex(cpu.x)+' Y $'+hex(cpu.y)+
+   ' SP $'+hex(cpu.sp)+' PC $'+hex(cpu.pc,4)+' flags '+
+   (cpu.n?'N':'-')+(cpu.v?'V':'-')+'--'+(cpu.d?'D':'-')+
+   (cpu.i?'I':'-')+(cpu.z?'Z':'-')+(cpu.c?'C':'-'));
+ lines.push('$0200: '+hex(cpu.mem[0x200]));
+ var pc=cpu.pc;
+ for(var i=0;i<8;i++){var d=dis6502(cpu.mem,pc);
+   lines.push((i===0?'> ':'  ')+d.text);pc=(pc+d.len)&0xFFFF;}
+ $('cpuout').textContent=lines.join('\n');}
+$('cpudemo').onclick=function(){cpuStart=0x0600;
+ cpu.load(cpuStart,CPU_DEMO);showCpu('Demo loaded at $0600. Step or run.');};
+$('cpustep').onclick=function(){showCpu(cpu.step()||'');};
+$('cpurun').onclick=function(){var msg='';
+ for(var i=0;i<100000;i++){msg=cpu.step();if(msg)break;}
+ showCpu(msg||'Ran 100,000 instructions.');};
+$('cpureset').onclick=function(){cpu.reset(cpuStart);showCpu('Reset.');};
+$('cpufile').onchange=function(){if(this.files[0])
+ readFile(this.files[0],function(b,n){
+   if(n.toLowerCase().endsWith('.prg')){cpuStart=u16le(b,0);
+     cpu.load(cpuStart,b.subarray(2));}
+   else{cpuStart=parseInt($('cpuaddr').value,16)||0x0600;
+     cpu.load(cpuStart,b);}
+   showCpu('Loaded '+n+' at $'+hex(cpuStart,4));});};
+
+/* terminal */
+$('ansigo').onclick=function(){
+ $('termout').innerHTML=renderAnsi($('ansiin').value);};
+$('bbsgo').onclick=function(){$('termout').innerHTML=renderAnsi(BBS_TEXT);};
+$('termout').innerHTML=renderAnsi(BBS_TEXT);
+
+/* BASIC & tools */
+$('basfile').onchange=function(){if(this.files[0])
+ readFile(this.files[0],function(b){
+   $('basout').textContent=detokeniseC64(b);});};
+$('csgo').onclick=function(){
+ var r=charsetConvert($('cstext').value,$('csfrom').value,$('csto').value);
+ $('csout').textContent='Text: '+r.text+'\nCodes: '+
+   r.codes.map(function(c){return hex(c);}).join(' ')+
+   '\nDecimal: '+r.codes.join(',');};
+var spriteBits=new Uint8Array(64);
+function drawSprite(){var grid=$('sprite');grid.innerHTML='';
+ for(var i=0;i<64;i++){(function(idx){var b=document.createElement('button');
+   if(spriteBits[idx])b.className='on';
+   b.onclick=function(){spriteBits[idx]^=1;drawSprite();};
+   grid.appendChild(b);})(i);}
+ var bytes=[];for(var r=0;r<8;r++){var v=0;
+   for(var c=0;c<8;c++)if(spriteBits[r*8+c])v|=0x80>>c;bytes.push(v);}
+ $('sprout').textContent='Bytes: '+bytes.map(function(v){
+   return '$'+hex(v);}).join(' ')+'\nBASIC: DATA '+bytes.join(',');}
+$('sprclear').onclick=function(){spriteBits.fill(0);drawSprite();};
+$('sprinv').onclick=function(){for(var i=0;i<64;i++)spriteBits[i]^=1;
+ drawSprite();};
+drawSprite();
+$('tapwav').onclick=function(){var f=$('tapfile').files[0];
+ if(!f){$('tapout').textContent='Choose a .tap file first.';return;}
+ readFile(f,function(b,n){var wav=tapToWav(b);
+   download(n.replace(/\.tap$/i,'')+'.wav',wav,'audio/wav');
+   $('tapout').textContent='WAV made: '+wav.length+' bytes, '+
+     tapBlocks(b).length+' tape blocks.';});};
+
+/* ROM ID */
+$('romfile').onchange=function(){if(this.files[0])
+ readFile(this.files[0],function(b,n){
+   $('romout').textContent=identify(n,b);});};
+
+/* Fidonet */
+$('fidofile').onchange=function(){if(this.files[0])
+ readFile(this.files[0],function(b,n){
+   if(n.toLowerCase().endsWith('.pkt')){var p=parseFidoPkt(b);
+     $('fidoout').textContent=p?JSON.stringify(p,null,1):'Bad packet.';}
+   else{var m=parseFidoMsg(b);
+     $('fidoout').textContent=m?('From: '+m.from+'\nTo: '+m.to+
+       '\nSubject: '+m.subject+'\nDate: '+m.date+'\n\n'+m.body):
+       'Not a Fido .msg (too short).';}});};
+$('fidomake').onclick=function(){
+ download('retro.msg',makeFidoMsg($('fidofrom').value,$('fidoto').value,
+   $('fidosubj').value,$('fidobody').value));};
+
+/* adventure */
+var adv=new Adventure(BUILTIN_STORY);
+function advPrint(s){$('advout').textContent+=s+'\n';}
+$('advout').textContent=adv.look()+'\n';
+function advCmd(){var v=$('advin').value;if(!v.trim())return;
+ advPrint('> '+v);advPrint(adv.command(v));$('advin').value='';}
+$('advgo').onclick=advCmd;
+$('advin').addEventListener('keydown',function(e){
+ if(e.key==='Enter')advCmd();});
+$('advfile').onchange=function(){if(this.files[0])
+ readFile(this.files[0],function(b){
+   try{adv=new Adventure(JSON.parse(new TextDecoder().decode(b)));
+     $('advout').textContent=adv.look()+'\n';}
+   catch(err){$('advout').textContent='Bad story JSON: '+err.message;}});};
+
+if('serviceWorker' in navigator){
+ navigator.serviceWorker.register('retro-sw.js').catch(function(){});}
+}
+if(typeof module!=='undefined'&&module.exports){
+ module.exports={crc32:crc32,identify:identify,parseFAT:parseFAT,
+  makeFAT12:makeFAT12,parseD64:parseD64,parseADF:parseADF,
+  parseApple:parseApple,tapBlocks:tapBlocks,tapToWav:tapToWav,
+  Chip8:Chip8,CHIP8_DEMO:CHIP8_DEMO,CPU6502:CPU6502,CPU_DEMO:CPU_DEMO,
+  dis6502:dis6502,detokeniseC64:detokeniseC64,
+  charsetConvert:charsetConvert,parseFidoMsg:parseFidoMsg,
+  makeFidoMsg:makeFidoMsg,parseFidoPkt:parseFidoPkt,
+  Adventure:Adventure,BUILTIN_STORY:BUILTIN_STORY,renderAnsi:renderAnsi};}
+</script>
+</body></html>

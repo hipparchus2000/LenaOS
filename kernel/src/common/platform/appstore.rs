@@ -1,8 +1,9 @@
 // LENAOS-LINK: d95d6cd7-f697-5dd7-8c04-3096cb8619d1 component=appstore area=appstore
 //! App store (Jeff, 15 Dec 2026): the store URL lives in
 //! Settings; the store itself is a searchable HTML page
-//! (system/store/store.html, served from a zip or /STORE on the
-//! disk image) listing curated single-file PWA apps with icon,
+//! (https://hipparchus2000.github.io/appstore/ by default,
+//! browsable by category and searchable; the same catalog
+//! also works offline from a zip or /STORE on the disk image) listing curated single-file PWA apps with icon,
 //! description, declared permissions and a pinned sha256.
 //!
 //! Install copies /STORE/<FILE>.HTM to /APPS/ADDED/<FILE>.HTM
@@ -57,7 +58,7 @@ use spin::Mutex;
 
 use crate::println;
 
-pub const DEFAULT_STORE_URL: &str = "file:///STORE/STORE.HTM";
+pub const DEFAULT_STORE_URL: &str = "https://hipparchus2000.github.io/appstore/";
 static STORE_URL: Mutex<String> = Mutex::new(String::new());
 
 pub fn store_url() -> String {

@@ -2,7 +2,8 @@
 """App store pipeline test (Jeff, 15 Dec 2026).
 
 Boots x86_64 in QEMU with the vendored /STORE, then via serial:
-store list (10 apps), install unit-converter (sha256 verified,
+store list (36 apps incl. the functional-area apps),
+install unit-converter and retro (sha256 verified,
 copied to APPS/ADDED), installed audit, remove, and the
 store page renders in LenaOS's own browser with search.
 """
@@ -29,15 +30,22 @@ def main():
     try:
         print("login:", login(vm), flush=True)
         for cmd, wait in [
-            ("store url", "file:///STORE/STORE.HTM"),
-            ("store list", "morse-code"),
+            ("store url", "https://hipparchus2000.github.io/appstore/"),
+            ("store verify", "(36 apps)"),
+            ("store list", "retro - Retro"),
+            ("store install retro", "installed Retro"),
             ("store install unit-converter", "installed Unit Converter"),
             ("store installed", "unit-converter|1.0.0"),
             ("store install no-such-app", "no such app"),
-            ("navigate file:///STORE/STORE.HTM", "Navigated to"),
-            ("browser eval document.body.textContent.indexOf('App Store')", "eval =>"),
+            ("store remove retro", "removed retro"),
             ("store remove unit-converter", "removed unit-converter"),
             ("store installed", "nothing installed"),
+            # Browser last: the 36-app store page is heavy in
+            # LenaOS's own browser under TCG (layout/render
+            # blocks the serial console for a long while), so
+            # nothing serial may follow the navigation.
+            ("navigate file:///STORE/STORE.HTM", "Navigated to"),
+            ("browser eval document.body.textContent.indexOf('App Store')", "eval =>"),
         ]:
             ok, _ = vm.cmd(cmd, wait=wait, timeout=180)
             print(cmd, "->", ok, flush=True)

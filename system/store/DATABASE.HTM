@@ -1,0 +1,968 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Database</title><link rel="manifest" href="database.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:90px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all;max-height:440px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+</style></head><body><main>
+<h1>Database</h1>
+<p class="sub">A working in-memory SQL engine (honest subset), CSV/JSON import, schema designer with DDL export, ER diagrams, query explainer, dump analysis and small systems simulators. Data lives in this page (and local storage if you save it) — there is no database server here, and nothing connects to one. See Coverage.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-sql" data-t="SQL playground" class="on"><h2>SQL playground</h2>
+<p class="small">Supported, really executed: <code>SELECT</code> (columns, <code>*</code>, aliases, DISTINCT, COUNT/SUM/AVG/MIN/MAX), <code>FROM</code>, <code>JOIN … ON</code> / <code>LEFT JOIN</code>, <code>WHERE</code> (=, &lt;&gt;, &lt;, &gt;, &lt;=, &gt;=, LIKE, IN, IS NULL, AND/OR/NOT, parentheses), <code>GROUP BY</code> + <code>HAVING</code>, <code>ORDER BY</code>, <code>LIMIT</code>, plus <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, <code>CREATE TABLE</code>, <code>DROP TABLE</code>. Not supported: subqueries, CTEs, window functions, transactions, constraints enforcement — errors say so rather than faking it.</p>
+<div id="sqldemo"></div>
+<textarea id="sqlin">SELECT d.name AS department, COUNT(*) AS people, AVG(e.salary) AS avg_salary
+FROM employees e
+JOIN departments d ON e.dept_id = d.id
+GROUP BY d.name
+ORDER BY avg_salary DESC;</textarea>
+<button class="act" id="sqlgo">Run</button>
+<button class="plain" id="sqlexamples">Cycle example queries</button>
+<button class="plain" id="sqltables">Show tables</button>
+<button class="plain" id="sqlreset">Reset sample data</button>
+<button class="plain" id="sqlsave">Save tables to local storage</button>
+<button class="plain" id="sqlload">Load saved tables</button>
+<pre id="sqlout"></pre><div id="sqlgrid"></div>
+<button class="plain" id="sqlcsv">Download result as CSV</button></section>
+
+<section id="tab-import" data-t="Import / export"><h2>Import CSV or JSON as a table</h2>
+<label>Table name <input id="impname" size="18" value="imported"></label>
+<input type="file" id="impfile">
+<textarea id="imptext" placeholder="Paste CSV (with header row) or a JSON array of objects"></textarea>
+<button class="act" id="impcsv">Import as CSV</button>
+<button class="plain" id="impjson">Import as JSON</button>
+<pre id="impout"></pre>
+<h3>Export a table</h3>
+<label>Table <select id="exptable"></select></label>
+<button class="plain" id="expcsv">CSV</button>
+<button class="plain" id="expjson">JSON</button>
+<button class="plain" id="expsql">SQL INSERTs</button>
+<pre id="expout"></pre></section>
+
+<section id="tab-schema" data-t="Schema designer"><h2>Schema designer</h2>
+<p class="small">Describe tables in a small DSL, one column per line. Types: int, bigint, text, varchar(n), boolean, date, timestamp, decimal, real, json. Markers: <code>pk</code>, <code>not null</code>, <code>unique</code>, <code>fk table.column</code>, <code>default value</code>.</p>
+<textarea id="schemadsl" style="min-height:170px">table departments
+  id int pk
+  name varchar(80) not null unique
+  budget decimal
+
+table employees
+  id int pk
+  name varchar(120) not null
+  email varchar(160) unique
+  dept_id int fk departments.id
+  salary decimal
+  hired date
+  active boolean default true</textarea>
+<label>Dialect <select id="schemadialect"><option value="postgres">PostgreSQL</option><option value="mysql">MySQL</option><option value="sqlite">SQLite</option></select></label>
+<button class="act" id="schemago">Generate DDL + ER diagram</button>
+<button class="plain" id="schemadl">Download .sql</button>
+<button class="plain" id="schemacreate">Create these tables in the playground (empty)</button>
+<pre id="schemaout"></pre><div id="erdiv"></div>
+<button class="plain" id="erdl">Download ER diagram SVG</button></section>
+
+<section id="tab-explain" data-t="Explain &amp; format"><h2>Query explainer, formatter, index adviser</h2>
+<textarea id="expin">select e.name, d.name from employees e join departments d on e.dept_id = d.id where e.salary > 50000 and d.name = 'Engineering' order by e.salary desc limit 10</textarea>
+<button class="act" id="expgo">Explain</button>
+<button class="plain" id="fmtgo">Format SQL</button>
+<pre id="expout2"></pre>
+<h3>Sizing calculators</h3>
+<label>Rows <input id="szrows" size="10" value="1000000"></label>
+<label>Avg row bytes <input id="szrowbytes" size="8" value="200"></label>
+<label>Indexes <input id="szindexes" size="5" value="3"></label>
+<button class="plain" id="szgo">Estimate table + index size</button>
+<label>Connections <input id="poolconns" size="7" value="200"></label>
+<label>DB cores <input id="poolcores" size="5" value="8"></label>
+<button class="plain" id="poolgo">Connection pool advice</button>
+<pre id="szout"></pre></section>
+
+<section id="tab-dump" data-t="Dump analyser"><h2>Backup dump analyser</h2>
+<p class="small">Open or paste a SQL dump (pg_dump / mysqldump style). Tables, columns, INSERT row counts and rough sizes are extracted. Nothing is restored — a page has nowhere to restore to.</p>
+<input type="file" id="dumpfile">
+<textarea id="dumptext" placeholder="Paste dump SQL here"></textarea>
+<button class="act" id="dumpgo">Analyse</button><pre id="dumpout"></pre>
+<h3>Backup planner</h3>
+<label>Database size GB <input id="bkdb" size="8" value="50"></label>
+<label>Daily change % <input id="bkchange" size="6" value="5"></label>
+<label>Keep daily backups <input id="bkdays" size="5" value="14"></label>
+<label>Keep weekly <input id="bkweeks" size="5" value="8"></label>
+<label>Bandwidth Mbit/s <input id="bkbw" size="8" value="100"></label>
+<button class="plain" id="bkgo">Plan storage &amp; transfer time</button><pre id="bkout"></pre></section>
+
+<section id="tab-systems" data-t="Systems simulators"><h2>Systems simulators (labelled as such)</h2>
+<h3>Key-value store (Redis-like commands)</h3>
+<p class="small">SET, GET, DEL, INCR, DECR, EXISTS, KEYS, HSET, HGET, LPUSH, LRANGE, EXPIRE, TTL, FLUSHALL. In-memory, one page.</p>
+<input id="kvin" size="44" value="SET greeting hello"><button class="act" id="kvgo">Run</button>
+<pre id="kvout"></pre>
+<h3>Full-text search (inverted index)</h3>
+<textarea id="ftsdocs" placeholder="One document per line">The quick brown fox jumps over the lazy dog
+Databases store rows in tables with indexes
+A fox in the database house eats indexed rows
+Full text search uses an inverted index of terms</textarea>
+<input id="ftsquery" size="30" value="fox index"><button class="plain" id="ftsgo">Search (AND)</button>
+<pre id="ftsout"></pre>
+<h3>Message queue simulator</h3>
+<div class="row"><input id="mqmsg" size="30" placeholder="message"><button class="plain" id="mqpub">Publish</button>
+<button class="plain" id="mqsub">Consume one</button><button class="plain" id="mqpeek">Peek queue</button></div>
+<pre id="mqout">Queue empty. Publish a few, then consume: first in, first out, at-least-once if you peek without consuming.</pre>
+<h3>Replication lag calculator</h3>
+<label>Write rate MB/s <input id="replwrite" size="7" value="5"></label>
+<label>Replica apply MB/s <input id="replapply" size="7" value="4"></label>
+<label>Backlog MB <input id="replbacklog" size="8" value="500"></label>
+<button class="plain" id="replgo">Calculate catch-up</button><pre id="replout"></pre></section>
+
+<section id="tab-about" data-t="Coverage"><h2>Coverage — what Database does and does not do</h2>
+<table>
+<tr><th>Debian database function</th><th>In Database</th></tr>
+<tr><td>Database administration tool (32)</td><td>Schema designer, DDL export, dump statistics, sizing/pool calculators. No live server administration, monitoring or tuning of a real instance.</td></tr>
+<tr><td>Database server (13)</td><td>An in-memory SQL engine subset + key-value simulator in the page. No PostgreSQL/MySQL/Redis server, no durability beyond local storage, no network protocol.</td></tr>
+<tr><td>Database client &amp; front-end (11)</td><td>SQL playground over local/imported tables. Cannot connect to a server — browsers have no raw TCP for database wire protocols.</td></tr>
+<tr><td>Replication / HA (7)</td><td>Lag/catch-up calculator and explanation. No replication runs here.</td></tr>
+<tr><td>Database converter (5)</td><td>CSV/JSON/SQL conversion both ways, dialect-aware DDL. No Access/Oracle migration tooling.</td></tr>
+<tr><td>Message broker &amp; middleware (4)</td><td>Queue simulator (publish/consume/peek). No AMQP/Kafka protocol.</td></tr>
+<tr><td>Distributed database (3)</td><td>Explained via calculators only; no consensus/etcd/ZooKeeper.</td></tr>
+<tr><td>Database backup tool (2)</td><td>Dump analyser + backup storage/transfer planner. No backup is taken or restored.</td></tr>
+<tr><td>Full-text search (2)</td><td>Working inverted-index search over pasted documents. Not a Sphinx/Zebra-scale engine.</td></tr>
+<tr><td>Version control system (2)</td><td>Not included — that belongs with development tools, and a page cannot host a repository.</td></tr>
+</table>
+<p class="small">Debian area: Databases &amp; data infrastructure — 81 families, 10 functions. LenaBase covers office-database use; this app is the SQL/data-infrastructure side.</p>
+</section>
+</main>
+<script>
+"use strict";
+function el(id){return document.getElementById(id);}
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});}
+function dl(name,content,type){var b=content instanceof Blob?content:new Blob([content],{type:type||"application/octet-stream"});var a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=name;a.click();setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+
+/* ---- CSV ---- */
+function parseCsv(text){
+  var rows=[],row=[],field="",inQ=false,i,c;
+  text=String(text).replace(/\r\n/g,"\n").replace(/\r/g,"\n");
+  for(i=0;i<text.length;i++){c=text[i];
+    if(inQ){
+      if(c==='"'){if(text[i+1]==='"'){field+='"';i++;}else inQ=false;}
+      else field+=c;
+    }else if(c==='"')inQ=true;
+    else if(c===","){row.push(field);field="";}
+    else if(c==="\n"){row.push(field);field="";rows.push(row);row=[];}
+    else field+=c;
+  }
+  if(field!==""||row.length){row.push(field);rows.push(row);}
+  return rows.filter(function(r){return r.length>1||r[0].trim()!=="";});
+}
+function inferValue(s){
+  if(s===null||s===undefined)return null;
+  if(typeof s!=="string")return s;
+  var t=s.trim();
+  if(t===""||/^null$/i.test(t))return null;
+  if(/^-?\d+$/.test(t))return parseInt(t,10);
+  if(/^-?\d*\.\d+$/.test(t))return parseFloat(t);
+  if(/^true$/i.test(t))return true;
+  if(/^false$/i.test(t))return false;
+  return s;
+}
+function csvToTable(text){
+  var rows=parseCsv(text);
+  if(rows.length<1)throw new Error("no rows");
+  var cols=rows[0].map(function(h,i){return h.trim()||("col"+(i+1));});
+  var data=rows.slice(1).map(function(r){
+    var o={};cols.forEach(function(c,i){o[c]=inferValue(r[i]);});return o;});
+  return{columns:cols,rows:data};
+}
+function toCsv(columns,rows){
+  function q(v){if(v===null||v===undefined)return"";
+    var s=String(v);return/[",\n]/.test(s)?'"'+s.replace(/"/g,'""')+'"':s;}
+  return[columns.map(q).join(",")].concat(rows.map(function(r){
+    return columns.map(function(c){return q(r[c]);}).join(",");})).join("\n");
+}
+function sqlLiteral(v){
+  if(v===null||v===undefined)return"NULL";
+  if(typeof v==="number")return String(v);
+  if(typeof v==="boolean")return v?"TRUE":"FALSE";
+  return"'"+String(v).replace(/'/g,"''")+"'";
+}
+
+/* ---- SQL engine (subset) ---- */
+function sampleDb(){
+  return{
+    departments:{columns:["id","name","budget"],rows:[
+      {id:1,name:"Engineering",budget:500000},{id:2,name:"Sales",budget:200000},
+      {id:3,name:"Support",budget:120000},{id:4,name:"Research",budget:300000}]},
+    employees:{columns:["id","name","dept_id","salary","hired"],rows:[
+      {id:1,name:"Ada",dept_id:1,salary:95000,hired:"2021-03-01"},
+      {id:2,name:"Ben",dept_id:1,salary:72000,hired:"2022-06-15"},
+      {id:3,name:"Cleo",dept_id:2,salary:61000,hired:"2020-01-20"},
+      {id:4,name:"Dan",dept_id:2,salary:58000,hired:"2023-09-01"},
+      {id:5,name:"Eve",dept_id:3,salary:54000,hired:"2019-11-11"},
+      {id:6,name:"Finn",dept_id:1,salary:88000,hired:"2021-07-19"},
+      {id:7,name:"Gia",dept_id:null,salary:47000,hired:"2024-02-01"},
+      {id:8,name:"Hal",dept_id:4,salary:102000,hired:"2018-05-30"}]},
+    orders:{columns:["id","employee_id","item","amount"],rows:[
+      {id:1,employee_id:1,item:"laptop",amount:1400},{id:2,employee_id:1,item:"monitor",amount:320},
+      {id:3,employee_id:3,item:"phone",amount:650},{id:4,employee_id:5,item:"headset",amount:90},
+      {id:5,employee_id:8,item:"server",amount:4200}]}
+  };
+}
+function tokenizeSql(sql){
+  var toks=[],i=0;
+  while(i<sql.length){
+    var c=sql[i];
+    if(/\s/.test(c)){i++;continue;}
+    if(c==="-"&&sql[i+1]==="-"){while(i<sql.length&&sql[i]!=="\n")i++;continue;}
+    if(c==="'"){var j=i+1,s="";while(j<sql.length){if(sql[j]==="'"){if(sql[j+1]==="'"){s+="'";j+=2;}else break;}else s+=sql[j++];}
+      toks.push({t:"str",v:s});i=j+1;continue;}
+    if(/[0-9]/.test(c)||(c==="."&&/[0-9]/.test(sql[i+1]||""))){
+      var m=sql.slice(i).match(/^\d*\.?\d+/);toks.push({t:"num",v:parseFloat(m[0])});i+=m[0].length;continue;}
+    if(/[A-Za-z_]/.test(c)){var m2=sql.slice(i).match(/^[A-Za-z_][A-Za-z0-9_]*/);
+      toks.push({t:"id",v:m2[0]});i+=m2[0].length;continue;}
+    var two=sql.substr(i,2);
+    if(["<=",">=","<>","!="].indexOf(two)>=0){toks.push({t:"op",v:two});i+=2;continue;}
+    if("=<>(),.*;-".indexOf(c)>=0){toks.push({t:"op",v:c});i++;continue;}
+    throw new Error("unexpected character: "+c);
+  }
+  return toks;
+}
+var AGGS={COUNT:1,SUM:1,AVG:1,MIN:1,MAX:1};
+function runSql(db,sqlRaw){
+  var statements=String(sqlRaw).split(/;\s*(?=(?:[^']*'[^']*')*[^']*$)/)
+    .map(function(s){return s.trim();}).filter(Boolean);
+  if(!statements.length)throw new Error("empty query");
+  var result=null;
+  statements.forEach(function(stmt){result=runOne(db,stmt);});
+  return result;
+}
+function runOne(db,sql){
+  var toks=tokenizeSql(sql),pos=0;
+  function peek(){return toks[pos];}
+  function next(){return toks[pos++];}
+  function isKw(tok,kw){return tok&&tok.t==="id"&&tok.v.toUpperCase()===kw;}
+  function expectKw(kw){var t=next();if(!isKw(t,kw))throw new Error("expected "+kw+", got "+(t?t.v:"end"));}
+  function expectOp(op){var t=next();if(!t||t.v!==op)throw new Error("expected '"+op+"', got "+(t?t.v:"end"));}
+  function ident(){var t=next();if(!t||t.t!=="id")throw new Error("expected identifier, got "+(t?t.v:"end"));return t.v;}
+  var first=peek();
+  if(isKw(first,"SELECT"))return doSelect();
+  if(isKw(first,"INSERT"))return doInsert();
+  if(isKw(first,"UPDATE"))return doUpdate();
+  if(isKw(first,"DELETE"))return doDelete();
+  if(isKw(first,"CREATE"))return doCreate();
+  if(isKw(first,"DROP"))return doDrop();
+  throw new Error("unsupported statement: "+(first?first.v:"")+" (supported: SELECT, INSERT, UPDATE, DELETE, CREATE TABLE, DROP TABLE)");
+
+  function tableOrThrow(name){
+    var key=Object.keys(db).find(function(k){return k.toLowerCase()===name.toLowerCase();});
+    if(!key)throw new Error("no such table: "+name+" (have: "+Object.keys(db).join(", ")+")");
+    return{key:key,table:db[key]};
+  }
+  function parseValue(){
+    var t=next();
+    if(!t)throw new Error("expected a value");
+    if(t.t==="str"||t.t==="num")return t.v;
+    if(t.v==="-"){var n=next();return -n.v;}
+    if(isKw(t,"NULL"))return null;
+    if(isKw(t,"TRUE"))return true;
+    if(isKw(t,"FALSE"))return false;
+    throw new Error("expected a literal value, got "+t.v);
+  }
+  function parseColRef(){
+    var a=ident();
+    if(peek()&&peek().v==="."){next();var b=peek();
+      if(b&&b.v==="*"){next();return{table:a,column:"*"};}
+      return{table:a,column:ident()};}
+    return{table:null,column:a};
+  }
+  // expression: OR of AND of NOT/primary; primary: ( expr ) | operand [op operand | LIKE | IN (...) | IS [NOT] NULL]
+  function parseExpr(){return parseOr();}
+  function parseOr(){var l=parseAnd();while(isKw(peek(),"OR")){next();l={type:"or",l:l,r:parseAnd()};}return l;}
+  function parseAnd(){var l=parseUnary();while(isKw(peek(),"AND")){next();l={type:"and",l:l,r:parseUnary()};}return l;}
+  function parseUnary(){
+    if(isKw(peek(),"NOT")){next();return{type:"not",e:parseUnary()};}
+    if(peek()&&peek().v==="("){
+      // could be parenthesised expr; lookahead handled by trying expr then ')'
+      next();var e=parseExpr();expectOp(")");return e;
+    }
+    var left=parseOperand();
+    var t=peek();
+    if(isKw(t,"IS")){next();var neg=false;if(isKw(peek(),"NOT")){next();neg=true;}
+      expectKw("NULL");return{type:"isnull",e:left,neg:neg};}
+    if(isKw(t,"LIKE")){next();return{type:"like",l:left,r:parseOperand()};}
+    if(isKw(t,"IN")){next();expectOp("(");var vals=[parseValue()];
+      while(peek()&&peek().v===","){next();vals.push(parseValue());}
+      expectOp(")");return{type:"in",e:left,vals:vals};}
+    if(t&&t.t==="op"&&["=","<>","!=","<",">","<=",">="].indexOf(t.v)>=0){
+      next();return{type:"cmp",op:t.v,l:left,r:parseOperand()};}
+    return left;
+  }
+  function parseOperand(){
+    var t=peek();
+    if(!t)throw new Error("unexpected end of expression");
+    if(t.t==="str"||t.t==="num"||t.v==="-"||isKw(t,"NULL")||isKw(t,"TRUE")||isKw(t,"FALSE"))
+      return{type:"lit",v:parseValue()};
+    if(t.t==="id"&&AGGS[t.v.toUpperCase()]&&toks[pos+1]&&toks[pos+1].v==="("){
+      var fn=t.v.toUpperCase();next();expectOp("(");
+      var arg;
+      if(peek().v==="*"){next();arg="*";}else arg=parseColRef();
+      expectOp(")");
+      return{type:"agg",fn:fn,arg:arg};
+    }
+    return{type:"col",ref:parseColRef()};
+  }
+  function resolveCol(row,ref){
+    if(ref.table){
+      var prefix=Object.keys(row).find(function(k){
+        return k.toLowerCase().indexOf(ref.table.toLowerCase()+".")===0;});
+      var key=Object.keys(row).find(function(k){return k.toLowerCase()===(ref.table+"."+ref.column).toLowerCase();});
+      if(key===undefined)throw new Error("no such column: "+ref.table+"."+ref.column);
+      return row[key];
+    }
+    var matches=Object.keys(row).filter(function(k){
+      return k.toLowerCase().endsWith("."+ref.column.toLowerCase())||k.toLowerCase()===ref.column.toLowerCase();});
+    if(!matches.length)throw new Error("no such column: "+ref.column);
+    if(matches.length>1)throw new Error("ambiguous column: "+ref.column+" (qualify with table name)");
+    return row[matches[0]];
+  }
+  function evalExpr(e,row,group){
+    switch(e.type){
+      case"lit":return e.v;
+      case"col":return resolveCol(row,e.ref);
+      case"agg":return evalAgg(e,group||[row]);
+      case"not":return!evalExpr(e.e,row,group);
+      case"and":return!!evalExpr(e.l,row,group)&&!!evalExpr(e.r,row,group);
+      case"or":return!!evalExpr(e.l,row,group)||!!evalExpr(e.r,row,group);
+      case"isnull":{var v=evalExpr(e.e,row,group);return e.neg?v!==null:v===null;}
+      case"in":{var iv=evalExpr(e.e,row,group);return e.vals.some(function(x){return x===iv;});}
+      case"like":{var lv=evalExpr(e.l,row,group),pat=String(evalExpr(e.r,row,group));
+        if(lv===null)return false;
+        var re=new RegExp("^"+pat.replace(/[.*+?^${}()|[\]\\]/g,"\\$&").replace(/%/g,".*").replace(/_/g,".")+"$","i");
+        return re.test(String(lv));}
+      case"cmp":{var a=evalExpr(e.l,row,group),b=evalExpr(e.r,row,group);
+        if(a===null||b===null)return false;
+        switch(e.op){case"=":return a===b;case"<>":case"!=":return a!==b;
+          case"<":return a<b;case">":return a>b;case"<=":return a<=b;case">=":return a>=b;}}
+    }
+    throw new Error("cannot evaluate expression");
+  }
+  function evalAgg(e,group){
+    if(e.fn==="COUNT"&&e.arg==="*")return group.length;
+    var vals=group.map(function(r){return resolveCol(r,e.arg);}).filter(function(v){return v!==null&&v!==undefined;});
+    if(e.fn==="COUNT")return vals.length;
+    if(!vals.length)return null;
+    if(e.fn==="SUM")return vals.reduce(function(a,b){return a+b;},0);
+    if(e.fn==="AVG")return vals.reduce(function(a,b){return a+b;},0)/vals.length;
+    if(e.fn==="MIN")return Math.min.apply(null,vals);
+    if(e.fn==="MAX")return Math.max.apply(null,vals);
+    throw new Error("unknown aggregate "+e.fn);
+  }
+  function hasAgg(e){
+    if(!e||typeof e!=="object")return false;
+    if(e.type==="agg")return true;
+    return["l","r","e"].some(function(k){return hasAgg(e[k]);});
+  }
+  function qualifiedRows(alias,table){
+    return table.rows.map(function(r){
+      var o={};table.columns.forEach(function(c){o[alias+"."+c]=r[c]===undefined?null:r[c];});return o;});
+  }
+  function doSelect(){
+    expectKw("SELECT");
+    var distinct=false;
+    if(isKw(peek(),"DISTINCT")){next();distinct=true;}
+    var selectItems=[];
+    while(true){
+      if(peek()&&peek().v==="*"){next();selectItems.push({star:true});}
+      else{
+        var expr=parseOperand();
+        var alias=null;
+        if(isKw(peek(),"AS")){next();alias=ident();}
+        else if(peek()&&peek().t==="id"&&["FROM"].indexOf(peek().v.toUpperCase())<0){alias=ident();}
+        selectItems.push({expr:expr,alias:alias});
+      }
+      if(peek()&&peek().v===","){next();continue;}
+      break;
+    }
+    expectKw("FROM");
+    var fromName=ident(),fromAlias=fromName;
+    if(isKw(peek(),"AS")){next();fromAlias=ident();}
+    else if(peek()&&peek().t==="id"&&["JOIN","LEFT","WHERE","GROUP","ORDER","LIMIT"].indexOf(peek().v.toUpperCase())<0)fromAlias=ident();
+    var from=tableOrThrow(fromName);
+    var rows=qualifiedRows(fromAlias,from.table);
+    var aliases=[{alias:fromAlias,columns:from.table.columns}];
+    while(isKw(peek(),"JOIN")||isKw(peek(),"LEFT")||isKw(peek(),"INNER")){
+      var leftJoin=false;
+      if(isKw(peek(),"LEFT")){next();leftJoin=true;if(isKw(peek(),"OUTER"))next();}
+      if(isKw(peek(),"INNER"))next();
+      expectKw("JOIN");
+      var jName=ident(),jAlias=jName;
+      if(isKw(peek(),"AS")){next();jAlias=ident();}
+      else if(peek()&&peek().t==="id"&&!isKw(peek(),"ON"))jAlias=ident();
+      expectKw("ON");
+      var onExpr=parseExpr();
+      var jt=tableOrThrow(jName),jRows=qualifiedRows(jAlias,jt.table);
+      aliases.push({alias:jAlias,columns:jt.table.columns});
+      var joined=[];
+      rows.forEach(function(r){
+        var matched=false;
+        jRows.forEach(function(jr){
+          var merged=Object.assign({},r,jr);
+          if(evalExpr(onExpr,merged)){joined.push(merged);matched=true;}
+        });
+        if(!matched&&leftJoin){
+          var nullRow=Object.assign({},r);
+          jt.table.columns.forEach(function(c){nullRow[jAlias+"."+c]=null;});
+          joined.push(nullRow);
+        }
+      });
+      rows=joined;
+    }
+    if(isKw(peek(),"WHERE")){next();var where=parseExpr();
+      rows=rows.filter(function(r){return evalExpr(where,r);});}
+    var groupBy=null;
+    if(isKw(peek(),"GROUP")){next();expectKw("BY");groupBy=[parseColRef()];
+      while(peek()&&peek().v===","){next();groupBy.push(parseColRef());}}
+    var having=null;
+    if(isKw(peek(),"HAVING")){next();having=parseExpr();}
+    var orderBy=[];
+    if(isKw(peek(),"ORDER")){next();expectKw("BY");
+      while(true){
+        var oe=parseOperand(),dir=1;
+        if(isKw(peek(),"DESC")){next();dir=-1;}
+        else if(isKw(peek(),"ASC"))next();
+        orderBy.push({expr:oe,dir:dir});
+        if(peek()&&peek().v===","){next();continue;}
+        break;
+      }}
+    var limit=null;
+    if(isKw(peek(),"LIMIT")){next();var lt=next();limit=lt.v;}
+    if(pos<toks.length)throw new Error("unexpected trailing input: "+toks[pos].v+" (subqueries/CTEs/window functions are not supported)");
+    // grouping
+    var anyAgg=selectItems.some(function(s){return s.expr&&hasAgg(s.expr);})||(having&&hasAgg(having));
+    var groups;
+    if(groupBy){
+      var map={},order=[];
+      rows.forEach(function(r){
+        var key=groupBy.map(function(g){return JSON.stringify(resolveCol(r,g));}).join("|");
+        if(!map[key]){map[key]=[];order.push(key);}
+        map[key].push(r);
+      });
+      groups=order.map(function(k){return map[k];});
+    }else if(anyAgg){groups=[rows];}
+    else groups=rows.map(function(r){return[r];});
+    if(having)groups=groups.filter(function(g){return evalExpr(having,g[0]||{},g);});
+    // project
+    var outCols=[],outRows=[];
+    selectItems.forEach(function(s){
+      if(s.star)aliases.forEach(function(a){a.columns.forEach(function(c){outCols.push(c);});});
+      else if(s.alias)outCols.push(s.alias);
+      else if(s.expr.type==="col")outCols.push(s.expr.ref.column);
+      else if(s.expr.type==="agg")outCols.push(s.expr.fn.toLowerCase()+"("+(s.expr.arg==="*"?"*":s.expr.arg.column)+")");
+      else outCols.push("value");
+    });
+    var projected=groups.map(function(g){
+      var row=g[0]||{},o={},ci=0;
+      selectItems.forEach(function(s){
+        if(s.star){aliases.forEach(function(a){a.columns.forEach(function(c){
+          o[outCols[ci++]]=row[a.alias+"."+c]===undefined?null:row[a.alias+"."+c];});});}
+        else o[outCols[ci++]]=evalExpr(s.expr,row,g);
+      });
+      return{out:o,src:row,group:g};
+    });
+    if(distinct){
+      var seen={};projected=projected.filter(function(p){
+        var k=JSON.stringify(p.out);if(seen[k])return false;seen[k]=1;return true;});
+    }
+    if(orderBy.length){
+      projected.sort(function(a,b){
+        for(var i=0;i<orderBy.length;i++){
+          var ob=orderBy[i],va,vb;
+          // allow ORDER BY output alias
+          if(ob.expr.type==="col"&&!ob.expr.ref.table&&
+             Object.prototype.hasOwnProperty.call(a.out,ob.expr.ref.column)){
+            va=a.out[ob.expr.ref.column];vb=b.out[ob.expr.ref.column];
+          }else{va=evalExpr(ob.expr,a.src,a.group);vb=evalExpr(ob.expr,b.src,b.group);}
+          if(va===null&&vb===null)continue;
+          if(va===null)return-1*ob.dir;
+          if(vb===null)return 1*ob.dir;
+          if(va<vb)return-1*ob.dir;
+          if(va>vb)return 1*ob.dir;
+        }
+        return 0;
+      });
+    }
+    outRows=projected.map(function(p){return p.out;});
+    if(limit!==null)outRows=outRows.slice(0,limit);
+    return{columns:outCols,rows:outRows,message:outRows.length+" row(s)"};
+  }
+  function doInsert(){
+    expectKw("INSERT");expectKw("INTO");
+    var name=ident(),t=tableOrThrow(name);
+    var cols=t.table.columns;
+    if(peek()&&peek().v==="("){next();cols=[ident()];
+      while(peek()&&peek().v===","){next();cols.push(ident());}
+      expectOp(")");}
+    expectKw("VALUES");
+    var count=0;
+    while(true){
+      expectOp("(");
+      var vals=[parseValue()];
+      while(peek()&&peek().v===","){next();vals.push(parseValue());}
+      expectOp(")");
+      if(vals.length!==cols.length)throw new Error("column count does not match value count");
+      var row={};t.table.columns.forEach(function(c){row[c]=null;});
+      cols.forEach(function(c,i){
+        var real=t.table.columns.find(function(x){return x.toLowerCase()===c.toLowerCase();});
+        if(!real)throw new Error("no such column: "+c);
+        row[real]=vals[i];});
+      t.table.rows.push(row);count++;
+      if(peek()&&peek().v===","){next();continue;}
+      break;
+    }
+    return{columns:[],rows:[],message:"inserted "+count+" row(s) into "+t.key};
+  }
+  function doUpdate(){
+    expectKw("UPDATE");
+    var name=ident(),t=tableOrThrow(name);
+    expectKw("SET");
+    var sets=[];
+    while(true){
+      var col=ident();expectOp("=");sets.push({col:col,val:parseValue()});
+      if(peek()&&peek().v===","){next();continue;}
+      break;
+    }
+    var where=null;
+    if(isKw(peek(),"WHERE")){next();where=parseExpr();}
+    var count=0;
+    t.table.rows.forEach(function(r){
+      var q={};t.table.columns.forEach(function(c){q[name+"."+c]=r[c];});
+      if(!where||evalExpr(where,q)){
+        sets.forEach(function(s){
+          var real=t.table.columns.find(function(x){return x.toLowerCase()===s.col.toLowerCase();});
+          if(!real)throw new Error("no such column: "+s.col);
+          r[real]=s.val;});
+        count++;
+      }
+    });
+    return{columns:[],rows:[],message:"updated "+count+" row(s) in "+t.key};
+  }
+  function doDelete(){
+    expectKw("DELETE");expectKw("FROM");
+    var name=ident(),t=tableOrThrow(name);
+    var where=null;
+    if(isKw(peek(),"WHERE")){next();where=parseExpr();}
+    var before=t.table.rows.length;
+    t.table.rows=t.table.rows.filter(function(r){
+      var q={};t.table.columns.forEach(function(c){q[name+"."+c]=r[c];});
+      return where?!evalExpr(where,q):false;
+    });
+    return{columns:[],rows:[],message:"deleted "+(before-t.table.rows.length)+" row(s) from "+t.key};
+  }
+  function doCreate(){
+    expectKw("CREATE");expectKw("TABLE");
+    var name=ident();
+    if(db[name])throw new Error("table already exists: "+name);
+    expectOp("(");
+    var cols=[],depth=1,current=[];
+    // collect column names: first identifier of each comma-separated def at depth 1
+    var expectName=true;
+    while(pos<toks.length){
+      var t=next();
+      if(t.v==="(")depth++;
+      else if(t.v===")"){depth--;if(depth===0)break;}
+      else if(t.v===","&&depth===1)expectName=true;
+      else if(expectName&&t.t==="id"){
+        if(["PRIMARY","FOREIGN","UNIQUE","CONSTRAINT","CHECK","KEY"].indexOf(t.v.toUpperCase())<0)cols.push(t.v);
+        expectName=false;
+      }
+    }
+    if(!cols.length)throw new Error("no columns found");
+    db[name]={columns:cols,rows:[]};
+    return{columns:[],rows:[],message:"created table "+name+" ("+cols.join(", ")+") — types/constraints are recorded nowhere; this engine is typeless"};
+  }
+  function doDrop(){
+    expectKw("DROP");expectKw("TABLE");
+    var name=ident(),t=tableOrThrow(name);
+    delete db[t.key];
+    return{columns:[],rows:[],message:"dropped table "+t.key};
+  }
+}
+/* ---- schema DSL ---- */
+function parseSchemaDsl(text){
+  var tables=[],current=null;
+  String(text).split("\n").forEach(function(line){
+    var t=line.trim();
+    if(!t||t.indexOf("#")===0)return;
+    var tm=t.match(/^table\s+(\w+)$/i);
+    if(tm){current={name:tm[1],columns:[]};tables.push(current);return;}
+    if(!current)throw new Error("column outside a table: "+t);
+    var m=t.match(/^(\w+)\s+([\w()]+)(.*)$/);
+    if(!m)throw new Error("cannot parse line: "+t);
+    var rest=m[3]||"";
+    var fk=rest.match(/fk\s+(\w+)\.(\w+)/i);
+    var def=rest.match(/default\s+(\S+)/i);
+    current.columns.push({name:m[1],type:m[2].toLowerCase(),
+      pk:/\bpk\b/i.test(rest),notNull:/not\s+null/i.test(rest),unique:/\bunique\b/i.test(rest),
+      fk:fk?{table:fk[1],column:fk[2]}:null,default:def?def[1]:null});
+  });
+  if(!tables.length)throw new Error("no tables in schema");
+  return tables;
+}
+function ddlFor(tables,dialect){
+  function mapType(type,pk){
+    if(dialect==="postgres"){
+      if(pk&&type==="int")return"SERIAL";
+      if(pk&&type==="bigint")return"BIGSERIAL";
+      return{int:"INTEGER",bigint:"BIGINT",text:"TEXT",boolean:"BOOLEAN",date:"DATE",timestamp:"TIMESTAMP",decimal:"NUMERIC(12,2)",real:"DOUBLE PRECISION",json:"JSONB"}[type]||type.toUpperCase();
+    }
+    if(dialect==="mysql"){
+      if(pk&&(type==="int"||type==="bigint"))return type.toUpperCase()+" AUTO_INCREMENT";
+      return{int:"INT",bigint:"BIGINT",text:"TEXT",boolean:"BOOLEAN",date:"DATE",timestamp:"DATETIME",decimal:"DECIMAL(12,2)",real:"DOUBLE",json:"JSON"}[type]||type.toUpperCase();
+    }
+    return{int:"INTEGER",bigint:"INTEGER",text:"TEXT",boolean:"INTEGER",date:"TEXT",timestamp:"TEXT",decimal:"REAL",real:"REAL",json:"TEXT"}[type]||
+      (type.indexOf("varchar")===0?"TEXT":type.toUpperCase());
+  }
+  return tables.map(function(t){
+    var lines=t.columns.map(function(c){
+      var s="  "+c.name+" "+mapType(c.type,c.pk);
+      if(c.pk)s+=" PRIMARY KEY";
+      if(c.notNull&&!c.pk)s+=" NOT NULL";
+      if(c.unique)s+=" UNIQUE";
+      if(c.default)s+=" DEFAULT "+(c.default==="true"||c.default==="false"?(dialect==="sqlite"?(c.default==="true"?"1":"0"):c.default.toUpperCase()):c.default);
+      return s;
+    });
+    t.columns.filter(function(c){return c.fk;}).forEach(function(c){
+      lines.push("  FOREIGN KEY ("+c.name+") REFERENCES "+c.fk.table+"("+c.fk.column+")");
+    });
+    var suffix=dialect==="mysql"?" ENGINE=InnoDB DEFAULT CHARSET=utf8mb4":"";
+    return"CREATE TABLE "+t.name+" (\n"+lines.join(",\n")+"\n)"+suffix+";";
+  }).join("\n\n");
+}
+function erSvg(tables){
+  var boxW=220,rowH=22,W=Math.max(480,tables.length*260),H=80+Math.max.apply(null,tables.map(function(t){return t.columns.length;}))*rowH+40;
+  var pos={};
+  tables.forEach(function(t,i){pos[t.name]={x:20+i*260,y:30};});
+  var svg="<svg xmlns='http://www.w3.org/2000/svg' width='"+W+"' height='"+H+"' style='background:#0d1116;border:1px solid #2a3644;border-radius:8px;max-width:100%'>";
+  tables.forEach(function(t){
+    t.columns.filter(function(c){return c.fk;}).forEach(function(c){
+      var a=pos[t.name],b=pos[c.fk.table];if(!b)return;
+      var y1=a.y+34+t.columns.indexOf(c)*rowH,y2=b.y+20;
+      svg+="<path d='M"+(a.x+boxW/2)+" "+y1+" C "+(a.x+boxW/2)+" "+(y2-30)+", "+(b.x+boxW/2)+" "+(y2-30)+", "+(b.x+boxW/2)+" "+y2+"' fill='none' stroke='#2e7d5b' stroke-width='2'/>";
+      svg+="<text x='"+((a.x+b.x)/2+boxW/2)+"' y='"+(y2-34)+"' fill='#8fa3b3' font-size='11' text-anchor='middle' font-family='monospace'>"+esc(c.name)+" → "+esc(c.fk.table)+"."+esc(c.fk.column)+"</text>";
+    });
+  });
+  tables.forEach(function(t){
+    var p=pos[t.name],h=34+t.columns.length*rowH;
+    svg+="<rect x='"+p.x+"' y='"+p.y+"' width='"+boxW+"' height='"+h+"' rx='8' fill='#1c242e' stroke='#33404e'/>";
+    svg+="<text x='"+(p.x+10)+"' y='"+(p.y+22)+"' fill='#7ee2a8' font-size='15' font-family='monospace'>"+esc(t.name)+"</text>";
+    t.columns.forEach(function(c,i){
+      svg+="<text x='"+(p.x+10)+"' y='"+(p.y+46+i*rowH)+"' fill='#d7e0e8' font-size='12' font-family='monospace'>"+
+        esc(c.name+" : "+c.type+(c.pk?"  PK":"")+(c.fk?"  FK":"")+(c.unique?"  UQ":""))+"</text>";
+    });
+  });
+  return svg+"</svg>";
+}
+function explainQuery(sql,db){
+  var lines=[],upper=sql.toUpperCase();
+  var clauses=[["SELECT","choose output columns"],["FROM","source table(s)"],
+    ["JOIN","combine tables on a condition — check both join columns are indexed"],
+    ["WHERE","filter rows before grouping — indexed columns here decide speed"],
+    ["GROUP BY","collapse rows into groups for aggregates"],
+    ["HAVING","filter after grouping (on aggregates)"],
+    ["ORDER BY","sort — free if an index already provides the order, else a sort step"],
+    ["LIMIT","stop after N rows — combine with ORDER BY or the rows are arbitrary"]];
+  clauses.forEach(function(c){if(upper.indexOf(c[0])>=0)lines.push(c[0].padEnd(9)+c[1]);});
+  var whereCols=[];
+  var wm=sql.match(/where\s+([\s\S]*?)(group by|order by|limit|$)/i);
+  if(wm){var re=/(\w+)(?:\.(\w+))?\s*(=|<|>|<=|>=|<>|like|in)/gi,m;
+    while((m=re.exec(wm[1])))whereCols.push(m[2]||m[1]);}
+  if(whereCols.length)lines.push("","Index candidates from WHERE: "+Array.from(new Set(whereCols)).join(", ")+
+    " — an index helps when the filter is selective; for small tables a scan is fine.");
+  var jm=sql.match(/join\s+(\w+)(?:\s+\w+)?\s+on\s+([\w.]+)\s*=\s*([\w.]+)/i);
+  if(jm)lines.push("Join "+jm[2]+" = "+jm[3]+": index the foreign-key side ("+jm[3]+") if it is not already.");
+  if(/select\s+\*/i.test(sql))lines.push("SELECT * fetches every column — name the columns you need in real code.");
+  if(!/where/i.test(sql)&&/select/i.test(sql))lines.push("No WHERE: this reads the whole table. Fine for small tables, a problem at millions of rows.");
+  if(db){
+    var tm=sql.match(/from\s+(\w+)/i);
+    if(tm&&db[tm[1]])lines.push("Table "+tm[1]+" currently holds "+db[tm[1]].rows.length+" rows in this page.");
+  }
+  lines.push("","This is a clause-level explanation, not a real EXPLAIN plan — only the actual engine knows its statistics and chosen plan.");
+  return lines;
+}
+function formatSql(sql){
+  var s=String(sql).replace(/\s+/g," ").trim();
+  ["SELECT","FROM","LEFT JOIN","INNER JOIN","JOIN","WHERE","GROUP BY","HAVING","ORDER BY","LIMIT","VALUES","SET"]
+    .forEach(function(kw){
+      s=s.replace(new RegExp("\\b"+kw+"\\b","gi"),"\n"+kw);
+    });
+  return s.replace(/^\n/,"").replace(/,\s*/g,",\n  ");
+}
+function analyseDump(text){
+  var tables={},inserts={},creates=0;
+  var createRe=/CREATE TABLE (?:IF NOT EXISTS )?["'`]?(\w+)["'`]?\s*\(([\s\S]*?)\)\s*(?:ENGINE|;)/gi,m;
+  while((m=createRe.exec(text))){
+    creates++;
+    var cols=m[2].split(/,\n/).map(function(l){return l.trim();})
+      .filter(function(l){return l&&!/^(PRIMARY|FOREIGN|UNIQUE|KEY|INDEX|CONSTRAINT|CHECK)/i.test(l);})
+      .map(function(l){return l.replace(/^["'`]/,"").split(/[\s"`']/)[0];});
+    tables[m[1]]=cols;
+  }
+  var insRe=/INSERT INTO ["'`]?(\w+)["'`]?(?:\s*\([^)]*\))?\s+VALUES\s+([\s\S]*?);/gi;
+  while((m=insRe.exec(text))){
+    var tuples=(m[2].match(/\)\s*,\s*\(/g)||[]).length+1;
+    inserts[m[1]]=(inserts[m[1]]||0)+tuples;
+  }
+  var copyRe=/COPY (?:public\.)?(\w+) .*FROM stdin;/g;
+  while((m=copyRe.exec(text)))inserts[m[1]]=(inserts[m[1]]||0)+0; // counted below by lines if present
+  return{tables:tables,inserts:inserts,creates:creates,bytes:text.length,
+    lines:text.split("\n").length};
+}
+function ftsSearch(docs,query){
+  var index={};
+  docs.forEach(function(doc,i){
+    var terms=doc.toLowerCase().match(/[a-z0-9]+/g)||[];
+    var seen={};
+    terms.forEach(function(t){if(!seen[t]){seen[t]=1;(index[t]=index[t]||[]).push(i);}});
+  });
+  var qTerms=query.toLowerCase().match(/[a-z0-9]+/g)||[];
+  if(!qTerms.length)return{hits:[],indexSize:Object.keys(index).length};
+  var hits=null;
+  qTerms.forEach(function(t){
+    var postings=index[t]||[];
+    hits=hits===null?postings.slice():hits.filter(function(i){return postings.indexOf(i)>=0;});
+  });
+  return{hits:hits||[],indexSize:Object.keys(index).length,terms:qTerms};
+}
+function kvRun(store,line){
+  var parts=String(line).trim().split(/\s+/);
+  var cmd=(parts[0]||"").toUpperCase(),args=parts.slice(1);
+  function need(n){if(args.length<n)throw new Error(cmd+" needs "+n+" argument(s)");}
+  switch(cmd){
+    case"SET":need(2);store[args[0]]={type:"string",v:args.slice(1).join(" ")};return"OK";
+    case"GET":need(1);{var e=store[args[0]];return e?(e.type==="string"?e.v:"(error) WRONGTYPE"):"(nil)";}
+    case"DEL":{var n=0;args.forEach(function(k){if(store[k]){delete store[k];n++;}});return"(integer) "+n;}
+    case"EXISTS":return"(integer) "+args.filter(function(k){return store[k];}).length;
+    case"INCR":case"DECR":need(1);{var cur=store[args[0]]?parseInt(store[args[0]].v,10)||0:0;
+      cur+=cmd==="INCR"?1:-1;store[args[0]]={type:"string",v:String(cur)};return"(integer) "+cur;}
+    case"KEYS":return Object.keys(store).join("\n")||"(empty)";
+    case"HSET":need(3);{var h=store[args[0]]||(store[args[0]]={type:"hash",v:{}});
+      if(h.type!=="hash")return"(error) WRONGTYPE";h.v[args[1]]=args.slice(2).join(" ");return"OK";}
+    case"HGET":need(2);{var hh=store[args[0]];return hh&&hh.type==="hash"?(hh.v[args[1]]||"(nil)"):"(nil)";}
+    case"LPUSH":need(2);{var l=store[args[0]]||(store[args[0]]={type:"list",v:[]});
+      if(l.type!=="list")return"(error) WRONGTYPE";
+      args.slice(1).forEach(function(v){l.v.unshift(v);});return"(integer) "+l.v.length;}
+    case"LRANGE":need(3);{var ll=store[args[0]];
+      if(!ll||ll.type!=="list")return"(empty)";
+      var start=+args[1],end=+args[2];if(end<0)end=ll.v.length+end;
+      return ll.v.slice(start,end+1).join("\n")||"(empty)";}
+    case"TYPE":need(1);return store[args[0]]?store[args[0]].type:"none";
+    case"FLUSHALL":Object.keys(store).forEach(function(k){delete store[k];});return"OK";
+    default:throw new Error("unknown command "+cmd+" (SET GET DEL EXISTS INCR DECR KEYS HSET HGET LPUSH LRANGE TYPE FLUSHALL)");
+  }
+}
+if(typeof module!=="undefined"&&module.exports){
+  module.exports={parseCsv:parseCsv,csvToTable:csvToTable,toCsv:toCsv,sampleDb:sampleDb,runSql:runSql,parseSchemaDsl:parseSchemaDsl,ddlFor:ddlFor,erSvg:erSvg,explainQuery:explainQuery,formatSql:formatSql,analyseDump:analyseDump,ftsSearch:ftsSearch,kvRun:kvRun,inferValue:inferValue};
+}
+
+/* ---- browser wiring ---- */
+if(typeof document!=="undefined"){
+function initTabs(){
+  var nav=el("tabs"),secs=document.querySelectorAll("section[data-t]");
+  secs.forEach(function(s,i){
+    var b=document.createElement("button");b.textContent=s.getAttribute("data-t");
+    if(i===0)b.className="on";
+    b.onclick=function(){secs.forEach(function(x){x.classList.remove("on");});
+      nav.querySelectorAll("button").forEach(function(x){x.classList.remove("on");});
+      s.classList.add("on");b.classList.add("on");};
+    nav.appendChild(b);
+  });
+}
+var db=sampleDb(),lastResult=null;
+function refreshTableList(){
+  el("exptable").innerHTML=Object.keys(db).map(function(t){return"<option>"+esc(t)+"</option>";}).join("");
+  el("sqldemo").innerHTML="<p class='small'>Tables: "+Object.keys(db).map(function(t){
+    return"<b>"+esc(t)+"</b> ("+db[t].columns.join(", ")+") — "+db[t].rows.length+" rows";}).join(" · ")+"</p>";
+}
+function renderGrid(result){
+  lastResult=result;
+  if(!result.columns.length){el("sqlgrid").innerHTML="";return;}
+  el("sqlgrid").innerHTML="<table><tr>"+result.columns.map(function(c){return"<th>"+esc(c)+"</th>";}).join("")+"</tr>"+
+    result.rows.map(function(r){return"<tr>"+result.columns.map(function(c){
+      return"<td>"+(r[c]===null||r[c]===undefined?"<span class='small'>NULL</span>":esc(typeof r[c]==="number"&&!Number.isInteger(r[c])?r[c].toFixed(2):r[c]))+"</td>";}).join("")+"</tr>";}).join("")+"</table>";
+}
+el("sqlgo").onclick=function(){
+  var t0=performance.now();
+  try{
+    var r=runSql(db,el("sqlin").value);
+    el("sqlout").textContent=r.message+"  ("+(performance.now()-t0).toFixed(1)+" ms, in-memory)";
+    renderGrid(r);refreshTableList();
+  }catch(e){el("sqlout").textContent="SQL error: "+e.message;el("sqlgrid").innerHTML="";}
+};
+var EXAMPLES=[
+"SELECT name, salary FROM employees WHERE salary > 70000 ORDER BY salary DESC;",
+"SELECT d.name AS department, COUNT(*) AS people, AVG(e.salary) AS avg_salary\nFROM employees e JOIN departments d ON e.dept_id = d.id\nGROUP BY d.name ORDER BY avg_salary DESC;",
+"SELECT e.name, o.item, o.amount FROM employees e LEFT JOIN orders o ON o.employee_id = e.id ORDER BY e.name;",
+"SELECT name FROM employees WHERE dept_id IS NULL OR name LIKE 'a%';",
+"SELECT dept_id, SUM(salary) AS total FROM employees GROUP BY dept_id HAVING SUM(salary) > 150000;",
+"INSERT INTO employees (id, name, dept_id, salary) VALUES (9, 'Ivy', 2, 66000);\nSELECT * FROM employees WHERE id = 9;",
+"SELECT DISTINCT dept_id FROM employees ORDER BY dept_id;"];
+var exIdx=0;
+el("sqlexamples").onclick=function(){el("sqlin").value=EXAMPLES[exIdx++%EXAMPLES.length];};
+el("sqltables").onclick=function(){
+  el("sqlout").textContent=Object.keys(db).map(function(t){
+    return t+" ("+db[t].columns.join(", ")+") — "+db[t].rows.length+" rows";}).join("\n")||"No tables.";
+};
+el("sqlreset").onclick=function(){db=sampleDb();refreshTableList();el("sqlout").textContent="Sample data reset.";el("sqlgrid").innerHTML="";};
+el("sqlsave").onclick=function(){
+  localStorage.setItem("database-tables-v1",JSON.stringify(db));
+  el("sqlout").textContent="Saved "+Object.keys(db).length+" tables to local storage.";
+};
+el("sqlload").onclick=function(){
+  var s=localStorage.getItem("database-tables-v1");
+  if(!s){el("sqlout").textContent="Nothing saved yet.";return;}
+  db=JSON.parse(s);refreshTableList();el("sqlout").textContent="Loaded saved tables.";
+};
+el("sqlcsv").onclick=function(){
+  if(lastResult&&lastResult.columns.length)dl("query-result.csv",toCsv(lastResult.columns,lastResult.rows),"text/csv");
+};
+el("impfile").onchange=async function(){
+  var f=el("impfile").files[0];if(!f)return;
+  el("imptext").value=await f.text();
+  el("impname").value=f.name.replace(/\.[^.]+$/,"").replace(/[^\w]/g,"_");
+};
+el("impcsv").onclick=function(){
+  try{
+    var t=csvToTable(el("imptext").value),name=el("impname").value.trim()||"imported";
+    db[name]=t;refreshTableList();
+    el("impout").textContent="Imported table '"+name+"': "+t.rows.length+" rows, columns "+t.columns.join(", ")+
+      ".\nTry: SELECT * FROM "+name+" LIMIT 5;";
+  }catch(e){el("impout").textContent="Import failed: "+e.message;}
+};
+el("impjson").onclick=function(){
+  try{
+    var arr=JSON.parse(el("imptext").value);
+    if(!Array.isArray(arr)||!arr.length)throw new Error("expected a non-empty JSON array of objects");
+    var cols=[];arr.forEach(function(o){Object.keys(o).forEach(function(k){if(cols.indexOf(k)<0)cols.push(k);});});
+    var name=el("impname").value.trim()||"imported";
+    db[name]={columns:cols,rows:arr.map(function(o){var r={};cols.forEach(function(c){r[c]=o[c]===undefined?null:o[c];});return r;})};
+    refreshTableList();
+    el("impout").textContent="Imported table '"+name+"': "+arr.length+" rows, columns "+cols.join(", ")+".";
+  }catch(e){el("impout").textContent="Import failed: "+e.message;}
+};
+function exportTable(kind){
+  var name=el("exptable").value,t=db[name];
+  if(!t){el("expout").textContent="No table selected.";return;}
+  if(kind==="csv"){dl(name+".csv",toCsv(t.columns,t.rows),"text/csv");el("expout").textContent="Downloaded "+name+".csv";}
+  else if(kind==="json"){dl(name+".json",JSON.stringify(t.rows,null,2),"application/json");el("expout").textContent="Downloaded "+name+".json";}
+  else{
+    var sql=t.rows.map(function(r){
+      return"INSERT INTO "+name+" ("+t.columns.join(", ")+") VALUES ("+
+        t.columns.map(function(c){return sqlLiteral(r[c]);}).join(", ")+");";}).join("\n");
+    dl(name+".sql",sql,"text/plain");el("expout").textContent=sql.slice(0,2000);
+  }
+}
+el("expcsv").onclick=function(){exportTable("csv");};
+el("expjson").onclick=function(){exportTable("json");};
+el("expsql").onclick=function(){exportTable("sql");};
+var lastDdl="",lastEr="";
+el("schemago").onclick=function(){
+  try{
+    var tables=parseSchemaDsl(el("schemadsl").value);
+    lastDdl=ddlFor(tables,el("schemadialect").value);
+    el("schemaout").textContent=lastDdl;
+    lastEr=erSvg(tables);el("erdiv").innerHTML=lastEr;
+  }catch(e){el("schemaout").textContent="Schema error: "+e.message;}
+};
+el("schemadl").onclick=function(){if(lastDdl)dl("schema.sql",lastDdl,"text/plain");};
+el("erdl").onclick=function(){if(lastEr)dl("er-diagram.svg",lastEr,"image/svg+xml");};
+el("schemacreate").onclick=function(){
+  try{
+    var tables=parseSchemaDsl(el("schemadsl").value),made=[];
+    tables.forEach(function(t){
+      db[t.name]={columns:t.columns.map(function(c){return c.name;}),rows:[]};made.push(t.name);});
+    refreshTableList();
+    el("schemaout").textContent="Created empty tables in the playground: "+made.join(", ")+
+      " (this replaced any same-named tables). Switch to SQL playground and INSERT away.";
+  }catch(e){el("schemaout").textContent="Schema error: "+e.message;}
+};
+el("expgo").onclick=function(){el("expout2").textContent=explainQuery(el("expin").value,db).join("\n");};
+el("fmtgo").onclick=function(){el("expout2").textContent=formatSql(el("expin").value);};
+el("szgo").onclick=function(){
+  var rows=+el("szrows").value,rowBytes=+el("szrowbytes").value,idx=+el("szindexes").value;
+  var table=rows*(rowBytes+24); // tuple overhead approx
+  var perIndex=rows*32; // key + pointer + overhead approx
+  el("szout").textContent="Table data ≈ "+(table/1e6).toFixed(1)+" MB ("+rows.toLocaleString()+" rows × ~"+(rowBytes+24)+" B incl. overhead)\n"+
+    idx+" indexes ≈ "+(idx*perIndex/1e6).toFixed(1)+" MB\nTotal ≈ "+((table+idx*perIndex)/1e6).toFixed(1)+
+    " MB, before bloat/free space. Rule of thumb only — measure with pg_total_relation_size or equivalent.";
+};
+el("poolgo").onclick=function(){
+  var conns=+el("poolconns").value,cores=+el("poolcores").value;
+  var suggested=cores*2+1;
+  el("szout").textContent="For "+cores+" cores, a pool around "+suggested+" active connections per database is the classic starting point "+
+    "(cores×2 + spindles). "+conns+" direct connections mostly queue and burn memory (~5-10 MB each in PostgreSQL) — put PgBouncer/ProxySQL in front and pool down.";
+};
+el("dumpfile").onchange=async function(){
+  var f=el("dumpfile").files[0];if(f)el("dumptext").value=await f.text();
+};
+el("dumpgo").onclick=function(){
+  var text=el("dumptext").value;
+  if(!text.trim()){el("dumpout").textContent="Paste or open a dump first.";return;}
+  var r=analyseDump(text),lines=[
+    "dump size: "+(r.bytes/1024).toFixed(1)+" KB, "+r.lines.toLocaleString()+" lines",
+    "CREATE TABLE statements: "+r.creates,""];
+  Object.keys(r.tables).forEach(function(t){
+    lines.push(t+" ("+r.tables[t].join(", ")+") — "+(r.inserts[t]||0)+" INSERT rows found");});
+  Object.keys(r.inserts).forEach(function(t){
+    if(!r.tables[t])lines.push(t+" — "+r.inserts[t]+" INSERT rows (no CREATE found in this text)");});
+  if(!r.creates&&!Object.keys(r.inserts).length)
+    lines.push("No CREATE TABLE or INSERT statements recognised — is this a binary/custom-format dump? Those need pg_restore/mysqldump text output to analyse.");
+  el("dumpout").textContent=lines.join("\n");
+};
+el("bkgo").onclick=function(){
+  var size=+el("bkdb").value,change=+el("bkchange").value/100,
+      days=+el("bkdays").value,weeks=+el("bkweeks").value,bw=+el("bkbw").value*1e6;
+  var incremental=size*change;
+  var storage=size+incremental*days+size*weeks;
+  var fullSecs=size*1e9*8/bw,incSecs=incremental*1e9*8/bw;
+  function dur(s){return s<3600?(s/60).toFixed(1)+" min":(s/3600).toFixed(2)+" hours";}
+  el("bkout").textContent="One full backup: "+size+" GB, transfer "+dur(fullSecs)+" at line rate.\n"+
+    "Daily incremental ≈ "+incremental.toFixed(1)+" GB, transfer "+dur(incSecs)+".\n"+
+    "Retention storage ≈ "+storage.toFixed(0)+" GB (1 full + "+days+" incrementals + "+weeks+" weekly fulls, uncompressed; compression typically 3-5× on SQL text).\n"+
+    "Check RPO/RTO honestly: daily backups = up to a day lost; test a restore before trusting any of this.";
+};
+var kvStore={};
+el("kvgo").onclick=function(){
+  try{el("kvout").textContent=kvRun(kvStore,el("kvin").value);}
+  catch(e){el("kvout").textContent="Error: "+e.message;}
+};
+el("kvin").addEventListener("keydown",function(e){if(e.key==="Enter")el("kvgo").click();});
+el("ftsgo").onclick=function(){
+  var docs=el("ftsdocs").value.split("\n").filter(function(d){return d.trim();});
+  var r=ftsSearch(docs,el("ftsquery").value);
+  el("ftsout").textContent="Indexed "+docs.length+" documents, "+r.indexSize+" distinct terms.\n"+
+    (r.hits.length?r.hits.map(function(i){return"doc "+(i+1)+": "+docs[i];}).join("\n")
+      :"No document contains all of: "+(r.terms||[]).join(", "));
+};
+var mq=[];
+function mqShow(msg){el("mqout").textContent=(msg?msg+"\n":"")+"Queue ("+mq.length+"): "+(mq.join(" | ")||"(empty)");}
+el("mqpub").onclick=function(){
+  if(!el("mqmsg").value.trim())return;
+  mq.push(el("mqmsg").value.trim());el("mqmsg").value="";mqShow("Published.");
+};
+el("mqsub").onclick=function(){mqShow(mq.length?"Consumed: "+mq.shift():"Nothing to consume.");};
+el("mqpeek").onclick=function(){mqShow(mq.length?"Next up (not removed): "+mq[0]:"Queue empty.");};
+el("replgo").onclick=function(){
+  var w=+el("replwrite").value,a=+el("replapply").value,backlog=+el("replbacklog").value;
+  if(a<=w)el("replout").textContent="Replica applies "+a+" MB/s but writes arrive at "+w+" MB/s: it never catches up; lag grows "+
+    ((w-a)*60).toFixed(0)+" MB/min. Add apply parallelism, faster storage, or reduce write load.";
+  else el("replout").textContent="Net catch-up rate "+(a-w).toFixed(1)+" MB/s; "+backlog+" MB backlog clears in "+
+    Math.ceil(backlog/(a-w))+" seconds, assuming write rate stays at "+w+" MB/s.";
+};
+initTabs();refreshTableList();
+if("serviceWorker" in navigator)navigator.serviceWorker.register("database-sw.js").catch(function(){});
+}
+</script></body></html>

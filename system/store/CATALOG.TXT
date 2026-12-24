@@ -1,10 +1,36 @@
-unit-converter|UNITCONV.HTM|1.0.0|0d25cdfb754cc279f791981a7fe0a704f02609edf0242beb7bd918ab5a89cb66|storage.private,network.none|Unit Converter
-tip-splitter|TIPSPLIT.HTM|1.0.0|840723608f9c3bc6429ff7b2147358a67c37b3c34b9c59119ced215e37b416b9|storage.private,network.none|Tip Splitter
-password-generator|PASSWORD.HTM|1.0.0|7f3065d0d5d716efa1410ebf03cbf03f7ae7e65d34da62dd38f0a34f84d597d7|storage.private,network.none|Password Generator
-pomodoro|POMODORO.HTM|1.0.0|bbf116e3f93139980ea58818ee8a25fe51ff377be4cbb1f5ee1e0de70e667f04|storage.private,notifications|Pomodoro Timer
-habit-tracker|HABITTRA.HTM|1.0.0|29dfe6c7dfeb9f49bdb1d9659e4334e68b4c9ffec3cd7a4cc4605fea1b7ac13c|storage.private|Habit Tracker
-shopping-list|SHOPPING.HTM|1.0.0|b07efe1de720708ec2d5d7ec757009db6f0034f582ec5ba644b792352af6594c|storage.private|Shopping List
-dice-roller|DICEROLL.HTM|1.0.0|de04a161c5a063dcde44316a0d6e272d7060cfffcfaa0194a2468f20cd87efa6|storage.private,network.none|Dice Roller
-metronome|METRONOM.HTM|1.0.0|1d476b469f4451adb79ac43a41a01375912b433c10245e32c535ec8772260b03|storage.private,audio.playback|Metronome
-colour-picker|COLOURPI.HTM|1.0.0|501d405ff9000b6031615d6a4972d40cf87bdbbc3858650f4d669f55f5a628c0|storage.private|Colour Picker
-morse-code|MORSECOD.HTM|1.0.0|60c02c25d070734afb38cbbf03bccb0f3a5be6c5041fec2f42d6a583369c4cc9|storage.private,network.none|Morse Code
+unit-converter|UNITCONV.HTM|1.0.0|0d25cdfb754cc279f791981a7fe0a704f02609edf0242beb7bd918ab5a89cb66|none|Unit Converter
+tip-splitter|TIPSPLIT.HTM|1.0.0|840723608f9c3bc6429ff7b2147358a67c37b3c34b9c59119ced215e37b416b9|none|Tip Splitter
+password-generator|PASSWORD.HTM|1.0.0|7f3065d0d5d716efa1410ebf03cbf03f7ae7e65d34da62dd38f0a34f84d597d7|none|Password Generator
+pomodoro|POMODORO.HTM|1.0.0|bbf116e3f93139980ea58818ee8a25fe51ff377be4cbb1f5ee1e0de70e667f04|notifications (optional)|Pomodoro Timer
+habit-tracker|HABITTRA.HTM|1.0.0|29dfe6c7dfeb9f49bdb1d9659e4334e68b4c9ffec3cd7a4cc4605fea1b7ac13c|local storage|Habit Tracker
+shopping-list|SHOPPING.HTM|1.0.0|b07efe1de720708ec2d5d7ec757009db6f0034f582ec5ba644b792352af6594c|local storage|Shopping List
+dice-roller|DICEROLL.HTM|1.0.0|de04a161c5a063dcde44316a0d6e272d7060cfffcfaa0194a2468f20cd87efa6|none|Dice Roller
+metronome|METRONOM.HTM|1.0.0|f58d4a648ebcfae47abf27f395f19086cb0db786512c50e6377cd2bd7a5b0001|audio|Metronome
+colour-picker|COLOURPI.HTM|1.0.0|501d405ff9000b6031615d6a4972d40cf87bdbbc3858650f4d669f55f5a628c0|local storage|Colour Picker
+morse-code|MORSECOD.HTM|1.0.0|60c02c25d070734afb38cbbf03bccb0f3a5be6c5041fec2f42d6a583369c4cc9|none|Morse Code
+retro|RETRO.HTM|1.0.0|c476f00ca0c0ab09f5927b5dad14b2dfa6515e21210a759693f072d29663f580|none|Retro
+playbox|PLAYBOX.HTM|1.0.0|0a253ba6232e6690be76a82fe34cbb812304303e6e784ab65a3feee604b96c55|local storage|Playbox
+documents|DOCUMENT.HTM|1.0.0|d3564c519b2ab71db37b5d825de57729fdaae803090915440f4c6418d6cda92a|local storage|Documents
+organiser|ORGANISE.HTM|1.0.0|629101c0c3d39a5a6abd6a1a2cc18d0a9d3f03c3650086c45e6a3b4696098d42|local storage|Organiser
+learn|LEARN.HTM|1.0.0|15a840e860b6ce62584e7ccf1022a92965b48a8272a9c7638e489ba595610da8|local storage|Learn
+audio|AUDIO.HTM|1.0.0|e945b0f5125158b95ad8c09a30a74afcb8744312187eadc6d34331a45da132c9|none|Audio
+video|VIDEO.HTM|1.0.0|46612bb7b7aee64319bbc5a1e2af2d20725230ccd82ae99b9a566b03d9582607|local storage|Video
+graphics|GRAPHICS.HTM|1.0.0|9436d78f837bbba52bb3a4b1d29c7bfbca31a9a774294177d37d57863b08c2a7|local storage|Graphics
+electronics|ELECTRON.HTM|1.0.0|2edcf4027f4186c845aaeda07677890f7992b10d1ba0414d84919135af68c1a0|local storage|Electronics
+science|SCIENCE.HTM|1.0.0|d1ce376c0f73a495b0c0a0fb0e86ce4af19bec8e6e8974c388acf168bd4ed19d|none|Science
+maps|MAPS.HTM|1.0.0|34e762122224b6e24fe52f7756f9aa63c0f8383bb8b36ebfda54a582bc7f911b|none|Maps
+comms|COMMS.HTM|1.0.0|de97f035949d6334a7bba87bf4141ae7876b005a2a245e15c14c8254ac25c223|local storage|Comms
+web|WEB.HTM|1.0.0|526056c075d7ba42e2f2ea6e194cfec021435bceeab2f7781412a9d54346cf29|local storage|Web
+text-tools|TEXTTOOL.HTM|1.0.0|66c1f856bccb0a9418a9ad233b40350fc67b0e58cd2fa652d1a21ba1b0089186|local storage|TextTools
+files|FILES.HTM|1.0.0|8743b59fd9045b46b033eed25d6de97f3085dd9f5fab1c51123e7931194f3b68|none|Files
+backup|BACKUP.HTM|1.0.0|189f795b7f6b63079470f2217c93af9ed54a1fdac24400fc919e7ad78ea0c97a|local storage|Backup
+print|PRINT.HTM|1.0.0|430c2e03d087f2feccb014cb3ddf200f1c8193a39770c4ab6d1bf76ce3879028|none|Print
+desktop|DESKTOP.HTM|1.0.0|4689b3f1cfc6be4be8f40cfba2a970bddef6d302cfe1d3316b72f8960f7d1ffa|local storage|Desktop
+shell|SHELL.HTM|1.0.0|6a610992600b575006b0b5b897bbd55ef662a1fd45e071ff9d85ccb201db564f|local storage|Shell
+sysadmin|SYSADMIN.HTM|1.0.0|ffaf3459d1801a05126306be744b2f7c400e79775d220f62ced193e0bfc5ee8a|none|SysAdmin
+monitor|MONITOR.HTM|1.0.0|f9b92da6a49021f2a040e28280e0a8a473885a1da34e193e60d31d71ecde78d4|local storage|Monitor
+security|SECURITY.HTM|1.0.0|ab15ac9148f0c54f8625928c752cb9019502108aeb3a44ae73c75da440de3e1f|local storage|Security
+network|NETWORK.HTM|1.0.0|10185fac446f42b8e43c307fd48a2c7eb2b875f7b01cf09d96bf27a66655202d|none|Network
+database|DATABASE.HTM|1.0.0|6088904689fc6fff736c8f76733dd20bb7f7be0ef205b78859a9f8959cfad817|local storage|Database
+virtualisation|VIRTUALI.HTM|1.0.0|9d27dce1fb4c3eddbd59edbf74e2f6707963cc86cb133ccc59f6768b2710d678|none|Virtualisation
+misc|MISC.HTM|1.0.0|ed3427c54778d02808be56683a44d62347ceae6c8168a76db34fb6cb49de03c0|none|Misc

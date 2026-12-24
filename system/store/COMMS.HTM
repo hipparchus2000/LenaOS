@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Comms</title><link rel="manifest" href="comms.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:90px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all;max-height:420px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+.drop{border:2px dashed #33404e;border-radius:12px;padding:22px;text-align:center;color:#8fa3b3}
+.drop.over{border-color:#2e7d5b;color:#fff}.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}
+.msg{border:1px solid #2a3644;border-radius:8px;padding:10px;margin:8px 0;cursor:pointer}.msg:hover{border-color:#2e7d5b}
+.badge{background:#2e7d5b;color:#fff;border-radius:10px;padding:1px 8px;font-size:12px}
+</style></head><body><main>
+<h1>Comms</h1>
+<p class="sub">Mail, messaging and communications toolbox: mbox/EML reading, composing, chat logs, feeds, contacts, spam rules and list archives. Everything runs locally in this page. A browser page cannot speak SMTP/IMAP/POP3 or IRC directly, so nothing here sends or fetches mail by itself — it reads and writes the files those systems use.</p>
+<div class="drop" id="drop">Drop an .mbox, .eml, .vcf, feed or chat log here, or <input type="file" id="anyfile"></div>
+<pre id="identify">Nothing loaded yet.</pre>
+<nav id="tabs"></nav>
+
+<section id="tab-mail"><h2>Mailbox (mbox / EML)</h2>
+<p>Open an mbox file (Thunderbird, mutt, Gmail Takeout) or a single .eml. Headers are unfolded, MIME encoded-words, quoted-printable and base64 bodies decoded, multipart parts and attachments listed. Search covers subject, sender and body.</p>
+<input type="file" id="mailfile">
+<label>Search <input id="mailsearch" size="26" placeholder="word, from:, subject:"></label>
+<button class="plain" id="mailsearchbtn">Search</button>
+<button class="plain" id="mailnotify">Enable new-mail style notifications</button>
+<span id="mailcount"></span>
+<div id="maillist"></div>
+<h3>Message</h3><pre id="mailview">No message selected.</pre>
+<button class="plain" id="mailheaders">Show raw headers + Received chain</button>
+<button class="act" id="maildownload">Download selected as .eml</button>
+<pre id="mailraw"></pre>
+</section>
+
+<section id="tab-compose"><h2>Compose</h2>
+<p>Build a standards-shaped .eml you can open in any mail client, or hand off via a mailto: link. This page cannot deliver mail — no SMTP from a browser.</p>
+<label>From <input id="cfrom" size="34" placeholder="You &lt;you@example.org&gt;"></label><br>
+<label>To <input id="cto" size="34"></label><label>Cc <input id="ccc" size="28"></label><br>
+<label>Subject <input id="csubj" size="52"></label><br>
+<label>Extra headers (one per line, Name: value)<br><textarea id="cheaders" style="min-height:44px" placeholder="X-Priority: 3"></textarea></label>
+<textarea id="cbody" placeholder="Message body (plain text)"></textarea><br>
+<label>Attach file <input type="file" id="cattach"></label><br>
+<button class="act" id="cmake">Download .eml</button>
+<button class="plain" id="cmailto">Open in mail client (mailto:)</button>
+<button class="plain" id="cvalidate">Check addresses &amp; headers</button>
+<pre id="cout"></pre>
+<h3>Authentication headers, explained</h3>
+<p class="small">Paste Authentication-Results / DKIM-Signature / Received-SPF headers from a message to get a plain-English reading. Verifying a DKIM signature needs DNS and the original bytes, which a browser page cannot fetch — this reads what the receiving server already concluded.</p>
+<textarea id="authin" placeholder="Authentication-Results: mx.example; dkim=pass header.d=example.org; spf=pass; dmarc=pass"></textarea><br>
+<button class="plain" id="authgo">Explain</button><pre id="authout"></pre>
+<h3>Fax cover sheet</h3>
+<label>To <input id="faxTo" size="24"></label><label>Fax no. <input id="faxNo" size="18"></label>
+<label>Pages <input id="faxPages" size="4" value="1"></label>
+<button class="plain" id="faxmake">Download cover sheet (.txt)</button>
+<p class="small">A browser cannot dial a fax machine or modem; this makes the cover page to print or attach to an online fax service.</p>
+</section>
+
+<section id="tab-chat"><h2>Chat logs (IRC / IM)</h2>
+<p>Open or paste an IRC log (irssi, WeeChat, HexChat), a WhatsApp export, or generic timestamped chat. Messages are parsed, counted per speaker, and searchable. Live IRC/XMPP/Matrix needs a server connection a static page cannot make (no raw sockets); this is the archive side.</p>
+<input type="file" id="chatfile"><br>
+<textarea id="chatin" placeholder="[12:03] &lt;alice&gt; hello&#10;[12:04] &lt;bob&gt; hi alice"></textarea><br>
+<label>Search <input id="chatsearch" size="24"></label>
+<button class="act" id="chatgo">Parse log</button>
+<button class="plain" id="chathtml">Download as HTML</button>
+<pre id="chatstats"></pre><div id="chatout"></div>
+</section>
+
+<section id="tab-feeds"><h2>RSS / Atom reader</h2>
+<p>Open a feed file, paste feed XML, or try a URL. URL fetching only works if the feed server sends CORS headers — many do not, and the browser will refuse; that is the server's policy, not a bug here. Downloading the feed and opening the file always works.</p>
+<input type="file" id="feedfile"><br>
+<label>Feed URL <input id="feedurl" size="52" placeholder="https://example.org/feed.xml"></label>
+<button class="plain" id="feedfetch">Fetch URL</button><br>
+<textarea id="feedin" placeholder="…or paste RSS/Atom XML here"></textarea><br>
+<button class="act" id="feedgo">Read feed</button>
+<button class="plain" id="feedopml">Export subscriptions as OPML</button>
+<div id="feedout"></div>
+<h3>Subscriptions (saved in this browser)</h3>
+<label>Name <input id="subname" size="22"></label><label>URL <input id="suburl" size="40"></label>
+<button class="plain" id="subadd">Add</button>
+<div id="sublist"></div>
+</section>
+
+<section id="tab-contacts"><h2>Contacts (vCard)</h2>
+<p>Import .vcf files (multiple cards per file fine), search, add contacts, export vCard or CSV. Saved in this browser's local storage.</p>
+<input type="file" id="vcffile" multiple>
+<label>Search <input id="contactsearch" size="24"></label>
+<div id="contactlist"></div>
+<h3>Add contact</h3>
+<label>Name <input id="ctname" size="26"></label><label>Email <input id="ctemail" size="28"></label><br>
+<label>Phone <input id="ctphone" size="20"></label><label>Org <input id="ctorg" size="24"></label>
+<button class="act" id="ctadd">Add</button>
+<button class="plain" id="ctvcf">Export .vcf</button>
+<button class="plain" id="ctcsv">Export CSV</button>
+<pre id="ctout"></pre>
+<h3>SMS segment counter</h3>
+<p class="small">GSM 7-bit messages hold 160 characters (153 per part when concatenated); anything outside the GSM alphabet forces UCS-2 at 70 (67 per part). A browser cannot send SMS — this just counts, so you know what a message would cost.</p>
+<textarea id="smsin" style="min-height:56px" placeholder="Type a text message…"></textarea>
+<pre id="smsout"></pre>
+</section>
+
+<section id="tab-spam"><h2>Spam-filter rule tester</h2>
+<p>Test procmail/Sieve-style rules and a small Bayesian classifier against a message, before you deploy them on a real server. Rules, one per line: <code>subject contains free money =&gt; +4</code>, <code>from matches /@spam\.example/ =&gt; +10</code>, <code>body contains unsubscribe =&gt; -1</code>. Fields: subject, from, to, body, header:Name. Threshold decides spam/ham.</p>
+<textarea id="rulesin" style="min-height:110px">subject contains free money =&gt; +5
+subject contains winner =&gt; +4
+body contains click here =&gt; +2
+body contains unsubscribe =&gt; -1
+from matches /no-?reply/ =&gt; +1</textarea>
+<label>Threshold <input id="spamthresh" size="4" value="5"></label><br>
+<textarea id="spamin" placeholder="Paste a full message (headers + blank line + body), or just text"></textarea><br>
+<button class="act" id="spamgo">Score message</button>
+<button class="plain" id="spamtrainspam">Train Bayes: this is spam</button>
+<button class="plain" id="spamtrainham">Train Bayes: this is ham</button>
+<button class="plain" id="spambayes">Bayes score</button>
+<button class="plain" id="spamreset">Forget Bayes training</button>
+<pre id="spamout"></pre>
+</section>
+
+<section id="tab-lists"><h2>Mailing-list archive</h2>
+<p>Load a list archive mbox (Mailman / public-inbox style export) to browse by thread and month, with sender statistics. Uses the mailbox loaded in the Mailbox tab if you do not pick a file here.</p>
+<input type="file" id="listfile">
+<button class="act" id="listgo">Build archive index</button>
+<pre id="liststats"></pre>
+<div id="listout"></div>
+</section>
+
+<section id="tab-about"><h2>Coverage — what Comms does and does not do</h2>
+<table>
+<tr><th>Debian mail/messaging function</th><th>In Comms</th></tr>
+<tr><td>Spam/virus filter (22: SpamAssassin, bogofilter, rspamd…)</td><td>Rule tester (contains/regex, weighted score, threshold) + trainable naive-Bayes classifier on pasted messages. No live filtering, no virus scanning, no DNSBL lookups — those need a server in the mail path.</td></tr>
+<tr><td>Mail filtering/processing (21: procmail, maildrop, Sieve…)</td><td>Rules can be drafted and tested here against real messages. Actually filing mail needs the server/MUA that holds the mailbox.</td></tr>
+<tr><td>Chat/messaging client (17: irssi, WeeChat, Pidgin, Dino…)</td><td>IRC/WhatsApp/generic log viewer with per-speaker stats and search, HTML export. No live IRC/XMPP/Matrix: browsers have no raw TCP sockets, and this page has no relay server.</td></tr>
+<tr><td>Telephony/VoIP (17: Mumble, baresip, Linphone…)</td><td>Not done. Voice needs SIP/RTP or a WebRTC signalling server; a static offline page has neither. SMS segment counter is the only telephony-adjacent tool.</td></tr>
+<tr><td>Mail/messaging admin (14: postfixadmin, pflogsumm…)</td><td>Header and authentication-result explanation, Received-chain reading. No server administration — nothing to administer from a browser tab.</td></tr>
+<tr><td>Mail notifier (13: gnubiff, mailnag…)</td><td>Browser Notification permission demo + unread-style counts for a loaded mailbox. It cannot watch a server mailbox; there is no IMAP connection to watch.</td></tr>
+<tr><td>Mail transport agent (13: Postfix, Exim, msmtp…)</td><td>Not done, honestly: composing produces a correct .eml / mailto hand-off. Delivery is the job of a real MTA with DNS, queues and reputation.</td></tr>
+<tr><td>Mail retrieval/sync (12: fetchmail, isync, offlineimap…)</td><td>Reads the mbox/EML files those tools produce. No POP3/IMAP fetching — no sockets, and storing mailbox passwords in a web page would be a bad idea anyway.</td></tr>
+<tr><td>Mail server (12: Dovecot, Cyrus, Courier…)</td><td>Not done. A server must listen on ports and hold other people's mail; a browser page does neither.</td></tr>
+<tr><td>Usenet news server (7: INN, leafnode…)</td><td>Not done (server). News articles are RFC 5322 messages, so an exported article file reads fine in the Mailbox tab.</td></tr>
+<tr><td>Chat server (6: inspircd, Prosody, ZNC…)</td><td>Not done (server). Chat logs those servers/clients produce are readable in the Chat tab.</td></tr>
+<tr><td>Mail policy daemon (6: postgrey, policyd…)</td><td>Not done — policy daemons sit inside a live MTA. The rule tester covers the decision logic offline.</td></tr>
+<tr><td>Mail search/indexing (6: notmuch, mu, grepmail…)</td><td>Full-text search over a loaded mbox (subject/from/body, from:/subject: prefixes), thread and month indexing in the Lists tab. Index lives in memory for the session, not a persistent database.</td></tr>
+<tr><td>Mailing list manager (6: Mailman, Sympa, mlmmj…)</td><td>Archive browser: threads, months, sender stats from an exported mbox. No subscriptions, moderation or distribution — that is server work.</td></tr>
+<tr><td>Mobile phone/SMS tool (6: gammu, gnokii…)</td><td>SMS GSM-7/UCS-2 segment counter and vCard contacts. No phone connection or SMS sending from a browser page.</td></tr>
+<tr><td>Mail archiving/conversion (5: MHonArc, mb2md…)</td><td>mbox/EML parsing, per-message .eml export, chat-log and feed HTML export. No PST (pff-tools) or MH/Maildir directory walking — a page only sees files you pick.</td></tr>
+<tr><td>Fax tool (2: efax, HylaFAX)</td><td>Fax cover-sheet generator only. No modem, no dialling.</td></tr>
+<tr><td>News reader (2: slrn, tin, Pan…)</td><td>Article files read as mail (same format). No NNTP connection.</td></tr>
+<tr><td>BBS client (1)</td><td>Not done — needs a telnet/serial connection. (The Retro app has a simulated BBS screen.)</td></tr>
+<tr><td>Groupware server (1: SOGo)</td><td>Not done (server). Contacts interchange via vCard is in the Contacts tab.</td></tr>
+</table>
+<p class="small">Clean-room reimplementation in one HTML file, in the spirit of the Debian mail/messaging packages without copying their code. The honest boundary: browsers cannot open raw TCP connections, so SMTP/IMAP/POP3/NNTP/IRC/SIP clients and all servers are out; everything that works on files — parsing, composing, searching, classifying, converting — is in.</p>
+</section>
+</main>
+<script>
+'use strict';
+/* ---------- pure helpers (also exercised under node) ---------- */
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function decodeQP(s){return s.replace(/=\r?\n/g,'').replace(/=([0-9A-Fa-f]{2})/g,function(m,h){return String.fromCharCode(parseInt(h,16));});}
+function b64ToText(b64){var bin='';try{bin=atob(String(b64).replace(/\s+/g,''));}catch(e){return '';}
+ var bytes=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
+ try{return new TextDecoder('utf-8').decode(bytes);}catch(e){return bin;}}
+function textToB64(s){var bytes=new TextEncoder().encode(s);var bin='';bytes.forEach(function(b){bin+=String.fromCharCode(b);});return btoa(bin);}
+function decodeMimeWord(s){return String(s||'').replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g,function(m,cs,enc,data){
+ if(enc.toUpperCase()==='B')return b64ToText(data);
+ return decodeQP(data.replace(/_/g,' '));}).replace(/\?=\s+=\?/g,'?==?');}
+function parseHeaders(raw){
+ var head=String(raw).split(/\r?\n\r?\n/)[0];var lines=head.split(/\r?\n/);var headers=[];var cur=null;
+ lines.forEach(function(l){if(/^[ \t]/.test(l)&&cur){cur.value+=' '+l.trim();}
+  else{var m=l.match(/^([^:]+):\s?(.*)$/);if(m){cur={name:m[1].trim(),value:m[2]};headers.push(cur);}else cur=null;}});
+ return headers;}
+function headerGet(headers,name){var n=name.toLowerCase();for(var i=0;i<headers.length;i++)if(headers[i].name.toLowerCase()===n)return decodeMimeWord(headers[i].value);return '';}
+function splitHeadBody(raw){var m=String(raw).match(/^([\s\S]*?)\r?\n\r?\n([\s\S]*)$/);return m?{head:m[1],body:m[2]}:{head:String(raw),body:''};}
+function decodeBody(body,cte){cte=(cte||'').toLowerCase();
+ if(cte.indexOf('base64')>=0)return b64ToText(body);
+ if(cte.indexOf('quoted-printable')>=0){var s=decodeQP(body);
+  try{return decodeURIComponent(escape(s));}catch(e){return s;}}
+ return body;}
+function parseMessage(raw){
+ var parts=splitHeadBody(raw);var headers=parseHeaders(parts.head);
+ var ctype=headerGet(headers,'Content-Type')||'text/plain';
+ var msg={headers:headers,from:headerGet(headers,'From'),to:headerGet(headers,'To'),
+  subject:headerGet(headers,'Subject')||'(no subject)',date:headerGet(headers,'Date'),
+  messageId:headerGet(headers,'Message-ID'),inReplyTo:headerGet(headers,'In-Reply-To'),
+  raw:String(raw),body:'',html:'',attachments:[],parts:[]};
+ var bm=ctype.match(/boundary="?([^";]+)"?/i);
+ if(/^multipart\//i.test(ctype)&&bm){
+  var chunks=parts.body.split('--'+bm[1]);
+  chunks.forEach(function(chunk){chunk=chunk.replace(/^\r?\n/,'').replace(/\r?\n--\s*$/,'');
+   if(!chunk.trim()||chunk.trim()==='--')return;
+   var sub=parseMessage(chunk);msg.parts.push(sub);
+   if(sub.html&&!msg.html)msg.html=sub.html;
+   if(sub.body&&!msg.body&&!/attachment/i.test(headerGet(sub.headers,'Content-Disposition')))msg.body=sub.body;
+   msg.attachments=msg.attachments.concat(sub.attachments);});
+ }else{
+  var disp=headerGet(headers,'Content-Disposition');
+  var fn=(disp.match(/filename="?([^";]+)"?/i)||ctype.match(/name="?([^";]+)"?/i)||[])[1];
+  if(/attachment/i.test(disp)||(fn&&!/^text\//i.test(ctype))){
+   msg.attachments.push({name:fn||'attachment',type:ctype.split(';')[0],size:parts.body.replace(/\s/g,'').length*3/4|0});
+  }else if(/^text\/html/i.test(ctype)){msg.html=decodeBody(parts.body,headerGet(headers,'Content-Transfer-Encoding'));}
+  else{msg.body=decodeBody(parts.body,headerGet(headers,'Content-Transfer-Encoding'));}
+ }
+ if(!msg.body&&msg.html)msg.body=msg.html.replace(/<style[\s\S]*?<\/style>/gi,'').replace(/<[^>]+>/g,' ').replace(/[ \t]+/g,' ').trim();
+ return msg;}
+function parseMbox(text){
+ text=String(text);
+ if(!/^From \S+ /m.test(text))return text.trim()?[parseMessage(text)]:[];
+ var chunks=text.split(/^From \S+ .*$/m).filter(function(c){return c.trim();});
+ return chunks.map(function(c){return parseMessage(c.replace(/^>(From )/gm,'$1'));});}
+function searchMessages(msgs,q){
+ q=String(q||'').trim().toLowerCase();if(!q)return msgs.slice();
+ return msgs.filter(function(m){
+  if(q.indexOf('from:')===0)return m.from.toLowerCase().indexOf(q.slice(5).trim())>=0;
+  if(q.indexOf('subject:')===0)return m.subject.toLowerCase().indexOf(q.slice(8).trim())>=0;
+  return (m.subject+' '+m.from+' '+m.body).toLowerCase().indexOf(q)>=0;});}
+function receivedChain(headers){
+ return headers.filter(function(h){return h.name.toLowerCase()==='received';})
+  .map(function(h){var v=h.value;var dm=v.match(/;\s*(.+)$/);
+   return{hop:v.replace(/;\s*.+$/,''),date:dm?dm[1].trim():''};});}
+function explainAuth(text){
+ var out=[];var t=String(text);
+ [['dkim','DKIM (cryptographic signature from the sending domain)'],
+  ['spf','SPF (sending server authorised by the domain DNS)'],
+  ['dmarc','DMARC (domain policy tying SPF/DKIM to the From: domain)'],
+  ['arc','ARC (forwarding chain seals)']].forEach(function(pair){
+  var m=t.match(new RegExp(pair[0]+'\\s*=\\s*(\\w+)','i'));
+  if(m)out.push(pair[1]+': '+m[1].toUpperCase()+(m[1].toLowerCase()==='pass'?' — check passed at the receiving server.':
+   m[1].toLowerCase()==='fail'?' — check FAILED; treat the sender with suspicion.':' — inconclusive.'));});
+ if(/dkim-signature/i.test(t))out.push('A DKIM-Signature header is present; verifying it needs the public key from DNS and the exact original bytes, which this page cannot fetch.');
+ if(!out.length)out.push('No dkim=/spf=/dmarc= results found. Paste an Authentication-Results header from the message source.');
+ return out.join('\n');}
+function buildEml(o){
+ var lines=[];var boundary='=_comms_'+Math.random().toString(36).slice(2,12);
+ lines.push('From: '+o.from);lines.push('To: '+o.to);
+ if(o.cc)lines.push('Cc: '+o.cc);
+ lines.push('Subject: '+o.subject);
+ lines.push('Date: '+new Date().toUTCString().replace('GMT','+0000'));
+ lines.push('Message-ID: <'+Date.now().toString(36)+'.'+Math.random().toString(36).slice(2,8)+'@comms.local>');
+ lines.push('MIME-Version: 1.0');
+ (o.extraHeaders||[]).forEach(function(h){if(/^[\w-]+:\s?.+/.test(h))lines.push(h);});
+ if(o.attachment){
+  lines.push('Content-Type: multipart/mixed; boundary="'+boundary+'"');lines.push('');
+  lines.push('--'+boundary);lines.push('Content-Type: text/plain; charset=utf-8');lines.push('');
+  lines.push(o.body);lines.push('--'+boundary);
+  lines.push('Content-Type: '+(o.attachment.type||'application/octet-stream')+'; name="'+o.attachment.name+'"');
+  lines.push('Content-Transfer-Encoding: base64');
+  lines.push('Content-Disposition: attachment; filename="'+o.attachment.name+'"');lines.push('');
+  var b64=o.attachment.base64;for(var i=0;i<b64.length;i+=76)lines.push(b64.slice(i,i+76));
+  lines.push('--'+boundary+'--');
+ }else{
+  lines.push('Content-Type: text/plain; charset=utf-8');lines.push('');lines.push(o.body);}
+ return lines.join('\r\n')+'\r\n';}
+function validAddress(a){return /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(String(a).trim().replace(/^.*<([^>]+)>.*$/,'$1'));}
+function parseChatLog(text){
+ var msgs=[];String(text).split(/\r?\n/).forEach(function(line){
+  if(!line.trim())return;var m;
+  if((m=line.match(/^\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?\s*<([^>]+)>\s?(.*)$/)))
+   msgs.push({time:m[1],nick:m[2],text:m[3],kind:'msg'});
+  else if((m=line.match(/^\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?\s*\*\s+(\S+)\s+(.*)$/)))
+   msgs.push({time:m[1],nick:m[2],text:m[3],kind:'action'});
+  else if((m=line.match(/^(\d{1,2}\/\d{1,2}\/\d{2,4}),?\s+(\d{1,2}:\d{2}(?::\d{2})?\s?[AP]M?)\s*-\s*([^:]+):\s?(.*)$/i)))
+   msgs.push({time:m[1]+' '+m[2],nick:m[3].trim(),text:m[4],kind:'msg'});
+  else if((m=line.match(/^\[?(\d{1,2}:\d{2}(?::\d{2})?)\]?\s*-!-?\s*(.*)$/)))
+   msgs.push({time:m[1],nick:'',text:m[2],kind:'system'});
+  else msgs.push({time:'',nick:'',text:line,kind:'raw'});});
+ return msgs;}
+function chatStats(msgs){var by={};msgs.forEach(function(m){if(m.nick)by[m.nick]=(by[m.nick]||0)+1;});
+ return Object.keys(by).map(function(k){return{nick:k,count:by[k]};}).sort(function(a,b){return b.count-a.count;});}
+function xmlText(block,tag){
+ var m=block.match(new RegExp('<'+tag+'[^>]*>([\\s\\S]*?)</'+tag+'>','i'));
+ if(!m)return '';
+ return m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g,'$1').replace(/<[^>]+>/g,'')
+  .replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;|&apos;/g,"'").replace(/&amp;/g,'&').trim();}
+function xmlAttr(block,tag,attr){
+ var m=block.match(new RegExp('<'+tag+'[^>]*\\s'+attr+'="([^"]*)"','i'));return m?m[1]:'';}
+function parseFeed(xml){
+ xml=String(xml);var items=[];var isAtom=/<feed[\s>]/i.test(xml);
+ var title=xmlText(xml.split(/<item[\s>]|<entry[\s>]/i)[0],'title');
+ var blocks=xml.match(isAtom?/<entry[\s>][\s\S]*?<\/entry>/gi:/<item[\s>][\s\S]*?<\/item>/gi)||[];
+ blocks.forEach(function(b){
+  var link=xmlText(b,'link')||xmlAttr(b,'link','href');
+  items.push({title:xmlText(b,'title')||'(untitled)',link:link,
+   date:xmlText(b,'pubDate')||xmlText(b,'published')||xmlText(b,'updated')||xmlText(b,'dc:date'),
+   summary:(xmlText(b,'description')||xmlText(b,'summary')||xmlText(b,'content')).slice(0,500),
+   enclosure:xmlAttr(b,'enclosure','url')});});
+ return{title:title||'(untitled feed)',format:isAtom?'Atom':'RSS',items:items};}
+function parseVcards(text){
+ var cards=[];var blocks=String(text).split(/BEGIN:VCARD/i).slice(1);
+ blocks.forEach(function(b){var c={name:'',email:'',phone:'',org:''};
+  b.split(/\r?\n/).forEach(function(l){var m=l.match(/^([A-Z-]+)(;[^:]*)?:(.*)$/i);if(!m)return;
+   var k=m[1].toUpperCase(),v=m[3].replace(/\\,/g,',').replace(/\\n/g,' ').trim();
+   if(k==='FN')c.name=v;else if(k==='EMAIL'&&!c.email)c.email=v;
+   else if(k==='TEL'&&!c.phone)c.phone=v;else if(k==='ORG')c.org=v.split(';')[0];
+   else if(k==='N'&&!c.name)c.name=v.split(';').filter(Boolean).reverse().join(' ');});
+  if(c.name||c.email)cards.push(c);});
+ return cards;}
+function toVcard(c){return['BEGIN:VCARD','VERSION:3.0','FN:'+c.name,
+ c.email?'EMAIL;TYPE=INTERNET:'+c.email:'',c.phone?'TEL:'+c.phone:'',
+ c.org?'ORG:'+c.org:'','END:VCARD'].filter(Boolean).join('\r\n');}
+var GSM_BASIC='@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !"#¤%&\'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà';
+var GSM_EXT='^{}\\[~]|€';
+function smsSegments(text){
+ text=String(text);var units=0,gsm=true;
+ for(var i=0;i<text.length;i++){var ch=text[i];
+  if(GSM_BASIC.indexOf(ch)>=0)units+=1;
+  else if(GSM_EXT.indexOf(ch)>=0)units+=2;
+  else{gsm=false;break;}}
+ if(gsm)return{encoding:'GSM 7-bit',units:units,segments:units<=160?1:Math.ceil(units/153),perSegment:units<=160?160:153};
+ var u=text.length;return{encoding:'UCS-2',units:u,segments:u<=70?1:Math.ceil(u/67),perSegment:u<=70?70:67};}
+function parseRules(text){
+ var rules=[];String(text).split(/\r?\n/).forEach(function(l){
+  var m=l.match(/^\s*([\w:.-]+)\s+(contains|matches)\s+(.+?)\s*=>\s*([+-]?\d+(?:\.\d+)?)\s*$/i);
+  if(m)rules.push({field:m[1].toLowerCase(),op:m[2].toLowerCase(),pattern:m[3],score:parseFloat(m[4])});});
+ return rules;}
+function scoreRules(rules,msg){
+ var total=0,hits=[];
+ rules.forEach(function(r){
+  var hay='';
+  if(r.field==='subject')hay=msg.subject;else if(r.field==='from')hay=msg.from;
+  else if(r.field==='to')hay=msg.to;else if(r.field==='body')hay=msg.body;
+  else if(r.field.indexOf('header:')===0)hay=headerGet(msg.headers,r.field.slice(7));
+  var hit=false;
+  if(r.op==='contains')hit=hay.toLowerCase().indexOf(r.pattern.toLowerCase())>=0;
+  else{var pat=r.pattern.replace(/^\/(.*)\/$/,'$1');try{hit=new RegExp(pat,'i').test(hay);}catch(e){}}
+  if(hit){total+=r.score;hits.push(r.field+' '+r.op+' "'+r.pattern+'" '+(r.score>=0?'+':'')+r.score);}});
+ return{score:total,hits:hits};}
+function bayesWords(text){return String(text).toLowerCase().match(/[a-z][a-z'-]{2,}/g)||[];}
+function bayesTrain(model,text,isSpam){
+ bayesWords(text).forEach(function(w){if(!model.words[w])model.words[w]=[0,0];
+  model.words[w][isSpam?0:1]++;});
+ if(isSpam)model.spamDocs++;else model.hamDocs++;return model;}
+function bayesScore(model,text){
+ var seen={},logOdds=Math.log((model.spamDocs+1)/(model.hamDocs+1));
+ bayesWords(text).forEach(function(w){if(seen[w])return;seen[w]=1;var c=model.words[w];if(!c)return;
+  var ps=(c[0]+1)/(model.spamDocs+2),ph=(c[1]+1)/(model.hamDocs+2);
+  logOdds+=Math.log(ps/ph);});
+ return 1/(1+Math.exp(-logOdds));}
+function threadMessages(msgs){
+ var bySubject={};
+ msgs.forEach(function(m){var key=m.subject.replace(/^(\s*(re|fwd?|aw):\s*)+/i,'').trim().toLowerCase()||'(no subject)';
+  if(!bySubject[key])bySubject[key]=[];bySubject[key].push(m);});
+ return Object.keys(bySubject).map(function(k){return{subject:bySubject[k][0].subject.replace(/^(\s*(re|fwd?|aw):\s*)+/i,''),messages:bySubject[k]};})
+  .sort(function(a,b){return b.messages.length-a.messages.length;});}
+function monthKey(dateStr){var d=new Date(dateStr);if(isNaN(d))return 'unknown';
+ return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0');}
+
+/* ---------- DOM wiring ---------- */
+if(typeof document!=='undefined'){
+var $=function(id){return document.getElementById(id);};
+function download(name,content,type){var blob=new Blob([content],{type:type||'text/plain'});
+ var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();
+ setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+var TABS=[['mail','Mailbox'],['compose','Compose'],['chat','Chat logs'],['feeds','Feeds'],
+ ['contacts','Contacts'],['spam','Spam rules'],['lists','List archive'],['about','Coverage']];
+TABS.forEach(function(t,i){var b=document.createElement('button');b.textContent=t[1];
+ if(i===0)b.className='on';
+ b.onclick=function(){document.querySelectorAll('nav button').forEach(function(x){x.className='';});
+  b.className='on';document.querySelectorAll('section').forEach(function(s){s.className='';});
+  $('tab-'+t[0]).className='on';};
+ $('tabs').appendChild(b);});
+$('tab-mail').className='on';
+
+var mailbox=[],selected=null;
+function showMailbox(list){
+ $('mailcount').innerHTML=' <span class="badge">'+list.length+' message'+(list.length===1?'':'s')+'</span>';
+ $('maillist').innerHTML=list.map(function(m,i){
+  return '<div class="msg" data-i="'+mailbox.indexOf(m)+'"><b>'+esc(m.subject)+'</b><br><span class="small">'+
+   esc(m.from)+' · '+esc(m.date)+(m.attachments.length?' · '+m.attachments.length+' attachment(s)':'')+'</span></div>';}).join('')
+  ||'<p class="small">No messages match.</p>';
+ document.querySelectorAll('#maillist .msg').forEach(function(el){
+  el.onclick=function(){selected=mailbox[+el.getAttribute('data-i')];showMessage(selected);};});}
+function showMessage(m){
+ $('mailview').textContent='From: '+m.from+'\nTo: '+m.to+'\nSubject: '+m.subject+'\nDate: '+m.date+
+  (m.attachments.length?'\nAttachments: '+m.attachments.map(function(a){return a.name+' ('+a.type+', ~'+a.size+' bytes)';}).join(', '):'')+
+  '\n\n'+(m.body||'(no text body)');
+ $('mailraw').textContent='';}
+function loadMailText(text,name){
+ mailbox=parseMbox(text);selected=mailbox[0]||null;
+ $('identify').textContent=name+': '+mailbox.length+' message(s) parsed.';
+ showMailbox(mailbox);if(selected)showMessage(selected);}
+function readFile(file,cb){var r=new FileReader();r.onload=function(){cb(r.result,file.name);};r.readAsText(file);}
+$('mailfile').onchange=function(){if(this.files[0])readFile(this.files[0],loadMailText);};
+$('mailsearchbtn').onclick=function(){showMailbox(searchMessages(mailbox,$('mailsearch').value));};
+$('mailsearch').onkeydown=function(e){if(e.key==='Enter')$('mailsearchbtn').click();};
+$('mailheaders').onclick=function(){if(!selected)return;
+ var chain=receivedChain(selected.headers);
+ $('mailraw').textContent=selected.headers.map(function(h){return h.name+': '+h.value;}).join('\n')+
+  '\n\nReceived chain (newest first, '+chain.length+' hops):\n'+
+  chain.map(function(h,i){return (i+1)+'. '+h.hop+(h.date?'  ['+h.date+']':'');}).join('\n');};
+$('maildownload').onclick=function(){if(selected)download('message.eml',selected.raw,'message/rfc822');};
+$('mailnotify').onclick=function(){
+ if(!('Notification' in window)){$('identify').textContent='This browser has no Notification API.';return;}
+ Notification.requestPermission().then(function(p){
+  $('identify').textContent='Notification permission: '+p+'. A real notifier would poll IMAP; this page cannot, so this only proves the permission path.';
+  if(p==='granted')new Notification('Comms',{body:mailbox.length+' message(s) in the loaded mailbox.'});});};
+
+var attachData=null;
+$('cattach').onchange=function(){var f=this.files[0];if(!f){attachData=null;return;}
+ var r=new FileReader();r.onload=function(){attachData={name:f.name,type:f.type,
+  base64:String(r.result).split(',')[1]||''};$('cout').textContent='Attached '+f.name+' ('+f.size+' bytes).';};
+ r.readAsDataURL(f);};
+function composeObj(){return{from:$('cfrom').value,to:$('cto').value,cc:$('ccc').value,
+ subject:$('csubj').value,body:$('cbody').value,
+ extraHeaders:$('cheaders').value.split(/\r?\n/).filter(Boolean),attachment:attachData};}
+$('cmake').onclick=function(){download('message.eml',buildEml(composeObj()),'message/rfc822');
+ $('cout').textContent='Downloaded message.eml — open it in your mail client to send. Comms cannot deliver it itself.';};
+$('cmailto').onclick=function(){var o=composeObj();
+ location.href='mailto:'+encodeURIComponent(o.to)+'?subject='+encodeURIComponent(o.subject)+
+  '&body='+encodeURIComponent(o.body)+(o.cc?'&cc='+encodeURIComponent(o.cc):'');};
+$('cvalidate').onclick=function(){var o=composeObj();var out=[];
+ [['From',o.from],['To',o.to],['Cc',o.cc]].forEach(function(p){
+  if(p[1])out.push(p[0]+': '+(p[1].split(',').every(validAddress)?'looks valid':'CHECK — not a plain addr-spec'));});
+ if(!o.subject)out.push('Subject is empty.');
+ o.extraHeaders.forEach(function(h){if(!/^[\w-]+:\s?.+/.test(h))out.push('Bad header line: '+h);});
+ $('cout').textContent=out.join('\n')||'Nothing to check yet.';};
+$('authgo').onclick=function(){$('authout').textContent=explainAuth($('authin').value);};
+$('faxmake').onclick=function(){
+ download('fax-cover.txt','FAX\n\nTo: '+$('faxTo').value+'\nFax: '+$('faxNo').value+
+  '\nPages (including this cover): '+$('faxPages').value+'\nDate: '+new Date().toDateString()+'\n');};
+
+var chatMsgs=[];
+function renderChat(){
+ var q=$('chatsearch').value.toLowerCase();
+ var list=chatMsgs.filter(function(m){return !q||(m.nick+' '+m.text).toLowerCase().indexOf(q)>=0;});
+ $('chatstats').textContent=chatMsgs.length+' lines parsed.\n'+
+  chatStats(chatMsgs).map(function(s){return s.nick+': '+s.count;}).join('\n');
+ $('chatout').innerHTML=list.slice(0,2000).map(function(m){
+  return '<div class="msg"><span class="small">'+esc(m.time)+'</span> '+
+   (m.kind==='action'?'* <b>'+esc(m.nick)+'</b> '+esc(m.text):
+    m.nick?'<b>&lt;'+esc(m.nick)+'&gt;</b> '+esc(m.text):'<span class="small">'+esc(m.text)+'</span>')+'</div>';}).join('');}
+$('chatfile').onchange=function(){if(this.files[0])readFile(this.files[0],function(t){$('chatin').value=t;renderChat0();});};
+function renderChat0(){chatMsgs=parseChatLog($('chatin').value);renderChat();}
+$('chatgo').onclick=renderChat0;
+$('chatsearch').oninput=renderChat;
+$('chathtml').onclick=function(){
+ download('chat-log.html','<!DOCTYPE html><html><head><meta charset="utf-8"><title>Chat log</title></head><body>'+
+  chatMsgs.map(function(m){return '<p>'+esc(m.time)+' <b>'+esc(m.nick)+'</b> '+esc(m.text)+'</p>';}).join('')+
+  '</body></html>','text/html');};
+
+function renderFeed(feed){
+ $('feedout').innerHTML='<h3>'+esc(feed.title)+' ('+feed.format+', '+feed.items.length+' items)</h3>'+
+  feed.items.map(function(it){return '<div class="msg"><b>'+esc(it.title)+'</b><br><span class="small">'+
+   esc(it.date)+'</span><br>'+esc(it.summary)+
+   (it.link?'<br><a href="'+esc(it.link)+'" target="_blank" rel="noopener">'+esc(it.link)+'</a>':'')+
+   (it.enclosure?'<br><span class="small">Enclosure: '+esc(it.enclosure)+'</span>':'')+'</div>';}).join('');}
+$('feedfile').onchange=function(){if(this.files[0])readFile(this.files[0],function(t){$('feedin').value=t;renderFeed(parseFeed(t));});};
+$('feedgo').onclick=function(){renderFeed(parseFeed($('feedin').value));};
+$('feedfetch').onclick=function(){var url=$('feedurl').value.trim();if(!url)return;
+ $('feedout').innerHTML='<p class="small">Fetching…</p>';
+ fetch(url).then(function(r){return r.text();}).then(function(t){$('feedin').value=t;renderFeed(parseFeed(t));})
+ .catch(function(e){$('feedout').innerHTML='<p>The browser refused or the fetch failed ('+esc(e.message)+
+  '). Most likely the feed server sends no CORS headers, so a web page may not read it. '+
+  'Download the feed file yourself and open it above — that always works.</p>';});};
+function loadSubs(){try{return JSON.parse(localStorage.getItem('comms-subs')||'[]');}catch(e){return[];}}
+function showSubs(){var subs=loadSubs();
+ $('sublist').innerHTML=subs.map(function(s,i){return '<div class="msg"><b>'+esc(s.name)+'</b> '+
+  '<span class="small">'+esc(s.url)+'</span> <button class="plain" data-del="'+i+'">Remove</button></div>';}).join('')
+  ||'<p class="small">No subscriptions yet.</p>';
+ document.querySelectorAll('[data-del]').forEach(function(b){b.onclick=function(){
+  var s=loadSubs();s.splice(+b.getAttribute('data-del'),1);
+  localStorage.setItem('comms-subs',JSON.stringify(s));showSubs();};});}
+$('subadd').onclick=function(){var s=loadSubs();
+ s.push({name:$('subname').value||$('suburl').value,url:$('suburl').value});
+ localStorage.setItem('comms-subs',JSON.stringify(s));showSubs();};
+$('feedopml').onclick=function(){var subs=loadSubs();
+ download('subscriptions.opml','<?xml version="1.0" encoding="UTF-8"?>\n<opml version="2.0"><head><title>Comms subscriptions</title></head><body>\n'+
+  subs.map(function(s){return '<outline text="'+esc(s.name)+'" type="rss" xmlUrl="'+esc(s.url)+'"/>';}).join('\n')+
+  '\n</body></opml>','text/x-opml');};
+showSubs();
+
+function loadContacts(){try{return JSON.parse(localStorage.getItem('comms-contacts')||'[]');}catch(e){return[];}}
+function saveContacts(c){localStorage.setItem('comms-contacts',JSON.stringify(c));}
+function showContacts(){var q=$('contactsearch').value.toLowerCase();var cs=loadContacts();
+ var list=cs.filter(function(c){return !q||(c.name+' '+c.email+' '+c.org).toLowerCase().indexOf(q)>=0;});
+ $('contactlist').innerHTML='<p class="small">'+cs.length+' contact(s) stored.</p>'+
+  list.map(function(c){return '<div class="msg"><b>'+esc(c.name)+'</b> <span class="small">'+
+   esc(c.email)+' '+esc(c.phone)+' '+esc(c.org)+'</span></div>';}).join('');}
+$('vcffile').onchange=function(){var files=Array.prototype.slice.call(this.files);var done=0;
+ files.forEach(function(f){readFile(f,function(t){var cs=loadContacts().concat(parseVcards(t));
+  saveContacts(cs);if(++done===files.length){showContacts();
+   $('ctout').textContent='Imported; '+cs.length+' contact(s) now stored.';}});});};
+$('contactsearch').oninput=showContacts;
+$('ctadd').onclick=function(){var cs=loadContacts();
+ cs.push({name:$('ctname').value,email:$('ctemail').value,phone:$('ctphone').value,org:$('ctorg').value});
+ saveContacts(cs);showContacts();};
+$('ctvcf').onclick=function(){download('contacts.vcf',loadContacts().map(toVcard).join('\r\n'),'text/vcard');};
+$('ctcsv').onclick=function(){download('contacts.csv','name,email,phone,org\n'+
+ loadContacts().map(function(c){return[c.name,c.email,c.phone,c.org]
+  .map(function(v){return '"'+String(v||'').replace(/"/g,'""')+'"';}).join(',');}).join('\n'),'text/csv');};
+showContacts();
+$('smsin').oninput=function(){var s=smsSegments(this.value);
+ $('smsout').textContent=this.value.length+' characters · '+s.encoding+' · '+s.units+' units · '+
+  s.segments+' segment(s) at '+s.perSegment+' per segment.';};
+
+function loadBayes(){try{return JSON.parse(localStorage.getItem('comms-bayes'))||{words:{},spamDocs:0,hamDocs:0};}
+ catch(e){return{words:{},spamDocs:0,hamDocs:0};}}
+$('spamgo').onclick=function(){
+ var msg=parseMessage($('spamin').value.indexOf('\n\n')>=0||/^[\w-]+:/.test($('spamin').value)?
+  $('spamin').value:'Subject: \n\n'+$('spamin').value);
+ var r=scoreRules(parseRules($('rulesin').value),msg);
+ var th=parseFloat($('spamthresh').value)||5;
+ $('spamout').textContent='Score '+r.score+' (threshold '+th+') → '+(r.score>=th?'SPAM':'ham')+
+  '\n'+(r.hits.join('\n')||'No rules matched.');};
+function train(isSpam){var m=bayesTrain(loadBayes(),$('spamin').value,isSpam);
+ localStorage.setItem('comms-bayes',JSON.stringify(m));
+ $('spamout').textContent='Trained as '+(isSpam?'spam':'ham')+'. Corpus: '+m.spamDocs+' spam, '+
+  m.hamDocs+' ham, '+Object.keys(m.words).length+' distinct words.';}
+$('spamtrainspam').onclick=function(){train(true);};
+$('spamtrainham').onclick=function(){train(false);};
+$('spambayes').onclick=function(){var m=loadBayes();
+ $('spamout').textContent='Bayes P(spam) = '+(bayesScore(m,$('spamin').value)*100).toFixed(1)+
+  '%  (trained on '+m.spamDocs+' spam / '+m.hamDocs+' ham; untrained models say ~50%).';};
+$('spamreset').onclick=function(){localStorage.removeItem('comms-bayes');
+ $('spamout').textContent='Bayes training forgotten.';};
+
+function buildArchive(msgs){
+ if(!msgs.length){$('liststats').textContent='No messages loaded. Pick an archive mbox or load one in the Mailbox tab.';return;}
+ var months={},senders={};
+ msgs.forEach(function(m){months[monthKey(m.date)]=(months[monthKey(m.date)]||0)+1;
+  senders[m.from]=(senders[m.from]||0)+1;});
+ var threads=threadMessages(msgs);
+ $('liststats').textContent=msgs.length+' messages · '+threads.length+' threads\nMonths: '+
+  Object.keys(months).sort().map(function(k){return k+': '+months[k];}).join(', ')+
+  '\nTop senders:\n'+Object.keys(senders).sort(function(a,b){return senders[b]-senders[a];})
+   .slice(0,10).map(function(k){return '  '+senders[k]+'  '+k;}).join('\n');
+ $('listout').innerHTML=threads.map(function(t){
+  return '<div class="msg"><b>'+esc(t.subject)+'</b> <span class="badge">'+t.messages.length+'</span><br>'+
+   t.messages.map(function(m){return '<span class="small">'+esc(m.date)+' — '+esc(m.from)+'</span>';}).join('<br>')+'</div>';}).join('');}
+$('listfile').onchange=function(){if(this.files[0])readFile(this.files[0],function(t,name){
+ loadMailText(t,name);buildArchive(mailbox);});};
+$('listgo').onclick=function(){buildArchive(mailbox);};
+
+var drop=$('drop');
+drop.ondragover=function(e){e.preventDefault();drop.className='drop over';};
+drop.ondragleave=function(){drop.className='drop';};
+drop.ondrop=function(e){e.preventDefault();drop.className='drop';
+ if(e.dataTransfer.files[0])handleAny(e.dataTransfer.files[0]);};
+$('anyfile').onchange=function(){if(this.files[0])handleAny(this.files[0]);};
+function handleAny(file){readFile(file,function(t,name){
+ if(/BEGIN:VCARD/i.test(t)){var cs=loadContacts().concat(parseVcards(t));saveContacts(cs);showContacts();
+  $('identify').textContent=name+': vCard file imported, '+cs.length+' contact(s) stored.';}
+ else if(/<(rss|feed)[\s>]/i.test(t)){renderFeed(parseFeed(t));
+  $('identify').textContent=name+': feed parsed — see the Feeds tab.';}
+ else if(/^From \S+ /m.test(t)||/^[\w-]+: /m.test(t)){loadMailText(t,name);}
+ else{$('chatin').value=t;renderChat0();
+  $('identify').textContent=name+': treated as a chat log — see the Chat logs tab.';}});}
+if('serviceWorker' in navigator){navigator.serviceWorker.register('comms-sw.js').catch(function(){});}
+}
+</script></body></html>

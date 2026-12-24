@@ -1,0 +1,870 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SysAdmin</title><link rel="manifest" href="sysadmin.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:90px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-word;max-height:440px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+canvas{background:#0d1116;border:1px solid #33404e;max-width:100%}.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}
+</style></head><body><main>
+<h1>SysAdmin</h1>
+<p class="sub">Operating-system and system-administration planning and analysis in one page: permissions, users, systemd units, GRUB, log and package analysis, config validators and a partition/RAID planner. Honest limit: a browser page cannot administer a live system — it produces correct commands and config files for you to run, and analyses files you paste in.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-users"><h2>Users, groups &amp; permissions</h2>
+<h3>chmod calculator</h3>
+<div id="chmodgrid"></div>
+<label>Octal <input id="chmodoct" value="755" size="6"></label>
+<label>Symbolic <input id="chmodsym" value="rwxr-xr-x" size="12"></label>
+<label>Umask <input id="umask" value="022" size="6"></label>
+<button class="act" id="chmodgo">Convert</button>
+<pre id="chmodout"></pre>
+<h3>useradd / group builder</h3>
+<label>Username <input id="uaname" value="alice" size="14"></label>
+<label>UID <input id="uauid" type="number" placeholder="auto"></label>
+<label>Shell <select id="uashell"><option>/bin/bash</option><option>/bin/sh</option><option>/usr/sbin/nologin</option><option>/bin/zsh</option></select></label>
+<label>Groups <input id="uagroups" value="sudo,users" size="18"></label>
+<label>Home <input id="uahome" placeholder="/home/alice" size="18"></label>
+<label><input type="checkbox" id="uasystem"> system account</label>
+<button class="act" id="uago">Build commands</button>
+<pre id="uaout"></pre>
+<h3>Parse /etc/passwd and /etc/group</h3>
+<textarea id="passwdin" placeholder="Paste /etc/passwd (and optionally /etc/group after a line containing only ---)"></textarea><br>
+<button class="plain" id="passwdgo">Analyse</button>
+<button class="plain" id="passwdsample">Load sample</button>
+<pre id="passwdout"></pre>
+<h3>ACL (setfacl) builder</h3>
+<label>User/group <input id="aclwho" value="u:alice" size="12"></label>
+<label>Perms <select id="aclperm"><option>rwx</option><option>rw-</option><option>r-x</option><option>r--</option><option>---</option></select></label>
+<label>Path <input id="aclpath" value="/srv/shared" size="18"></label>
+<label><input type="checkbox" id="acldefault"> default ACL (inherit)</label>
+<button class="plain" id="aclgo">Build</button>
+<pre id="aclout"></pre>
+</section>
+
+<section id="tab-services"><h2>Services, timers &amp; boot</h2>
+<h3>systemd unit builder</h3>
+<label>Name <input id="unitname" value="backup" size="16"></label>
+<label>Description <input id="unitdesc" value="Nightly backup" size="30"></label><br>
+<label>ExecStart <input id="unitexec" value="/usr/local/bin/backup.sh" size="42"></label>
+<label>User <input id="unituser" value="root" size="12"></label>
+<label>Type <select id="unittype"><option>simple</option><option>oneshot</option><option>forking</option><option>notify</option></select></label>
+<label>Restart <select id="unitrestart"><option>no</option><option>on-failure</option><option>always</option></select></label>
+<label>After <input id="unitafter" value="network.target" size="20"></label>
+<label>Working dir <input id="unitwd" placeholder="/srv" size="16"></label><br>
+<label><input type="checkbox" id="unitharden" checked> sandboxing (ProtectSystem etc.)</label>
+<label><input type="checkbox" id="unittimer"> add a timer</label>
+<label>OnCalendar <input id="unitcal" value="daily" size="14"></label>
+<button class="act" id="unitgo">Generate unit</button>
+<button class="plain" id="unitdl">Download .service</button>
+<textarea id="unitout" style="min-height:220px"></textarea>
+<h3>Validate a unit</h3>
+<textarea id="unitvalin" placeholder="Paste a .service file"></textarea><br>
+<button class="plain" id="unitvalgo">Validate</button>
+<pre id="unitvalout"></pre>
+<h3>GRUB / kernel command line builder</h3>
+<label>Timeout s <input id="grubtimeout" type="number" value="5"></label>
+<label>Default entry <input id="grubdefault" type="number" value="0"></label>
+<label><input type="checkbox" id="grubquiet" checked> quiet</label>
+<label><input type="checkbox" id="grubsplash"> splash</label>
+<label>Extra cmdline <input id="grubextra" size="30" placeholder="iommu=pt mitigations=off"></label>
+<button class="act" id="grubgo">Generate /etc/default/grub</button>
+<textarea id="grubout"></textarea>
+<h3>Job scheduler choice</h3>
+<pre id="schedout">cron: simple, per-user, no catch-up after downtime.
+systemd timer: Persistent=true catches up, journal logging, dependencies.
+at: one-off. anacron: daily jobs on machines that are not always on.
+incron: run on filesystem events.</pre>
+</section>
+
+<section id="tab-logs"><h2>Log analyser</h2>
+<p class="small">Paste syslog/auth.log or Apache/Nginx combined access log. Parsed locally; top talkers, status codes, failures and an hourly chart.</p>
+<textarea id="login" placeholder="Paste log lines"></textarea><br>
+<button class="act" id="loggo">Analyse</button>
+<button class="plain" id="logsample">Load sample (mixed)</button>
+<label>Filter contains <input id="logfilter" size="20"></label>
+<button class="plain" id="logfiltergo">Filter</button>
+<pre id="logout"></pre>
+<canvas id="logcv" width="860" height="220"></canvas>
+</section>
+
+<section id="tab-packages"><h2>Packages &amp; dependencies</h2>
+<p class="small">Paste a dpkg status file (<code>/var/lib/dpkg/status</code>, or the output of <code>dpkg -s pkg…</code>). Sizes, dependency edges and reverse dependencies are worked out here; nothing is installed.</p>
+<textarea id="dpkgin" placeholder="Package: bash&#10;Version: 5.2&#10;Installed-Size: 7168&#10;Depends: libc6, libtinfo6"></textarea><br>
+<button class="act" id="dpkggo">Parse</button>
+<button class="plain" id="dpkgsample">Load sample</button>
+<label>Inspect package <input id="dpkgname" size="18" placeholder="bash"></label>
+<button class="plain" id="dpkginspect">Dependencies + reverse</button>
+<pre id="dpkgout"></pre>
+<h3>apt sources builder</h3>
+<label>Suite <select id="aptsuite"><option>bookworm</option><option>trixie</option><option>sid</option></select></label>
+<label><input type="checkbox" id="aptcontrib" checked> contrib</label>
+<label><input type="checkbox" id="aptnonfree" checked> non-free</label>
+<label><input type="checkbox" id="aptsec" checked> security updates</label>
+<label><input type="checkbox" id="aptbackports"> backports</label>
+<button class="plain" id="aptgo">Build sources.list</button>
+<textarea id="aptout"></textarea>
+</section>
+
+<section id="tab-config"><h2>Config editors &amp; validators</h2>
+<h3>INI</h3>
+<textarea id="iniin">[server]
+host = example.org
+port = 8080
+# comment
+[logging]
+level = info</textarea><br>
+<button class="act" id="inigo">Parse → JSON</button>
+<button class="plain" id="inival">Validate</button>
+<pre id="iniout"></pre>
+<h3>/etc/fstab</h3>
+<textarea id="fstabin">UUID=1234-5678  /       ext4  defaults,relatime  0 1
+UUID=9abc-def0  /home   ext4  defaults           0 2
+/dev/sdb1       /mnt/data xfs nofail             0 2
+tmpfs           /tmp    tmpfs defaults,size=2G   0 0</textarea><br>
+<button class="act" id="fstabgo">Validate fstab</button>
+<pre id="fstabout"></pre>
+<h3>/etc/hosts</h3>
+<textarea id="hostsin">127.0.0.1 localhost
+::1 localhost ip6-localhost
+192.168.1.10 nas.lan nas</textarea><br>
+<button class="plain" id="hostsgo">Validate hosts</button>
+<pre id="hostsout"></pre>
+<h3>Diff two configs</h3>
+<textarea id="diffa" placeholder="Old version"></textarea>
+<textarea id="diffb" placeholder="New version"></textarea><br>
+<button class="plain" id="diffgo">Diff (line based)</button>
+<pre id="diffout"></pre>
+<h3>Configuration management sketch (Ansible)</h3>
+<label>Hosts <input id="anshosts" value="webservers" size="16"></label>
+<label>Packages <input id="anspkgs" value="nginx,htop" size="24"></label>
+<label>Service <input id="anssvc" value="nginx" size="14"></label>
+<button class="plain" id="ansgo">Generate playbook</button>
+<textarea id="ansout"></textarea>
+</section>
+
+<section id="tab-disks"><h2>Disks, RAID &amp; partitions</h2>
+<h3>Partition planner</h3>
+<label>Disk size GB <input id="diskgb" type="number" value="500"></label>
+<label>Table <select id="disktable"><option>GPT</option><option>MBR</option></select></label>
+<label>UEFI <input type="checkbox" id="diskuefi" checked></label>
+<label>RAM GB <input id="diskram" type="number" value="16"></label>
+<label>Layout <select id="disklayout">
+<option value="simple">Simple: ESP + root + swap</option>
+<option value="home">Separate /home</option>
+<option value="server">Server: root, /var, /srv</option></select></label>
+<button class="act" id="diskgo">Plan partitions</button>
+<pre id="diskout"></pre>
+<h3>RAID calculator</h3>
+<label>Level <select id="raidlevel"><option>0</option><option>1</option><option selected>5</option><option>6</option><option>10</option></select></label>
+<label>Disks <input id="raiddisks" type="number" value="4" min="1"></label>
+<label>Each GB <input id="raidgb" type="number" value="4000"></label>
+<button class="act" id="raidgo">Calculate</button>
+<pre id="raidout"></pre>
+<h3>Swap sizing advice</h3>
+<label>RAM GB <input id="swapram" type="number" value="16"></label>
+<label><input type="checkbox" id="swaphb"> hibernation wanted</label>
+<button class="plain" id="swapgo">Advise</button>
+<pre id="swapout"></pre>
+</section>
+
+<section id="tab-about"><h2>Coverage — what SysAdmin does and does not do</h2>
+<table>
+<tr><th>Debian sysadmin function</th><th>In SysAdmin</th></tr>
+<tr><td>Package/deployment manager (36)</td><td>dpkg status parser with dependency/reverse-dependency analysis and size totals, apt sources builder. Installs nothing.</td></tr>
+<tr><td>System administration utility (30)</td><td>chmod/umask/ACL calculators, command builders. No live changes, no kernel modules, no shutdown control.</td></tr>
+<tr><td>Configuration management (25)</td><td>Ansible playbook sketch generator, config diff. It does not run Ansible/Puppet/Salt or touch remote machines.</td></tr>
+<tr><td>Device &amp; hardware management (21)</td><td>Not included: no device, firmware or peripheral control from a browser page.</td></tr>
+<tr><td>System tuning &amp; power (20)</td><td>Swap advice and GRUB cmdline options only. No sysctl application, no power management.</td></tr>
+<tr><td>Bootloader &amp; boot management (16)</td><td>/etc/default/grub generator with warnings. Does not install GRUB or edit EFI variables.</td></tr>
+<tr><td>Init &amp; service management (16)</td><td>systemd unit/timer builder and validator, scheduler comparison. Cannot start/stop real services.</td></tr>
+<tr><td>User, group &amp; session administration (13)</td><td>useradd/group command builder, passwd/group analyser (UID 0, shells, system accounts). Creates no real accounts.</td></tr>
+<tr><td>OS installation &amp; image building (12)</td><td>Partition planner is the planning half. No installer, no image building.</td></tr>
+<tr><td>Cluster &amp; workload management (11)</td><td>Not included (Pacemaker/Slurm need real nodes).</td></tr>
+<tr><td>Hardware/system inventory (8)</td><td>Covered by the Monitor app's hardware tab; here, package inventory only.</td></tr>
+<tr><td>Package repository/mirror (7)</td><td>sources.list builder only; no mirroring.</td></tr>
+<tr><td>Firmware tool (6)</td><td>Not included.</td></tr>
+<tr><td>Software build &amp; packaging (5)</td><td>Not included beyond dependency inspection.</td></tr>
+<tr><td>Job scheduler (4)</td><td>systemd timer builder + scheduler comparison; cron itself is in the Shell app.</td></tr>
+<tr><td>Memory/OOM management (4)</td><td>Swap sizing advice only; no OOM daemon.</td></tr>
+<tr><td>Software catalogue/metadata (4)</td><td>Package inspection from pasted dpkg data.</td></tr>
+<tr><td>Logging daemon (3)</td><td>Log analysis of pasted logs; no daemon, nothing is collected.</td></tr>
+</table>
+<p class="small">Clean-room single HTML file, in the spirit of the Debian packages above without copying their code. Planning and analysis only — no live system control from the browser.</p>
+</section>
+</main>
+<script>
+'use strict';
+/* ---------- pure logic ---------- */
+function modeToSymbolic(octal){
+ var n=parseInt(octal,8);
+ if(isNaN(n))return null;
+ var chars='rwxrwxrwx',out='';
+ for(var i=0;i<9;i++)out+=(n&(1<<(8-i)))?chars[i]:'-';
+ /* special bits */
+ if(n&0o4000)out=out.slice(0,2)+(out[2]==='x'?'s':'S')+out.slice(3);
+ if(n&0o2000)out=out.slice(0,5)+(out[5]==='x'?'s':'S')+out.slice(6);
+ if(n&0o1000)out=out.slice(0,8)+(out[8]==='x'?'t':'T');
+ return out;}
+function symbolicToMode(sym){
+ if(!/^[rwxSsTt-]{9}$/.test(sym))return null;
+ var n=0;
+ for(var i=0;i<9;i++){
+  var c=sym[i];
+  if(c!=='-')n|=1<<(8-i);}
+ if(sym[2]==='s'||sym[2]==='S')n|=0o4000;
+ if(sym[5]==='s'||sym[5]==='S')n|=0o2000;
+ if(sym[8]==='t'||sym[8]==='T')n|=0o1000;
+ return n.toString(8);}
+function describeMode(octal){
+ var n=parseInt(octal,8);
+ var who=['owner','group','others'],out=[];
+ for(var i=0;i<3;i++){var bits=(n>>(6-3*i))&7,perms=[];
+  if(bits&4)perms.push('read');
+  if(bits&2)perms.push('write');
+  if(bits&1)perms.push('execute');
+  out.push(who[i]+': '+(perms.join('+')||'none'));}
+ if(n&0o4000)out.push('setuid: runs as file owner');
+ if(n&0o2000)out.push('setgid: runs as file group / new files inherit group');
+ if(n&0o1000)out.push('sticky: only owners can delete their files (like /tmp)');
+ return out;}
+function umaskResult(umask,isDir){
+ var base=isDir?0o777:0o666;
+ return (base&~parseInt(umask,8)).toString(8).padStart(3,'0');}
+function parsePasswd(text){
+ var users=[],issues=[];
+ text.split('\n').forEach(function(line,i){
+  if(!line.trim()||line[0]==='#')return;
+  var f=line.split(':');
+  if(f.length!==7){issues.push('line '+(i+1)+': expected 7 fields, got '+f.length);return;}
+  var u={name:f[0],uid:+f[2],gid:+f[3],gecos:f[4],home:f[5],shell:f[6]};
+  users.push(u);
+  if(u.uid===0&&u.name!=='root')
+   issues.push('WARNING: '+u.name+' has UID 0 (root-equivalent)');
+  if(u.uid>=1000&&u.uid<60000&&/nologin|false/.test(u.shell))
+   issues.push(u.name+': human-range UID but shell '+u.shell);
+  if(u.uid<1000&&u.uid!==0&&!/nologin|false|sync/.test(u.shell)&&
+     u.name!=='root')
+   issues.push(u.name+': system UID '+u.uid+' with login shell '+u.shell);});
+ var seen={};
+ users.forEach(function(u){
+  if(seen[u.uid])issues.push('duplicate UID '+u.uid+': '+seen[u.uid]+' and '+u.name);
+  seen[u.uid]=u.name;});
+ return {users:users,issues:issues,
+  humans:users.filter(function(u){return u.uid>=1000&&u.uid<60000;}),
+  system:users.filter(function(u){return u.uid<1000;})};}
+function parseGroup(text){
+ return text.split('\n').filter(function(l){return l.trim();})
+  .map(function(line){var f=line.split(':');
+   return {name:f[0],gid:+f[2],
+    members:f[3]?f[3].split(',').filter(Boolean):[]};})
+  .filter(function(g){return !isNaN(g.gid);});}
+function buildUnit(o){
+ var lines=['[Unit]','Description='+o.desc,
+  'After='+(o.after||'network.target'),'',
+  '[Service]','Type='+o.type,'ExecStart='+o.exec];
+ if(o.user&&o.user!=='root')lines.push('User='+o.user);
+ if(o.workdir)lines.push('WorkingDirectory='+o.workdir);
+ if(o.restart&&o.restart!=='no')lines.push('Restart='+o.restart,
+  'RestartSec=5');
+ if(o.harden)lines.push('NoNewPrivileges=true','PrivateTmp=true',
+  'ProtectSystem=strict','ProtectHome=true',
+  'ReadWritePaths='+(o.workdir||'/var/lib/'+o.name));
+ lines.push('','[Install]','WantedBy=multi-user.target');
+ var out=lines.join('\n')+'\n';
+ if(o.timer)out+='\n# ---- '+o.name+'.timer ----\n[Unit]\nDescription='+
+  o.desc+' timer\n\n[Timer]\nOnCalendar='+(o.calendar||'daily')+
+  '\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n';
+ return out;}
+function validateUnit(text){
+ var issues=[],sections={},current=null;
+ text.split('\n').forEach(function(line,i){
+  var t=line.trim();
+  if(!t||t[0]==='#'||t[0]===';')return;
+  var sm=/^\[(\w+)\]$/.exec(t);
+  if(sm){current=sm[1];sections[current]=sections[current]||{};return;}
+  var eq=t.indexOf('=');
+  if(eq<0){issues.push('line '+(i+1)+': not key=value: '+t);return;}
+  if(!current){issues.push('line '+(i+1)+': key outside any section');return;}
+  sections[current][t.slice(0,eq).trim()]=t.slice(eq+1).trim();});
+ if(!sections.Unit)issues.push('missing [Unit] section');
+ if(sections.Unit&&!sections.Unit.Description)
+  issues.push('[Unit] has no Description');
+ if(!sections.Service)issues.push('missing [Service] section');
+ else{
+  if(!sections.Service.ExecStart)issues.push('[Service] has no ExecStart');
+  else if(sections.Service.ExecStart[0]!=='/'&&
+    sections.Service.ExecStart.indexOf('=')<0)
+   issues.push('ExecStart should be an absolute path: '+
+    sections.Service.ExecStart);
+  var type=sections.Service.Type||'simple';
+  if(['simple','exec','forking','oneshot','dbus','notify','idle']
+     .indexOf(type)<0)issues.push('unknown Type='+type);
+  if(type==='oneshot'&&sections.Service.Restart&&
+     sections.Service.Restart!=='no')
+   issues.push('Type=oneshot cannot have Restart other than no');
+  if(type==='forking'&&!sections.Service.PIDFile)
+   issues.push('Type=forking usually needs PIDFile=');
+  if(!sections.Service.User)
+   issues.push('no User= — service runs as root (consider a dedicated user)');}
+ if(!sections.Install)
+  issues.push('no [Install] — systemctl enable will do nothing');
+ return {sections:sections,issues:issues};}
+function parseSyslog(text){
+ var entries=[];
+ text.split('\n').forEach(function(line){
+  var m=/^(\w{3})\s+(\d+)\s+(\d{2}):(\d{2}):(\d{2})\s+(\S+)\s+([^:\[]+)(?:\[(\d+)\])?:\s*(.*)$/.exec(line);
+  if(m)entries.push({month:m[1],day:+m[2],hour:+m[3],host:m[6],
+   prog:m[7].trim(),pid:m[8]||'',msg:m[9],raw:line});});
+ return entries;}
+function parseApache(text){
+ var entries=[];
+ text.split('\n').forEach(function(line){
+  var m=/^(\S+)\s+\S+\s+(\S+)\s+\[([^\]]+)\]\s+"(\w+)\s+([^"]*?)\s+HTTP\/[\d.]+"\s+(\d{3})\s+(\d+|-)/.exec(line);
+  if(m){var hm=/:(\d{2}):\d{2}:\d{2}/.exec(m[3]);
+   entries.push({ip:m[1],user:m[2],when:m[3],method:m[4],path:m[5],
+    status:+m[6],bytes:m[7]==='-'?0:+m[7],
+    hour:hm?+hm[1]:0,raw:line});}});
+ return entries;}
+function topCounts(items,key,n){
+ var counts={};
+ items.forEach(function(it){var k=typeof key==='function'?key(it):it[key];
+  counts[k]=(counts[k]||0)+1;});
+ return Object.keys(counts).map(function(k){return [k,counts[k]];})
+  .sort(function(a,b){return b[1]-a[1];}).slice(0,n||10);}
+function analyseLog(text){
+ var apache=parseApache(text),syslog=parseSyslog(text);
+ var hours=new Array(24).fill(0);
+ var out={kind:apache.length>=syslog.length?'apache':'syslog',
+  apache:apache,syslog:syslog,hours:hours};
+ if(out.kind==='apache'){
+  apache.forEach(function(e){hours[e.hour]++;});
+  out.topIps=topCounts(apache,'ip',8);
+  out.topPaths=topCounts(apache,'path',8);
+  out.statuses=topCounts(apache,function(e){
+   return Math.floor(e.status/100)+'xx';},6);
+  out.errors=apache.filter(function(e){return e.status>=400;}).length;
+  out.bytes=apache.reduce(function(s,e){return s+e.bytes;},0);
+ }else{
+  syslog.forEach(function(e){hours[e.hour]++;});
+  out.topProgs=topCounts(syslog,'prog',8);
+  out.failures=syslog.filter(function(e){
+   return /fail|error|denied|invalid|refused/i.test(e.msg);});
+ }
+ return out;}
+function parseDpkg(text){
+ var pkgs={},current=null,lastKey=null;
+ text.split('\n').forEach(function(line){
+  if(!line.trim()){current=null;lastKey=null;return;}
+  if(line[0]===' '||line[0]==='\t'){
+   if(current&&lastKey)current[lastKey]+='\n'+line.slice(1);
+   return;}
+  var m=/^([A-Za-z-]+):\s?(.*)$/.exec(line);
+  if(!m)return;
+  if(m[1]==='Package'){current={name:m[2]};pkgs[m[2]]=current;}
+  if(current){current[m[1]]=m[2];lastKey=m[1];}});
+ Object.keys(pkgs).forEach(function(name){
+  var p=pkgs[name];
+  p.deps=(p.Depends||'').split(',').map(function(d){
+   return d.trim().split(/[\s(|]/)[0];}).filter(Boolean);
+  p.sizeKB=parseInt(p['Installed-Size'])||0;});
+ return pkgs;}
+function reverseDeps(pkgs,name){
+ return Object.keys(pkgs).filter(function(n){
+  return pkgs[n].deps.indexOf(name)>=0;});}
+function parseIni(text){
+ var out={},section='',issues=[];
+ text.split('\n').forEach(function(line,i){
+  var t=line.trim();
+  if(!t||t[0]==='#'||t[0]===';')return;
+  var sm=/^\[(.+)\]$/.exec(t);
+  if(sm){section=sm[1].trim();out[section]=out[section]||{};return;}
+  var eq=t.indexOf('=');
+  if(eq<0){issues.push('line '+(i+1)+': no "=" in "'+t+'"');return;}
+  var key=t.slice(0,eq).trim(),val=t.slice(eq+1).trim();
+  if(!section){out[key]=val;return;}
+  if(out[section][key]!==undefined)
+   issues.push('line '+(i+1)+': duplicate key '+section+'.'+key);
+  out[section][key]=val;});
+ return {data:out,issues:issues};}
+function validateFstab(text){
+ var entries=[],issues=[],mounts={};
+ text.split('\n').forEach(function(line,i){
+  var t=line.trim();
+  if(!t||t[0]==='#')return;
+  var f=t.split(/\s+/);
+  if(f.length!==6){issues.push('line '+(i+1)+': expected 6 fields, got '+f.length);return;}
+  var e={device:f[0],mount:f[1],type:f[2],options:f[3].split(','),
+   dump:+f[4],pass:+f[5]};
+  entries.push(e);
+  if(mounts[e.mount]&&e.type!=='swap')
+   issues.push('line '+(i+1)+': duplicate mount point '+e.mount);
+  mounts[e.mount]=true;
+  if(e.mount==='/'&&e.pass!==1)
+   issues.push('root filesystem should have pass=1 (fsck first)');
+  if(e.mount!=='/'&&e.pass===1)
+   issues.push(e.mount+': pass=1 is only for root');
+  if(/^\/dev\/sd/.test(e.device))
+   issues.push(e.device+': device names can change between boots — prefer UUID= (blkid)');
+  if(e.type!=='swap'&&e.mount[0]!=='/')
+   issues.push(e.mount+': mount point should be an absolute path');
+  if(e.options.indexOf('defaults')>=0&&e.options.length>1&&
+     e.options.some(function(o){return ['ro','noexec','nosuid'].indexOf(o)>=0;}))
+   issues.push(e.mount+': "defaults" alongside restrictive options is confusing — list options explicitly');});
+ if(!mounts['/'])issues.push('no root (/) filesystem entry');
+ return {entries:entries,issues:issues};}
+function validateHosts(text){
+ var entries=[],issues=[];
+ text.split('\n').forEach(function(line,i){
+  var t=line.split('#')[0].trim();
+  if(!t)return;
+  var f=t.split(/\s+/);
+  var ip=f[0],names=f.slice(1);
+  var v4=/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  var valid=v4?v4.slice(1).every(function(o){return +o<=255;}):
+   /^[0-9a-fA-F:]+$/.test(ip)&&ip.indexOf(':')>=0;
+  if(!valid)issues.push('line '+(i+1)+': "'+ip+'" is not a valid IP address');
+  if(!names.length)issues.push('line '+(i+1)+': no hostname for '+ip);
+  names.forEach(function(n){
+   if(!/^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$/.test(n))
+    issues.push('line '+(i+1)+': suspicious hostname "'+n+'"');});
+  entries.push({ip:ip,names:names});});
+ if(!entries.some(function(e){return e.names.indexOf('localhost')>=0;}))
+  issues.push('no localhost entry — some software will misbehave');
+ return {entries:entries,issues:issues};}
+function diffLines(a,b){
+ var A=a.split('\n'),B=b.split('\n');
+ var m=A.length,n=B.length;
+ var dp=[];
+ for(var i=0;i<=m;i++){dp.push(new Array(n+1).fill(0));}
+ for(var i2=m-1;i2>=0;i2--)for(var j=n-1;j>=0;j--)
+  dp[i2][j]=A[i2]===B[j]?dp[i2+1][j+1]+1:
+   Math.max(dp[i2+1][j],dp[i2][j+1]);
+ var out=[],x=0,y=0;
+ while(x<m&&y<n){
+  if(A[x]===B[y]){out.push({type:' ',text:A[x]});x++;y++;}
+  else if(dp[x+1][y]>=dp[x][y+1]){out.push({type:'-',text:A[x]});x++;}
+  else{out.push({type:'+',text:B[y]});y++;}}
+ while(x<m)out.push({type:'-',text:A[x++]});
+ while(y<n)out.push({type:'+',text:B[y++]});
+ return out;}
+function planPartitions(diskGB,table,uefi,ramGB,layout){
+ var parts=[],used=0;
+ function add(name,sizeGB,fs,mount){
+  parts.push({name:name,sizeGB:Math.round(sizeGB*10)/10,fs:fs,mount:mount,
+   startGB:Math.round(used*10)/10});
+  used+=sizeGB;}
+ if(uefi)add('EFI System',0.512,'FAT32','/boot/efi');
+ else add('BIOS boot / /boot',1,'ext4','/boot');
+ var swapGB=Math.min(ramGB,32);
+ if(layout==='simple'){
+  add('root',diskGB-used-swapGB,'ext4','/');
+ }else if(layout==='home'){
+  var rootGB=Math.max(40,Math.min(100,diskGB*0.25));
+  add('root',rootGB,'ext4','/');
+  add('home',diskGB-used-swapGB,'ext4','/home');
+ }else{
+  add('root',Math.max(30,diskGB*0.15),'ext4','/');
+  add('var',Math.max(20,diskGB*0.2),'ext4','/var');
+  add('srv',diskGB-used-swapGB,'xfs','/srv');
+ }
+ add('swap',swapGB,'swap','—');
+ var warnings=[];
+ if(table==='MBR'&&diskGB>2048)
+  warnings.push('MBR cannot address beyond 2TB — use GPT.');
+ if(table==='MBR'&&parts.length>4)
+  warnings.push('MBR allows 4 primary partitions; one must be extended.');
+ if(!uefi&&table==='GPT')
+  warnings.push('GPT + BIOS needs the 1MB BIOS boot partition for GRUB core.img.');
+ return {parts:parts,warnings:warnings,totalGB:Math.round(used*10)/10};}
+function raidCalc(level,disks,eachGB){
+ var usable,fault,note='';
+ switch(String(level)){
+  case '0':usable=disks*eachGB;fault=0;
+   note='Striping only: any disk failure loses everything.';break;
+  case '1':usable=eachGB;fault=disks-1;
+   note='Mirroring: usable is one disk, however many you add.';break;
+  case '5':
+   if(disks<3)return {error:'RAID 5 needs at least 3 disks'};
+   usable=(disks-1)*eachGB;fault=1;
+   note='Single parity. Rebuild of a large disk is slow and risky.';break;
+  case '6':
+   if(disks<4)return {error:'RAID 6 needs at least 4 disks'};
+   usable=(disks-2)*eachGB;fault=2;
+   note='Double parity: survives a failure during rebuild.';break;
+  case '10':
+   if(disks<4||disks%2)return {error:'RAID 10 needs an even number, at least 4'};
+   usable=disks/2*eachGB;fault=1;
+   note='Mirrors striped: fast rebuilds, half the capacity.';break;
+  default:return {error:'unknown level'};}
+ return {usableGB:usable,rawGB:disks*eachGB,
+  efficiency:Math.round(usable/(disks*eachGB)*100),
+  faultTolerance:fault,note:note};}
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
+ .replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+
+/* ---------- UI ---------- */
+if(typeof document!=='undefined'){
+var $=function(id){return document.getElementById(id);};
+var TABS=[['users','Users & perms'],['services','Services & boot'],
+ ['logs','Logs'],['packages','Packages'],['config','Config'],
+ ['disks','Disks & RAID'],['about','Coverage']];
+TABS.forEach(function(t,i){var b=document.createElement('button');
+ b.textContent=t[1];if(i===0)b.className='on';
+ b.onclick=function(){document.querySelectorAll('nav button').forEach(
+  function(x){x.className='';});b.className='on';
+  document.querySelectorAll('section').forEach(function(s){
+   s.className=s.id==='tab-'+t[0]?'on':'';});};
+ $('tabs').appendChild(b);});
+document.querySelector('section').className='on';
+function download(name,data){var blob=new Blob([data],{type:'text/plain'});
+ var a=document.createElement('a');a.href=URL.createObjectURL(blob);
+ a.download=name;a.click();
+ setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+
+/* chmod grid */
+var chmodBits=[0o400,0o200,0o100,0o040,0o020,0o010,0o004,0o002,0o001,
+ 0o4000,0o2000,0o1000];
+var chmodLabels=['owner r','owner w','owner x','group r','group w','group x',
+ 'other r','other w','other x','setuid','setgid','sticky'];
+var chmodState=0o755;
+function renderChmod(){
+ var grid=$('chmodgrid');grid.innerHTML='';
+ chmodBits.forEach(function(bit,i){
+  var lab=document.createElement('label');
+  lab.style.marginRight='10px';
+  var cb=document.createElement('input');cb.type='checkbox';
+  cb.checked=!!(chmodState&bit);
+  cb.onchange=function(){chmodState^=bit;syncChmod();};
+  lab.appendChild(cb);
+  lab.appendChild(document.createTextNode(' '+chmodLabels[i]));
+  grid.appendChild(lab);
+  if(i%3===2)grid.appendChild(document.createElement('br'));});}
+function syncChmod(){
+ var oct=chmodState.toString(8).padStart(3,'0');
+ $('chmodoct').value=oct;
+ $('chmodsym').value=modeToSymbolic(oct);
+ showChmod();renderChmod();}
+function showChmod(){
+ var oct=$('chmodoct').value.trim();
+ var sym=modeToSymbolic(oct);
+ if(!sym){$('chmodout').textContent='Bad octal mode.';return;}
+ $('chmodout').textContent=oct+'  =  '+sym+'\n'+
+  describeMode(oct).join('\n')+'\n'+
+  'With umask '+$('umask').value+': new files get '+
+  umaskResult($('umask').value,false)+' ('+
+  modeToSymbolic(umaskResult($('umask').value,false))+'), directories '+
+  umaskResult($('umask').value,true)+' ('+
+  modeToSymbolic(umaskResult($('umask').value,true))+').';}
+$('chmodgo').onclick=function(){
+ var oct=$('chmodoct').value.trim();
+ if($('chmodsym').value.trim()!==modeToSymbolic(oct)){
+  var fromSym=symbolicToMode($('chmodsym').value.trim());
+  if(fromSym)oct=fromSym;}
+ chmodState=parseInt(oct,8);
+ $('chmodoct').value=oct;syncChmod();};
+syncChmod();
+$('uago').onclick=function(){
+ var name=$('uaname').value.trim()||'user';
+ var lines=[];
+ if($('uasystem').checked)
+  lines.push('sudo useradd --system --no-create-home --shell '+
+   $('uashell').value+' '+name);
+ else{
+  var cmd='sudo useradd -m -s '+$('uashell').value;
+  if($('uauid').value)cmd+=' -u '+$('uauid').value;
+  if($('uahome').value)cmd+=' -d '+$('uahome').value;
+  if($('uagroups').value)cmd+=' -G '+$('uagroups').value;
+  cmd+=' '+name;
+  lines.push(cmd,'sudo passwd '+name+'   # set password interactively',
+   'id '+name+'   # verify');}
+ $('uaout').textContent=lines.join('\n')+
+  '\n# Debian alternative: sudo adduser '+name+
+  '  (interactive, creates home + groups from /etc/adduser.conf)';};
+$('passwdsample').onclick=function(){
+ $('passwdin').value=
+ 'root:x:0:0:root:/root:/bin/bash\n'+
+ 'daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n'+
+ 'www-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\n'+
+ 'jeff:x:1000:1000:Jeff:/home/jeff:/bin/bash\n'+
+ 'penny:x:1001:1001:Penny:/home/penny:/bin/bash\n'+
+ 'backup:x:1002:1002:Backup:/home/backup:/bin/bash\n'+
+ '---\n'+
+ 'sudo:x:27:jeff\nusers:x:100:jeff,penny\ndocker:x:999:jeff';};
+$('passwdgo').onclick=function(){
+ var parts=$('passwdin').value.split(/\n---\n/);
+ var r=parsePasswd(parts[0]);
+ var lines=[r.users.length+' accounts: '+r.humans.length+' human-range, '+
+  r.system.length+' system.','Humans: '+
+  r.humans.map(function(u){return u.name+'('+u.uid+')';}).join(', ')];
+ if(parts[1]){var groups=parseGroup(parts[1]);
+  lines.push('Groups: '+groups.map(function(g){
+   return g.name+'('+g.gid+')'+(g.members.length?
+    '=['+g.members.join(',')+']':'');}).join('  '));
+  var sudo=groups.filter(function(g){return g.name==='sudo';})[0];
+  if(sudo)lines.push('sudo members: '+(sudo.members.join(', ')||'(none)'));}
+ lines.push('',r.issues.length?'Issues:\n'+r.issues.map(function(i){
+  return '  • '+i;}).join('\n'):'No issues spotted.');
+ $('passwdout').textContent=lines.join('\n');};
+$('aclgo').onclick=function(){
+ $('aclout').textContent=
+  'sudo setfacl '+($('acldefault').checked?'-d ':'')+'-m '+
+  $('aclwho').value+':'+$('aclperm').value+' '+$('aclpath').value+'\n'+
+  'getfacl '+$('aclpath').value+'   # inspect\n'+
+  'sudo setfacl -x '+$('aclwho').value+' '+$('aclpath').value+'   # remove';};
+
+/* services */
+function genUnit(){
+ return buildUnit({name:$('unitname').value||'myservice',
+  desc:$('unitdesc').value,exec:$('unitexec').value,
+  user:$('unituser').value,type:$('unittype').value,
+  restart:$('unitrestart').value,after:$('unitafter').value,
+  workdir:$('unitwd').value,harden:$('unitharden').checked,
+  timer:$('unittimer').checked,calendar:$('unitcal').value});}
+$('unitgo').onclick=function(){
+ $('unitout').value=genUnit()+
+  '\n# Install:\n# sudo cp '+$('unitname').value+
+  '.service /etc/systemd/system/\n# sudo systemctl daemon-reload\n'+
+  '# sudo systemctl enable --now '+$('unitname').value+
+  ($('unittimer').checked?'.timer':'')+
+  '\n# journalctl -u '+$('unitname').value+' -f';};
+$('unitgo').onclick();
+$('unitdl').onclick=function(){
+ download(($('unitname').value||'myservice')+'.service',genUnit());};
+$('unitvalgo').onclick=function(){
+ var r=validateUnit($('unitvalin').value);
+ $('unitvalout').textContent=r.issues.length?
+  r.issues.map(function(i){return '• '+i;}).join('\n'):
+  'Looks structurally sound. (systemd-analyze verify is the real check.)';};
+$('grubgo').onclick=function(){
+ var cmd=[];
+ if($('grubquiet').checked)cmd.push('quiet');
+ if($('grubsplash').checked)cmd.push('splash');
+ if($('grubextra').value)cmd.push($('grubextra').value);
+ $('grubout').value=
+  '# /etc/default/grub — then run: sudo update-grub\n'+
+  'GRUB_DEFAULT='+$('grubdefault').value+'\n'+
+  'GRUB_TIMEOUT='+$('grubtimeout').value+'\n'+
+  'GRUB_DISTRIBUTOR="Debian"\n'+
+  'GRUB_CMDLINE_LINUX_DEFAULT="'+cmd.join(' ')+'"\n'+
+  'GRUB_CMDLINE_LINUX=""\n'+
+  ($('grubextra').value.indexOf('mitigations=off')>=0?
+   '# WARNING: mitigations=off trades CPU security fixes for speed.\n':'')+
+  '# This page cannot install GRUB or touch EFI variables.';};
+$('grubgo').onclick();
+
+/* logs */
+$('logsample').onclick=function(){
+ var lines=[];
+ var ips=['192.168.1.20','203.0.113.7','198.51.100.3','192.168.1.20'];
+ var paths=['/','/index.html','/wp-login.php','/style.css','/missing'];
+ for(var i=0;i<60;i++){
+  var ip=ips[i%ips.length],path=paths[i%paths.length];
+  var status=path==='/missing'?404:(path==='/wp-login.php'?403:200);
+  lines.push(ip+' - - [24/Dec/2026:'+String(6+(i%14)).padStart(2,'0')+
+   ':0'+(i%10)+':00 +0000] "GET '+path+' HTTP/1.1" '+status+' '+
+   (400+i*37));}
+ $('login').value=lines.join('\n');};
+$('loggo').onclick=function(){
+ var r=analyseLog($('login').value);
+ var lines=[];
+ if(r.kind==='apache'){
+  lines.push(r.apache.length+' access-log entries, '+
+   (r.bytes/1024).toFixed(1)+' KB served, '+r.errors+' errors (4xx/5xx).');
+  lines.push('Status classes: '+r.statuses.map(function(s){
+   return s[0]+'='+s[1];}).join('  '));
+  lines.push('Top IPs:\n'+r.topIps.map(function(s){
+   return '  '+s[1]+'\t'+s[0];}).join('\n'));
+  lines.push('Top paths:\n'+r.topPaths.map(function(s){
+   return '  '+s[1]+'\t'+s[0];}).join('\n'));
+ }else{
+  lines.push(r.syslog.length+' syslog entries.');
+  lines.push('Top programs:\n'+r.topProgs.map(function(s){
+   return '  '+s[1]+'\t'+s[0];}).join('\n'));
+  lines.push(r.failures.length+' failure-ish lines:');
+  r.failures.slice(0,12).forEach(function(e){
+   lines.push('  '+e.prog+': '+e.msg);});
+ }
+ $('logout').textContent=lines.join('\n');
+ var cv=$('logcv'),ctx=cv.getContext('2d');
+ ctx.fillStyle='#0d1116';ctx.fillRect(0,0,cv.width,cv.height);
+ var max=Math.max.apply(null,r.hours.concat([1]));
+ var bw=cv.width/24;
+ ctx.fillStyle='#2e7d5b';
+ r.hours.forEach(function(h,i){
+  var bh=(cv.height-30)*h/max;
+  ctx.fillRect(i*bw+3,cv.height-20-bh,bw-6,bh);});
+ ctx.fillStyle='#8fa3b3';ctx.font='11px monospace';
+ for(var i2=0;i2<24;i2+=3)ctx.fillText(i2+':00',i2*bw+3,cv.height-5);
+ ctx.fillText('entries per hour',8,14);};
+$('logfiltergo').onclick=function(){
+ var q=$('logfilter').value.toLowerCase();
+ var hits=$('login').value.split('\n').filter(function(l){
+  return l.toLowerCase().indexOf(q)>=0;});
+ $('logout').textContent=hits.length+' matching lines:\n'+
+  hits.slice(0,80).join('\n');};
+
+/* packages */
+var dpkgPkgs={};
+$('dpkgsample').onclick=function(){
+ $('dpkgin').value=
+ 'Package: bash\nVersion: 5.2.15-2\nInstalled-Size: 7168\n'+
+ 'Depends: libc6 (>= 2.36), libtinfo6\nDescription: GNU Bourne Again SHell\n\n'+
+ 'Package: libc6\nVersion: 2.36-9\nInstalled-Size: 13568\n'+
+ 'Depends: libgcc-s1\nDescription: GNU C Library\n\n'+
+ 'Package: libtinfo6\nVersion: 6.4-4\nInstalled-Size: 380\n'+
+ 'Depends: libc6\nDescription: shared low-level terminfo library\n\n'+
+ 'Package: libgcc-s1\nVersion: 12.2.0\nInstalled-Size: 140\n'+
+ 'Depends: libc6, gcc-12-base\nDescription: GCC support library\n\n'+
+ 'Package: gcc-12-base\nVersion: 12.2.0\nInstalled-Size: 40\n'+
+ 'Description: GCC base package\n\n'+
+ 'Package: htop\nVersion: 3.2.2\nInstalled-Size: 420\n'+
+ 'Depends: libc6, libncursesw6, libtinfo6\nDescription: interactive process viewer\n';};
+$('dpkggo').onclick=function(){
+ dpkgPkgs=parseDpkg($('dpkgin').value);
+ var names=Object.keys(dpkgPkgs);
+ var totalKB=names.reduce(function(s,n){return s+dpkgPkgs[n].sizeKB;},0);
+ var biggest=names.slice().sort(function(a,b){
+  return dpkgPkgs[b].sizeKB-dpkgPkgs[a].sizeKB;}).slice(0,8);
+ $('dpkgout').textContent=names.length+' packages, '+
+  (totalKB/1024).toFixed(1)+' MB installed (sum of Installed-Size).\n'+
+  'Biggest:\n'+biggest.map(function(n){
+   return '  '+(dpkgPkgs[n].sizeKB/1024).toFixed(1)+' MB\t'+n+' '+
+    (dpkgPkgs[n].Version||'');}).join('\n')+
+  '\n\nInspect one below for its dependency edges.';};
+$('dpkginspect').onclick=function(){
+ if(!Object.keys(dpkgPkgs).length)$('dpkggo').onclick();
+ var name=$('dpkgname').value.trim();
+ var p=dpkgPkgs[name];
+ if(!p){$('dpkgout').textContent='Package "'+name+
+  '" not in the pasted data. Known: '+
+  Object.keys(dpkgPkgs).join(', ');return;}
+ var missing=p.deps.filter(function(d){return !dpkgPkgs[d];});
+ $('dpkgout').textContent=name+' '+(p.Version||'')+' — '+
+  (p.Description||'').split('\n')[0]+'\n'+
+  'Depends on: '+(p.deps.join(', ')||'(nothing)')+'\n'+
+  'Required by: '+(reverseDeps(dpkgPkgs,name).join(', ')||'(nothing in this data)')+'\n'+
+  (missing.length?'Not in pasted data (may still be installed): '+
+   missing.join(', ')+'\n':'')+
+  'On the real machine: apt-cache depends '+name+
+  ' ; apt-cache rdepends '+name;};
+$('aptgo').onclick=function(){
+ var suite=$('aptsuite').value;
+ var comps='main'+($('aptcontrib').checked?' contrib':'')+
+  ($('aptnonfree').checked?' non-free non-free-firmware':'');
+ var lines=['# /etc/apt/sources.list — Debian '+suite,
+  'deb http://deb.debian.org/debian '+suite+' '+comps,
+  'deb http://deb.debian.org/debian '+suite+'-updates '+comps];
+ if($('aptsec').checked)
+  lines.push('deb http://security.debian.org/debian-security '+
+   suite+'-security '+comps);
+ if($('aptbackports').checked)
+  lines.push('deb http://deb.debian.org/debian '+suite+'-backports '+comps);
+ lines.push('# then: sudo apt update');
+ $('aptout').value=lines.join('\n');};
+$('aptgo').onclick();
+
+/* config */
+$('inigo').onclick=function(){
+ var r=parseIni($('iniin').value);
+ $('iniout').textContent=JSON.stringify(r.data,null,2)+
+  (r.issues.length?'\nIssues:\n'+r.issues.join('\n'):'');};
+$('inival').onclick=function(){
+ var r=parseIni($('iniin').value);
+ $('iniout').textContent=r.issues.length?r.issues.join('\n'):
+  'Valid INI: '+Object.keys(r.data).length+' top-level keys/sections.';};
+$('fstabgo').onclick=function(){
+ var r=validateFstab($('fstabin').value);
+ $('fstabout').textContent=r.entries.map(function(e){
+  return e.mount+'  ← '+e.device+' ('+e.type+', '+
+   e.options.join(',')+', pass '+e.pass+')';}).join('\n')+'\n\n'+
+  (r.issues.length?'Issues:\n'+r.issues.map(function(i){
+   return '  • '+i;}).join('\n'):'No issues spotted.')+
+  '\nTest before rebooting: sudo mount -a';};
+$('hostsgo').onclick=function(){
+ var r=validateHosts($('hostsin').value);
+ $('hostsout').textContent=r.entries.map(function(e){
+  return e.ip+'  '+e.names.join(' ');}).join('\n')+'\n\n'+
+  (r.issues.length?r.issues.map(function(i){return '• '+i;}).join('\n'):
+   'No issues spotted.');};
+$('diffgo').onclick=function(){
+ var d=diffLines($('diffa').value,$('diffb').value);
+ $('diffout').textContent=d.map(function(l){
+  return l.type+' '+l.text;}).join('\n')+'\n\n'+
+  d.filter(function(l){return l.type==='+';}).length+' added, '+
+  d.filter(function(l){return l.type==='-';}).length+' removed.';};
+$('ansgo').onclick=function(){
+ var pkgs=$('anspkgs').value.split(',').map(function(s){return s.trim();})
+  .filter(Boolean);
+ $('ansout').value=
+  '---\n- name: Configure '+$('anshosts').value+'\n'+
+  '  hosts: '+$('anshosts').value+'\n  become: true\n  tasks:\n'+
+  '    - name: Install packages\n      ansible.builtin.apt:\n'+
+  '        name:\n'+pkgs.map(function(p){return '          - '+p;}).join('\n')+
+  '\n        state: present\n        update_cache: true\n'+
+  '    - name: Ensure service running\n      ansible.builtin.service:\n'+
+  '        name: '+$('anssvc').value+'\n        state: started\n'+
+  '        enabled: true\n'+
+  '# Run: ansible-playbook -i inventory.ini playbook.yml --check --diff';};
+
+/* disks */
+$('diskgo').onclick=function(){
+ var r=planPartitions(parseFloat($('diskgb').value)||500,
+  $('disktable').value,$('diskuefi').checked,
+  parseFloat($('diskram').value)||16,$('disklayout').value);
+ $('diskout').textContent=
+  'Table: '+$('disktable').value+($('diskuefi').checked?', UEFI':', BIOS')+
+  ' — total planned '+r.totalGB+' GB\n'+
+  r.parts.map(function(p,i){
+   return (i+1)+'. '+p.name.padEnd(18)+String(p.sizeGB).padStart(8)+
+    ' GB  '+p.fs.padEnd(6)+' '+p.mount+'  (starts ~'+p.startGB+' GB)';
+  }).join('\n')+
+  (r.warnings.length?'\n\nWarnings:\n'+r.warnings.map(function(w){
+   return '  • '+w;}).join('\n'):'')+
+  '\n\nAlignment: start partitions on 1MiB boundaries (modern tools do).'+
+  '\nThis is a plan only — no disk is touched.';};
+$('diskgo').onclick();
+$('raidgo').onclick=function(){
+ var r=raidCalc($('raidlevel').value,
+  parseInt($('raiddisks').value)||0,parseFloat($('raidgb').value)||0);
+ $('raidout').textContent=r.error?('Error: '+r.error):
+  'RAID '+$('raidlevel').value+': '+r.usableGB.toLocaleString()+
+  ' GB usable of '+r.rawGB.toLocaleString()+' GB raw ('+r.efficiency+
+  '% efficiency).\nSurvives '+r.faultTolerance+' disk failure(s). '+r.note+
+  '\nRAID is not a backup.';};
+$('raidgo').onclick();
+$('swapgo').onclick=function(){
+ var ram=parseFloat($('swapram').value)||16;
+ var advice;
+ if($('swaphb').checked)
+  advice='Hibernation: swap ≥ RAM, so about '+Math.ceil(ram*1.05)+
+   ' GB (image is compressed, but size for the worst case).';
+ else if(ram<=4)advice='Low RAM: 2× RAM = '+(ram*2)+' GB swap.';
+ else if(ram<=16)advice='About '+Math.ceil(ram/2)+'–'+ram+
+  ' GB swap is a sane default; a swap file is fine and resizable.';
+ else advice='Plenty of RAM: 4–8 GB swap as a safety net is enough '+
+  'unless workloads regularly exhaust RAM.';
+ $('swapout').textContent=advice+
+  '\nCheck current use: free -h ; swapon --show';};
+$('swapgo').onclick();
+
+if('serviceWorker' in navigator){
+ navigator.serviceWorker.register('sysadmin-sw.js').catch(function(){});}
+}
+if(typeof module!=='undefined'&&module.exports){
+ module.exports={modeToSymbolic:modeToSymbolic,
+  symbolicToMode:symbolicToMode,describeMode:describeMode,
+  umaskResult:umaskResult,parsePasswd:parsePasswd,parseGroup:parseGroup,
+  buildUnit:buildUnit,validateUnit:validateUnit,parseSyslog:parseSyslog,
+  parseApache:parseApache,analyseLog:analyseLog,parseDpkg:parseDpkg,
+  reverseDeps:reverseDeps,parseIni:parseIni,validateFstab:validateFstab,
+  validateHosts:validateHosts,diffLines:diffLines,
+  planPartitions:planPartitions,raidCalc:raidCalc};}
+</script>
+</body></html>

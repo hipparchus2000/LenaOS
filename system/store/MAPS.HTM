@@ -1,0 +1,687 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Maps</title><link rel="manifest" href="maps.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:90px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all;max-height:420px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+canvas{background:#0d1116;border:1px solid #33404e;max-width:100%}.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}
+</style></head><body><main>
+<h1>Maps</h1>
+<p class="sub">An offline map drawn from your own GPX, KML or GeoJSON — no tile server, no tracking — with route statistics and elevation profile, coordinate conversion including OS grid references, a world clock, weather-data charting from imported files, and sun/tide calculation.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-map"><h2>Offline map — GPX / KML / GeoJSON</h2>
+<p>Load a track or geometry file and it is rendered here (equirectangular projection scaled by cos latitude, graticule, north arrow, scale bar). Drag to pan, wheel to zoom. Waypoints are labelled. This deliberately fetches no map tiles: your data is the map.</p>
+<input type="file" id="mapfile" accept=".gpx,.kml,.geojson,.json,.xml">
+<button class="act" id="mapdemo">Demo track (Aberystwyth coast, synthetic)</button>
+<button class="plain" id="mapfit">Fit to data</button>
+<button class="plain" id="mappng">Download PNG</button><br>
+<canvas id="mapcv" width="880" height="560"></canvas>
+<pre id="mapout">No data loaded.</pre>
+<h3>Route statistics</h3>
+<pre id="routestats">Load a track first.</pre>
+<h3>Elevation profile</h3>
+<canvas id="elevcv" width="880" height="220"></canvas>
+<h3>Export</h3>
+<button class="plain" id="expgeo">Download as GeoJSON</button>
+<button class="plain" id="expgpx">Download as GPX</button>
+</section>
+
+<section id="tab-coords"><h2>Coordinate converters</h2>
+<label>Lat <input id="clat" size="12" value="52.4149"></label>
+<label>Lon <input id="clon" size="12" value="-4.0886"></label>
+<button class="act" id="cgo">Convert lat/lon</button><pre id="cout"></pre>
+<h3>OS grid reference → lat/lon</h3>
+<label>Grid ref <input id="cgrid" size="16" value="SN 584 816"></label>
+<button class="plain" id="cgridgo">Convert grid ref</button><pre id="cgridout"></pre>
+<h3>Distance, bearing, destination</h3>
+<label>Lat2 <input id="clat2" size="12" value="52.6369"></label>
+<label>Lon2 <input id="clon2" size="12" value="-4.0830"></label>
+<button class="plain" id="cdist">Distance &amp; bearing</button><br>
+<label>Bearing ° <input id="cbear" size="8" value="45"></label>
+<label>Distance km <input id="cdistkm" size="8" value="10"></label>
+<button class="plain" id="cdest">Destination point</button>
+<pre id="cdistout"></pre>
+<p class="small">OS conversion uses the transverse-Mercator projection on the Airy ellipsoid with an approximate WGS84 datum shift — good to roughly 10–100 m, not survey grade (OSTN15 would be needed for that). Grid letters exclude I, per OS convention.</p>
+</section>
+
+<section id="tab-clock"><h2>World clock &amp; time</h2>
+<div id="clockout"></div>
+<h3>Convert a time between zones</h3>
+<label>Date/time <input id="tzdt" type="datetime-local"></label>
+<label>From zone <select id="tzfrom"></select></label>
+<label>To zone <select id="tzto"></select></label>
+<button class="act" id="tzgo">Convert</button><pre id="tzout"></pre>
+<h3>Unix time &amp; Julian date</h3>
+<label>Unix seconds <input id="unix" size="16"></label>
+<button class="plain" id="unixgo">Convert</button>
+<button class="plain" id="unixnow">Now</button><pre id="unixout"></pre>
+<p class="small">Time synchronisation itself (chrony/ntpsec) is an operating-system service; a page can only read the clock it is given. If this clock is wrong, the OS clock is wrong.</p>
+</section>
+
+<section id="tab-weather"><h2>Weather data viewer</h2>
+<p>Import weather-station / forecast data as CSV or JSON and chart it. CSV: a header row plus rows; the first column is treated as time/label, numeric columns are plotted (pick one). JSON: an array of objects, or {data:[…]}. Nothing is fetched — bring your own data (e.g. from a te923con-style station export).</p>
+<input type="file" id="wfile" accept=".csv,.json,.txt">
+<button class="act" id="wdemo">Demo data (synthetic week)</button>
+<label>Series <select id="wseries"></select></label>
+<button class="plain" id="wchart">Chart</button><br>
+<canvas id="wcv" width="880" height="360"></canvas>
+<pre id="wout">No data loaded.</pre>
+<h3>Wind &amp; pressure helpers</h3>
+<label>Wind mph <input id="windmph" size="7" value="25"></label>
+<button class="plain" id="windgo">Beaufort / knots / km/h</button>
+<label>Temp °C <input id="dewtemp" size="7" value="15"></label>
+<label>RH % <input id="dewrh" size="7" value="70"></label>
+<button class="plain" id="dewgo">Dew point</button><pre id="whelpout"></pre>
+</section>
+
+<section id="tab-sun"><h2>Sun, moon &amp; tides</h2>
+<label>Date <input id="sdate" type="date"></label>
+<label>Lat <input id="slat" size="10" value="52.4149"></label>
+<label>Lon <input id="slon" size="10" value="-4.0886"></label>
+<button class="act" id="sgo">Sun &amp; moon</button><pre id="sout"></pre>
+<h3>Tide prediction (harmonic constituents)</h3>
+<p class="small">Enter constituents for your port (from published harmonic constants): name, amplitude m, phase °. Height = MSL + Σ A·cos(ωt − g). Defaults below are illustrative only — <b>not</b> for navigation.</p>
+<textarea id="tidein" style="min-height:70px">M2, 1.80, 120
+S2, 0.62, 165
+N2, 0.38, 95
+K1, 0.07, 200
+O1, 0.06, 180</textarea><br>
+<label>Mean sea level m <input id="tidemsl" size="7" value="2.6"></label>
+<button class="act" id="tidego">Predict 48 h</button><br>
+<canvas id="tidecv" width="880" height="300"></canvas>
+<pre id="tideout"></pre>
+</section>
+
+<section id="tab-about"><h2>Coverage — what Maps does and does not do</h2>
+<p>Debian area: Maps, weather, time &amp; environment — 21 families, 7 functions.</p>
+<table>
+<tr><th>Debian function</th><th>In Maps</th></tr>
+<tr><td>Geospatial/GIS tool (11)</td><td>GPX/KML/GeoJSON rendering, route stats, elevation profile, coordinate conversion, GeoJSON/GPX export. No raster analysis, projections library or editing (QGIS, GRASS, GDAL, GMT); no cave surveying (survex/therion).</td></tr>
+<tr><td>Travel/transport planner (4)</td><td>Distance/bearing/destination arithmetic only. No timetables or journey planning (itinerary, ktrip) — that needs live data this offline page does not fetch.</td></tr>
+<tr><td>Mapping/navigation tool (2)</td><td>Offline track map with pan/zoom, scale bar, waypoints. No routable road network, turn-by-turn navigation, marine charts or tile rendering (marble, navit, opencpn, mapserver).</td></tr>
+<tr><td>Personal information manager (1)</td><td>Not covered here (see LenaOS calendar/notes apps).</td></tr>
+<tr><td>Plotting/graphing tool (1)</td><td>Elevation profile, weather series and tide curve charts. General plotting is in the Science app.</td></tr>
+<tr><td>Time synchronisation service (1)</td><td>World clock and timezone conversion using the browser's tz database. A page cannot discipline the system clock (chrony, ntpsec).</td></tr>
+<tr><td>Weather station tool (1)</td><td>Imports and charts station CSV/JSON exports, Beaufort/dew-point helpers. No direct station hardware access (te923con) and no forecast fetching — offline by design; LenaOS weather app covers forecasts.</td></tr>
+</table>
+<p class="small">Also here: OS grid references, Maidenhead-style coordinate arithmetic is in Electronics, sun/moon and harmonic tide prediction.</p>
+</section>
+</main>
+<script>
+'use strict';
+function $(id){return document.getElementById(id);}
+function download(name,data,type){var blob=(data instanceof Blob)?data:new Blob([data],{type:type||'application/octet-stream'});var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+var RAD=Math.PI/180;
+function haversineKm(lat1,lon1,lat2,lon2){var R=6371.0088;
+ var dLat=(lat2-lat1)*RAD,dLon=(lon2-lon1)*RAD;
+ var a=Math.sin(dLat/2)*Math.sin(dLat/2)+
+  Math.cos(lat1*RAD)*Math.cos(lat2*RAD)*Math.sin(dLon/2)*Math.sin(dLon/2);
+ return 2*R*Math.asin(Math.sqrt(a));}
+function bearingDeg(lat1,lon1,lat2,lon2){
+ var y=Math.sin((lon2-lon1)*RAD)*Math.cos(lat2*RAD);
+ var x=Math.cos(lat1*RAD)*Math.sin(lat2*RAD)-
+  Math.sin(lat1*RAD)*Math.cos(lat2*RAD)*Math.cos((lon2-lon1)*RAD);
+ return ((Math.atan2(y,x)/RAD)+360)%360;}
+function destination(lat,lon,bearing,distKm){var d=distKm/6371.0088,br=bearing*RAD;
+ var la1=lat*RAD,lo1=lon*RAD;
+ var la2=Math.asin(Math.sin(la1)*Math.cos(d)+Math.cos(la1)*Math.sin(d)*Math.cos(br));
+ var lo2=lo1+Math.atan2(Math.sin(br)*Math.sin(d)*Math.cos(la1),
+  Math.cos(d)-Math.sin(la1)*Math.sin(la2));
+ return {lat:la2/RAD,lon:((lo2/RAD+540)%360)-180};}
+/* ---- GPX/KML/GeoJSON ---- */
+function parseGPX(text){
+ var tracks=[],waypoints=[];
+ var trkRe=/<trkpt[^>]*lat="([\d.-]+)"[^>]*lon="([\d.-]+)"[^>]*>([\s\S]*?)<\/trkpt>|<trkpt[^>]*lat="([\d.-]+)"[^>]*lon="([\d.-]+)"[^>]*\/>/g;
+ var pts=[],m;
+ while((m=trkRe.exec(text))){var lat=+(m[1]||m[4]),lon=+(m[2]||m[5]);
+  var ele=null,time=null;
+  if(m[3]){var em=/<ele>([\d.-]+)<\/ele>/.exec(m[3]);if(em)ele=+em[1];
+   var tm=/<time>([^<]+)<\/time>/.exec(m[3]);if(tm)time=tm[1];}
+  pts.push({lat:lat,lon:lon,ele:ele,time:time});}
+ if(pts.length)tracks.push({name:'track',pts:pts});
+ var rteRe=/<rtept[^>]*lat="([\d.-]+)"[^>]*lon="([\d.-]+)"/g,route=[];
+ while((m=rteRe.exec(text)))route.push({lat:+m[1],lon:+m[2],ele:null});
+ if(route.length)tracks.push({name:'route',pts:route});
+ var wptRe=/<wpt[^>]*lat="([\d.-]+)"[^>]*lon="([\d.-]+)"[^>]*>([\s\S]*?)<\/wpt>/g;
+ while((m=wptRe.exec(text))){var nm=/<name>([^<]*)<\/name>/.exec(m[3]);
+  waypoints.push({lat:+m[1],lon:+m[2],name:nm?nm[1]:'wpt'});}
+ return {tracks:tracks,waypoints:waypoints};}
+function parseKML(text){
+ var tracks=[],waypoints=[];
+ var coordBlocks=text.match(/<coordinates>([\s\S]*?)<\/coordinates>/g)||[];
+ coordBlocks.forEach(function(block){
+  var inner=block.replace(/<\/?coordinates>/g,'').trim();
+  var pts=inner.split(/\s+/).filter(Boolean).map(function(tok){
+   var p=tok.split(',');return {lon:+p[0],lat:+p[1],ele:p[2]!==undefined?+p[2]:null};})
+   .filter(function(p){return isFinite(p.lat)&&isFinite(p.lon);});
+  if(pts.length>1)tracks.push({name:'kml',pts:pts});
+  else if(pts.length===1)waypoints.push({lat:pts[0].lat,lon:pts[0].lon,name:'point'});});
+ return {tracks:tracks,waypoints:waypoints};}
+function parseGeoJSON(text){
+ var obj=JSON.parse(text),tracks=[],waypoints=[];
+ function handleGeom(g,name){
+  if(!g)return;
+  if(g.type==='LineString')tracks.push({name:name||'line',pts:g.coordinates.map(
+   function(c){return {lon:c[0],lat:c[1],ele:c[2]!==undefined?c[2]:null};})});
+  else if(g.type==='MultiLineString')g.coordinates.forEach(function(line,i){
+   tracks.push({name:(name||'line')+' '+(i+1),pts:line.map(function(c){
+    return {lon:c[0],lat:c[1],ele:c[2]!==undefined?c[2]:null};})});});
+  else if(g.type==='Polygon'&&g.coordinates[0])
+   tracks.push({name:name||'polygon',pts:g.coordinates[0].map(function(c){
+    return {lon:c[0],lat:c[1],ele:null};})});
+  else if(g.type==='Point')waypoints.push({lon:g.coordinates[0],
+   lat:g.coordinates[1],name:name||'point'});
+  else if(g.type==='GeometryCollection')
+   g.geometries.forEach(function(x){handleGeom(x,name);});}
+ if(obj.type==='FeatureCollection')obj.features.forEach(function(f){
+  handleGeom(f.geometry,(f.properties&&f.properties.name)||'feature');});
+ else if(obj.type==='Feature')handleGeom(obj.geometry,
+  (obj.properties&&obj.properties.name)||'feature');
+ else handleGeom(obj,'geometry');
+ return {tracks:tracks,waypoints:waypoints};}
+function parseGeoFile(name,text){
+ if(/\.gpx$/i.test(name)||/<gpx/.test(text.slice(0,500)))return parseGPX(text);
+ if(/\.kml$/i.test(name)||/<kml/.test(text.slice(0,500)))return parseKML(text);
+ return parseGeoJSON(text);}
+function routeStats(pts){
+ if(pts.length<2)return null;
+ var dist=0,gain=0,loss=0,maxEle=-Infinity,minEle=Infinity;
+ for(var i=1;i<pts.length;i++){
+  dist+=haversineKm(pts[i-1].lat,pts[i-1].lon,pts[i].lat,pts[i].lon);
+  if(pts[i].ele!==null&&pts[i].ele!==undefined&&
+     pts[i-1].ele!==null&&pts[i-1].ele!==undefined){
+   var d=pts[i].ele-pts[i-1].ele;
+   if(d>0)gain+=d;else loss-=d;}}
+ pts.forEach(function(p){if(p.ele!==null&&p.ele!==undefined){
+  maxEle=Math.max(maxEle,p.ele);minEle=Math.min(minEle,p.ele);}});
+ var duration=null;
+ var t0=pts[0].time,t1=pts[pts.length-1].time;
+ if(t0&&t1)duration=(new Date(t1)-new Date(t0))/1000;
+ return {points:pts.length,distanceKm:dist,gain:gain,loss:loss,
+  maxEle:isFinite(maxEle)?maxEle:null,minEle:isFinite(minEle)?minEle:null,
+  durationSec:duration,
+  avgSpeedKmh:duration?dist/(duration/3600):null};}
+function toGeoJSON(data){
+ return JSON.stringify({type:'FeatureCollection',features:
+  data.tracks.map(function(t){return {type:'Feature',
+   properties:{name:t.name},geometry:{type:'LineString',
+   coordinates:t.pts.map(function(p){return p.ele!==null&&p.ele!==undefined?
+    [p.lon,p.lat,p.ele]:[p.lon,p.lat];})}};})
+  .concat(data.waypoints.map(function(w){return {type:'Feature',
+   properties:{name:w.name},geometry:{type:'Point',
+   coordinates:[w.lon,w.lat]}};}))},null,1);}
+function toGPX(data){
+ var esc=function(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');};
+ return '<?xml version="1.0" encoding="UTF-8"?>\n<gpx version="1.1" creator="Maps">\n'+
+  data.waypoints.map(function(w){return '<wpt lat="'+w.lat+'" lon="'+w.lon+
+   '"><name>'+esc(w.name)+'</name></wpt>';}).join('\n')+'\n'+
+  data.tracks.map(function(t){return '<trk><name>'+esc(t.name)+'</name><trkseg>\n'+
+   t.pts.map(function(p){return '<trkpt lat="'+p.lat+'" lon="'+p.lon+'">'+
+    (p.ele!==null&&p.ele!==undefined?'<ele>'+p.ele+'</ele>':'')+'</trkpt>';}).join('\n')+
+   '\n</trkseg></trk>';}).join('\n')+'\n</gpx>\n';}
+/* ---- OS grid (approx datum shift) ---- */
+function latLonToOS(lat,lon){
+ /* WGS84 -> OSGB36 approx shift, then transverse Mercator on Airy 1830 */
+ var a=6377563.396,b=6356256.909,F0=0.9996012717;
+ var lat0=49*RAD,lon0=-2*RAD,N0=-100000,E0=400000;
+ /* crude datum shift: OSGB36 lat/lon differ by roughly +0.00015/+0.0004 deg in GB;
+    a Helmert transform would be better; flagged in UI as approximate */
+ var phi=(lat+0.0002)*RAD,lam=(lon+0.0005)*RAD;
+ var e2=1-(b*b)/(a*a),n=(a-b)/(a+b);
+ var sinPhi=Math.sin(phi),cosPhi=Math.cos(phi),tanPhi=Math.tan(phi);
+ var nu=a*F0/Math.sqrt(1-e2*sinPhi*sinPhi);
+ var rho=a*F0*(1-e2)/Math.pow(1-e2*sinPhi*sinPhi,1.5);
+ var eta2=nu/rho-1;
+ var M=b*F0*((1+n+1.25*n*n+1.25*n*n*n)*(phi-lat0)
+  -(3*n+3*n*n+2.625*n*n*n)*Math.sin(phi-lat0)*Math.cos(phi+lat0)
+  +(1.875*n*n+1.875*n*n*n)*Math.sin(2*(phi-lat0))*Math.cos(2*(phi+lat0))
+  -(35/24*n*n*n)*Math.sin(3*(phi-lat0))*Math.cos(3*(phi+lat0)));
+ var dLam=lam-lon0;
+ var I=M+N0;
+ var II=nu/2*sinPhi*cosPhi;
+ var III=nu/24*sinPhi*Math.pow(cosPhi,3)*(5-tanPhi*tanPhi+9*eta2);
+ var IIIA=nu/720*sinPhi*Math.pow(cosPhi,5)*(61-58*tanPhi*tanPhi+Math.pow(tanPhi,4));
+ var IV=nu*cosPhi;
+ var V=nu/6*Math.pow(cosPhi,3)*(nu/rho-tanPhi*tanPhi);
+ var VI=nu/120*Math.pow(cosPhi,5)*(5-18*tanPhi*tanPhi+Math.pow(tanPhi,4)+14*eta2-58*tanPhi*tanPhi*eta2);
+ var north=I+II*dLam*dLam+III*Math.pow(dLam,4)+IIIA*Math.pow(dLam,6);
+ var east=E0+IV*dLam+V*Math.pow(dLam,3)+VI*Math.pow(dLam,5);
+ return {easting:east,northing:north,ref:osRef(east,north)};}
+function osRef(east,north){
+ var letters='ABCDEFGHJKLMNOPQRSTUVWXYZ';
+ var e100=Math.floor(east/100000),n100=Math.floor(north/100000);
+ if(e100<0||e100>6||n100<0||n100>12)return null;
+ var l1=letters[(19-n100)-(19-n100)%5+Math.floor((e100+10)/5)];
+ var l2=letters[((19-n100)*5%25)+(e100%5)];
+ var e=Math.floor(east%100000),n=Math.floor(north%100000);
+ return l1+l2+' '+String(Math.floor(e/100)).padStart(3,'0')+' '+
+  String(Math.floor(n/100)).padStart(3,'0');}
+function osRefToEN(ref){
+ var m=/^([A-Za-z]{2})\s*(\d*)\s*(\d*)$/.exec(String(ref).trim());
+ if(!m)return null;
+ var letters='ABCDEFGHJKLMNOPQRSTUVWXYZ';
+ var l1=letters.indexOf(m[1][0].toUpperCase()),
+     l2=letters.indexOf(m[1][1].toUpperCase());
+ if(l1<0||l2<0)return null;
+ var e100=((l1-2)%5)*5+(l2%5);
+ var n100=19-Math.floor(l1/5)*5-Math.floor(l2/5);
+ var digits=m[2].length;
+ var e=e100*100000+(digits?parseInt(m[2],10)*Math.pow(10,5-digits):0);
+ var n=n100*100000+(m[3]?parseInt(m[3],10)*Math.pow(10,5-m[3].length):0);
+ return {easting:e,northing:n};}
+function osToLatLon(east,north){
+ var a=6377563.396,b=6356256.909,F0=0.9996012717;
+ var lat0=49*RAD,lon0=-2*RAD,N0=-100000,E0=400000;
+ var e2=1-(b*b)/(a*a),n=(a-b)/(a+b);
+ var phiPrime=(north-N0)/(a*F0)+lat0,M;
+ do{M=b*F0*((1+n+1.25*n*n+1.25*n*n*n)*(phiPrime-lat0)
+   -(3*n+3*n*n+2.625*n*n*n)*Math.sin(phiPrime-lat0)*Math.cos(phiPrime+lat0)
+   +(1.875*n*n+1.875*n*n*n)*Math.sin(2*(phiPrime-lat0))*Math.cos(2*(phiPrime+lat0))
+   -(35/24*n*n*n)*Math.sin(3*(phiPrime-lat0))*Math.cos(3*(phiPrime+lat0)));
+  phiPrime+=(north-N0-M)/(a*F0);}while(Math.abs(north-N0-M)>1e-5);
+ var sinPhi=Math.sin(phiPrime),cosPhi=Math.cos(phiPrime),tanPhi=Math.tan(phiPrime);
+ var nu=a*F0/Math.sqrt(1-e2*sinPhi*sinPhi);
+ var rho=a*F0*(1-e2)/Math.pow(1-e2*sinPhi*sinPhi,1.5);
+ var eta2=nu/rho-1,secPhi=1/cosPhi;
+ var VII=tanPhi/(2*rho*nu);
+ var VIII=tanPhi/(24*rho*Math.pow(nu,3))*(5+3*tanPhi*tanPhi+eta2-9*tanPhi*tanPhi*eta2);
+ var IX=tanPhi/(720*rho*Math.pow(nu,5))*(61+90*tanPhi*tanPhi+45*Math.pow(tanPhi,4));
+ var X=secPhi/nu;
+ var XI=secPhi/(6*Math.pow(nu,3))*(nu/rho+2*tanPhi*tanPhi);
+ var XII=secPhi/(120*Math.pow(nu,5))*(5+28*tanPhi*tanPhi+24*Math.pow(tanPhi,4));
+ var XIIA=secPhi/(5040*Math.pow(nu,7))*(61+662*tanPhi*tanPhi+1320*Math.pow(tanPhi,4)+720*Math.pow(tanPhi,6));
+ var dE=east-E0;
+ var lat=phiPrime-VII*dE*dE+VIII*Math.pow(dE,4)-IX*Math.pow(dE,6);
+ var lon=lon0+X*dE-XI*Math.pow(dE,3)+XII*Math.pow(dE,5)-XIIA*Math.pow(dE,7);
+ return {lat:lat/RAD-0.0002,lon:lon/RAD-0.0005};}
+function dms(decimal){var sign=decimal<0?'-':'',a=Math.abs(decimal);
+ var d=Math.floor(a),m=Math.floor((a-d)*60),s=((a-d)*60-m)*60;
+ return sign+d+'° '+m+"' "+s.toFixed(1)+'"';}
+function maidenhead(lat,lon){var lo=lon+180,la=lat+90;
+ return String.fromCharCode(65+Math.floor(lo/20))+String.fromCharCode(65+Math.floor(la/10))+
+  Math.floor((lo%20)/2)+Math.floor(la%10)+
+  String.fromCharCode(65+Math.floor((lo%2)*12))+String.fromCharCode(65+Math.floor((la%1)*24));}
+/* ---- weather ---- */
+function parseCSV(text){
+ var lines=text.trim().split(/\r?\n/).filter(function(l){return l.trim();});
+ if(lines.length<2)return {headers:[],rows:[]};
+ var sep=lines[0].indexOf('\t')>=0?'\t':lines[0].indexOf(';')>=0?';':',';
+ var headers=lines[0].split(sep).map(function(h){return h.trim();});
+ var rows=lines.slice(1).map(function(line){
+  var cells=line.split(sep),row={};
+  headers.forEach(function(h,i){var v=cells[i]!==undefined?cells[i].trim():'';
+   var num=parseFloat(v);row[h]=isFinite(num)&&v!==''?num:v;});
+  return row;});
+ return {headers:headers,rows:rows};}
+function beaufort(mph){
+ var scale=[[1,'Calm'],[3,'Light air'],[7,'Light breeze'],[12,'Gentle breeze'],
+  [18,'Moderate breeze'],[24,'Fresh breeze'],[31,'Strong breeze'],[38,'Near gale'],
+  [46,'Gale'],[54,'Strong gale'],[63,'Storm'],[72,'Violent storm'],[Infinity,'Hurricane']];
+ for(var i=0;i<scale.length;i++)if(mph<scale[i][0])return {force:i,desc:scale[i][1]};
+ return {force:12,desc:'Hurricane'};}
+function dewPoint(tempC,rh){var a=17.27,b=237.7;
+ var alpha=(a*tempC)/(b+tempC)+Math.log(rh/100);
+ return (b*alpha)/(a-alpha);}
+/* ---- sun/moon/tide ---- */
+function sunTimes(date,lat,lon){
+ var start=new Date(date.getFullYear(),0,0);
+ var doy=Math.floor((date-start)/86400000),lngHour=lon/15;
+ function calc(isRise){var t=doy+((isRise?6:18)-lngHour)/24;
+  var M=(0.9856*t)-3.289;
+  var L=M+1.916*Math.sin(M*RAD)+0.020*Math.sin(2*M*RAD)+282.634;
+  L=((L%360)+360)%360;
+  var RA=Math.atan(0.91764*Math.tan(L*RAD))/RAD;
+  RA=((RA%360)+360)%360;RA+=Math.floor(L/90)*90-Math.floor(RA/90)*90;RA/=15;
+  var sinDec=0.39782*Math.sin(L*RAD),cosDec=Math.cos(Math.asin(sinDec));
+  var cosH=(Math.cos(90.833*RAD)-sinDec*Math.sin(lat*RAD))/(cosDec*Math.cos(lat*RAD));
+  if(cosH>1||cosH<-1)return null;
+  var H=isRise?360-Math.acos(cosH)/RAD:Math.acos(cosH)/RAD;H/=15;
+  var T=H+RA-0.06571*t-6.622;
+  return ((T-lngHour)%24+24)%24;}
+ var rise=calc(true),set=calc(false);
+ return {sunriseUTC:rise,sunsetUTC:set,
+  solarNoonUTC:(rise!==null&&set!==null)?(rise+set)/2:null,
+  dayLength:(rise!==null&&set!==null)?set-rise:null};}
+function moonPhase(date){
+ var synodic=29.530588853;
+ var known=Date.UTC(2000,0,6,18,14)/86400000;
+ var age=((date.getTime()/86400000-known)%synodic+synodic)%synodic;
+ var names=['New','Waxing crescent','First quarter','Waxing gibbous','Full',
+  'Waning gibbous','Last quarter','Waning crescent'];
+ return {age:age,illumination:(1-Math.cos(2*Math.PI*age/synodic))/2,
+  name:names[Math.floor(((age/synodic)*8+0.5))%8]};}
+var TIDE_SPEEDS={M2:28.9841042,S2:30.0,N2:28.4397295,K2:30.0821373,
+ K1:15.0410686,O1:13.9430356,P1:14.9589314,Q1:13.3986609,M4:57.9682084,MS4:58.9841042};
+function parseConstituents(text){
+ return text.split('\n').map(function(line){
+  var p=line.split(',').map(function(s){return s.trim();});
+  if(p.length<3)return null;
+  var name=p[0].toUpperCase();
+  return {name:name,amp:parseFloat(p[1]),phase:parseFloat(p[2]),
+   speed:TIDE_SPEEDS[name]||null};})
+  .filter(function(c){return c&&isFinite(c.amp)&&c.speed;});}
+function tideHeight(constituents,msl,hoursSinceEpoch){
+ var h=msl;
+ constituents.forEach(function(c){
+  h+=c.amp*Math.cos((c.speed*hoursSinceEpoch-c.phase)*RAD);});
+ return h;}
+function tideExtrema(constituents,msl,startHours,hours){
+ var extrema=[],prev=tideHeight(constituents,msl,startHours),
+     prevD=tideHeight(constituents,msl,startHours+0.05)-prev;
+ for(var t=0.1;t<=hours;t+=0.05){
+  var h=tideHeight(constituents,msl,startHours+t);
+  var d=h-prev;
+  if(prevD>0&&d<=0)extrema.push({t:t-0.05,type:'high',height:prev});
+  if(prevD<0&&d>=0)extrema.push({t:t-0.05,type:'low',height:prev});
+  prev=h;prevD=d;}
+ return extrema;}
+if(typeof document!=='undefined'){
+var TABS=[['map','Map & route'],['coords','Coordinates'],['clock','World clock'],['weather','Weather data'],['sun','Sun & tides'],['about','Coverage']];
+var nav=$('tabs');
+TABS.forEach(function(t,i){var b=document.createElement('button');b.textContent=t[1];if(!i)b.className='on';
+ b.onclick=function(){nav.querySelectorAll('button').forEach(function(x){x.classList.remove('on');});b.classList.add('on');
+  document.querySelectorAll('section').forEach(function(s){s.classList.remove('on');});
+  $('tab-'+t[0]).classList.add('on');};nav.appendChild(b);});
+$('tab-map').classList.add('on');
+var geoData={tracks:[],waypoints:[]};
+var view={cx:0,cy:0,scale:10000}; /* centre lon/lat, px per degree */
+function allPoints(){var pts=[];
+ geoData.tracks.forEach(function(t){pts=pts.concat(t.pts);});
+ return pts.concat(geoData.waypoints);}
+function fitView(){var pts=allPoints();if(!pts.length)return;
+ var lats=pts.map(function(p){return p.lat;}),lons=pts.map(function(p){return p.lon;});
+ var minLat=Math.min.apply(null,lats),maxLat=Math.max.apply(null,lats),
+     minLon=Math.min.apply(null,lons),maxLon=Math.max.apply(null,lons);
+ view.cx=(minLon+maxLon)/2;view.cy=(minLat+maxLat)/2;
+ var cv=$('mapcv'),cosLat=Math.max(0.2,Math.cos(view.cy*RAD));
+ view.scale=Math.min(cv.width/Math.max((maxLon-minLon)*cosLat,1e-6),
+  cv.height/Math.max(maxLat-minLat,1e-6))*0.9;}
+function project(lat,lon){var cv=$('mapcv'),cosLat=Math.cos(view.cy*RAD);
+ return [cv.width/2+(lon-view.cx)*cosLat*view.scale,
+         cv.height/2-(lat-view.cy)*view.scale];}
+function drawMap(){var cv=$('mapcv'),x=cv.getContext('2d');
+ x.fillStyle='#0d1116';x.fillRect(0,0,cv.width,cv.height);
+ /* graticule: choose step so lines are >60px apart */
+ var steps=[0.001,0.002,0.005,0.01,0.02,0.05,0.1,0.2,0.5,1,2,5];
+ var step=steps.find(function(s){return s*view.scale>60;})||5;
+ x.strokeStyle='#1e2a36';x.fillStyle='#5b7183';x.font='11px monospace';x.lineWidth=1;
+ var cosLat=Math.cos(view.cy*RAD);
+ var lonSpan=cv.width/(view.scale*cosLat),latSpan=cv.height/view.scale;
+ for(var lon=Math.floor((view.cx-lonSpan/2)/step)*step;
+     lon<view.cx+lonSpan/2;lon+=step){
+  var px=project(view.cy,lon)[0];
+  x.beginPath();x.moveTo(px,0);x.lineTo(px,cv.height);x.stroke();
+  x.fillText(lon.toFixed(3),px+2,12);}
+ for(var lat=Math.floor((view.cy-latSpan/2)/step)*step;
+     lat<view.cy+latSpan/2;lat+=step){
+  var py=project(lat,view.cx)[1];
+  x.beginPath();x.moveTo(0,py);x.lineTo(cv.width,py);x.stroke();
+  x.fillText(lat.toFixed(3),4,py-2);}
+ var colours=['#7ee2a8','#7ea8c9','#e2a87e','#e27ea8','#c9e27e'];
+ geoData.tracks.forEach(function(t,ti){
+  x.strokeStyle=colours[ti%colours.length];x.lineWidth=2;x.beginPath();
+  t.pts.forEach(function(p,i){var q=project(p.lat,p.lon);
+   i?x.lineTo(q[0],q[1]):x.moveTo(q[0],q[1]);});
+  x.stroke();
+  if(t.pts.length){var s=project(t.pts[0].lat,t.pts[0].lon),
+    e=project(t.pts[t.pts.length-1].lat,t.pts[t.pts.length-1].lon);
+   x.fillStyle='#7ee2a8';x.beginPath();x.arc(s[0],s[1],5,0,7);x.fill();
+   x.fillStyle='#e25b5b';x.beginPath();x.arc(e[0],e[1],5,0,7);x.fill();}});
+ x.fillStyle='#e2c87e';x.font='12px monospace';
+ geoData.waypoints.forEach(function(w){var q=project(w.lat,w.lon);
+  x.beginPath();x.arc(q[0],q[1],4,0,7);x.fill();
+  x.fillText(w.name,q[0]+6,q[1]-4);});
+ /* north arrow + scale bar */
+ x.fillStyle='#d7e0e8';x.font='14px monospace';
+ x.fillText('N ↑',cv.width-44,22);
+ var kmPerDegLat=111.32;
+ var barKm=[0.1,0.2,0.5,1,2,5,10,20,50,100].find(function(k){
+  return k/kmPerDegLat*view.scale>80;})||100;
+ var barPx=barKm/kmPerDegLat*view.scale;
+ x.strokeStyle='#d7e0e8';x.lineWidth=3;x.beginPath();
+ x.moveTo(16,cv.height-16);x.lineTo(16+barPx,cv.height-16);x.stroke();
+ x.font='12px monospace';x.fillText(barKm+' km',16,cv.height-24);}
+function drawElevation(){var cv=$('elevcv'),x=cv.getContext('2d');
+ x.fillStyle='#0d1116';x.fillRect(0,0,cv.width,cv.height);
+ var pts=geoData.tracks.length?geoData.tracks[0].pts:[];
+ var withEle=pts.filter(function(p){return p.ele!==null&&p.ele!==undefined;});
+ if(withEle.length<2){x.fillStyle='#8fa3b3';x.font='13px monospace';
+  x.fillText('No elevation data in track.',12,24);return;}
+ var cum=[0];
+ for(var i=1;i<pts.length;i++)
+  cum.push(cum[i-1]+haversineKm(pts[i-1].lat,pts[i-1].lon,pts[i].lat,pts[i].lon));
+ var eles=withEle.map(function(p){return p.ele;});
+ var mn=Math.min.apply(null,eles),mx=Math.max.apply(null,eles);
+ var total=cum[cum.length-1]||1;
+ x.strokeStyle='#7ee2a8';x.lineWidth=2;x.beginPath();
+ pts.forEach(function(p,i){if(p.ele===null||p.ele===undefined)return;
+  var px=40+(cum[i]/total)*(cv.width-60);
+  var py=cv.height-30-((p.ele-mn)/Math.max(mx-mn,1))*(cv.height-60);
+  i?x.lineTo(px,py):x.moveTo(px,py);});
+ x.stroke();
+ x.fillStyle='#8fa3b3';x.font='12px monospace';
+ x.fillText(mx.toFixed(0)+' m',4,16);
+ x.fillText(mn.toFixed(0)+' m',4,cv.height-8);
+ x.fillText(total.toFixed(2)+' km',cv.width-90,cv.height-8);}
+function showData(name){fitView();drawMap();drawElevation();
+ var lines=[name,geoData.tracks.length+' track(s), '+geoData.waypoints.length+' waypoint(s)'];
+ geoData.tracks.forEach(function(t){lines.push(t.name+': '+t.pts.length+' points');});
+ $('mapout').textContent=lines.join('\n');
+ var stats=geoData.tracks.map(function(t){return routeStats(t.pts);}).filter(Boolean);
+ $('routestats').textContent=stats.length?stats.map(function(s,i){
+  return 'Track '+(i+1)+': '+s.points+' points, '+s.distanceKm.toFixed(3)+' km'+
+   (s.maxEle!==null?'\nelevation '+s.minEle.toFixed(0)+'–'+s.maxEle.toFixed(0)+
+    ' m, gain '+s.gain.toFixed(0)+' m, loss '+s.loss.toFixed(0)+' m':'')+
+   (s.durationSec?'\nduration '+(s.durationSec/60).toFixed(1)+' min, avg '+
+    s.avgSpeedKmh.toFixed(1)+' km/h':'');}).join('\n\n'):'No track statistics.';}
+$('mapfile').onchange=function(){var f=this.files[0];if(!f)return;
+ f.text().then(function(t){try{geoData=parseGeoFile(f.name,t);showData(f.name);}
+  catch(e){$('mapout').textContent='Parse error: '+e.message;}});};
+$('mapdemo').onclick=function(){
+ var pts=[],baseLat=52.4149,baseLon=-4.0886;
+ for(var i=0;i<=60;i++){var t=i/60;
+  pts.push({lat:baseLat+0.03*t+0.004*Math.sin(t*9),
+   lon:baseLon+0.012*Math.sin(t*5)-0.01*t,
+   ele:5+80*t+20*Math.sin(t*12),
+   time:new Date(Date.now()+i*60000).toISOString()});}
+ geoData={tracks:[{name:'synthetic coast path',pts:pts}],
+  waypoints:[{lat:baseLat,lon:baseLon,name:'start (synthetic)'},
+   {lat:pts[60].lat,lon:pts[60].lon,name:'end'}]};
+ showData('Demo track (synthetic, not a real path)');};
+$('mapfit').onclick=function(){fitView();drawMap();};
+$('mappng').onclick=function(){$('mapcv').toBlob(function(b){download('map.png',b);});};
+var mapDrag=null;
+$('mapcv').addEventListener('pointerdown',function(e){mapDrag=[e.clientX,e.clientY];});
+$('mapcv').addEventListener('pointermove',function(e){if(!mapDrag)return;
+ var cosLat=Math.cos(view.cy*RAD);
+ view.cx-=(e.clientX-mapDrag[0])/(view.scale*cosLat);
+ view.cy+=(e.clientY-mapDrag[1])/view.scale;
+ mapDrag=[e.clientX,e.clientY];drawMap();});
+window.addEventListener('pointerup',function(){mapDrag=null;});
+$('mapcv').addEventListener('wheel',function(e){e.preventDefault();
+ view.scale*=e.deltaY<0?1.15:0.87;drawMap();},{passive:false});
+$('expgeo').onclick=function(){download('track.geojson',toGeoJSON(geoData),'application/geo+json');};
+$('expgpx').onclick=function(){download('track.gpx',toGPX(geoData),'application/gpx+xml');};
+/* coords */
+$('cgo').onclick=function(){var lat=parseFloat($('clat').value),lon=parseFloat($('clon').value);
+ var os=latLonToOS(lat,lon);
+ $('cout').textContent='decimal '+lat+', '+lon+
+  '\nDMS '+dms(lat)+', '+dms(lon)+
+  '\nMaidenhead '+maidenhead(lat,lon)+
+  '\nOS easting/northing '+Math.round(os.easting)+', '+Math.round(os.northing)+
+  (os.ref?'\nOS grid ref ≈ '+os.ref+' (approx datum shift)':'\noutside OS grid area');};
+$('cgridgo').onclick=function(){var en=osRefToEN($('cgrid').value);
+ if(!en){$('cgridout').textContent='Bad grid reference (e.g. SN 584 816).';return;}
+ var ll=osToLatLon(en.easting,en.northing);
+ $('cgridout').textContent=$('cgrid').value.toUpperCase()+' = E '+en.easting+', N '+en.northing+
+  '\n≈ lat '+ll.lat.toFixed(5)+', lon '+ll.lon.toFixed(5)+' (approx datum shift)';};
+$('cdist').onclick=function(){var lat=parseFloat($('clat').value),lon=parseFloat($('clon').value),
+  lat2=parseFloat($('clat2').value),lon2=parseFloat($('clon2').value);
+ $('cdistout').textContent='distance '+haversineKm(lat,lon,lat2,lon2).toFixed(3)+
+  ' km, initial bearing '+bearingDeg(lat,lon,lat2,lon2).toFixed(1)+'°';};
+$('cdest').onclick=function(){var d=destination(parseFloat($('clat').value),
+  parseFloat($('clon').value),parseFloat($('cbear').value),parseFloat($('cdistkm').value));
+ $('cdistout').textContent='destination lat '+d.lat.toFixed(5)+', lon '+d.lon.toFixed(5);};
+/* clock */
+var ZONES=['Europe/London','Europe/Paris','Europe/Berlin','America/New_York',
+ 'America/Chicago','America/Denver','America/Los_Angeles','America/Sao_Paulo',
+ 'Africa/Cairo','Asia/Dubai','Asia/Kolkata','Asia/Singapore','Asia/Tokyo',
+ 'Australia/Sydney','Pacific/Auckland','UTC'];
+function renderClock(){var now=new Date();
+ $('clockout').innerHTML='<table><tr><th>Zone</th><th>Local time</th></tr>'+
+  ZONES.map(function(z){return '<tr><td>'+z+'</td><td>'+
+   now.toLocaleString('en-GB',{timeZone:z,hour12:false})+'</td></tr>';}).join('')+
+  '</table><p class="small">Unix '+Math.floor(now.getTime()/1000)+
+  ' · Julian date '+(now.getTime()/86400000+2440587.5).toFixed(4)+'</p>';}
+renderClock();setInterval(renderClock,1000);
+(function(){var all=(Intl.supportedValuesOf?Intl.supportedValuesOf('timeZone'):ZONES);
+ ['tzfrom','tzto'].forEach(function(id){var sel=$(id);
+  all.forEach(function(z){var o=document.createElement('option');
+   o.value=z;o.textContent=z;sel.appendChild(o);});});
+ $('tzfrom').value='Europe/London';$('tzto').value='America/New_York';
+ var now=new Date();now.setMinutes(now.getMinutes()-now.getTimezoneOffset());
+ $('tzdt').value=now.toISOString().slice(0,16);
+ $('unix').value=Math.floor(Date.now()/1000);})();
+$('tzgo').onclick=function(){
+ /* interpret input as wall time in tzfrom: find UTC instant by iteration */
+ var local=$('tzdt').value;if(!local)return;
+ var guess=new Date(local+'Z');
+ for(var i=0;i<3;i++){
+  var inZone=new Date(guess.toLocaleString('en-US',{timeZone:$('tzfrom').value}));
+  var asUTC=new Date(local+'Z');
+  guess=new Date(guess.getTime()+(asUTC-inZone));}
+ $('tzout').textContent=local.replace('T',' ')+' '+$('tzfrom').value+
+  '\n= '+guess.toLocaleString('en-GB',{timeZone:$('tzto').value,hour12:false})+
+  ' '+$('tzto').value+
+  '\n= '+guess.toISOString()+' (UTC)';};
+$('unixgo').onclick=function(){var s=parseFloat($('unix').value);
+ var d=new Date(s*1000);
+ $('unixout').textContent=d.toISOString()+'\nlocal '+d.toLocaleString('en-GB',{hour12:false})+
+  '\nJulian date '+(d.getTime()/86400000+2440587.5).toFixed(5);};
+$('unixnow').onclick=function(){$('unix').value=Math.floor(Date.now()/1000);$('unixgo').onclick();};
+/* weather */
+var weather={headers:[],rows:[]};
+function showWeather(name){
+ var numeric=weather.headers.filter(function(h){
+  return weather.rows.some(function(r){return typeof r[h]==='number';});});
+ var sel=$('wseries');sel.innerHTML='';
+ numeric.forEach(function(h){var o=document.createElement('option');
+  o.value=h;o.textContent=h;sel.appendChild(o);});
+ $('wout').textContent=name+': '+weather.rows.length+' rows, columns: '+
+  weather.headers.join(', ');
+ if(numeric.length)drawWeather();}
+function drawWeather(){var col=$('wseries').value;if(!col)return;
+ var vals=weather.rows.map(function(r){return r[col];})
+  .filter(function(v){return typeof v==='number';});
+ var cv=$('wcv'),x=cv.getContext('2d');
+ x.fillStyle='#0d1116';x.fillRect(0,0,cv.width,cv.height);
+ if(vals.length<2)return;
+ var mn=Math.min.apply(null,vals),mx=Math.max.apply(null,vals);
+ x.strokeStyle='#33404e';
+ for(var i=0;i<=4;i++){var py=20+i*(cv.height-50)/4;
+  x.beginPath();x.moveTo(50,py);x.lineTo(cv.width-10,py);x.stroke();}
+ x.strokeStyle='#7ee2a8';x.lineWidth=2;x.beginPath();
+ weather.rows.forEach(function(r,i){if(typeof r[col]!=='number')return;
+  var px=50+i/Math.max(weather.rows.length-1,1)*(cv.width-70);
+  var py=cv.height-30-((r[col]-mn)/Math.max(mx-mn,1e-9))*(cv.height-60);
+  i?x.lineTo(px,py):x.moveTo(px,py);});
+ x.stroke();
+ x.fillStyle='#8fa3b3';x.font='12px monospace';
+ x.fillText(mx.toPrecision(4),4,24);
+ x.fillText(mn.toPrecision(4),4,cv.height-26);
+ var mean=vals.reduce(function(a,b){return a+b;},0)/vals.length;
+ $('wout').textContent=col+': n='+vals.length+' min '+mn+' max '+mx+
+  ' mean '+mean.toPrecision(5)+
+  '\nfirst label '+weather.rows[0][weather.headers[0]]+
+  ', last label '+weather.rows[weather.rows.length-1][weather.headers[0]];}
+$('wchart').onclick=drawWeather;
+$('wseries').onchange=drawWeather;
+$('wfile').onchange=function(){var f=this.files[0];if(!f)return;
+ f.text().then(function(t){
+  try{if(/\.json$/i.test(f.name)){var obj=JSON.parse(t);
+    var arr=Array.isArray(obj)?obj:(obj.data||obj.rows||[]);
+    var headers=arr.length?Object.keys(arr[0]):[];
+    weather={headers:headers,rows:arr};}
+   else weather=parseCSV(t);
+   showWeather(f.name);}
+  catch(e){$('wout').textContent='Parse error: '+e.message;}});};
+$('wdemo').onclick=function(){
+ var rows=[],headers=['time','temp_c','pressure_hpa','wind_mph','rain_mm'];
+ for(var i=0;i<7*24;i++){var d=new Date(Date.now()-(7*24-i)*3600000);
+  rows.push({time:d.toISOString().slice(0,16),
+   temp_c:+(11+5*Math.sin(i/24*2*Math.PI-1)+Math.sin(i/7)).toFixed(1),
+   pressure_hpa:+(1013+12*Math.sin(i/50)).toFixed(1),
+   wind_mph:+(14+9*Math.abs(Math.sin(i/11))).toFixed(1),
+   rain_mm:+(i%37===0?1.2:0)});}
+ weather={headers:headers,rows:rows};
+ showWeather('Demo data (synthetic)');};
+$('windgo').onclick=function(){var mph=parseFloat($('windmph').value);
+ var b=beaufort(mph);
+ $('whelpout').textContent=mph+' mph = '+(mph*1.609344).toFixed(1)+' km/h = '+
+  (mph*0.868976).toFixed(1)+' knots = '+(mph*0.44704).toFixed(1)+' m/s'+
+  '\nBeaufort force '+b.force+' ('+b.desc+')';};
+$('dewgo').onclick=function(){var t=parseFloat($('dewtemp').value),
+  rh=parseFloat($('dewrh').value);
+ $('whelpout').textContent='dew point '+dewPoint(t,rh).toFixed(1)+
+  ' °C at '+t+' °C, '+rh+'% RH (Magnus formula)';};
+/* sun/tide */
+$('sdate').value=new Date().toISOString().slice(0,10);
+function fmtUTC(h){if(h===null)return '— (polar day/night)';
+ var hh=Math.floor(h),mm=Math.round((h-hh)*60);if(mm===60){hh++;mm=0;}
+ return String(hh%24).padStart(2,'0')+':'+String(mm).padStart(2,'0')+' UTC';}
+$('sgo').onclick=function(){var d=new Date($('sdate').value+'T12:00:00Z');
+ var lat=parseFloat($('slat').value),lon=parseFloat($('slon').value);
+ var s=sunTimes(d,lat,lon),m=moonPhase(d);
+ $('sout').textContent='sunrise '+fmtUTC(s.sunriseUTC)+'  solar noon '+
+  fmtUTC(s.solarNoonUTC)+'  sunset '+fmtUTC(s.sunsetUTC)+
+  (s.dayLength!==null?'\nday length '+s.dayLength.toFixed(2)+' h':'')+
+  '\nmoon '+m.name+', age '+m.age.toFixed(1)+' d, illumination '+
+  (m.illumination*100).toFixed(0)+'%'+
+  '\n(UTC; NOAA approximation ±a few minutes)';};
+$('tidego').onclick=function(){
+ var cons=parseConstituents($('tidein').value);
+ var msl=parseFloat($('tidemsl').value)||0;
+ if(!cons.length){$('tideout').textContent='No recognised constituents (M2 S2 N2 K1 O1 …).';return;}
+ var start=new Date();start.setMinutes(0,0,0);
+ var startHours=start.getTime()/3600000;
+ var cv=$('tidecv'),x=cv.getContext('2d');
+ x.fillStyle='#0d1116';x.fillRect(0,0,cv.width,cv.height);
+ var heights=[];
+ for(var t=0;t<=48;t+=0.1)heights.push(tideHeight(cons,msl,startHours+t));
+ var mn=Math.min.apply(null,heights),mx=Math.max.apply(null,heights);
+ x.strokeStyle='#7ea8c9';x.lineWidth=2;x.beginPath();
+ heights.forEach(function(h,i){var px=40+i/(heights.length-1)*(cv.width-60);
+  var py=cv.height-30-((h-mn)/Math.max(mx-mn,0.1))*(cv.height-60);
+  i?x.lineTo(px,py):x.moveTo(px,py);});
+ x.stroke();
+ x.fillStyle='#8fa3b3';x.font='12px monospace';
+ x.fillText(mx.toFixed(2)+' m',4,16);x.fillText(mn.toFixed(2)+' m',4,cv.height-8);
+ x.fillText('now → +48 h',cv.width-110,cv.height-8);
+ var extrema=tideExtrema(cons,msl,startHours,48);
+ $('tideout').textContent='constituents: '+cons.map(function(c){
+   return c.name+' A='+c.amp+' g='+c.phase+'°';}).join(', ')+
+  '\n'+extrema.map(function(e){var when=new Date(start.getTime()+e.t*3600000);
+   return e.type.toUpperCase()+' '+e.height.toFixed(2)+' m at '+
+    when.toLocaleString('en-GB',{hour12:false});}).join('\n')+
+  '\nIllustrative harmonic prediction — not for navigation.';};
+drawMap();
+if('serviceWorker' in navigator){navigator.serviceWorker.register('maps-sw.js').catch(function(){});}
+}
+if(typeof module!=='undefined'&&module.exports){
+ module.exports={haversineKm:haversineKm,bearingDeg:bearingDeg,destination:destination,
+  parseGPX:parseGPX,parseKML:parseKML,parseGeoJSON:parseGeoJSON,parseGeoFile:parseGeoFile,
+  routeStats:routeStats,toGeoJSON:toGeoJSON,toGPX:toGPX,latLonToOS:latLonToOS,
+  osRef:osRef,osRefToEN:osRefToEN,osToLatLon:osToLatLon,dms:dms,maidenhead:maidenhead,
+  parseCSV:parseCSV,beaufort:beaufort,dewPoint:dewPoint,sunTimes:sunTimes,
+  moonPhase:moonPhase,parseConstituents:parseConstituents,tideHeight:tideHeight,
+  tideExtrema:tideExtrema};}
+</script>
+</body></html>

@@ -1,0 +1,684 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Files</title><link rel="manifest" href="files.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:90px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all;max-height:420px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+.drop{border:2px dashed #33404e;border-radius:12px;padding:22px;text-align:center;color:#8fa3b3}
+.drop.over{border-color:#2e7d5b;color:#fff}.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}
+.msg{border:1px solid #2a3644;border-radius:8px;padding:10px;margin:8px 0}
+canvas{border:1px solid #33404e;background:#0d1116;max-width:100%}
+</style></head><body><main>
+<h1>Files</h1>
+<p class="sub">Files, archives and storage toolbox: ZIP/TAR/gzip, a file manager over files you pick, checksums, hex editor, ISO9660 and partition-table reading. A browser page only sees files you hand it — it cannot browse your disk, mount filesystems or touch devices, and it says so where that matters.</p>
+<div class="drop" id="drop">Drop an archive, ISO, disk image or any file here to identify it, or <input type="file" id="anyfile"></div>
+<pre id="identify">Nothing loaded yet.</pre>
+<nav id="tabs"></nav>
+
+<section id="tab-archives"><h2>Archives: ZIP / TAR / gzip</h2>
+<p>Open a .zip, .tar, .tar.gz/.tgz or .gz. ZIP entries stored or deflated are extracted with the browser's DecompressionStream; TAR (ustar) is parsed directly. No 7z/RAR — those formats need large codecs this page does not bundle.</p>
+<input type="file" id="arcfile">
+<div id="arclist"></div>
+<pre id="arcout"></pre>
+<h3>Create an archive</h3>
+<label>Files <input type="file" id="makefiles" multiple></label>
+<label>Format <select id="makeformat"><option value="zip-deflate">ZIP (deflate)</option><option value="zip-store">ZIP (stored)</option><option value="tar">TAR</option><option value="targz">TAR.GZ</option><option value="gz">gzip (first file only)</option></select></label>
+<label>Name <input id="makename" value="archive" size="18"></label>
+<button class="act" id="makego">Create &amp; download</button>
+<pre id="makeout"></pre>
+</section>
+
+<section id="tab-manager"><h2>File manager (picked files)</h2>
+<p>Pick files, or a whole folder where the browser allows it. Sort, search contents of text files, find duplicates by SHA-256, see where the space goes, and bulk-rename into a new ZIP (originals are never modified — a page cannot rename files on your disk).</p>
+<label>Files <input type="file" id="mgrfiles" multiple></label>
+<label>Folder <input type="file" id="mgrdir" webkitdirectory></label><br>
+<label>Sort <select id="mgrsort"><option value="name">name</option><option value="size">size</option><option value="date">date</option><option value="ext">extension</option></select></label>
+<label>Filter <input id="mgrfilter" size="22"></label>
+<button class="plain" id="mgrdupes">Find duplicates (SHA-256)</button>
+<button class="plain" id="mgrusage">Disk usage</button><br>
+<label>Search contents <input id="mgrsearch" size="26"></label>
+<button class="plain" id="mgrsearchgo">Search text files</button>
+<div id="mgrlist"></div>
+<canvas id="mgrcanvas" width="900" height="300"></canvas>
+<pre id="mgrout"></pre>
+<h3>Bulk rename</h3>
+<p class="small">Pattern tokens: {name} {ext} {n} {n:03} {date}. Preview first; download gives a ZIP of renamed copies.</p>
+<label>Pattern <input id="renamepattern" value="{name}-{n:03}.{ext}" size="34"></label>
+<button class="plain" id="renamepreview">Preview</button>
+<button class="act" id="renamedownload">Download renamed ZIP</button>
+<pre id="renameout"></pre>
+</section>
+
+<section id="tab-checksums"><h2>Checksums</h2>
+<label>Files <input type="file" id="sumfiles" multiple></label>
+<label>Algorithm <select id="sumalgo"><option value="SHA-256">SHA-256</option><option value="SHA-1">SHA-1</option><option value="SHA-384">SHA-384</option><option value="SHA-512">SHA-512</option><option value="MD5">MD5 (legacy)</option><option value="CRC32">CRC32</option></select></label>
+<button class="act" id="sumgo">Compute</button>
+<button class="plain" id="sumdl">Download sums file</button>
+<pre id="sumout"></pre>
+<h3>Verify against a sums file</h3>
+<textarea id="verifyin" style="min-height:70px" placeholder="abc123…  filename.txt  (sha256sum format)"></textarea><br>
+<button class="plain" id="verifygo">Verify picked files against these sums</button>
+<pre id="verifyout"></pre>
+<h3>Storage estimate</h3>
+<button class="plain" id="storagego">How much storage does this browser give the page?</button>
+<pre id="storageout"></pre>
+</section>
+
+<section id="tab-hex"><h2>Hex editor</h2>
+<input type="file" id="hexfile">
+<label>Offset <input id="hexoff" value="0" size="10"></label>
+<button class="plain" id="hexprev">◀ 512</button>
+<button class="plain" id="hexnext">512 ▶</button>
+<label>Find text <input id="hexfind" size="16"></label>
+<label>or hex <input id="hexfindhex" size="16" placeholder="50 4b 03 04"></label>
+<button class="plain" id="hexfindgo">Find</button>
+<pre id="hexout">No file loaded.</pre>
+<label>Patch offset <input id="patchoff" size="10"></label>
+<label>byte (hex) <input id="patchval" size="4"></label>
+<button class="plain" id="patchgo">Patch byte</button>
+<button class="act" id="hexdl">Download edited file</button>
+<pre id="hexmsg"></pre>
+</section>
+
+<section id="tab-disk"><h2>ISO9660 &amp; partition tables</h2>
+<p>Open an .iso to list and extract its files (plain ISO9660, Joliet names where present; no UDF, no Rock Ridge long names beyond the basic record). Open a disk image to read its MBR/GPT partition table. Reading only — nothing here writes to a device or burns a disc.</p>
+<input type="file" id="diskfile">
+<div id="disklist"></div>
+<pre id="diskout"></pre>
+</section>
+
+<section id="tab-about"><h2>Coverage — what Files does and does not do</h2>
+<table>
+<tr><th>Debian files/storage function</th><th>In Files</th></tr>
+<tr><td>Filesystem utilities (30: e2fsprogs, dosfstools, ntfs-3g…)</td><td>File-type identification by magic bytes, ISO9660 reading, partition-table reading. No fsck, formatting or filesystem creation — those need block-device access a browser must never have.</td></tr>
+<tr><td>Storage device management (21: hdparm, nvme-cli, udisks…)</td><td>Browser storage estimate only. No device queries, SMART, or spin-down control.</td></tr>
+<tr><td>Distributed/network storage (10: Ceph, DRBD, iSCSI, MinIO…)</td><td>Not done — servers and kernel block devices. (Backup app covers file-level sync planning.)</td></tr>
+<tr><td>Archive &amp; compression (9: 7zip, file-roller, Engrampa…)</td><td>ZIP list/extract/create (store + deflate), TAR list/extract/create, gzip/gunzip, tar.gz. No 7z, RAR, xz, zstd or bzip2 codecs bundled; encrypted ZIPs are reported, not opened.</td></tr>
+<tr><td>Disk image tool (7: acetoneiso, dmg2img, xmount…)</td><td>ISO9660 list/extract, MBR/GPT reading, hex inspection of any image. No mounting, no DMG/DAA conversion.</td></tr>
+<tr><td>File manager (6: nemo, nnn, clex…)</td><td>Over picked files/folder: sort, filter, content search, duplicate detection, usage view, bulk-rename to ZIP. Cannot browse or modify your real filesystem.</td></tr>
+<tr><td>Filesystem mounting (6: FUSE, autofs, Gigolo…)</td><td>Not done — mounting is an OS operation.</td></tr>
+<tr><td>Disk usage analyser (5: baobab, ncdu, filelight…)</td><td>Usage by extension and folder over picked files, treemap-lite canvas. Scope is what you pick, not a whole disk.</td></tr>
+<tr><td>Network/distributed filesystem (5: NFS, Gluster, MooseFS…)</td><td>Not done (servers/kernel).</td></tr>
+<tr><td>Optical disc burning (4: brasero, k3b, xorriso…)</td><td>ISO reading only. No ISO creation or burning — no drive access.</td></tr>
+<tr><td>Volume/device-mapper (4: LVM, dmsetup…)</td><td>Not done — kernel storage stack.</td></tr>
+<tr><td>Partition editor (3: gparted, parted, gdisk)</td><td>MBR and GPT partition tables parsed and displayed from an image file. Editing partitions is deliberately not offered.</td></tr>
+<tr><td>File search/indexing (2: baloo, bfs)</td><td>Content search across picked text files; name/extension filtering. No persistent index.</td></tr>
+<tr><td>Hex editor (2: ghex, okteta)</td><td>Paged hex/ASCII view, text and hex search, single-byte patch, download edited copy.</td></tr>
+<tr><td>File change monitor (1: inotify-tools, entr)</td><td>Not done — a page cannot watch paths. Re-pick the file to compare checksums instead.</td></tr>
+<tr><td>File renaming tool (1: autorenamer, krename)</td><td>Pattern bulk rename with preview, delivered as a ZIP of renamed copies (originals untouched).</td></tr>
+<tr><td>Mobile device file transfer (1: android-file-transfer)</td><td>Not done — no USB/MTP access from a static page.</td></tr>
+</table>
+<p class="small">Clean-room reimplementation in one HTML file. ZIP/TAR/ISO9660/MBR/GPT parsers and the MD5/CRC32 implementations are written here, not copied.</p>
+</section>
+</main>
+<script>
+'use strict';
+/* ---------- pure helpers ---------- */
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+function fmtBytes(n){if(n<1024)return n+' B';var u=['KB','MB','GB','TB'];var i=-1;
+ do{n/=1024;i++;}while(n>=1024&&i<u.length-1);return n.toFixed(n<10?1:0)+' '+u[i];}
+var CRC_TABLE=null;
+function crc32(bytes){if(!CRC_TABLE){CRC_TABLE=[];
+  for(var n=0;n<256;n++){var c=n;for(var k=0;k<8;k++)c=(c&1)?(0xEDB88320^(c>>>1)):(c>>>1);
+   CRC_TABLE[n]=c>>>0;}}
+ var crc=0xFFFFFFFF;
+ for(var i=0;i<bytes.length;i++)crc=CRC_TABLE[(crc^bytes[i])&0xFF]^(crc>>>8);
+ return (crc^0xFFFFFFFF)>>>0;}
+function bytesToHex(b){return Array.prototype.map.call(b,function(x){
+ return x.toString(16).padStart(2,'0');}).join('');}
+/* MD5 (RFC 1321), compact implementation */
+function md5(bytes){
+ var S=[7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+        5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+        4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+        6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+ var K=[];for(var i=0;i<64;i++)K[i]=Math.floor(Math.abs(Math.sin(i+1))*4294967296);
+ var origLen=bytes.length;
+ var paddedLen=Math.ceil((origLen+9)/64)*64;
+ var msg=new Uint8Array(paddedLen);msg.set(bytes);msg[origLen]=0x80;
+ var dv=new DataView(msg.buffer);
+ dv.setUint32(paddedLen-8,(origLen*8)>>>0,true);
+ dv.setUint32(paddedLen-4,Math.floor(origLen/536870912),true);
+ var a0=0x67452301,b0=0xEFCDAB89,c0=0x98BADCFE,d0=0x10325476;
+ function rot(x,c){return (x<<c)|(x>>>(32-c));}
+ for(var off=0;off<paddedLen;off+=64){
+  var M=[];for(i=0;i<16;i++)M[i]=dv.getUint32(off+i*4,true);
+  var A=a0,B=b0,C=c0,D=d0;
+  for(i=0;i<64;i++){var F,g;
+   if(i<16){F=(B&C)|(~B&D);g=i;}
+   else if(i<32){F=(D&B)|(~D&C);g=(5*i+1)%16;}
+   else if(i<48){F=B^C^D;g=(3*i+5)%16;}
+   else{F=C^(B|~D);g=(7*i)%16;}
+   F=(F+A+K[i]+M[g])|0;A=D;D=C;C=B;
+   B=(B+rot(F,S[i]))|0;}
+  a0=(a0+A)|0;b0=(b0+B)|0;c0=(c0+C)|0;d0=(d0+D)|0;}
+ var out=new Uint8Array(16);var odv=new DataView(out.buffer);
+ odv.setUint32(0,a0>>>0,true);odv.setUint32(4,b0>>>0,true);
+ odv.setUint32(8,c0>>>0,true);odv.setUint32(12,d0>>>0,true);
+ return bytesToHex(out);}
+function identifyBytes(name,bytes){
+ var sig=function(arr,off){off=off||0;
+  return arr.every(function(b,i){return bytes[off+i]===b;});};
+ var ascii=function(off,len){var s='';
+  for(var i=0;i<len&&off+i<bytes.length;i++){var c=bytes[off+i];
+   s+=(c>=32&&c<127)?String.fromCharCode(c):'.';}return s;};
+ if(sig([0x50,0x4B,0x03,0x04]))return'ZIP archive';
+ if(sig([0x1F,0x8B]))return'gzip compressed data';
+ if(sig([0x37,0x7A,0xBC,0xAF,0x27,0x1C]))return'7-zip archive (not opened by this app)';
+ if(sig([0x52,0x61,0x72,0x21]))return'RAR archive (not opened by this app)';
+ if(sig([0xFD,0x37,0x7A,0x58,0x5A]))return'xz compressed data (not opened by this app)';
+ if(sig([0x42,0x5A,0x68]))return'bzip2 compressed data (not opened by this app)';
+ if(bytes.length>262&&ascii(257,5)==='ustar')return'TAR archive (ustar)';
+ if(bytes.length>32769&&ascii(32769,5)==='CD001')return'ISO9660 disc image';
+ if(sig([0x89,0x50,0x4E,0x47]))return'PNG image';
+ if(sig([0xFF,0xD8,0xFF]))return'JPEG image';
+ if(ascii(0,4)==='GIF8')return'GIF image';
+ if(ascii(0,4)==='%PDF')return'PDF document';
+ if(sig([0x7F,0x45,0x4C,0x46]))return'ELF executable';
+ if(ascii(0,2)==='MZ')return'Windows PE executable';
+ if(bytes.length>512&&bytes[510]===0x55&&bytes[511]===0xAA)
+  return'Disk image with MBR boot signature';
+ return'Unknown / generic data';}
+/* ZIP */
+function parseZip(bytes){
+ var dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+ var eocd=-1;
+ for(var i=bytes.length-22;i>=Math.max(0,bytes.length-65557);i--){
+  if(dv.getUint32(i,true)===0x06054b50){eocd=i;break;}}
+ if(eocd<0)throw new Error('No ZIP end-of-central-directory record found.');
+ var count=dv.getUint16(eocd+10,true);
+ var cdOffset=dv.getUint32(eocd+16,true);
+ var entries=[];var p=cdOffset;
+ for(var n=0;n<count;n++){
+  if(dv.getUint32(p,true)!==0x02014b50)break;
+  var method=dv.getUint16(p+10,true);
+  var crc=dv.getUint32(p+16,true);
+  var compSize=dv.getUint32(p+20,true);
+  var size=dv.getUint32(p+24,true);
+  var nameLen=dv.getUint16(p+28,true);
+  var extraLen=dv.getUint16(p+30,true);
+  var commentLen=dv.getUint16(p+32,true);
+  var localOffset=dv.getUint32(p+42,true);
+  var name=new TextDecoder().decode(bytes.slice(p+46,p+46+nameLen));
+  entries.push({name:name,method:method,crc:crc,compSize:compSize,size:size,
+   localOffset:localOffset,encrypted:(dv.getUint16(p+8,true)&1)!==0});
+  p+=46+nameLen+extraLen+commentLen;}
+ return entries;}
+function zipEntryData(bytes,entry){
+ var dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+ var p=entry.localOffset;
+ if(dv.getUint32(p,true)!==0x04034b50)throw new Error('Bad local header for '+entry.name);
+ var nameLen=dv.getUint16(p+26,true),extraLen=dv.getUint16(p+28,true);
+ var start=p+30+nameLen+extraLen;
+ return bytes.slice(start,start+entry.compSize);}
+function buildZip(files){
+ /* files: [{name, data:Uint8Array, compressed:Uint8Array|null, method}] */
+ var chunks=[],central=[];var offset=0;
+ files.forEach(function(f){
+  var nameBytes=new TextEncoder().encode(f.name);
+  var data=f.compressed||f.data;var method=f.compressed?8:0;
+  var crc=crc32(f.data);
+  var local=new DataView(new ArrayBuffer(30));
+  local.setUint32(0,0x04034b50,true);local.setUint16(4,20,true);
+  local.setUint16(6,0x0800,true);local.setUint16(8,method,true);
+  local.setUint32(14,crc,true);
+  local.setUint32(18,data.length,true);local.setUint32(22,f.data.length,true);
+  local.setUint16(26,nameBytes.length,true);
+  chunks.push(new Uint8Array(local.buffer),nameBytes,data);
+  var cen=new DataView(new ArrayBuffer(46));
+  cen.setUint32(0,0x02014b50,true);cen.setUint16(4,20,true);cen.setUint16(6,20,true);
+  cen.setUint16(8,0x0800,true);cen.setUint16(10,method,true);
+  cen.setUint32(16,crc,true);
+  cen.setUint32(20,data.length,true);cen.setUint32(24,f.data.length,true);
+  cen.setUint16(28,nameBytes.length,true);
+  cen.setUint32(42,offset,true);
+  central.push(new Uint8Array(cen.buffer),nameBytes);
+  offset+=30+nameBytes.length+data.length;});
+ var cdSize=central.reduce(function(a,c){return a+c.length;},0);
+ var eocd=new DataView(new ArrayBuffer(22));
+ eocd.setUint32(0,0x06054b50,true);
+ eocd.setUint16(8,files.length,true);eocd.setUint16(10,files.length,true);
+ eocd.setUint32(12,cdSize,true);eocd.setUint32(16,offset,true);
+ return concatBytes(chunks.concat(central,[new Uint8Array(eocd.buffer)]));}
+function concatBytes(parts){var len=parts.reduce(function(a,p){return a+p.length;},0);
+ var out=new Uint8Array(len);var o=0;
+ parts.forEach(function(p){out.set(p,o);o+=p.length;});return out;}
+/* TAR */
+function parseTar(bytes){
+ var entries=[];var dec=new TextDecoder();
+ for(var off=0;off+512<=bytes.length;off+=512){
+  var name=dec.decode(bytes.slice(off,off+100)).replace(/\0.*$/,'');
+  if(!name)break;
+  var prefix=dec.decode(bytes.slice(off+345,off+500)).replace(/\0.*$/,'');
+  if(prefix)name=prefix+'/'+name;
+  var sizeStr=dec.decode(bytes.slice(off+124,off+136)).replace(/\0.*$/,'').trim();
+  var size=parseInt(sizeStr,8)||0;
+  var type=String.fromCharCode(bytes[off+156]||48);
+  entries.push({name:name,size:size,type:type,offset:off+512,
+   mtime:parseInt(dec.decode(bytes.slice(off+136,off+148)).trim(),8)||0});
+  off+=Math.ceil(size/512)*512;}
+ return entries;}
+function buildTar(files){
+ var chunks=[];var enc=new TextEncoder();
+ files.forEach(function(f){
+  var header=new Uint8Array(512);
+  function put(str,off,len){header.set(enc.encode(str).slice(0,len),off);}
+  put(f.name,0,100);
+  put('0000644\0',100,8);put('0000000\0',108,8);put('0000000\0',116,8);
+  put(f.data.length.toString(8).padStart(11,'0')+' ',124,12);
+  put(Math.floor(Date.now()/1000).toString(8).padStart(11,'0')+' ',136,12);
+  header.fill(32,148,156);header[156]=48;
+  put('ustar\0',257,6);put('00',263,2);
+  var sum=0;header.forEach(function(b){sum+=b;});
+  put(sum.toString(8).padStart(6,'0')+'\0 ',148,8);
+  chunks.push(header,f.data);
+  var pad=(512-(f.data.length%512))%512;
+  if(pad)chunks.push(new Uint8Array(pad));});
+ chunks.push(new Uint8Array(1024));
+ return concatBytes(chunks);}
+/* ISO9660 */
+function parseIso(bytes){
+ if(bytes.length<34816)throw new Error('Too small to be an ISO9660 image.');
+ var dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+ var pvd=16*2048;
+ if(new TextDecoder().decode(bytes.slice(pvd+1,pvd+6))!=='CD001')
+  throw new Error('No ISO9660 primary volume descriptor at sector 16.');
+ var volumeId=new TextDecoder().decode(bytes.slice(pvd+40,pvd+72)).replace(/\0.*$/,'').trim();
+ var rootRecord=pvd+156;
+ var entries=[];
+ function readDir(extent,size,path){
+  var end=extent*2048+size;var p=extent*2048;
+  while(p<end){
+   var len=bytes[p];
+   if(len===0){p=Math.floor(p/2048+1)*2048;continue;}
+   var ext=dv.getUint32(p+2,true);
+   var sz=dv.getUint32(p+10,true);
+   var flags=bytes[p+25];
+   var nameLen=bytes[p+32];
+   var rawName=bytes.slice(p+33,p+33+nameLen);
+   var name;
+   if(nameLen===1&&(rawName[0]===0||rawName[0]===1))name=rawName[0]===0?'.':'..';
+   else{name=new TextDecoder().decode(rawName).replace(/;\d+$/,'');
+    if(name.endsWith('.'))name=name.slice(0,-1);}
+   if(name!=='.'&&name!=='..'){
+    var full=path?path+'/'+name:name;
+    entries.push({name:full,size:sz,isDir:(flags&2)!==0,extent:ext});
+    if(flags&2)readDir(ext,sz,full);}
+   p+=len;}}
+ readDir(dv.getUint32(rootRecord+2,true),dv.getUint32(rootRecord+10,true),'');
+ return{volumeId:volumeId,entries:entries};}
+/* partitions */
+function parsePartitions(bytes){
+ var out=[];var dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+ if(bytes.length<512)return out;
+ if(new TextDecoder().decode(bytes.slice(512,520))==='EFI PART'){
+  var partLba=Number(dv.getBigUint64(512+72,true));
+  var count=dv.getUint32(512+80,true);
+  var entrySize=dv.getUint32(512+84,true);
+  for(var i=0;i<count;i++){
+   var p=partLba*512+i*entrySize;
+   if(p+entrySize>bytes.length)break;
+   var typeGuid=bytesToHex(bytes.slice(p,p+16));
+   if(/^0+$/.test(typeGuid))continue;
+   var first=Number(dv.getBigUint64(p+32,true));
+   var last=Number(dv.getBigUint64(p+40,true));
+   var nameBytes=bytes.slice(p+56,p+56+72);
+   var name='';for(var j=0;j<nameBytes.length;j+=2){
+    var code=nameBytes[j]|(nameBytes[j+1]<<8);if(!code)break;
+    name+=String.fromCharCode(code);}
+   out.push({scheme:'GPT',index:i+1,name:name||'(unnamed)',
+    startSector:first,sectors:last-first+1,size:(last-first+1)*512});}
+  return out;}
+ if(bytes[510]===0x55&&bytes[511]===0xAA){
+  for(var k=0;k<4;k++){var e=446+k*16;
+   var type=bytes[e+4];if(!type)continue;
+   var start=dv.getUint32(e+8,true);var sectors=dv.getUint32(e+12,true);
+   out.push({scheme:'MBR',index:k+1,
+    name:'type 0x'+type.toString(16).padStart(2,'0')+(bytes[e]===0x80?' (bootable)':''),
+    startSector:start,sectors:sectors,size:sectors*512});}}
+ return out;}
+function hexDump(bytes,offset,length){
+ var lines=[];
+ for(var i=0;i<length&&offset+i<bytes.length;i+=16){
+  var chunk=bytes.slice(offset+i,Math.min(offset+i+16,bytes.length));
+  var hex=Array.prototype.map.call(chunk,function(b){
+   return b.toString(16).padStart(2,'0');}).join(' ');
+  var text=Array.prototype.map.call(chunk,function(b){
+   return b>=32&&b<127?String.fromCharCode(b):'.';}).join('');
+  lines.push((offset+i).toString(16).padStart(8,'0')+'  '+hex.padEnd(47)+'  '+text);}
+ return lines.join('\n');}
+function findBytes(bytes,needle,from){
+ outer:for(var i=from||0;i<=bytes.length-needle.length;i++){
+  for(var j=0;j<needle.length;j++)if(bytes[i+j]!==needle[j])continue outer;
+  return i;}
+ return -1;}
+function renameWithPattern(pattern,file,index){
+ var dot=file.name.lastIndexOf('.');
+ var name=dot>0?file.name.slice(0,dot):file.name;
+ var ext=dot>0?file.name.slice(dot+1):'';
+ var date=file.lastModified?new Date(file.lastModified).toISOString().slice(0,10):'';
+ return pattern
+  .replace(/\{name\}/g,name).replace(/\{ext\}/g,ext)
+  .replace(/\{date\}/g,date)
+  .replace(/\{n(?::0(\d+))?\}/g,function(m,w){
+   return w?String(index+1).padStart(+w,'0'):String(index+1);})
+  .replace(/\.$/,'');}
+function usageBy(files,keyFn){
+ var map={};var total=0;
+ files.forEach(function(f){var k=keyFn(f);map[k]=(map[k]||0)+f.size;total+=f.size;});
+ return{total:total,rows:Object.keys(map).map(function(k){
+  return{key:k,size:map[k],pct:total?map[k]/total*100:0};})
+  .sort(function(a,b){return b.size-a.size;})};}
+function extOf(name){var d=name.lastIndexOf('.');
+ return d>0?name.slice(d+1).toLowerCase():'(none)';}
+function parseSums(text){
+ var out={};
+ String(text).split(/\r?\n/).forEach(function(l){
+  var m=l.match(/^([0-9a-fA-F]{8,128})\s+\*?(.+)$/);
+  if(m)out[m[2].trim()]=m[1].toLowerCase();});
+ return out;}
+
+/* ---------- DOM wiring ---------- */
+if(typeof document!=='undefined'){
+var $=function(id){return document.getElementById(id);};
+function download(name,content,type){
+ var blob=content instanceof Blob?content:new Blob([content],{type:type||'application/octet-stream'});
+ var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();
+ setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+var TABS=[['archives','Archives'],['manager','File manager'],['checksums','Checksums'],
+ ['hex','Hex editor'],['disk','ISO & partitions'],['about','Coverage']];
+TABS.forEach(function(t,i){var b=document.createElement('button');b.textContent=t[1];
+ if(i===0)b.className='on';
+ b.onclick=function(){document.querySelectorAll('nav button').forEach(function(x){x.className='';});
+  b.className='on';document.querySelectorAll('section').forEach(function(s){s.className='';});
+  $('tab-'+t[0]).className='on';};
+ $('tabs').appendChild(b);});
+$('tab-archives').className='on';
+function streamTransform(bytes,format,decompress){
+ var Stream=decompress?DecompressionStream:CompressionStream;
+ var stream=new Blob([bytes]).stream().pipeThrough(new Stream(format));
+ return new Response(stream).arrayBuffer().then(function(b){return new Uint8Array(b);});}
+
+/* archives */
+function showArchiveEntries(entries,extractFn,summary){
+ $('arcout').textContent=summary;
+ $('arclist').innerHTML=entries.map(function(e,i){
+  return '<div class="msg"><b>'+esc(e.name)+'</b> <span class="small">'+
+   fmtBytes(e.size)+(e.compSize!==undefined&&e.compSize!==e.size?' (compressed '+fmtBytes(e.compSize)+')':'')+
+   (e.method!==undefined?' · method '+e.method:'')+'</span> '+
+   (e.name.endsWith('/')?'':'<button class="plain" data-extract="'+i+'">Extract</button>')+'</div>';}).join('');
+ document.querySelectorAll('[data-extract]').forEach(function(b){
+  b.onclick=function(){extractFn(entries[+b.getAttribute('data-extract')]);};});}
+function openArchive(file){
+ file.arrayBuffer().then(function(buf){
+  var bytes=new Uint8Array(buf);
+  $('identify').textContent=file.name+': '+identifyBytes(file.name,bytes)+', '+fmtBytes(bytes.length)+'.';
+  var kind=identifyBytes(file.name,bytes);
+  function handleTar(tarBytes,label){
+   var entries=parseTar(tarBytes);
+   showArchiveEntries(entries,function(e){
+    download(e.name.split('/').pop(),
+     new Blob([tarBytes.slice(e.offset,e.offset+e.size)]));},
+    label+': '+entries.length+' entr(ies), '+fmtBytes(entries.reduce(function(a,e){return a+e.size;},0))+' total.');}
+  if(kind==='ZIP archive'){
+   var entries=parseZip(bytes);
+   showArchiveEntries(entries,function(e){
+    if(e.encrypted){$('arcout').textContent=e.name+' is encrypted; this app does not open encrypted ZIPs.';return;}
+    var data=zipEntryData(bytes,e);
+    var done=function(out){
+     var ok=crc32(out)===e.crc;
+     download(e.name.split('/').pop(),new Blob([out]));
+     $('arcout').textContent='Extracted '+e.name+' ('+fmtBytes(out.length)+'), CRC '+(ok?'OK':'MISMATCH');};
+    if(e.method===0)done(data);
+    else if(e.method===8)streamTransform(data,'deflate-raw',true).then(done)
+     .catch(function(err){$('arcout').textContent='Inflate failed: '+err.message;});
+    else $('arcout').textContent='Unsupported ZIP method '+e.method+' for '+e.name+'.';},
+    file.name+': '+entries.length+' entr(ies).');}
+  else if(kind.indexOf('TAR')===0)handleTar(bytes,file.name);
+  else if(kind==='gzip compressed data'){
+   streamTransform(bytes,'gzip',true).then(function(out){
+    if(out.length>262&&new TextDecoder().decode(out.slice(257,262))==='ustar')
+     handleTar(out,file.name+' (tar.gz)');
+    else{$('arclist').innerHTML='';
+     $('arcout').textContent='Gzipped single file: '+fmtBytes(bytes.length)+' → '+fmtBytes(out.length)+'.';
+     download(file.name.replace(/\.gz$/i,'')||'decompressed',new Blob([out]));}})
+   .catch(function(e){$('arcout').textContent='Gunzip failed: '+e.message;});}
+  else{$('arclist').innerHTML='';
+   $('arcout').textContent=kind+'. Not an archive this app opens; try the hex editor or ISO tab.';}
+ }).catch(function(e){$('arcout').textContent='Error: '+e.message;});}
+$('arcfile').onchange=function(){if(this.files[0])openArchive(this.files[0]);};
+$('makego').onclick=function(){
+ var files=Array.prototype.slice.call($('makefiles').files);
+ if(!files.length){$('makeout').textContent='Pick at least one file.';return;}
+ var format=$('makeformat').value;var base=$('makename').value||'archive';
+ Promise.all(files.map(function(f){return f.arrayBuffer().then(function(b){
+  return{name:f.webkitRelativePath||f.name,data:new Uint8Array(b)};});}))
+ .then(function(items){
+  if(format==='gz')return streamTransform(items[0].data,'gzip',false).then(function(out){
+   download(items[0].name+'.gz',new Blob([out],{type:'application/gzip'}));
+   $('makeout').textContent='Gzipped '+items[0].name+': '+fmtBytes(items[0].data.length)+
+    ' → '+fmtBytes(out.length)+'.';});
+  if(format==='tar'||format==='targz'){
+   var tar=buildTar(items);
+   if(format==='tar'){download(base+'.tar',new Blob([tar],{type:'application/x-tar'}));
+    $('makeout').textContent='Created '+base+'.tar ('+fmtBytes(tar.length)+').';return;}
+   return streamTransform(tar,'gzip',false).then(function(out){
+    download(base+'.tar.gz',new Blob([out],{type:'application/gzip'}));
+    $('makeout').textContent='Created '+base+'.tar.gz ('+fmtBytes(out.length)+').';});}
+  /* zip */
+  var jobs=items.map(function(it){
+   if(format==='zip-store')return Promise.resolve(it);
+   return streamTransform(it.data,'deflate-raw',false).then(function(comp){
+    return{name:it.name,data:it.data,compressed:comp.length<it.data.length?comp:null};});});
+  return Promise.all(jobs).then(function(zipped){
+   var zip=buildZip(zipped);
+   download(base+'.zip',new Blob([zip],{type:'application/zip'}));
+   $('makeout').textContent='Created '+base+'.zip ('+fmtBytes(zip.length)+') with '+
+    items.length+' file(s).';});})
+ .catch(function(e){$('makeout').textContent='Error: '+e.message;});};
+
+/* manager */
+var mgrFiles=[];
+function showManager(){
+ var sort=$('mgrsort').value;var filter=$('mgrfilter').value.toLowerCase();
+ var list=mgrFiles.filter(function(f){
+  return !filter||f.name.toLowerCase().indexOf(filter)>=0;});
+ list.sort(function(a,b){
+  if(sort==='size')return b.size-a.size;
+  if(sort==='date')return b.lastModified-a.lastModified;
+  if(sort==='ext')return extOf(a.name).localeCompare(extOf(b.name));
+  return a.name.localeCompare(b.name);});
+ var total=mgrFiles.reduce(function(a,f){return a+f.size;},0);
+ $('mgrlist').innerHTML='<p class="small">'+mgrFiles.length+' file(s), '+fmtBytes(total)+
+  ' total, '+list.length+' shown.</p>'+list.slice(0,500).map(function(f){
+  return '<div class="msg"><b>'+esc(f.webkitRelativePath||f.name)+'</b> <span class="small">'+
+   fmtBytes(f.size)+' · '+new Date(f.lastModified).toLocaleDateString()+'</span></div>';}).join('');}
+function setMgrFiles(fileList){
+ mgrFiles=Array.prototype.slice.call(fileList);showManager();
+ $('mgrout').textContent=mgrFiles.length+' file(s) loaded.';}
+$('mgrfiles').onchange=function(){setMgrFiles(this.files);};
+$('mgrdir').onchange=function(){setMgrFiles(this.files);};
+$('mgrsort').onchange=showManager;$('mgrfilter').oninput=showManager;
+function hashFile(file,algo){
+ return file.arrayBuffer().then(function(buf){
+  var bytes=new Uint8Array(buf);
+  if(algo==='MD5')return md5(bytes);
+  if(algo==='CRC32')return crc32(bytes).toString(16).padStart(8,'0');
+  return crypto.subtle.digest(algo,bytes).then(function(h){
+   return bytesToHex(new Uint8Array(h));});});}
+$('mgrdupes').onclick=function(){
+ if(!mgrFiles.length){$('mgrout').textContent='Pick files first.';return;}
+ $('mgrout').textContent='Hashing '+mgrFiles.length+' file(s)…';
+ Promise.all(mgrFiles.map(function(f){
+  return hashFile(f,'SHA-256').then(function(h){return{file:f,hash:h};});}))
+ .then(function(results){
+  var byHash={};
+  results.forEach(function(r){(byHash[r.hash]=byHash[r.hash]||[]).push(r.file);});
+  var groups=Object.keys(byHash).filter(function(h){return byHash[h].length>1;});
+  $('mgrout').textContent=groups.length?
+   groups.map(function(h){return 'Duplicates ('+fmtBytes(byHash[h][0].size)+' each):\n'+
+    byHash[h].map(function(f){return '  '+(f.webkitRelativePath||f.name);}).join('\n');}).join('\n\n')
+   :'No duplicates by SHA-256 among '+mgrFiles.length+' file(s).';});};
+$('mgrusage').onclick=function(){
+ if(!mgrFiles.length){$('mgrout').textContent='Pick files first.';return;}
+ var byExt=usageBy(mgrFiles,function(f){return extOf(f.name);});
+ var byDir=usageBy(mgrFiles,function(f){
+  var p=f.webkitRelativePath||'';return p?p.split('/')[0]:'(picked files)';});
+ $('mgrout').textContent='Total '+fmtBytes(byExt.total)+'\nBy extension:\n'+
+  byExt.rows.map(function(r){return '  '+r.key+': '+fmtBytes(r.size)+' ('+r.pct.toFixed(1)+'%)';}).join('\n')+
+  '\nBy top folder:\n'+byDir.rows.map(function(r){
+   return '  '+r.key+': '+fmtBytes(r.size)+' ('+r.pct.toFixed(1)+'%)';}).join('\n');
+ /* treemap-lite: horizontal slices proportional to size */
+ var cv=$('mgrcanvas');var ctx=cv.getContext('2d');
+ ctx.clearRect(0,0,cv.width,cv.height);
+ var sorted=mgrFiles.slice().sort(function(a,b){return b.size-a.size;});
+ var total=byExt.total||1;var x=0;
+ var colours=['#2e7d5b','#3a6ea5','#a55a3a','#7d5ba5','#a53a5a','#5ba53a','#3aa5a0','#a59a3a'];
+ sorted.slice(0,60).forEach(function(f,i){
+  var w=Math.max(2,f.size/total*cv.width);
+  ctx.fillStyle=colours[i%colours.length];
+  ctx.fillRect(x,0,Math.min(w,cv.width-x),cv.height);
+  if(w>70){ctx.fillStyle='#fff';ctx.font='12px monospace';
+   ctx.save();ctx.translate(x+14,cv.height-8);ctx.rotate(-Math.PI/2);
+   ctx.fillText(f.name+' '+fmtBytes(f.size),0,0);ctx.restore();}
+  x+=w;});};
+$('mgrsearchgo').onclick=function(){
+ var q=$('mgrsearch').value.toLowerCase();if(!q)return;
+ var textFiles=mgrFiles.filter(function(f){return f.size<2000000;});
+ Promise.all(textFiles.map(function(f){return f.text().then(function(t){
+  var hits=t.split('\n').map(function(l,i){return{n:i+1,l:l};})
+   .filter(function(r){return r.l.toLowerCase().indexOf(q)>=0;});
+  return{file:f,hits:hits};}).catch(function(){return{file:f,hits:[]};});}))
+ .then(function(results){
+  var withHits=results.filter(function(r){return r.hits.length;});
+  $('mgrout').textContent=withHits.length?withHits.map(function(r){
+   return (r.file.webkitRelativePath||r.file.name)+':\n'+
+    r.hits.slice(0,10).map(function(h){return '  '+h.n+': '+h.l.trim().slice(0,120);}).join('\n');
+  }).join('\n\n'):'No matches in '+textFiles.length+' file(s) searched.';});};
+$('renamepreview').onclick=function(){
+ $('renameout').textContent=mgrFiles.map(function(f,i){
+  return f.name+'  →  '+renameWithPattern($('renamepattern').value,f,i);}).join('\n')
+  ||'Pick files first.';};
+$('renamedownload').onclick=function(){
+ if(!mgrFiles.length){$('renameout').textContent='Pick files first.';return;}
+ Promise.all(mgrFiles.map(function(f,i){
+  return f.arrayBuffer().then(function(b){
+   return{name:renameWithPattern($('renamepattern').value,f,i),data:new Uint8Array(b)};});}))
+ .then(function(items){
+  download('renamed.zip',new Blob([buildZip(items)],{type:'application/zip'}));
+  $('renameout').textContent='Downloaded renamed.zip with '+items.length+
+   ' renamed copies. Originals untouched.';});};
+
+/* checksums */
+var lastSums='';
+$('sumgo').onclick=function(){
+ var files=Array.prototype.slice.call($('sumfiles').files);
+ if(!files.length){$('sumout').textContent='Pick files first.';return;}
+ var algo=$('sumalgo').value;
+ Promise.all(files.map(function(f){
+  return hashFile(f,algo).then(function(h){return h+'  '+f.name;});}))
+ .then(function(lines){lastSums=lines.join('\n');
+  $('sumout').textContent=algo+'\n'+lastSums;});};
+$('sumdl').onclick=function(){if(lastSums)download('SHA256SUMS.txt',lastSums+'\n');};
+$('verifygo').onclick=function(){
+ var files=Array.prototype.slice.call($('sumfiles').files);
+ var sums=parseSums($('verifyin').value);
+ if(!files.length||!Object.keys(sums).length){
+  $('verifyout').textContent='Pick the files and paste a sums list first.';return;}
+ Promise.all(files.map(function(f){
+  var expected=sums[f.name];
+  if(!expected)return f.name+': not in sums list';
+  var algo=expected.length===32?'MD5':expected.length===40?'SHA-1':
+   expected.length===64?'SHA-256':expected.length===128?'SHA-512':'SHA-256';
+  return hashFile(f,algo).then(function(h){
+   return f.name+': '+(h===expected?'OK ('+algo+')':'FAILED — expected '+expected+', got '+h);});}))
+ .then(function(lines){$('verifyout').textContent=lines.join('\n');});};
+$('storagego').onclick=function(){
+ if(navigator.storage&&navigator.storage.estimate)
+  navigator.storage.estimate().then(function(est){
+   $('storageout').textContent='This origin uses about '+fmtBytes(est.usage||0)+
+    ' of a quota around '+fmtBytes(est.quota||0)+
+    ' (browser-managed; not your disk size).';});
+ else $('storageout').textContent='Storage estimate API not available in this browser.';};
+
+/* hex editor */
+var hexBytes=null,hexName='edited.bin';
+function showHex(){
+ if(!hexBytes){$('hexout').textContent='No file loaded.';return;}
+ var off=Math.max(0,parseInt($('hexoff').value,10)||0);
+ $('hexout').textContent=hexName+' — '+fmtBytes(hexBytes.length)+
+  ' · showing from offset '+off+'\n'+hexDump(hexBytes,off,512);}
+$('hexfile').onchange=function(){var f=this.files[0];if(!f)return;
+ f.arrayBuffer().then(function(buf){hexBytes=new Uint8Array(buf);hexName=f.name;
+  $('hexoff').value='0';showHex();
+  $('hexmsg').textContent=identifyBytes(f.name,hexBytes)+'.';});};
+$('hexprev').onclick=function(){
+ $('hexoff').value=Math.max(0,(parseInt($('hexoff').value,10)||0)-512);showHex();};
+$('hexnext').onclick=function(){
+ $('hexoff').value=(parseInt($('hexoff').value,10)||0)+512;showHex();};
+$('hexoff').onchange=showHex;
+$('hexfindgo').onclick=function(){
+ if(!hexBytes)return;var needle;
+ if($('hexfindhex').value.trim())
+  needle=new Uint8Array($('hexfindhex').value.trim().split(/\s+/)
+   .map(function(h){return parseInt(h,16);}));
+ else needle=new TextEncoder().encode($('hexfind').value);
+ if(!needle.length)return;
+ var at=findBytes(hexBytes,needle,0);
+ if(at<0){$('hexmsg').textContent='Not found.';return;}
+ $('hexoff').value=at;$('patchoff').value=at;showHex();
+ $('hexmsg').textContent='Found at offset '+at+' (0x'+at.toString(16)+').';};
+$('patchgo').onclick=function(){
+ if(!hexBytes)return;
+ var off=parseInt($('patchoff').value,10);
+ var val=parseInt($('patchval').value,16);
+ if(isNaN(off)||off<0||off>=hexBytes.length||isNaN(val)||val<0||val>255){
+  $('hexmsg').textContent='Patch needs a valid offset and a hex byte 00–ff.';return;}
+ var old=hexBytes[off];hexBytes[off]=val;
+ $('hexoff').value=Math.floor(off/512)*512;showHex();
+ $('hexmsg').textContent='Patched offset '+off+': '+
+  old.toString(16).padStart(2,'0')+' → '+val.toString(16).padStart(2,'0')+
+  '. Download to keep the change.';};
+$('hexdl').onclick=function(){if(hexBytes)download(hexName,new Blob([hexBytes]));};
+
+/* ISO & partitions */
+$('diskfile').onchange=function(){var f=this.files[0];if(!f)return;
+ f.arrayBuffer().then(function(buf){
+  var bytes=new Uint8Array(buf);
+  $('identify').textContent=f.name+': '+identifyBytes(f.name,bytes)+', '+fmtBytes(bytes.length)+'.';
+  var parts=parsePartitions(bytes);
+  var out='';
+  if(parts.length)out+='Partition table ('+parts[0].scheme+'):\n'+parts.map(function(p){
+   return '  #'+p.index+' '+p.name+' — start sector '+p.startSector+', '+
+    p.sectors+' sectors ('+fmtBytes(p.size)+')';}).join('\n')+'\n\n';
+  try{var iso=parseIso(bytes);
+   out+='ISO9660 volume "'+iso.volumeId+'": '+iso.entries.length+' entr(ies).';
+   $('disklist').innerHTML=iso.entries.map(function(e,i){
+    return '<div class="msg"><b>'+esc(e.name)+'</b> <span class="small">'+
+     (e.isDir?'directory':fmtBytes(e.size))+'</span> '+
+     (e.isDir?'':'<button class="plain" data-iso="'+i+'">Extract</button>')+'</div>';}).join('');
+   document.querySelectorAll('[data-iso]').forEach(function(b){
+    b.onclick=function(){var e=iso.entries[+b.getAttribute('data-iso')];
+     download(e.name.split('/').pop(),
+      new Blob([bytes.slice(e.extent*2048,e.extent*2048+e.size)]));};});
+  }catch(e){$('disklist').innerHTML='';
+   out+='Not ISO9660: '+e.message;}
+  $('diskout').textContent=out;});};
+
+/* drop zone */
+var drop=$('drop');
+drop.ondragover=function(e){e.preventDefault();drop.className='drop over';};
+drop.ondragleave=function(){drop.className='drop';};
+drop.ondrop=function(e){e.preventDefault();drop.className='drop';
+ if(e.dataTransfer.files[0])openArchive(e.dataTransfer.files[0]);};
+$('anyfile').onchange=function(){if(this.files[0])openArchive(this.files[0]);};
+if('serviceWorker' in navigator){navigator.serviceWorker.register('files-sw.js').catch(function(){});}
+}
+</script></body></html>

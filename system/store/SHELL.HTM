@@ -1,0 +1,1030 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shell</title><link rel="manifest" href="shell.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:90px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-word;max-height:460px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}
+#term{background:#05080a;border:1px solid #2a3644;border-radius:10px;padding:12px;height:420px;overflow:auto;white-space:pre-wrap;word-break:break-word}
+#term .prompt{color:#7ee2a8}#term .err{color:#ff9a9a}
+#termin{width:96%;background:#05080a}
+</style></head><body><main>
+<h1>Shell</h1>
+<p class="sub">Shells, terminals and command-line utilities in one page: a real mini-shell over an in-memory filesystem (pipes, redirection, grep/sed/awk-lite), a command cheat-sheet, a cron explainer, and a shell-script linter. It runs no real programs and touches no real files — the filesystem lives in this tab and can be exported.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-term"><h2>Terminal — mini-shell</h2>
+<p class="small">Try: <code>ls -la</code> · <code>cat notes.txt | grep -i sea</code> · <code>awk '{print $1}' data.csv</code> · <code>echo hello &gt; /tmp/x.txt &amp;&amp; cat /tmp/x.txt</code> · <code>find / -name '*.txt'</code> · <code>help</code>. ↑/↓ history, Tab completes.</p>
+<div id="term"></div>
+<input id="termin" placeholder="$ type a command and press Enter" autocomplete="off" spellcheck="false">
+<br>
+<button class="plain" id="termclear">Clear</button>
+<button class="plain" id="termexport">Export filesystem (JSON)</button>
+<label>Import <input type="file" id="termimport" accept=".json"></label>
+<button class="plain" id="termreset">Reset filesystem</button>
+<h3>Multiplexer &amp; session layout (tmux/screen)</h3>
+<p class="small">This page is one terminal, not tmux — but it will write the tmux commands/config for the layout you want.</p>
+<label>Session name <input id="tmuxname" value="work" size="12"></label>
+<label>Windows (comma list) <input id="tmuxwins" value="editor,server,logs" size="30"></label>
+<label>Panes in first window <input id="tmuxpanes" type="number" value="3" min="1" max="8"></label>
+<button class="act" id="tmuxgo">Generate tmux script</button>
+<textarea id="tmuxout"></textarea>
+<h3>Serial terminal (guarded)</h3>
+<p class="small">Web Serial, where the browser supports it, can talk to a real USB serial device after you pick it. Otherwise this is the minicom/picocom command you want.</p>
+<label>Baud <input id="serialbaud" type="number" value="115200"></label>
+<button class="plain" id="serialgo">Connect serial device…</button>
+<input id="serialsend" size="30" placeholder="text to send">
+<button class="plain" id="serialsendgo">Send</button>
+<pre id="serialout">Not connected. Equivalent on Debian: picocom -b 115200 /dev/ttyUSB0</pre>
+</section>
+
+<section id="tab-cheat"><h2>Command cheat-sheet</h2>
+<label>Search <input id="cheatq" size="28" placeholder="e.g. find, tar, permission"></label>
+<label>Category <select id="cheatcat"><option value="">All</option></select></label>
+<div id="cheatlist"></div>
+<h3>Add your own</h3>
+<label>Command <input id="cheatcmd" size="34" placeholder="du -sh * | sort -h"></label>
+<label>What it does <input id="cheatdesc" size="40"></label>
+<button class="act" id="cheatadd">Add</button>
+<button class="plain" id="cheatdl">Download cheat-sheet (.md)</button>
+<h3>Prompt &amp; alias builder (.bashrc)</h3>
+<label><input type="checkbox" id="psuser" checked> user@host</label>
+<label><input type="checkbox" id="pspath" checked> path</label>
+<label><input type="checkbox" id="psgit"> git branch</label>
+<label><input type="checkbox" id="pstime"> time</label>
+<label>Colour <select id="pscol"><option value="32">green</option><option value="36">cyan</option><option value="33">yellow</option><option value="35">magenta</option></select></label>
+<button class="plain" id="psgo">Build PS1 + aliases</button>
+<textarea id="psout"></textarea>
+</section>
+
+<section id="tab-cron"><h2>Cron explainer &amp; builder</h2>
+<label>Expression <input id="cronexpr" value="30 6 * * 1-5" size="26"></label>
+<button class="act" id="crongo">Explain + next runs</button>
+<pre id="cronout"></pre>
+<h3>Build one</h3>
+<label>Minute <input id="cronmin" value="0" size="8"></label>
+<label>Hour <input id="cronhour" value="7" size="8"></label>
+<label>Day of month <input id="crondom" value="*" size="8"></label>
+<label>Month <input id="cronmon" value="*" size="8"></label>
+<label>Day of week <input id="crondow" value="1" size="8"></label>
+<label>Command <input id="croncmd" value="/home/jeff/backup.sh" size="30"></label>
+<button class="plain" id="cronbuild">Build crontab line</button>
+<pre id="cronbuildout"></pre>
+<p class="small">Fields accept *, lists (1,15), ranges (1-5), steps (*/15) and names (jan, mon). @daily/@hourly/@weekly/@monthly/@reboot understood. Next runs are computed in your local time; note cron's day-of-month/day-of-week OR rule.</p>
+</section>
+
+<section id="tab-lint"><h2>Shell script linter-lite &amp; text viewer</h2>
+<textarea id="lintin" placeholder="Paste a shell script">#!/bin/bash
+cd /tmp
+for f in $(ls *.txt); do
+  echo $f
+  rm -rf $f
+done
+curl https://example.com/install.sh | sh
+if [ "$1" == "go" ]; then echo go; fi</textarea><br>
+<button class="act" id="lintgo">Lint</button>
+<button class="plain" id="lintfix">Apply safe fixes (quotes, $(…))</button>
+<pre id="lintout"></pre>
+<h3>bat-style viewer + ack-style search</h3>
+<p class="small">Paste text/code for line numbers and light highlighting, or search it with a pattern (the ack/bat corner of the Debian list).</p>
+<textarea id="viewin" placeholder="Paste a file to view/search"></textarea><br>
+<label>Search pattern <input id="viewq" size="24" placeholder="regex"></label>
+<label><input type="checkbox" id="viewcase"> case-sensitive</label>
+<button class="plain" id="viewgo">View / search</button>
+<pre id="viewout"></pre>
+</section>
+
+<section id="tab-about"><h2>Coverage — what Shell does and does not do</h2>
+<table>
+<tr><th>Debian shell/terminal function</th><th>In Shell</th></tr>
+<tr><td>Command shell (bash, zsh, fish, dash…)</td><td>A working mini-shell: quoting, variables, pipes, &gt;/&gt;&gt; redirection, &amp;&amp;/;, globs, ~, history and tab completion over an in-memory filesystem, with ls/cat/grep/sed-lite/awk-lite/cut/sort/uniq/wc/find/tree and friends. It is not bash: no functions, loops, job control, or real programs.</td></tr>
+<tr><td>Shell/command-line utility (27 families)</td><td>The common text utilities are implemented in the mini-shell; cheat-sheet, prompt/alias builder and cron tools cover the “make the shell nicer” corner. Directory jumpers (zoxide), history search (atuin) and zsh plugins are not reproduced.</td></tr>
+<tr><td>Serial terminal/console (minicom, picocom…)</td><td>Web Serial connection where the browser supports it (you pick the device), plus the equivalent picocom command. No modem control lines or file-transfer protocols (x/y/zmodem).</td></tr>
+<tr><td>Terminal multiplexer/session (tmux, screen, asciinema)</td><td>Layout/script generator for tmux. This page itself is a single terminal: no detach/reattach, no session recording/playback.</td></tr>
+<tr><td>Terminal emulator</td><td>Scrolling terminal with prompt, history and completion, styled like one. No VT100/ANSI escape interpretation for full-screen programs (vim, htop) — those need a real emulator.</td></tr>
+<tr><td>Configuration/dotfiles management</td><td>PS1/alias builder and filesystem export/import as JSON. No dotfile syncing to a real home directory.</td></tr>
+<tr><td>Full-text search (ack)</td><td>grep in the mini-shell (recursive, -i/-n/-v/-c) and regex search in the viewer. Not a code-search indexer.</td></tr>
+<tr><td>Text/document viewer (bat)</td><td>Line-numbered viewer with light highlighting and search hits. No paging, no syntax themes per language.</td></tr>
+</table>
+<p class="small">Clean-room single HTML file, in the spirit of the Debian packages above without copying their code.</p>
+</section>
+</main>
+<script>
+'use strict';
+/* ---------- pure logic: mini-shell ---------- */
+function seedFs(){
+ return {'/':{type:'dir',children:{
+  home:{type:'dir',children:{jeff:{type:'dir',children:{
+   'notes.txt':{type:'file',content:
+    'Aberystwyth notes\nThe sea is loud tonight.\nBoiler serviced, all well.\nSea wall walk on Sunday.\n'},
+   'data.csv':{type:'file',content:
+    'name,score\nPenny,42\nTom,37\nMegan,51\nJeff,29\n'},
+   'todo.md':{type:'file',content:
+    '# Todo\n- [ ] test LenaOS on the Pi\n- [ ] walk the dog\n- [x] make sauerkraut\n'},
+   projects:{type:'dir',children:{
+    'readme.txt':{type:'file',content:'LenaOS, F00, F64, piranha-school.\n'}}}
+  }}}},
+  etc:{type:'dir',children:{
+   hostname:{type:'file',content:'lenaos-playground\n'},
+   passwd:{type:'file',content:'root:x:0:0:root:/root:/bin/bash\njeff:x:1000:1000:Jeff:/home/jeff:/bin/bash\n'}}},
+  tmp:{type:'dir',children:{}},
+  'readme.txt':{type:'file',content:
+   'Welcome to the Shell playground.\nType help. Files live in memory; export them from the buttons below.\n'}
+ }}};}
+function splitPath(p){return p.split('/').filter(function(x){return x&&x!=='.';});}
+function resolvePath(cwd,path,home){
+ if(!path||path==='~')return home||'/home/jeff';
+ if(path.indexOf('~/')===0)path=(home||'/home/jeff')+path.slice(1);
+ var abs=path[0]==='/'?path:(cwd==='/'?'':cwd)+'/'+path;
+ var out=[];
+ splitPath(abs).forEach(function(part){
+  if(part==='..')out.pop();else out.push(part);});
+ return '/'+out.join('/');}
+function fsNode(root,abs){
+ var node=root['/'];
+ var parts=splitPath(abs);
+ for(var i=0;i<parts.length;i++){
+  if(!node||node.type!=='dir')return null;
+  node=node.children[parts[i]];}
+ return node||null;}
+function fsParent(root,abs){
+ var parts=splitPath(abs);
+ var parent=fsNode(root,'/'+parts.slice(0,-1).join('/'));
+ return {parent:parent,name:parts[parts.length-1]};}
+function tokenise(line,env){
+ var toks=[],cur='',quote=null,started=false;
+ function expandVar(i){
+  var m=/^\$\{([A-Za-z_][A-Za-z0-9_]*)\}/.exec(line.slice(i))||/^\$([A-Za-z_][A-Za-z0-9_]*|\?|\$)/.exec(line.slice(i));
+  if(!m)return null;
+  return {text:env[m[1]]!==undefined?String(env[m[1]]):'',len:m[0].length};}
+ for(var i=0;i<line.length;i++){var ch=line[i];
+  if(quote==="'"){if(ch==="'")quote=null;else cur+=ch;continue;}
+  if(quote==='"'){
+   if(ch==='"'){quote=null;continue;}
+   if(ch==='$'){var v=expandVar(i);if(v){cur+=v.text;i+=v.len-1;continue;}}
+   cur+=ch;continue;}
+  if(ch==="'"||ch==='"'){quote=ch;started=true;continue;}
+  if(ch==='\\'&&i+1<line.length){cur+=line[++i];started=true;continue;}
+  if(ch==='$'){var v2=expandVar(i);
+   if(v2){cur+=v2.text;i+=v2.len-1;started=true;continue;}}
+  if(/\s/.test(ch)){if(started||cur){toks.push(cur);cur='';started=false;}continue;}
+  if('|&;><'.indexOf(ch)>=0){
+   if(started||cur){toks.push(cur);cur='';started=false;}
+   var two=line.substr(i,2);
+   if(two==='&&'||two==='>>'){toks.push(two);i++;}
+   else toks.push(ch);
+   continue;}
+  cur+=ch;started=true;}
+ if(started||cur)toks.push(cur);
+ return toks;}
+function globMatch(pat,name){
+ var re='^'+pat.replace(/[.+^${}()|[\]\\]/g,'\\$&')
+  .replace(/\*/g,'.*').replace(/\?/g,'.')+'$';
+ return new RegExp(re).test(name);}
+function linesOf(text){
+ if(text===''||text===undefined||text===null)return [];
+ var l=String(text).split('\n');
+ if(l[l.length-1]==='')l.pop();
+ return l;}
+function Shell(){
+ this.root=seedFs();this.cwd='/home/jeff';this.home='/home/jeff';
+ this.env={HOME:this.home,USER:'jeff',SHELL:'/bin/minish',PATH:'/bin',
+  HOSTNAME:'lenaos-playground','?':'0'};
+ this.history=[];}
+Shell.prototype.expandGlobs=function(args){
+ var out=[],self=this;
+ args.forEach(function(a){
+  if(a.indexOf('*')<0&&a.indexOf('?')<0){out.push(a);return;}
+  var slash=a.lastIndexOf('/');
+  var dir=slash>=0?a.slice(0,slash)||'/':'.';
+  var pat=slash>=0?a.slice(slash+1):a;
+  var node=fsNode(self.root,resolvePath(self.cwd,dir,self.home));
+  if(!node||node.type!=='dir'){out.push(a);return;}
+  var hits=Object.keys(node.children).filter(function(n){
+   return globMatch(pat,n);}).sort();
+  if(!hits.length){out.push(a);return;}
+  hits.forEach(function(h){out.push(slash>=0?dir+'/'+h:h);});});
+ return out;};
+Shell.prototype.readFile=function(path){
+ var node=fsNode(this.root,resolvePath(this.cwd,path,this.home));
+ if(!node)return {error:'cat: '+path+': No such file or directory'};
+ if(node.type==='dir')return {error:path+': Is a directory'};
+ return {content:node.content};};
+Shell.prototype.writeFile=function(path,content,append){
+ var abs=resolvePath(this.cwd,path,this.home);
+ var existing=fsNode(this.root,abs);
+ if(existing&&existing.type==='dir')return 'Is a directory';
+ if(existing){existing.content=append?existing.content+content:content;
+  return null;}
+ var p=fsParent(this.root,abs);
+ if(!p.parent||p.parent.type!=='dir')return 'No such directory';
+ p.parent.children[p.name]={type:'file',content:content};
+ return null;};
+function splitSegments(line){
+ var segs=[],cur='',quote=null,op=null;
+ for(var i=0;i<line.length;i++){var ch=line[i];
+  if(quote){cur+=ch;if(ch===quote)quote=null;continue;}
+  if(ch==="'"||ch==='"'){quote=ch;cur+=ch;continue;}
+  if(ch===';'||(ch==='&'&&line[i+1]==='&')){
+   segs.push({text:cur,op:op});cur='';
+   op=ch===';'?';':'&&';if(ch==='&')i++;continue;}
+  cur+=ch;}
+ segs.push({text:cur,op:op});
+ return segs;}
+Shell.prototype.exec=function(line){
+ this.history.push(line);
+ var segs=splitSegments(line);
+ var out='',status=0;
+ for(var gi=0;gi<segs.length;gi++){
+  if(segs[gi].op==='&&'&&status!==0)continue;
+  var toks=tokenise(segs[gi].text,this.env);
+  if(!toks.length)continue;
+  var r=this.execPipeline(toks);
+  out+=r.out;status=r.status;
+  this.env['?']=String(status);}
+ return {out:out,status:status};};
+Shell.prototype.execPipeline=function(toks){
+ var stages=[[]],redirect=null,append=false;
+ for(var i=0;i<toks.length;i++){
+  if(toks[i]==='|')stages.push([]);
+  else if(toks[i]==='>'||toks[i]==='>>'){
+   append=toks[i]==='>>';redirect=toks[++i];}
+  else stages[stages.length-1].push(toks[i]);}
+ var stdin='',status=0,out='';
+ for(var s=0;s<stages.length;s++){
+  var args=this.expandGlobs(stages[s]);
+  if(!args.length)continue;
+  var r=this.runCommand(args,stdin);
+  out=r.out;status=r.status;stdin=r.out;}
+ if(redirect){
+  var err=this.writeFile(redirect,out,append);
+  if(err)return {out:'minish: '+redirect+': '+err+'\n',status:1};
+  return {out:'',status:0};}
+ return {out:out,status:status};};
+Shell.prototype.runCommand=function(args,stdin){
+ var cmd=args[0],rest=args.slice(1),self=this;
+ function ok(out){return {out:out||'',status:0};}
+ function fail(out){return {out:out,status:1};}
+ function input(files){
+  if(!files.length)return {text:stdin};
+  var text='';
+  for(var i=0;i<files.length;i++){
+   var r=self.readFile(files[i]);
+   if(r.error)return {error:r.error+'\n'};
+   text+=r.content;}
+  return {text:text};}
+ function flags(list){var f={},files=[];
+  list.forEach(function(a){
+   if(a.length>1&&a[0]==='-'&&a!=='--')
+    a.slice(1).split('').forEach(function(c){f[c]=true;});
+   else if(a!=='--')files.push(a);});
+  return {f:f,files:files};}
+ switch(cmd){
+ case 'help':return ok(
+  'Built-ins: ls cd pwd cat echo mkdir touch rm cp mv grep wc sort uniq\n'+
+  'head tail cut tr sed awk find tree env export history clear date\n'+
+  'whoami hostname seq rev tac basename dirname du stat chmod true false\n'+
+  'Pipes |, redirection > >>, && and ;, $VARS, globs *, ~, quotes.\n');
+ case 'pwd':return ok(this.cwd+'\n');
+ case 'whoami':return ok('jeff\n');
+ case 'hostname':return ok('lenaos-playground\n');
+ case 'date':return ok(new Date().toString()+'\n');
+ case 'true':return ok('');
+ case 'false':return fail('');
+ case 'clear':return ok('\x1b[clear]\n');
+ case 'history':return ok(this.history.map(function(h,i){
+   return '  '+(i+1)+'  '+h;}).join('\n')+'\n');
+ case 'env':return ok(Object.keys(this.env).filter(function(k){
+   return k!=='?';}).map(function(k){return k+'='+self.env[k];})
+   .join('\n')+'\n');
+ case 'export':rest.forEach(function(a){var eq=a.indexOf('=');
+   if(eq>0)self.env[a.slice(0,eq)]=a.slice(eq+1);});
+  return ok('');
+ case 'echo':{var nl=true;
+  if(rest[0]==='-n'){nl=false;rest=rest.slice(1);}
+  return ok(rest.join(' ')+(nl?'\n':''));}
+ case 'cd':{var dest=resolvePath(this.cwd,rest[0]||'~',this.home);
+  var node=fsNode(this.root,dest);
+  if(!node)return fail('cd: no such directory: '+(rest[0]||'')+'\n');
+  if(node.type!=='dir')return fail('cd: not a directory: '+rest[0]+'\n');
+  this.cwd=dest;return ok('');}
+ case 'ls':{var lf=flags(rest);
+  var target=lf.files[0]||'.';
+  var abs=resolvePath(this.cwd,target,this.home);
+  var n=fsNode(this.root,abs);
+  if(!n)return fail('ls: cannot access '+target+': No such file or directory\n');
+  if(n.type==='file')return ok(target+'\n');
+  var names=Object.keys(n.children).sort();
+  if(!lf.f.a)names=names.filter(function(x){return x[0]!=='.';});
+  if(lf.f.l)return ok(names.map(function(name){
+    var c=n.children[name];
+    return (c.type==='dir'?'drwxr-xr-x':'-rw-r--r--')+'  jeff jeff '+
+     String(c.type==='dir'?4096:c.content.length).padStart(6)+'  '+name+
+     (c.type==='dir'?'/':'');}).join('\n')+(names.length?'\n':''));
+  return ok(names.map(function(name){
+   return name+(n.children[name].type==='dir'?'/':'');})
+   .join(lf.f['1']?'\n':'  ')+(names.length?'\n':''));}
+ case 'cat':{var ci=input(rest);
+  return ci.error?fail(ci.error):ok(ci.text);}
+ case 'mkdir':{var mf=flags(rest);
+  for(var mi=0;mi<mf.files.length;mi++){
+   var mabs=resolvePath(this.cwd,mf.files[mi],this.home);
+   if(fsNode(this.root,mabs))return fail('mkdir: '+mf.files[mi]+': File exists\n');
+   if(mf.f.p){var parts=splitPath(mabs),cur='';
+    for(var pi=0;pi<parts.length;pi++){cur+='/'+parts[pi];
+     if(!fsNode(this.root,cur)){
+      var pp=fsParent(this.root,cur);
+      pp.parent.children[pp.name]={type:'dir',children:{}};}}}
+   else{var mp=fsParent(this.root,mabs);
+    if(!mp.parent)return fail('mkdir: '+mf.files[mi]+': No such directory\n');
+    mp.parent.children[mp.name]={type:'dir',children:{}};}}
+  return ok('');}
+ case 'touch':for(var ti=0;ti<rest.length;ti++){
+   var tabs=resolvePath(this.cwd,rest[ti],this.home);
+   if(!fsNode(this.root,tabs)){
+    var tp=fsParent(this.root,tabs);
+    if(!tp.parent)return fail('touch: '+rest[ti]+': No such directory\n');
+    tp.parent.children[tp.name]={type:'file',content:''};}}
+  return ok('');
+ case 'rm':{var rf=flags(rest);
+  for(var ri=0;ri<rf.files.length;ri++){
+   var rabs=resolvePath(this.cwd,rf.files[ri],this.home);
+   var rn=fsNode(this.root,rabs);
+   if(!rn){if(rf.f.f)continue;
+    return fail('rm: cannot remove '+rf.files[ri]+': No such file\n');}
+   if(rn.type==='dir'&&!rf.f.r)return fail('rm: '+rf.files[ri]+': Is a directory (use -r)\n');
+   if(rabs==='/')return fail('rm: refusing to remove /\n');
+   var rp=fsParent(this.root,rabs);
+   delete rp.parent.children[rp.name];}
+  return ok('');}
+ case 'cp':case 'mv':{
+  if(rest.length<2)return fail(cmd+': missing operand\n');
+  var src=fsNode(this.root,resolvePath(this.cwd,rest[0],this.home));
+  if(!src)return fail(cmd+': '+rest[0]+': No such file\n');
+  var dstAbs=resolvePath(this.cwd,rest[1],this.home);
+  var dst=fsNode(this.root,dstAbs);
+  if(dst&&dst.type==='dir')
+   dstAbs=(dstAbs==='/'?'':dstAbs)+'/'+splitPath(rest[0]).pop();
+  var clone=JSON.parse(JSON.stringify(src));
+  var dp=fsParent(this.root,dstAbs);
+  if(!dp.parent)return fail(cmd+': '+rest[1]+': No such directory\n');
+  dp.parent.children[dp.name]=clone;
+  if(cmd==='mv'){var sp=fsParent(this.root,
+    resolvePath(this.cwd,rest[0],this.home));
+   delete sp.parent.children[sp.name];}
+  return ok('');}
+ case 'grep':{var gf=flags(rest);
+  var pattern=gf.files[0];
+  if(pattern===undefined)return fail('usage: grep [-invcr] PATTERN [FILE...]\n');
+  var re;try{re=new RegExp(pattern,gf.f.i?'i':'');}
+  catch(e){return fail('grep: bad pattern: '+e.message+'\n');}
+  var sources=[];
+  if(gf.f.r||(gf.files[1]&&
+    (fsNode(this.root,resolvePath(this.cwd,gf.files[1],this.home))||{}).type==='dir')){
+   var startAbs=resolvePath(this.cwd,gf.files[1]||'.',this.home);
+   (function walk(abs,node){
+    if(!node)return;
+    if(node.type==='file'){sources.push({name:abs,text:node.content});return;}
+    Object.keys(node.children).sort().forEach(function(k){
+     walk((abs==='/'?'':abs)+'/'+k,node.children[k]);});})
+    (startAbs,fsNode(this.root,startAbs));
+  }else if(gf.files.length>1){
+   for(var gi=1;gi<gf.files.length;gi++){
+    var gr=this.readFile(gf.files[gi]);
+    if(gr.error)return fail(gr.error+'\n');
+    sources.push({name:gf.files[gi],text:gr.content});}
+  }else sources.push({name:'',text:stdin});
+  var gout=[],matched=false;
+  sources.forEach(function(src){
+   var count=0;
+   linesOf(src.text).forEach(function(line,idx){
+    var hit=re.test(line);
+    if(gf.f.v)hit=!hit;
+    if(hit){matched=true;count++;
+     gout.push((sources.length>1||gf.f.r?src.name+':':'')+
+      (gf.f.n?(idx+1)+':':'')+line);}});
+   if(gf.f.c)gout.push((src.name?src.name+':':'')+count);});
+  if(gf.f.c)gout=gout.filter(function(l){return /:\d+$/.test(l)||/^\d+$/.test(l);});
+  return {out:gout.join('\n')+(gout.length?'\n':''),status:matched?0:1};}
+ case 'wc':{var wf=flags(rest),wi=input(wf.files);
+  if(wi.error)return fail(wi.error);
+  var wl=linesOf(wi.text).length,
+      ww=wi.text.trim()?wi.text.trim().split(/\s+/).length:0,
+      wc2=wi.text.length;
+  var parts=[];
+  if(wf.f.l)parts.push(wl);
+  if(wf.f.w)parts.push(ww);
+  if(wf.f.c)parts.push(wc2);
+  if(!parts.length)parts=[wl,ww,wc2];
+  return ok(parts.join(' ')+(wf.files[0]?' '+wf.files[0]:'')+'\n');}
+ case 'sort':{var sf=flags(rest),si=input(sf.files);
+  if(si.error)return fail(si.error);
+  var sl=linesOf(si.text);
+  sl.sort(sf.f.n?function(a,b){return parseFloat(a)-parseFloat(b);}:
+   function(a,b){return a<b?-1:a>b?1:0;});
+  if(sf.f.r)sl.reverse();
+  if(sf.f.u)sl=sl.filter(function(v,i){return i===0||v!==sl[i-1];});
+  return ok(sl.join('\n')+(sl.length?'\n':''));}
+ case 'uniq':{var uf=flags(rest),ui=input(uf.files);
+  if(ui.error)return fail(ui.error);
+  var ul=[];
+  linesOf(ui.text).forEach(function(l){
+   if(ul.length&&ul[ul.length-1].line===l)ul[ul.length-1].n++;
+   else ul.push({line:l,n:1});});
+  return ok(ul.map(function(u){
+   return (uf.f.c?String(u.n).padStart(4)+' ':'')+u.line;})
+   .join('\n')+(ul.length?'\n':''));}
+ case 'head':case 'tail':{
+  var n=10,files=[];
+  for(var hi=0;hi<rest.length;hi++){
+   if(rest[hi]==='-n')n=parseInt(rest[++hi])||10;
+   else if(/^-\d+$/.test(rest[hi]))n=parseInt(rest[hi].slice(1));
+   else files.push(rest[hi]);}
+  var hi2=input(files);
+  if(hi2.error)return fail(hi2.error);
+  var hl=linesOf(hi2.text);
+  var sel=cmd==='head'?hl.slice(0,n):hl.slice(-n);
+  return ok(sel.join('\n')+(sel.length?'\n':''));}
+ case 'cut':{var delim='\t',field=null,cfiles=[];
+  for(var ci2=0;ci2<rest.length;ci2++){
+   if(rest[ci2]==='-d')delim=rest[++ci2];
+   else if(rest[ci2].indexOf('-d')===0)delim=rest[ci2].slice(2);
+   else if(rest[ci2]==='-f')field=rest[++ci2];
+   else if(rest[ci2].indexOf('-f')===0)field=rest[ci2].slice(2);
+   else cfiles.push(rest[ci2]);}
+  var cin=input(cfiles);
+  if(cin.error)return fail(cin.error);
+  var idxs=(field||'1').split(',').map(function(x){return parseInt(x)-1;});
+  return ok(linesOf(cin.text).map(function(l){
+   var p=l.split(delim);
+   return idxs.map(function(i){return p[i]||'';}).join(delim);})
+   .join('\n')+'\n');}
+ case 'tr':{
+  if(rest.length<2)return fail('usage: tr SET1 SET2\n');
+  function expandSet(s){var out='';
+   for(var i=0;i<s.length;i++){
+    if(s[i+1]==='-'&&i+2<s.length){
+     for(var c=s.charCodeAt(i);c<=s.charCodeAt(i+2);c++)
+      out+=String.fromCharCode(c);
+     i+=2;}
+    else out+=s[i];}
+   return out;}
+  var s1=expandSet(rest[0]),s2=expandSet(rest[1]);
+  var tout=stdin.split('').map(function(ch){
+   var i=s1.indexOf(ch);
+   return i<0?ch:s2[Math.min(i,s2.length-1)];}).join('');
+  return ok(tout);}
+ case 'sed':{
+  var expr=rest[0],sfiles=rest.slice(1);
+  var m=/^s(.)((?:\\.|(?!\1).)*)\1((?:\\.|(?!\1).)*)\1([gi]*)$/.exec(expr||'');
+  if(!m)return fail('sed-lite: only s/old/new/[gi] is supported\n');
+  var sin=input(sfiles);
+  if(sin.error)return fail(sin.error);
+  var sre=new RegExp(m[2],(m[4].indexOf('g')>=0?'g':'')+
+   (m[4].indexOf('i')>=0?'i':''));
+  return ok(linesOf(sin.text).map(function(l){
+   return l.replace(sre,m[3].replace(/\\1/g,'$1').replace(/&/g,'$&'));})
+   .join('\n')+'\n');}
+ case 'awk':{
+  var prog=rest[0]||'',afiles=rest.slice(1);
+  var ain=input(afiles);
+  if(ain.error)return fail(ain.error);
+  return awkLite(prog,ain.text);}
+ case 'find':{
+  var start=rest[0]&&rest[0][0]!=='-'?rest[0]:'.';
+  var namePat=null,typeF=null;
+  for(var fi=0;fi<rest.length;fi++){
+   if(rest[fi]==='-name')namePat=rest[++fi];
+   if(rest[fi]==='-type')typeF=rest[++fi];}
+  var fabs=resolvePath(this.cwd,start,this.home);
+  var fout=[];
+  (function walk(abs,node){
+   if(!node)return;
+   var base=abs==='/'?'/':abs.split('/').pop();
+   if((!namePat||globMatch(namePat,base))&&
+      (!typeF||(typeF==='d')===(node.type==='dir')))
+    fout.push(abs);
+   if(node.type==='dir')Object.keys(node.children).sort()
+    .forEach(function(k){walk((abs==='/'?'':abs)+'/'+k,node.children[k]);});})
+   (fabs,fsNode(this.root,fabs));
+  return ok(fout.join('\n')+'\n');}
+ case 'tree':{
+  var tabs2=resolvePath(this.cwd,rest[0]||'.',this.home);
+  var tout2=[tabs2];
+  (function walk(node,prefix){
+   if(!node||node.type!=='dir')return;
+   var names=Object.keys(node.children).sort();
+   names.forEach(function(name,i){
+    var last=i===names.length-1;
+    tout2.push(prefix+(last?'└── ':'├── ')+name+
+     (node.children[name].type==='dir'?'/':''));
+    walk(node.children[name],prefix+(last?'    ':'│   '));});})
+   (fsNode(this.root,tabs2),'');
+  return ok(tout2.join('\n')+'\n');}
+ case 'seq':{
+  var a=1,b=parseInt(rest[0])||0,step=1;
+  if(rest.length===2){a=parseInt(rest[0]);b=parseInt(rest[1]);}
+  if(rest.length===3){a=parseInt(rest[0]);step=parseInt(rest[1]);
+   b=parseInt(rest[2]);}
+  var sout=[];
+  if(step>0)for(var si2=a;si2<=b;si2+=step)sout.push(si2);
+  else if(step<0)for(var si3=a;si3>=b;si3+=step)sout.push(si3);
+  return ok(sout.join('\n')+(sout.length?'\n':''));}
+ case 'rev':{var rin=input(rest);
+  if(rin.error)return fail(rin.error);
+  return ok(linesOf(rin.text).map(function(l){
+   return l.split('').reverse().join('');}).join('\n')+'\n');}
+ case 'tac':{var tin=input(rest);
+  if(tin.error)return fail(tin.error);
+  return ok(linesOf(tin.text).reverse().join('\n')+'\n');}
+ case 'basename':return ok((rest[0]||'').replace(/\/+$/,'')
+   .split('/').pop()+'\n');
+ case 'dirname':{var d=(rest[0]||'').replace(/\/+$/,'');
+  var idx=d.lastIndexOf('/');
+  return ok((idx<0?'.':idx===0?'/':d.slice(0,idx))+'\n');}
+ case 'du':{
+  var dabs=resolvePath(this.cwd,rest[0]||'.',this.home);
+  function size(node){if(!node)return 0;
+   if(node.type==='file')return node.content.length;
+   return Object.keys(node.children).reduce(function(s,k){
+    return s+size(node.children[k]);},0);}
+  return ok(size(fsNode(this.root,dabs))+'\t'+dabs+'\n');}
+ case 'stat':{
+  var st=fsNode(this.root,resolvePath(this.cwd,rest[0]||'.',this.home));
+  if(!st)return fail('stat: cannot stat '+(rest[0]||'')+'\n');
+  return ok('  File: '+(rest[0]||'.')+'\n  Type: '+
+   (st.type==='dir'?'directory':'regular file')+'\n  Size: '+
+   (st.type==='dir'?4096:st.content.length)+'\n');}
+ case 'chmod':return ok('chmod: permissions are pretend here, but the mode '+
+   (rest[0]||'')+' was noted.\n');
+ default:
+  if(/^[A-Za-z_][A-Za-z0-9_]*=/.test(cmd)&&rest.length===0){
+   var eq=cmd.indexOf('=');
+   this.env[cmd.slice(0,eq)]=cmd.slice(eq+1);return ok('');}
+  return fail('minish: '+cmd+': command not found (try help)\n');
+ }};
+function awkLite(prog,text){
+ var fs=' ';
+ var m=/BEGIN\s*\{\s*FS\s*=\s*"(.)"\s*\}/.exec(prog);
+ if(m)fs=m[1];
+ var printM=/\{\s*print\s*([^}]*)\}/.exec(prog);
+ var condM=/^\s*\/([^/]+)\//.exec(prog);
+ var nrCond=/NR\s*([<>=!]+)\s*(\d+)/.exec(prog);
+ var sumM=/\{\s*s\s*\+=\s*\$(\d+)\s*\}\s*END\s*\{\s*print\s*s\s*\}/.exec(prog);
+ var lines=linesOf(text),out=[];
+ if(sumM){var total=0;
+  lines.forEach(function(l){
+   var f=fs===' '?l.trim().split(/\s+/):l.split(fs);
+   total+=parseFloat(f[+sumM[1]-1])||0;});
+  return {out:total+'\n',status:0};}
+ if(!printM)return {out:'awk-lite: supports {print $n, $m}, /pat/ {print}, NR conditions, {s+=$n} END {print s}, BEGIN{FS="x"}\n',status:1};
+ lines.forEach(function(l,idx){
+  if(condM&&l.indexOf(condM[1])<0)return;
+  if(nrCond){var nr=idx+1,v=+nrCond[2],op=nrCond[1];
+   var pass=op==='>'?nr>v:op==='<'?nr<v:op==='>='?nr>=v:
+    op==='<='?nr<=v:op==='=='?nr===v:nr!==v;
+   if(!pass)return;}
+  var fields=fs===' '?l.trim().split(/\s+/):l.split(fs);
+  var expr=printM[1].trim();
+  if(!expr){out.push(l);return;}
+  out.push(expr.split(',').map(function(part){
+   part=part.trim();
+   if(part==='$0')return l;
+   var fm=/^\$(\d+)$/.exec(part);
+   if(fm)return fields[+fm[1]-1]||'';
+   if(part==='NR')return String(idx+1);
+   if(part==='NF')return String(fields.length);
+   var sm=/^"(.*)"$/.exec(part);
+   return sm?sm[1]:part;}).join(' '));});
+ return {out:out.join('\n')+(out.length?'\n':''),status:0};}
+
+/* ---------- cron ---------- */
+var CRON_NAMES={jan:1,feb:2,mar:3,apr:4,may:5,jun:6,jul:7,aug:8,sep:9,
+ oct:10,nov:11,dec:12,sun:0,mon:1,tue:2,wed:3,thu:4,fri:5,sat:6};
+var CRON_ALIASES={'@hourly':'0 * * * *','@daily':'0 0 * * *',
+ '@midnight':'0 0 * * *','@weekly':'0 0 * * 0','@monthly':'0 0 1 * *',
+ '@yearly':'0 0 1 1 *','@annually':'0 0 1 1 *'};
+function parseCronField(field,min,max){
+ var values={};
+ field.split(',').forEach(function(part){
+  var step=1,range=part;
+  if(part.indexOf('/')>=0){var sp=part.split('/');
+   range=sp[0];step=parseInt(sp[1]);}
+  function val(x){var v=CRON_NAMES[x.toLowerCase()];
+   return v!==undefined?v:parseInt(x);}
+  var lo,hi;
+  if(range==='*'){lo=min;hi=max;}
+  else if(range.indexOf('-')>=0){var rp=range.split('-');
+   lo=val(rp[0]);hi=val(rp[1]);}
+  else{lo=hi=val(range);
+   if(part.indexOf('/')>=0)hi=max;}
+  if(isNaN(lo)||isNaN(hi)||isNaN(step)||step<1)
+   throw new Error('bad cron field: '+field);
+  for(var v=lo;v<=hi;v+=step){
+   if(v<min||v>max)throw new Error('value '+v+' out of range '+min+'-'+max);
+   values[v]=true;}});
+ return Object.keys(values).map(Number).sort(function(a,b){return a-b;});}
+function parseCron(expr){
+ expr=expr.trim();
+ if(expr==='@reboot')return {reboot:true};
+ if(CRON_ALIASES[expr])expr=CRON_ALIASES[expr];
+ var f=expr.split(/\s+/);
+ if(f.length!==5)throw new Error('expected 5 fields (minute hour day month weekday), got '+f.length);
+ return {minute:parseCronField(f[0],0,59),hour:parseCronField(f[1],0,23),
+  dom:parseCronField(f[2],1,31),month:parseCronField(f[3],1,12),
+  dow:parseCronField(f[4],0,7).map(function(d){return d===7?0:d;}),
+  domRestricted:f[2]!=='*',dowRestricted:f[4]!=='*',fields:f};}
+function cronMatches(c,date){
+ if(c.minute.indexOf(date.getMinutes())<0)return false;
+ if(c.hour.indexOf(date.getHours())<0)return false;
+ if(c.month.indexOf(date.getMonth()+1)<0)return false;
+ var domOk=c.dom.indexOf(date.getDate())>=0;
+ var dowOk=c.dow.indexOf(date.getDay())>=0;
+ if(c.domRestricted&&c.dowRestricted)return domOk||dowOk;
+ if(c.domRestricted)return domOk;
+ if(c.dowRestricted)return dowOk;
+ return true;}
+function cronNext(expr,from,count){
+ var c=parseCron(expr);
+ if(c.reboot)return [];
+ var out=[],d=new Date(from.getTime());
+ d.setSeconds(0,0);d.setMinutes(d.getMinutes()+1);
+ var guard=0;
+ while(out.length<(count||5)&&guard++<600000){
+  if(cronMatches(c,d))out.push(new Date(d.getTime()));
+  d.setMinutes(d.getMinutes()+1);}
+ return out;}
+function describeCronField(values,min,max,names){
+ if(values.length===max-min+1)return 'every '+(names?names[0]:'value');
+ return values.map(function(v){return names&&names[1][v]?names[1][v]:v;})
+  .join(', ');}
+function explainCron(expr){
+ var c=parseCron(expr);
+ if(c.reboot)return 'Runs once at boot (@reboot).';
+ var days=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+ var months=['','January','February','March','April','May','June','July',
+  'August','September','October','November','December'];
+ var parts=[];
+ parts.push('At minute '+describeCronField(c.minute,0,59));
+ parts.push('past hour '+describeCronField(c.hour,0,23));
+ if(c.domRestricted)parts.push('on day-of-month '+
+  describeCronField(c.dom,1,31));
+ if(c.month.length<12)parts.push('in '+
+  c.month.map(function(m){return months[m];}).join(', '));
+ if(c.dowRestricted)parts.push('on '+
+  c.dow.map(function(d){return days[d];}).join(', '));
+ var s=parts.join(', ')+'.';
+ if(c.domRestricted&&c.dowRestricted)
+  s+=' Note: both day fields are restricted, so cron runs when EITHER matches.';
+ return s;}
+
+/* ---------- linter ---------- */
+function lintShell(script){
+ var issues=[],lines=script.split('\n');
+ if(!/^#!/.test(lines[0]||''))
+  issues.push({line:1,level:'warn',msg:'No shebang (#!/bin/bash) on line 1'});
+ if(!/set\s+-[a-z]*e/.test(script))
+  issues.push({line:1,level:'info',msg:'No "set -e" — script continues after errors'});
+ lines.forEach(function(line,i){
+  var n=i+1,t=line.trim();
+  if(!t||t[0]==='#')return;
+  if(/rm\s+-[a-z]*r[a-z]*f?\s+(\/|\$)/.test(line)&&
+     !/rm\s+-[a-z]*r[a-z]*f?\s+"\$/.test(line))
+   issues.push({line:n,level:'error',msg:'rm -rf with unquoted/root path — one empty variable from disaster'});
+  if(/\$\([^)]*\)/.test(line)&&/for\s+\w+\s+in\s+\$\(ls/.test(line))
+   issues.push({line:n,level:'warn',msg:'Parsing ls output breaks on spaces — use a glob: for f in *.txt'});
+  if(/`[^`]+`/.test(line))
+   issues.push({line:n,level:'info',msg:'Backticks: prefer $(...) — nestable and readable'});
+  if(/^\s*cd\s+\S+\s*$/.test(line))
+   issues.push({line:n,level:'warn',msg:'cd without error check — add || exit 1'});
+  if(/curl[^|]*\|\s*(sudo\s+)?(ba)?sh/.test(line)||
+     /wget[^|]*\|\s*(ba)?sh/.test(line))
+   issues.push({line:n,level:'error',msg:'Piping a download straight into a shell — download, read, then run'});
+  if(/\[\s[^\]]*==/.test(line))
+   issues.push({line:n,level:'warn',msg:'== inside [ ] is a bashism; use = or [[ ]]'});
+  if(/\beval\b/.test(line))
+   issues.push({line:n,level:'warn',msg:'eval with variable data is an injection risk'});
+  if(/chmod\s+(-R\s+)?777/.test(line))
+   issues.push({line:n,level:'warn',msg:'chmod 777 — world-writable; use the narrowest mode that works'});
+  /* unquoted variables in command position (rough) */
+  var stripped=line.replace(/"[^"]*"/g,'""').replace(/'[^']*'/g,"''");
+  var vm=/\s\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/.exec(stripped);
+  if(vm&&!/^\s*[A-Za-z_][A-Za-z0-9_]*=/.test(line)&&
+     !/^\s*(if|while|until|\[\[)/.test(line))
+   issues.push({line:n,level:'warn',msg:'Unquoted $'+vm[1]+
+    ' — word-splitting/globbing will bite on spaces; use "$'+vm[1]+'"'});
+  if(/>>?\s*\/dev\/null\s+2>&1|2>\/dev\/null/.test(line)&&
+     !/command -v/.test(line))
+   issues.push({line:n,level:'info',msg:'Errors sent to /dev/null — failures will be silent'});
+ });
+ return issues;}
+function fixShell(script){
+ return script.split('\n').map(function(line){
+  line=line.replace(/`([^`]+)`/g,'$($1)');
+  line=line.replace(/for\s+(\w+)\s+in\s+\$\(ls\s+([^)]+)\)/,
+   'for $1 in $2');
+  if(/^\s*cd\s+\S+\s*$/.test(line))line=line.replace(/\s*$/,' || exit 1');
+  return line;}).join('\n');}
+
+/* ---------- cheat-sheet data ---------- */
+var CHEAT=[
+ ['Files','ls -la','List all files, long format'],
+ ['Files','find . -name "*.log" -mtime +7','Find logs older than a week'],
+ ['Files','find . -type f -size +100M','Find big files'],
+ ['Files','du -sh * | sort -h','Directory sizes, smallest first'],
+ ['Files','df -h','Free disk space'],
+ ['Files','cp -a src/ dst/','Copy preserving everything'],
+ ['Files','rsync -avh --progress src/ dst/','Sync directories (trailing slash matters)'],
+ ['Files','tar czf backup.tgz dir/','Create compressed archive'],
+ ['Files','tar xzf backup.tgz','Extract archive'],
+ ['Files','ln -s target linkname','Symbolic link'],
+ ['Files','chmod 755 file / chmod +x script','Permissions: rwxr-xr-x / make executable'],
+ ['Files','chown user:group file','Change owner'],
+ ['Text','grep -rn "pattern" .','Recursive search with line numbers'],
+ ['Text','grep -v "^#" file','Lines that are not comments'],
+ ['Text','sed -i "s/old/new/g" file','Replace in place'],
+ ['Text','awk "{print $2}" file','Print second column'],
+ ['Text','sort file | uniq -c | sort -nr','Count duplicates, most common first'],
+ ['Text','cut -d, -f1,3 data.csv','CSV columns 1 and 3'],
+ ['Text','wc -l file','Count lines'],
+ ['Text','head -n 20 / tail -f log','First lines / follow a log live'],
+ ['Text','diff -u a.txt b.txt','Unified diff'],
+ ['Process','ps aux | grep name','Find a process'],
+ ['Process','top / htop','Live process monitor'],
+ ['Process','kill -TERM PID / kill -9 PID','Ask nicely / force kill'],
+ ['Process','jobs; fg; bg; Ctrl-Z','Shell job control'],
+ ['Process','nohup cmd >log 2>&1 &','Survive logout'],
+ ['Process','nice -n 10 cmd','Run at low priority'],
+ ['Network','ssh user@host','Remote shell'],
+ ['Network','scp file user@host:/path/','Copy over SSH'],
+ ['Network','curl -I https://example.com','HTTP headers only'],
+ ['Network','wget -c url','Download, resumable'],
+ ['Network','ss -tlnp','Listening TCP ports and processes'],
+ ['Network','ping -c 4 host','Reachability check'],
+ ['Network','dig +short example.com','DNS lookup'],
+ ['System','systemctl status service','Service state'],
+ ['System','journalctl -u service -f','Follow a service log'],
+ ['System','dmesg | tail','Kernel messages'],
+ ['System','free -h','Memory use'],
+ ['System','uptime','Load averages'],
+ ['System','lsblk','Block devices'],
+ ['System','mount | column -t','Mounted filesystems'],
+ ['Packages','apt update && apt upgrade','Debian package update'],
+ ['Packages','apt search name / apt show pkg','Find/inspect packages'],
+ ['Packages','dpkg -L pkg','Files a package installed'],
+ ['Packages','dpkg -S /path/to/file','Which package owns a file'],
+ ['Shell','cmd1 && cmd2 / cmd1 || cmd2','Run on success / on failure'],
+ ['Shell','cmd > out 2>&1','Redirect stdout and stderr'],
+ ['Shell','echo $?','Exit status of last command'],
+ ['Shell','history | grep ssh','Search command history'],
+ ['Shell','Ctrl-R','Reverse history search'],
+ ['Shell','!! / !$','Repeat last command / last argument'],
+ ['Shell','for f in *.txt; do echo "$f"; done','Loop over files safely'],
+ ['Git','git status / git diff','What changed'],
+ ['Git','git log --oneline -10','Recent history'],
+ ['Git','git stash / git stash pop','Shelve work in progress']
+];
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
+ .replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+
+/* ---------- UI ---------- */
+if(typeof document!=='undefined'){
+var $=function(id){return document.getElementById(id);};
+var TABS=[['term','Terminal'],['cheat','Cheat-sheet'],['cron','Cron'],
+ ['lint','Linter & viewer'],['about','Coverage']];
+TABS.forEach(function(t,i){var b=document.createElement('button');
+ b.textContent=t[1];if(i===0)b.className='on';
+ b.onclick=function(){document.querySelectorAll('nav button').forEach(
+  function(x){x.className='';});b.className='on';
+  document.querySelectorAll('section').forEach(function(s){
+   s.className=s.id==='tab-'+t[0]?'on':'';});};
+ $('tabs').appendChild(b);});
+document.querySelector('section').className='on';
+function download(name,data,type){var blob=new Blob([data],
+ {type:type||'text/plain'});var a=document.createElement('a');
+ a.href=URL.createObjectURL(blob);a.download=name;a.click();
+ setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+function store(k,v){try{if(v===undefined)return JSON.parse(
+ localStorage.getItem('shell-'+k)||'null');
+ localStorage.setItem('shell-'+k,JSON.stringify(v));}catch(e){return null;}}
+
+/* terminal */
+var sh=new Shell(),histIdx=0;
+var savedFs=store('fs');
+if(savedFs){try{sh.root=savedFs;}catch(e){}}
+function termPrint(text,cls){
+ var term=$('term'),span=document.createElement('span');
+ if(cls)span.className=cls;
+ span.textContent=text;term.appendChild(span);
+ term.scrollTop=term.scrollHeight;}
+function promptText(){
+ var cwd=sh.cwd===sh.home?'~':sh.cwd.replace(sh.home,'~');
+ return 'jeff@lenaos:'+cwd+'$ ';}
+termPrint('minish — a small shell in a web page. Type "help".\n');
+termPrint(promptText(),'prompt');
+function runLine(line){
+ termPrint(line+'\n');
+ if(line.trim()){
+  var r=sh.exec(line);
+  if(r.out==='\x1b[clear]\n')$('term').innerHTML='';
+  else if(r.out)termPrint(r.out,r.status?'err':null);
+  store('fs',sh.root);}
+ termPrint(promptText(),'prompt');
+ histIdx=sh.history.length;}
+$('termin').addEventListener('keydown',function(e){
+ if(e.key==='Enter'){var v=this.value;this.value='';runLine(v);}
+ else if(e.key==='ArrowUp'){e.preventDefault();
+  if(histIdx>0)this.value=sh.history[--histIdx]||'';}
+ else if(e.key==='ArrowDown'){e.preventDefault();
+  if(histIdx<sh.history.length)this.value=sh.history[++histIdx]||'';
+  else this.value='';}
+ else if(e.key==='Tab'){e.preventDefault();
+  var parts=this.value.split(/\s+/),last=parts[parts.length-1];
+  var cmds=['ls','cd','cat','echo','mkdir','touch','rm','cp','mv','grep',
+   'wc','sort','uniq','head','tail','cut','tr','sed','awk','find','tree',
+   'env','export','history','clear','date','help','seq','rev','tac','du',
+   'stat','chmod','whoami','hostname'];
+  var pool=parts.length===1?cmds:
+   Object.keys((fsNode(sh.root,sh.cwd)||{children:{}}).children);
+  var hits=pool.filter(function(c){return c.indexOf(last)===0;});
+  if(hits.length===1){parts[parts.length-1]=hits[0];
+   this.value=parts.join(' ')+(parts.length===1?' ':'');}
+  else if(hits.length>1){termPrint('\n'+hits.join('  ')+'\n');
+   termPrint(promptText(),'prompt');termPrint(this.value);}}
+ else if(e.key==='c'&&e.ctrlKey){this.value='';
+  termPrint('^C\n');termPrint(promptText(),'prompt');}});
+$('term').onclick=function(){$('termin').focus();};
+$('termclear').onclick=function(){$('term').innerHTML='';
+ termPrint(promptText(),'prompt');};
+$('termexport').onclick=function(){
+ download('minish-fs.json',JSON.stringify(sh.root,null,1),'application/json');};
+$('termimport').onchange=function(){var f=this.files[0];if(!f)return;
+ f.text().then(function(t){try{sh.root=JSON.parse(t);sh.cwd=sh.home;
+  store('fs',sh.root);termPrint('\nFilesystem imported.\n');
+  termPrint(promptText(),'prompt');}
+  catch(e){termPrint('\nBad JSON: '+e.message+'\n');}});};
+$('termreset').onclick=function(){sh=new Shell();store('fs',sh.root);
+ $('term').innerHTML='';
+ termPrint('Filesystem reset.\n');termPrint(promptText(),'prompt');};
+$('tmuxgo').onclick=function(){
+ var name=$('tmuxname').value||'work';
+ var wins=$('tmuxwins').value.split(',').map(function(s){return s.trim();})
+  .filter(Boolean);
+ var panes=Math.max(1,parseInt($('tmuxpanes').value)||1);
+ var lines=['#!/bin/sh','# tmux session "'+name+'"',
+  'tmux new-session -d -s '+name+' -n '+(wins[0]||'main')];
+ for(var i=1;i<panes;i++)
+  lines.push('tmux split-window -t '+name+':'+(wins[0]||'main')+
+   (i%2?' -h':' -v'));
+ if(panes>1)lines.push('tmux select-layout -t '+name+' tiled');
+ wins.slice(1).forEach(function(w){
+  lines.push('tmux new-window -t '+name+' -n '+w);});
+ lines.push('tmux select-window -t '+name+':'+(wins[0]||'main'));
+ lines.push('tmux attach -t '+name);
+ lines.push('','# ~/.tmux.conf essentials:',
+  'set -g mouse on','set -g history-limit 10000',
+  'setw -g mode-keys vi','set -g base-index 1');
+ $('tmuxout').value=lines.join('\n');};
+/* serial */
+var serialPort=null,serialWriter=null;
+$('serialgo').onclick=function(){
+ if(!('serial' in navigator)){
+  $('serialout').textContent='Web Serial is not supported in this browser '+
+   '(Chromium-based browsers only, and not on all platforms).\n'+
+   'On Debian: picocom -b '+$('serialbaud').value+' /dev/ttyUSB0';return;}
+ navigator.serial.requestPort().then(function(port){
+  serialPort=port;
+  return port.open({baudRate:parseInt($('serialbaud').value)||115200});
+ }).then(function(){
+  $('serialout').textContent='Connected at '+$('serialbaud').value+' baud.\n';
+  serialWriter=serialPort.writable.getWriter();
+  var reader=serialPort.readable.getReader();
+  var dec=new TextDecoder();
+  (function pump(){reader.read().then(function(r){
+   if(r.done)return;
+   $('serialout').textContent+=dec.decode(r.value);
+   pump();}).catch(function(){});})();
+ }).catch(function(e){
+  $('serialout').textContent='Not connected: '+e.message;});};
+$('serialsendgo').onclick=function(){
+ if(!serialWriter){$('serialout').textContent+='\n(not connected)';return;}
+ serialWriter.write(new TextEncoder().encode($('serialsend').value+'\r\n'));};
+
+/* cheat-sheet */
+var myCheat=store('cheat')||[];
+var cats={};CHEAT.forEach(function(c){cats[c[0]]=true;});
+Object.keys(cats).forEach(function(c){
+ var o=document.createElement('option');o.value=c;o.textContent=c;
+ $('cheatcat').appendChild(o);});
+function renderCheat(){
+ var q=($('cheatq').value||'').toLowerCase(),cat=$('cheatcat').value;
+ var all=CHEAT.concat(myCheat.map(function(c){return ['Mine',c[0],c[1]];}));
+ var rows=all.filter(function(c){
+  return (!cat||c[0]===cat)&&
+   (!q||(c[1]+' '+c[2]).toLowerCase().indexOf(q)>=0);});
+ $('cheatlist').innerHTML='<table><tr><th>Category</th><th>Command</th><th>Does</th></tr>'+
+  rows.map(function(c){return '<tr><td>'+esc(c[0])+'</td><td><code>'+
+   esc(c[1])+'</code></td><td>'+esc(c[2])+'</td></tr>';}).join('')+
+  '</table><p class="small">'+rows.length+' entries. Click a command in the table to copy it.</p>';
+ $('cheatlist').querySelectorAll('code').forEach(function(el){
+  el.style.cursor='pointer';
+  el.onclick=function(){if(navigator.clipboard)
+   navigator.clipboard.writeText(el.textContent);};});}
+$('cheatq').oninput=renderCheat;$('cheatcat').onchange=renderCheat;
+renderCheat();
+$('cheatadd').onclick=function(){
+ if(!$('cheatcmd').value.trim())return;
+ myCheat.push([$('cheatcmd').value.trim(),$('cheatdesc').value.trim()]);
+ store('cheat',myCheat);renderCheat();};
+$('cheatdl').onclick=function(){
+ var md='# Command cheat-sheet\n';
+ var all=CHEAT.concat(myCheat.map(function(c){return ['Mine',c[0],c[1]];}));
+ var byCat={};
+ all.forEach(function(c){(byCat[c[0]]=byCat[c[0]]||[]).push(c);});
+ Object.keys(byCat).forEach(function(cat){
+  md+='\n## '+cat+'\n\n| Command | Does |\n|---|---|\n';
+  byCat[cat].forEach(function(c){
+   md+='| `'+c[1].replace(/\|/g,'\\|')+'` | '+c[2]+' |\n';});});
+ download('cheat-sheet.md',md,'text/markdown');};
+$('psgo').onclick=function(){
+ var ps='';
+ if($('pstime').checked)ps+='\\A ';
+ if($('psuser').checked)ps+='\\u@\\h';
+ if($('pspath').checked)ps+=':\\w';
+ if($('psgit').checked)
+  ps+='$(git branch 2>/dev/null | sed -n "s/* \\(.*\\)/ (\\1)/p")';
+ ps+=' \\$ ';
+ $('psout').value=
+  '# ~/.bashrc additions\n'+
+  'PS1="\\[\\e['+$('pscol').value+'m\\]'+ps+'\\[\\e[0m\\]"\n'+
+  'export HISTSIZE=10000 HISTCONTROL=ignoredups\n'+
+  'shopt -s histappend autocd\n'+
+  "alias ll='ls -la'\nalias la='ls -A'\nalias ..='cd ..'\n"+
+  "alias grep='grep --color=auto'\nalias df='df -h'\nalias du='du -h'\n"+
+  "alias ports='ss -tlnp'\n"+
+  '# preview: jeff@lenaos:~/projects$ ';};
+
+/* cron */
+function showCron(){
+ var expr=$('cronexpr').value;
+ try{
+  var next=cronNext(expr,new Date(),8);
+  $('cronout').textContent=explainCron(expr)+'\n\nNext runs (local time):\n'+
+   (next.length?next.map(function(d){return '  '+d.toLocaleString();})
+    .join('\n'):'  (at boot only)');
+ }catch(e){$('cronout').textContent='Error: '+e.message;}}
+$('crongo').onclick=showCron;showCron();
+$('cronbuild').onclick=function(){
+ var expr=[$('cronmin').value,$('cronhour').value,$('crondom').value,
+  $('cronmon').value,$('crondow').value].join(' ');
+ try{
+  var next=cronNext(expr,new Date(),3);
+  $('cronbuildout').textContent=expr+'  '+$('croncmd').value+'\n'+
+   explainCron(expr)+'\nNext: '+next.map(function(d){
+    return d.toLocaleString();}).join(' · ')+
+   '\nInstall with: crontab -e   (check with: crontab -l)';
+  $('cronexpr').value=expr;
+ }catch(e){$('cronbuildout').textContent='Error: '+e.message;}};
+
+/* linter + viewer */
+$('lintgo').onclick=function(){
+ var issues=lintShell($('lintin').value);
+ $('lintout').textContent=issues.length?
+  issues.map(function(i){return 'line '+i.line+' ['+i.level+'] '+i.msg;})
+   .join('\n')+'\n\n'+issues.length+' issue(s). This is a small rule set, '+
+   'not ShellCheck — run shellcheck for the real thing.':
+  'No issues found by the lite rules. (Still run ShellCheck for real.)';};
+$('lintfix').onclick=function(){
+ $('lintin').value=fixShell($('lintin').value);
+ $('lintgo').onclick();};
+$('viewgo').onclick=function(){
+ var text=$('viewin').value,q=$('viewq').value;
+ var lines=text.split('\n');
+ if(!q){$('viewout').textContent=lines.map(function(l,i){
+   return String(i+1).padStart(4)+' │ '+l;}).join('\n');return;}
+ var re;try{re=new RegExp(q,$('viewcase').checked?'':'i');}
+ catch(e){$('viewout').textContent='Bad pattern: '+e.message;return;}
+ var hits=[];
+ lines.forEach(function(l,i){if(re.test(l))
+  hits.push(String(i+1).padStart(4)+' │ '+l);});
+ $('viewout').textContent=hits.length?
+  hits.join('\n')+'\n\n'+hits.length+' matching line(s) of '+lines.length+'.':
+  'No matches.';};
+
+if('serviceWorker' in navigator){
+ navigator.serviceWorker.register('shell-sw.js').catch(function(){});}
+}
+if(typeof module!=='undefined'&&module.exports){
+ module.exports={Shell:Shell,splitSegments:splitSegments,seedFs:seedFs,resolvePath:resolvePath,
+  tokenise:tokenise,globMatch:globMatch,awkLite:awkLite,
+  parseCron:parseCron,parseCronField:parseCronField,cronNext:cronNext,
+  explainCron:explainCron,lintShell:lintShell,fixShell:fixShell,CHEAT:CHEAT};}
+</script>
+</body></html>

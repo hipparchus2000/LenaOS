@@ -1,0 +1,818 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Network</title><link rel="manifest" href="network.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:80px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all;max-height:440px}
+table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+</style></head><body><main>
+<h1>Network</h1>
+<p class="sub">Subnet maths, DNS tools, packet-capture reading, port and MAC reference, Wake-on-LAN, diagrams, server config generators and link calculators. Offline by default: the only network call in this page is the DNS-over-HTTPS lookup, and only when you press its button. A browser page cannot ping, scan, route or serve — see Coverage.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-subnet" data-t="Subnets" class="on"><h2>IPv4 subnet calculator</h2>
+<label>Address / CIDR <input id="snin" size="22" value="192.168.1.37/24"></label>
+<button class="act" id="sngo">Calculate</button><pre id="snout"></pre>
+<h3>Split into smaller subnets</h3>
+<label>New prefix <input id="snsplitprefix" size="5" value="26"></label>
+<button class="plain" id="snsplit">Split the network above</button><pre id="snsplitout"></pre>
+<h3>Compare two networks</h3>
+<label>A <input id="snA" size="20" value="10.0.0.0/8"></label>
+<label>B <input id="snB" size="20" value="10.1.2.0/24"></label>
+<button class="plain" id="sncmp">Compare</button><pre id="sncmpout"></pre>
+<h3>IPv6</h3>
+<label>Address <input id="v6in" size="42" value="2001:0db8:0000:0000:0000:ff00:0042:8329"></label>
+<label>Prefix <input id="v6prefix" size="5" value="64"></label>
+<button class="act" id="v6go">Analyse</button><pre id="v6out"></pre>
+<h3>Address classification</h3>
+<label>IP <input id="ipclass" size="30" value="100.64.1.2"></label>
+<button class="plain" id="ipclassgo">Classify</button><pre id="ipclassout"></pre></section>
+
+<section id="tab-dns" data-t="DNS"><h2>DNS records explained</h2>
+<div id="dnsref"></div>
+<h3>Build a zone file</h3>
+<label>Domain <input id="zdomain" size="22" value="example.org"></label>
+<label>Server IP <input id="zip" size="16" value="203.0.113.10"></label>
+<label>Mail host <input id="zmail" size="22" value="mail.example.org"></label>
+<button class="act" id="zgo">Generate zone + reverse PTR</button>
+<pre id="zout"></pre><button class="plain" id="zdl">Download zone file</button>
+<h3>SPF / DMARC builder &amp; parser</h3>
+<label>SPF mechanisms <input id="spfin" size="44" value="v=spf1 mx include:_spf.example.net -all"></label>
+<button class="plain" id="spfgo">Explain SPF</button>
+<label>DMARC policy <select id="dmarcp"><option>none</option><option>quarantine</option><option selected>reject</option></select></label>
+<label>Report address <input id="dmarcrua" size="24" placeholder="dmarc@example.org"></label>
+<button class="plain" id="dmarcgo">Build DMARC record</button>
+<pre id="spfout"></pre>
+<h3>Live lookup (DNS-over-HTTPS — the one online feature)</h3>
+<p class="small">Pressing this sends the name to Cloudflare's public resolver (cloudflare-dns.com) over HTTPS. Nothing is sent until you press it, and the rest of the page works offline.</p>
+<label>Name <input id="dohname" size="28" value="example.org"></label>
+<label>Type <select id="dohtype"><option>A</option><option>AAAA</option><option>MX</option><option>TXT</option><option>NS</option><option>CNAME</option><option>SOA</option><option>PTR</option></select></label>
+<button class="act" id="dohgo">Look up online</button><pre id="dohout"></pre>
+<h3>Decode a raw DNS message (hex)</h3>
+<textarea id="dnshex" placeholder="Paste hex of a DNS packet, e.g. from a capture"></textarea>
+<button class="plain" id="dnshexgo">Decode header + questions</button><pre id="dnshexout"></pre></section>
+
+<section id="tab-pcap" data-t="Packet capture"><h2>pcap reader (lite)</h2>
+<p>Open a classic .pcap file (as written by tcpdump/Wireshark). Ethernet, IPv4/IPv6, TCP, UDP, ICMP and DNS-over-UDP basics are decoded, with per-protocol and conversation statistics. This reads captures; it cannot capture — a browser has no raw socket access. pcapng is reported, not parsed.</p>
+<input type="file" id="pcapfile">
+<label>Filter text <input id="pcapfilter" size="20" placeholder="e.g. 443 or DNS"></label>
+<button class="act" id="pcapgo">Parse</button><pre id="pcapout">No capture loaded.</pre></section>
+
+<section id="tab-ports" data-t="Ports &amp; MAC"><h2>Port / service reference</h2>
+<input id="portq" size="28" placeholder="search port, service or keyword">
+<div id="portlist"></div>
+<h3>MAC address tools</h3>
+<label>MAC <input id="macin" size="22" value="b8:27:eb:12:34:56"></label>
+<button class="act" id="macgo">Identify</button>
+<button class="plain" id="macgen">Generate random local MAC</button>
+<pre id="macout"></pre>
+<p class="small">Vendor lookup uses a small bundled OUI table (common makers only) — the full IEEE registry is far too large to embed, and absence here does not mean the vendor is unknown.</p></section>
+
+<section id="tab-wol" data-t="Wake-on-LAN"><h2>Wake-on-LAN magic packet</h2>
+<label>Target MAC <input id="wolmac" size="22" value="b8:27:eb:12:34:56"></label>
+<label>SecureOn password (optional, 6 hex bytes) <input id="wolpass" size="16"></label>
+<button class="act" id="wolgo">Build packet</button>
+<button class="plain" id="woldl">Download .bin packet</button>
+<pre id="wolout">A browser cannot send the UDP broadcast itself; the packet and the commands to send it from a shell are generated here.</pre></section>
+
+<section id="tab-diagram" data-t="Diagram"><h2>Network diagram builder</h2>
+<div class="row">
+<input id="dname" size="16" placeholder="node name">
+<select id="dtype"><option>router</option><option>switch</option><option>server</option><option>pc</option><option>laptop</option><option>phone</option><option>printer</option><option>ap</option><option>nas</option><option>internet</option></select>
+<button class="act" id="dadd">Add node</button>
+<button class="plain" id="dpreset">Load home-LAN preset</button>
+<button class="plain" id="dclear">Clear</button></div>
+<div class="row"><label>Link <select id="dfrom"></select></label><span>→</span><select id="dto"></select>
+<input id="dlabel" size="14" placeholder="label (1 GbE, Wi-Fi…)">
+<button class="plain" id="dlink">Add link</button></div>
+<div id="dsvg"></div>
+<button class="plain" id="dsvgdl">Download SVG</button>
+<button class="plain" id="djsondl">Download JSON</button>
+<label class="small">Import JSON <input type="file" id="dimport"></label>
+<pre id="dout"></pre></section>
+
+<section id="tab-config" data-t="Config generators"><h2>Server config generators</h2>
+<p class="small">Generates starting-point configs to review and adapt. Nothing here runs a server.</p>
+<h3>DHCP (ISC dhcpd + Kea)</h3>
+<label>Subnet <input id="dhcpsubnet" size="18" value="192.168.1.0/24"></label>
+<label>Pool <input id="dhcppool" size="26" value="192.168.1.100 192.168.1.200"></label>
+<label>Gateway <input id="dhcpgw" size="16" value="192.168.1.1"></label>
+<label>DNS <input id="dhcpdns" size="16" value="192.168.1.1"></label>
+<button class="act" id="dhcpgo">Generate</button><pre id="dhcpout"></pre>
+<h3>Web vhost (Nginx + Apache)</h3>
+<label>Domain <input id="vdomain" size="24" value="example.org"></label>
+<label>Document root <input id="vroot" size="24" value="/var/www/example"></label>
+<label><input type="checkbox" id="vtls" checked> HTTPS (Let's Encrypt paths)</label>
+<button class="act" id="vgo">Generate</button><pre id="vout"></pre>
+<h3>Netplan (static IP)</h3>
+<label>Interface <input id="npiface" size="10" value="eth0"></label>
+<label>Address <input id="npaddr" size="18" value="192.168.1.50/24"></label>
+<label>Gateway <input id="npgw" size="16" value="192.168.1.1"></label>
+<label>DNS <input id="npdns" size="22" value="1.1.1.1, 9.9.9.9"></label>
+<button class="plain" id="npgo">Generate netplan YAML</button><pre id="npout"></pre>
+<h3>WireGuard peer config</h3>
+<label>This host IP <input id="wgaddr" size="16" value="10.8.0.2/24"></label>
+<label>Server public key <input id="wgkey" size="30" placeholder="base64 key"></label>
+<label>Endpoint <input id="wgend" size="24" value="vpn.example.org:51820"></label>
+<label>Allowed IPs <input id="wgallow" size="20" value="0.0.0.0/0"></label>
+<button class="plain" id="wggo">Generate (with fresh key pair if browser supports X25519)</button>
+<pre id="wgout"></pre>
+<h3>SSH client config</h3>
+<label>Host alias <input id="sshalias" size="14" value="server"></label>
+<label>Hostname <input id="sshhost" size="22" value="server.example.org"></label>
+<label>User <input id="sshuser" size="12" value="jeff"></label>
+<label>Port <input id="sshport" size="6" value="22"></label>
+<button class="plain" id="sshgo">Generate ~/.ssh/config block</button><pre id="sshout"></pre></section>
+
+<section id="tab-calc" data-t="Calculators"><h2>Bandwidth, latency &amp; link calculators</h2>
+<h3>Transfer time</h3>
+<label>Size <input id="bwsize" size="8" value="700"></label>
+<select id="bwunit"><option value="1e6">MB</option><option value="1e9" selected>GB</option><option value="1e12">TB</option><option value="1048576">MiB</option><option value="1073741824">GiB</option></select>
+<label>Link <input id="bwspeed" size="8" value="100"></label>
+<select id="bwspeedunit"><option value="1e6">Mbit/s</option><option value="1e9" selected>Gbit/s</option><option value="1e3">kbit/s</option></select>
+<label>Efficiency % <input id="bweff" size="5" value="94"></label>
+<button class="act" id="bwgo">Calculate</button><pre id="bwout"></pre>
+<h3>Latency &amp; bandwidth-delay product</h3>
+<label>RTT ms <input id="latrtt" size="8" value="40"></label>
+<label>Bandwidth Mbit/s <input id="latbw" size="8" value="1000"></label>
+<label>TCP window KB <input id="latwin" size="8" value="64"></label>
+<button class="plain" id="latgo">Calculate</button><pre id="latout"></pre>
+<h3>MTU / overhead</h3>
+<label>MTU <input id="mtu" size="7" value="1500"></label>
+<label>Encapsulation <select id="mtuenc"><option value="0">none</option><option value="40">WireGuard (~60B total, use 1420)</option><option value="58">PPPoE + VLAN</option><option value="100">IPsec tunnel (approx)</option></select></label>
+<button class="plain" id="mtugo">Calculate payload</button><pre id="mtuout"></pre>
+<h3>Wi-Fi channel overlap</h3>
+<label>Band <select id="wifiband"><option value="24">2.4 GHz</option><option value="5">5 GHz</option></select></label>
+<label>Your channel <input id="wifich" size="5" value="6"></label>
+<button class="plain" id="wifigo">Show overlapping channels</button><pre id="wifiout"></pre>
+<h3>PoE budget</h3>
+<label>Switch PoE budget W <input id="poebudget" size="7" value="120"></label>
+<label>Devices (watts each, comma list) <input id="poedevices" size="26" value="7,7,12,15"></label>
+<button class="plain" id="poego">Check budget</button><pre id="poeout"></pre>
+<h3>URL / address parser</h3>
+<input id="urlin" size="56" value="https://user@example.org:8443/path?q=1#frag">
+<button class="plain" id="urlgo">Parse</button><pre id="urlout"></pre></section>
+
+<section id="tab-about" data-t="Coverage"><h2>Coverage — what Network does and does not do</h2>
+<table>
+<tr><th>Debian networking function</th><th>In Network</th></tr>
+<tr><td>Network diagnostic/testing (12)</td><td>Subnet/CIDR/IPv6 calculators (the ipcalc family). No ping/traceroute/mtr — a page has no raw sockets or ICMP.</td></tr>
+<tr><td>Network/system administration (12)</td><td>Config generators only; no device or service control.</td></tr>
+<tr><td>File transfer (11)</td><td>Not included. No FTP/TFTP/SFTP client; browsers dropped FTP.</td></tr>
+<tr><td>Network device management (11)</td><td>Wake-on-LAN packet builder + send commands, MAC tools. Cannot transmit the packet or manage radios/modems.</td></tr>
+<tr><td>Routing daemon/protocol (11)</td><td>Subnet/supernet maths and diagrams. No BGP/OSPF daemon — that is kernel/daemon territory.</td></tr>
+<tr><td>Network configuration manager (10)</td><td>Netplan/DHCP/DNS config generation. Applying config needs root on the target.</td></tr>
+<tr><td>Proxy/tunnel (10)</td><td>WireGuard client config generation. No proxy or tunnel runs in the page.</td></tr>
+<tr><td>DNS client/diagnostic (8)</td><td>Record explainer, zone/SPF/DMARC builders, raw message decoder, and an explicitly-online DoH lookup. No dig-style direct queries (no UDP).</td></tr>
+<tr><td>Network discovery/scanning (8)</td><td>Reference data only (ports, MAC vendors). No ARP scan or host discovery from a page.</td></tr>
+<tr><td>Remote access/control (7)</td><td>SSH config generation. No remote-control protocol.</td></tr>
+<tr><td>Directory/authentication server (6)</td><td>Not included; needs a server (LDAP/Kerberos/RADIUS).</td></tr>
+<tr><td>Modem (5)</td><td>Not included; no serial/modem access.</td></tr>
+<tr><td>Network/traffic monitor (5)</td><td>Offline pcap statistics. No live interface counters.</td></tr>
+<tr><td>DHCP &amp; network boot (4)</td><td>ISC/Kea config generation. No DHCP server runs here.</td></tr>
+<tr><td>Legacy protocol (4)</td><td>Explained in port reference only (finger/telnet etc.).</td></tr>
+<tr><td>Mobile/telephony infrastructure (4)</td><td>Not included.</td></tr>
+<tr><td>Remote desktop client (4)</td><td>Not included; RDP/VNC need native clients.</td></tr>
+<tr><td>Bluetooth/wireless manager (3)</td><td>Wi-Fi channel calculator only. No radio management.</td></tr>
+<tr><td>File/media sharing &amp; discovery (3)</td><td>Not included (no mDNS/SMB/DLNA from a page).</td></tr>
+<tr><td>Packet capture/analysis (3)</td><td>Classic pcap parser-lite with protocol/conversation stats. Cannot capture; pcapng not parsed.</td></tr>
+<tr><td>DNS server (2)</td><td>Zone-file generation. No authoritative/recursive server.</td></tr>
+<tr><td>Peer-to-peer file sharing (2)</td><td>Not included.</td></tr>
+<tr><td>Remote desktop server (2)</td><td>Not included.</td></tr>
+<tr><td>SSH/remote shell (2)</td><td>Client config + key fingerprinting is in Security. No SSH session.</td></tr>
+<tr><td>VPN client/server (2)</td><td>WireGuard config generation only; the tunnel itself needs OS support.</td></tr>
+</table>
+<p class="small">Debian area: Networking &amp; network services — 151 families, 25 functions.</p>
+</section>
+</main>
+<script>
+"use strict";
+function el(id){return document.getElementById(id);}
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});}
+function dl(name,content,type){var b=content instanceof Blob?content:new Blob([content],{type:type||"application/octet-stream"});var a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=name;a.click();setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+
+/* ---- pure logic ---- */
+function parseIpv4(s){
+  var p=String(s).trim().split(".");
+  if(p.length!==4)throw new Error("not an IPv4 address: "+s);
+  var n=0;
+  p.forEach(function(o){if(!/^\d+$/.test(o)||+o>255)throw new Error("bad octet: "+o);n=n*256+(+o);});
+  return n>>>0;
+}
+function fmtIpv4(n){return[(n>>>24)&255,(n>>>16)&255,(n>>>8)&255,n&255].join(".");}
+function parseCidr(s){
+  var m=String(s).trim().match(/^([\d.]+)(?:\/(\d+))?$/);
+  if(!m)throw new Error("expected a.b.c.d/prefix");
+  var prefix=m[2]===undefined?32:+m[2];
+  if(prefix<0||prefix>32)throw new Error("prefix must be 0-32");
+  return{addr:parseIpv4(m[1]),prefix:prefix};
+}
+function subnetInfo(s){
+  var c=parseCidr(s),prefix=c.prefix;
+  var mask=prefix===0?0:(0xFFFFFFFF<<(32-prefix))>>>0;
+  var network=(c.addr&mask)>>>0,broadcast=(network|(~mask>>>0))>>>0;
+  var total=Math.pow(2,32-prefix);
+  var usable=prefix>=31?total:total-2;
+  return{addr:fmtIpv4(c.addr),prefix:prefix,netmask:fmtIpv4(mask),
+    wildcard:fmtIpv4((~mask)>>>0),network:fmtIpv4(network),broadcast:fmtIpv4(broadcast),
+    first:fmtIpv4(prefix>=31?network:network+1),last:fmtIpv4(prefix>=31?broadcast:broadcast-1),
+    total:total,usable:usable,
+    binary:[24,16,8,0].map(function(sh){return((c.addr>>>sh)&255).toString(2).padStart(8,"0");}).join("."),
+    class:c.addr>>>30===0?"A (0-127)":c.addr>>>30===2?"B (128-191)":c.addr>>>29===6?"C (192-223)":"D/E (multicast/reserved)",
+    private:isPrivate(c.addr),networkNum:network,broadcastNum:broadcast};
+}
+function isPrivate(n){
+  var a=(n>>>24)&255,b=(n>>>16)&255;
+  if(a===10)return"private (RFC1918 10/8)";
+  if(a===172&&b>=16&&b<=31)return"private (RFC1918 172.16/12)";
+  if(a===192&&b===168)return"private (RFC1918 192.168/16)";
+  if(a===127)return"loopback";
+  if(a===169&&b===254)return"link-local (APIPA)";
+  if(a===100&&b>=64&&b<=127)return"CGNAT shared space (100.64/10)";
+  if(a>=224&&a<=239)return"multicast";
+  if(a===0)return"this-network / unspecified";
+  if(a===192&&b===0&&((n>>>8)&255)===2)return"TEST-NET-1 documentation";
+  if(a===198&&b===51)return"TEST-NET-2 documentation";
+  if(a===203&&b===0)return"TEST-NET-3 documentation";
+  if(a===198&&b===18)return"benchmarking (198.18/15)";
+  if(a>=240)return"reserved";
+  return"public";
+}
+function splitSubnet(s,newPrefix){
+  var info=subnetInfo(s);
+  if(newPrefix<=info.prefix)throw new Error("new prefix must be longer than /"+info.prefix);
+  if(newPrefix>32)throw new Error("prefix max 32");
+  var count=Math.pow(2,newPrefix-info.prefix),size=Math.pow(2,32-newPrefix),out=[];
+  for(var i=0;i<count&&i<1024;i++)out.push(fmtIpv4((info.networkNum+i*size)>>>0)+"/"+newPrefix);
+  return{count:count,subnets:out,truncated:count>1024};
+}
+function compareCidr(a,b){
+  var ia=subnetInfo(a),ib=subnetInfo(b);
+  var aInB=ia.networkNum>=ib.networkNum&&ia.broadcastNum<=ib.broadcastNum;
+  var bInA=ib.networkNum>=ia.networkNum&&ib.broadcastNum<=ia.broadcastNum;
+  var overlap=ia.networkNum<=ib.broadcastNum&&ib.networkNum<=ia.broadcastNum;
+  return{aInB:aInB,bInA:bInA,overlap:overlap,
+    supernet:fmtIpv4((ia.networkNum&ib.networkNum)>>>0)};
+}
+function parseIpv6(s){
+  s=String(s).trim().toLowerCase();
+  if(s.indexOf("::")>=0){
+    var parts=s.split("::"),left=parts[0]?parts[0].split(":"):[],right=parts[1]?parts[1].split(":"):[];
+    var missing=8-left.length-right.length;
+    if(missing<0)throw new Error("too many groups");
+    var groups=left.concat(new Array(missing).fill("0"),right);
+  }else groups=s.split(":");
+  if(groups.length!==8)throw new Error("IPv6 needs 8 groups (or ::)");
+  return groups.map(function(g){if(!/^[0-9a-f]{1,4}$/.test(g))throw new Error("bad group: "+g);return parseInt(g,16);});
+}
+function compressIpv6(groups){
+  var bestStart=-1,bestLen=0,curStart=-1,curLen=0;
+  groups.forEach(function(g,i){
+    if(g===0){if(curStart<0){curStart=i;curLen=1;}else curLen++;
+      if(curLen>bestLen){bestLen=curLen;bestStart=curStart;}}
+    else{curStart=-1;curLen=0;}
+  });
+  var hex=groups.map(function(g){return g.toString(16);});
+  if(bestLen<2)return hex.join(":");
+  return hex.slice(0,bestStart).join(":")+"::"+hex.slice(bestStart+bestLen).join(":");
+}
+function ipv6Info(s,prefix){
+  var g=parseIpv6(s);
+  var expanded=g.map(function(x){return x.toString(16).padStart(4,"0");}).join(":");
+  var kind="global unicast";
+  if(g.every(function(x){return x===0;}))kind="unspecified ::";
+  else if(g.slice(0,7).every(function(x){return x===0;})&&g[7]===1)kind="loopback ::1";
+  else if((g[0]&0xFFC0)===0xFE80)kind="link-local fe80::/10";
+  else if((g[0]&0xFE00)===0xFC00)kind="unique local fc00::/7";
+  else if((g[0]&0xFF00)===0xFF00)kind="multicast ff00::/8";
+  else if(g[0]===0x2001&&g[1]===0x0DB8)kind="documentation 2001:db8::/32";
+  var net=g.slice(),remaining=prefix;
+  for(var i=0;i<8;i++){if(remaining>=16)remaining-=16;
+    else if(remaining>0){net[i]=net[i]&((0xFFFF<<(16-remaining))&0xFFFF);remaining=0;}
+    else net[i]=0;}
+  return{expanded:expanded,compressed:compressIpv6(g),kind:kind,
+    network:compressIpv6(net)+"/"+prefix,
+    addresses:"2^"+(128-prefix),
+    eui64Note:"interface ID (last 64 bits): "+g.slice(4).map(function(x){return x.toString(16).padStart(4,"0");}).join(":")};
+}
+var DNS_TYPES={A:"IPv4 address",AAAA:"IPv6 address",CNAME:"alias to another name (cannot coexist with other records at the same name)",MX:"mail exchanger + priority (lower wins)",TXT:"free text — SPF, DKIM, verification tokens",NS:"authoritative nameservers for the zone",SOA:"zone authority: primary NS, serial, refresh/retry/expire timers",PTR:"reverse lookup (IP → name)",SRV:"service location: priority, weight, port, target",CAA:"which CAs may issue certificates for this domain",DNSKEY:"DNSSEC public key",DS:"DNSSEC delegation signer (hash of child key)",HTTPS:"HTTPS service binding (ALPN, ECH, port hints)",NAPTR:"naming authority pointer (regex rewrites, ENUM)",SSHFP:"SSH host-key fingerprint in DNS"};
+function reverseName(ip){
+  var p=String(ip).trim().split(".");
+  if(p.length===4)return p.reverse().join(".")+".in-addr.arpa";
+  var g=parseIpv6(ip),hex=g.map(function(x){return x.toString(16).padStart(4,"0");}).join("");
+  return hex.split("").reverse().join(".")+".ip6.arpa";
+}
+function buildZone(domain,ip,mailHost,serial){
+  serial=serial||(new Date().toISOString().slice(0,10).replace(/-/g,"")+"01");
+  return["$ORIGIN "+domain+".","$TTL 3600",
+  "@   IN SOA ns1."+domain+". hostmaster."+domain+". ( "+serial+" 7200 3600 1209600 3600 )",
+  "@   IN NS  ns1."+domain+".","@   IN NS  ns2."+domain+".",
+  "ns1 IN A   "+ip,"ns2 IN A   "+ip,
+  "@   IN A   "+ip,"www IN CNAME "+domain+".",
+  "@   IN MX  10 "+mailHost+".",
+  mailHost.split(".")[0]+" IN A   "+ip,
+  "@   IN TXT \"v=spf1 mx -all\"",
+  "_dmarc IN TXT \"v=DMARC1; p=reject; rua=mailto:dmarc@"+domain+"\"",
+  "@   IN CAA 0 issue \"letsencrypt.org\""].join("\n");
+}
+function explainSpf(s){
+  var parts=String(s).trim().split(/\s+/),lines=[];
+  var mech={mx:"hosts named by MX records may send",a:"the domain's A/AAAA address may send",ptr:"PTR-matched hosts may send (deprecated, slow)",exists:"a DNS existence check (macro use)",include:"delegate to another domain's SPF",ip4:"this IPv4 range may send",ip6:"this IPv6 range may send",all:"everything else"};
+  var qual={"+":"pass (allow)","-":"fail (reject)","~":"softfail (accept but mark)","?":"neutral"};
+  parts.forEach(function(p){
+    if(p.indexOf("v=spf1")===0){lines.push(p+" — SPF version marker");return;}
+    var q="+",body=p;
+    if("+-~?".indexOf(p[0])>=0){q=p[0];body=p.slice(1);}
+    var name=body.split(/[:=\/]/)[0];
+    lines.push(p+" — "+(mech[name]||"unknown mechanism")+" → "+qual[q]);
+  });
+  var lookups=parts.filter(function(p){return/^(include|a|mx|ptr|exists)/.test(p.replace(/^[+\-~?]/,""));}).length;
+  lines.push("DNS-lookup mechanisms: "+lookups+" (limit 10 — exceeding it makes SPF permerror)");
+  return lines;
+}
+function parseDnsMessage(u){
+  if(u.length<12)throw new Error("too short for a DNS header");
+  var id=(u[0]<<8)|u[1],flags=(u[2]<<8)|u[3];
+  var qd=(u[4]<<8)|u[5],an=(u[6]<<8)|u[7],ns=(u[8]<<8)|u[9],ar=(u[10]<<8)|u[11];
+  var lines=["id: 0x"+id.toString(16)+"  flags: 0x"+flags.toString(16)+
+    " ("+(flags&0x8000?"response":"query")+", opcode "+((flags>>11)&15)+", rcode "+(flags&15)+
+    (flags&0x0400?", authoritative":"")+(flags&0x0100?", recursion desired":"")+(flags&0x0080?", recursion available":"")+")",
+    "questions: "+qd+"  answers: "+an+"  authority: "+ns+"  additional: "+ar];
+  var off=12,typeNames={1:"A",2:"NS",5:"CNAME",6:"SOA",12:"PTR",15:"MX",16:"TXT",28:"AAAA",33:"SRV",257:"CAA"};
+  function readName(o){
+    var labels=[],jumped=false,next=o,guard=0;
+    while(o<u.length&&guard++<64){
+      var len=u[o];
+      if(len===0){if(!jumped)next=o+1;break;}
+      if((len&0xC0)===0xC0){var ptr=((len&63)<<8)|u[o+1];if(!jumped)next=o+2;jumped=true;o=ptr;continue;}
+      labels.push(Array.from(u.subarray(o+1,o+1+len)).map(function(b){return String.fromCharCode(b);}).join(""));
+      o+=len+1;
+    }
+    return{name:labels.join("."),next:next};
+  }
+  for(var i=0;i<qd&&off<u.length;i++){
+    var q=readName(off);off=q.next;
+    var qt=(u[off]<<8)|u[off+1],qc=(u[off+2]<<8)|u[off+3];off+=4;
+    lines.push("Q: "+q.name+" "+(typeNames[qt]||("type"+qt))+" class "+qc);
+  }
+  for(var j=0;j<an&&off<u.length;j++){
+    var a=readName(off);off=a.next;
+    var at=(u[off]<<8)|u[off+1];
+    var ttl=((u[off+4]<<24)|(u[off+5]<<16)|(u[off+6]<<8)|u[off+7])>>>0;
+    var rdlen=(u[off+8]<<8)|u[off+9];off+=10;
+    var rdata=u.subarray(off,off+rdlen),desc="";
+    if(at===1&&rdlen===4)desc=Array.from(rdata).join(".");
+    else if(at===5||at===2||at===12)desc=readName(off).name;
+    else if(at===15)desc="priority "+((rdata[0]<<8)|rdata[1])+" "+readName(off+2).name;
+    else desc=Array.from(rdata).map(function(b){return b.toString(16).padStart(2,"0");}).join(" ");
+    lines.push("A: "+a.name+" "+(typeNames[at]||("type"+at))+" TTL "+ttl+" → "+desc);
+    off+=rdlen;
+  }
+  return lines;
+}
+function parsePcap(u){
+  if(u.length<24)throw new Error("too short for a pcap header");
+  var magic=((u[0]<<24)|(u[1]<<16)|(u[2]<<8)|u[3])>>>0;
+  if(magic===0x0A0D0D0A)throw new Error("this is pcapng — this lite parser handles classic pcap only (convert with: editcap -F pcap in.pcapng out.pcap)");
+  var le,nano=false;
+  if(magic===0xA1B2C3D4)le=false;
+  else if(magic===0xD4C3B2A1)le=true;
+  else if(magic===0xA1B23C4D){le=false;nano=true;}
+  else if(magic===0x4D3CB2A1){le=true;nano=true;}
+  else throw new Error("not a pcap file (magic 0x"+magic.toString(16)+")");
+  function u32(o){return le?((u[o]|(u[o+1]<<8)|(u[o+2]<<16)|(u[o+3]<<24))>>>0):(((u[o]<<24)|(u[o+1]<<16)|(u[o+2]<<8)|u[o+3])>>>0);}
+  function u16(o){return le?(u[o]|(u[o+1]<<8)):((u[o]<<8)|u[o+1]);}
+  var linkType=u32(20);
+  var packets=[],off=24,idx=0;
+  var protoCount={},conversations={},totalBytes=0;
+  while(off+16<=u.length&&idx<100000){
+    var tsSec=u32(off),tsFrac=u32(off+4),incl=u32(off+8),orig=u32(off+12);
+    off+=16;
+    if(off+incl>u.length)break;
+    var pkt=u.subarray(off,off+incl);off+=incl;idx++;
+    totalBytes+=orig;
+    var desc=decodePacket(pkt,linkType);
+    protoCount[desc.proto]=(protoCount[desc.proto]||0)+1;
+    if(desc.conv)conversations[desc.conv]=(conversations[desc.conv]||0)+1;
+    packets.push({n:idx,time:new Date(tsSec*1000).toISOString(),len:orig,summary:desc.summary,proto:desc.proto});
+  }
+  return{linkType:linkType,packets:packets,protoCount:protoCount,conversations:conversations,totalBytes:totalBytes,nano:nano};
+}
+function decodePacket(pkt,linkType){
+  var off=0,ethType=null;
+  if(linkType===1){ // Ethernet
+    if(pkt.length<14)return{proto:"runt",summary:"runt frame "+pkt.length+"B"};
+    ethType=(pkt[12]<<8)|pkt[13];off=14;
+    if(ethType===0x8100){ethType=(pkt[16]<<8)|pkt[17];off=18;} // VLAN
+    if(ethType===0x0806)return{proto:"ARP",summary:"ARP "+(pkt[off+7]===1?"request":"reply")};
+    if(ethType!==0x0800&&ethType!==0x86DD)return{proto:"ethertype 0x"+ethType.toString(16),summary:"EtherType 0x"+ethType.toString(16)};
+  }else if(linkType===101||linkType===12){off=0;}
+  else return{proto:"linktype "+linkType,summary:"unsupported link type "+linkType+" (only Ethernet/raw IP decoded)"};
+  var version=pkt[off]>>4;
+  if(version===4){
+    var ihl=(pkt[off]&15)*4,proto=pkt[off+9];
+    var src=Array.from(pkt.subarray(off+12,off+16)).join("."),dst=Array.from(pkt.subarray(off+16,off+20)).join(".");
+    return decodeL4(pkt,off+ihl,proto,src,dst);
+  }
+  if(version===6){
+    var proto6=pkt[off+6];
+    function v6(o){var g=[];for(var i=0;i<8;i++)g.push(((pkt[o+i*2]<<8)|pkt[o+i*2+1]).toString(16));return g.join(":");}
+    return decodeL4(pkt,off+40,proto6,v6(off+8),v6(off+24));
+  }
+  return{proto:"unknown",summary:"unknown IP version "+version};
+}
+function decodeL4(pkt,off,proto,src,dst){
+  var names={1:"ICMP",6:"TCP",17:"UDP",58:"ICMPv6",47:"GRE",50:"ESP"};
+  var name=names[proto]||("IP proto "+proto);
+  if((proto===6||proto===17)&&pkt.length>=off+4){
+    var sp=(pkt[off]<<8)|pkt[off+1],dp=(pkt[off+2]<<8)|pkt[off+3];
+    var extra="";
+    if(proto===6&&pkt.length>off+13){
+      var flags=pkt[off+13],fl=[];
+      if(flags&0x02)fl.push("SYN");if(flags&0x10)fl.push("ACK");if(flags&0x01)fl.push("FIN");
+      if(flags&0x04)fl.push("RST");if(flags&0x08)fl.push("PSH");
+      extra=" ["+fl.join(",")+"]";
+    }
+    var app=(sp===53||dp===53)?" DNS":(sp===443||dp===443)?" HTTPS":(sp===80||dp===80)?" HTTP":(sp===22||dp===22)?" SSH":"";
+    return{proto:name+app,summary:name+" "+src+":"+sp+" → "+dst+":"+dp+extra,
+      conv:[src+":"+sp,dst+":"+dp].sort().join(" <-> ")+" "+name};
+  }
+  if(proto===1||proto===58)return{proto:name,summary:name+" "+src+" → "+dst+" type "+pkt[off]+" code "+pkt[off+1]};
+  return{proto:name,summary:name+" "+src+" → "+dst};
+}
+var PORTS=[[20,"tcp","FTP data"],[21,"tcp","FTP control"],[22,"tcp","SSH"],[23,"tcp","Telnet (plaintext, avoid)"],[25,"tcp","SMTP"],[53,"udp/tcp","DNS"],[67,"udp","DHCP server"],[68,"udp","DHCP client"],[69,"udp","TFTP"],[80,"tcp","HTTP"],[110,"tcp","POP3"],[123,"udp","NTP"],[143,"tcp","IMAP"],[161,"udp","SNMP"],[179,"tcp","BGP"],[389,"tcp","LDAP"],[443,"tcp","HTTPS"],[445,"tcp","SMB"],[465,"tcp","SMTPS"],[514,"udp","syslog"],[587,"tcp","SMTP submission"],[636,"tcp","LDAPS"],[853,"tcp","DNS over TLS"],[993,"tcp","IMAPS"],[995,"tcp","POP3S"],[1194,"udp","OpenVPN"],[3306,"tcp","MySQL/MariaDB"],[3389,"tcp","RDP"],[5060,"udp/tcp","SIP"],[5353,"udp","mDNS"],[5432,"tcp","PostgreSQL"],[5900,"tcp","VNC"],[6379,"tcp","Redis"],[8080,"tcp","HTTP alternate / proxies"],[8443,"tcp","HTTPS alternate"],[9000,"tcp","various (SonarQube, PHP-FPM)"],[9100,"tcp","JetDirect printing"],[51820,"udp","WireGuard (default)"],[27017,"tcp","MongoDB"],[11211,"tcp","memcached"],[2049,"tcp","NFS"],[631,"tcp","IPP printing (CUPS)"],[1883,"tcp","MQTT"],[8883,"tcp","MQTT over TLS"],[5222,"tcp","XMPP client"],[5269,"tcp","XMPP server"],[6667,"tcp","IRC"],[6697,"tcp","IRC over TLS"],[3478,"udp","STUN/TURN"],[1935,"tcp","RTMP"],[554,"tcp","RTSP"],[3702,"udp","WS-Discovery"],[10000,"tcp","Webmin / NDMP"],[161,"udp","SNMP"],[500,"udp","IKE (IPsec)"],[4500,"udp","IPsec NAT-T"],[1723,"tcp","PPTP (obsolete)"],[873,"tcp","rsync"],[9418,"tcp","git protocol"],[4369,"tcp","Erlang EPMD"],[5672,"tcp","AMQP (RabbitMQ)"],[9092,"tcp","Kafka"],[9200,"tcp","Elasticsearch"],[2375,"tcp","Docker API (unencrypted — dangerous exposed)"],[2376,"tcp","Docker API TLS"],[6443,"tcp","Kubernetes API"],[10250,"tcp","Kubelet"],[53,"tcp","DNS zone transfer / large answers"]];
+var OUI={"b827eb":"Raspberry Pi Foundation","dca632":"Raspberry Pi Trading","e45f01":"Raspberry Pi Trading","001a11":"Google","f4f5d8":"Google","3c5ab4":"Google","001b63":"Apple","f0d1a9":"Apple","a85b78":"Apple","001ec2":"Apple","005056":"VMware","000c29":"VMware","001c42":"Parallels","080027":"VirtualBox (Oracle)","525400":"QEMU/KVM virtual","00155d":"Microsoft Hyper-V","00163e":"Xen virtual","000569":"VMware","001a4d":"Giga-Byte","1c1b0d":"Giga-Byte","d05099":"ASRock","7085c2":"ASRock","b42e99":"Giga-Byte","04d9f5":"ASUSTek","2c4d54":"ASUSTek","ac220b":"ASUSTek","001e8c":"ASUSTek","000e2e":"Edimax","001f3c":"Intel","001b21":"Intel","3c970e":"Intel","a0c589":"Intel","001517":"Intel","001f29":"Hewlett Packard","00237d":"Hewlett Packard","3c4a92":"Hewlett Packard","001708":"Cisco","000b46":"Cisco","001a2f":"Cisco","f866f2":"Cisco","0019e8":"Dell","b083fe":"Dell","f8b156":"Dell","001422":"Dell","e4f04c":"Realtek","5254ab":"Realtek (often USB dongles)","00e04c":"Realtek","001c7f":"Check Point / virtual","000d3a":"Microsoft","7c1e52":"Microsoft","281878":"Microsoft","001d09":"Dell","001e4f":"Dell","002219":"Dell","000c76":"Micro-Star (MSI)","d43d7e":"Micro-Star (MSI)","001d92":"Micro-Star (MSI)","001a92":"ASUSTek","000f1f":"TP-Link (older)","50c7bf":"TP-Link","14cc20":"TP-Link","a0f3c1":"TP-Link","001d0f":"TP-Link","ec086b":"TP-Link","001e58":"D-Link","1c7ee5":"D-Link","c0a0bb":"D-Link","0018e7":"Netgear","a021b7":"Netgear","204e7f":"Netgear","001f33":"Netgear","001e2a":"Netgear","0024b2":"Netgear","001f1f":"Edimax","001cf0":"D-Link","00095b":"Netgear","001b2f":"Netgear","00265a":"D-Link","340804":"D-Link","001195":"D-Link","0015e9":"D-Link","00179a":"D-Link","1cbdb9":"D-Link","002401":"D-Link","14d64d":"D-Link","fc7516":"Samsung","5c3c27":"Samsung","001599":"Samsung","002454":"Samsung","001632":"Samsung","0017c9":"Samsung","002566":"Samsung","5c497d":"Samsung","001e7d":"Samsung","00265d":"Samsung","0026b9":"Samsung","001b98":"Samsung","0023d6":"Samsung","001d25":"Samsung","002207":"Samsung","001e2d":"Samsung","00214c":"Samsung","0025e5":"Samsung","001fcd":"Samsung","00241b":"Samsung","00246b":"Samsung","8c7712":"Samsung","001a8a":"Samsung","001d6b":"Samsung","001f2d":"Samsung","0022d3":"Samsung","0024e9":"Samsung","0025c3":"Samsung","001e9b":"Samsung","001f6b":"Samsung","0021d1":"Samsung","00234d":"Samsung","0025d0":"Samsung","001ee2":"Samsung","0020d5":"Samsung","0022a9":"Samsung","0023d7":"Samsung","0025b0":"Samsung","001c43":"Samsung","001e7e":"Samsung","0021ba":"Samsung","00234e":"Samsung","0025f7":"Samsung"};
+function parseMac(s){
+  var hexStr=String(s).trim().toLowerCase().replace(/[:.-]/g,"");
+  if(!/^[0-9a-f]{12}$/.test(hexStr))throw new Error("MAC must be 6 hex bytes");
+  var bytes=[];for(var i=0;i<12;i+=2)bytes.push(parseInt(hexStr.substr(i,2),16));
+  return bytes;
+}
+function macInfo(s){
+  var b=parseMac(s);
+  var oui=b.slice(0,3).map(function(x){return x.toString(16).padStart(2,"0");}).join("");
+  return{canonical:b.map(function(x){return x.toString(16).padStart(2,"0");}).join(":"),
+    oui:oui,vendor:OUI[oui]||"not in the small bundled table",
+    multicast:!!(b[0]&1),locallyAdministered:!!(b[0]&2),
+    eui64:[b[0]^2,b[1],b[2],0xFF,0xFE,b[3],b[4],b[5]].map(function(x){return x.toString(16).padStart(2,"0");}).join(":"),
+    ipv6LinkLocal:"fe80::"+[(b[0]^2)<<8|b[1],(b[2]<<8)|0xFF,(0xFE<<8)|b[3],(b[4]<<8)|b[5]].map(function(x){return x.toString(16);}).join(":")};
+}
+function wolPacket(mac,passwordHex){
+  var b=parseMac(mac),out=[255,255,255,255,255,255];
+  for(var i=0;i<16;i++)out=out.concat(b);
+  if(passwordHex){
+    var p=String(passwordHex).replace(/[:\s]/g,"");
+    if(!/^[0-9a-fA-F]{12}$/.test(p))throw new Error("SecureOn password must be 6 hex bytes");
+    for(var j=0;j<12;j+=2)out.push(parseInt(p.substr(j,2),16));
+  }
+  return new Uint8Array(out);
+}
+function transferTime(bytes,bitsPerSec,efficiency){
+  var secs=bytes*8/(bitsPerSec*(efficiency||1));
+  return secs;
+}
+function humanDuration(secs){
+  if(secs<1)return secs.toFixed(2)+" seconds";
+  if(secs<90)return secs.toFixed(1)+" seconds";
+  if(secs<5400)return (secs/60).toFixed(1)+" minutes";
+  if(secs<172800)return (secs/3600).toFixed(2)+" hours";
+  return (secs/86400).toFixed(2)+" days";
+}
+function dhcpConfigs(subnet,pool,gw,dns){
+  var info=subnetInfo(subnet),poolParts=pool.trim().split(/\s+/);
+  var isc=["subnet "+info.network+" netmask "+info.netmask+" {",
+    "  range "+poolParts[0]+" "+poolParts[1]+";",
+    "  option routers "+gw+";",
+    "  option domain-name-servers "+dns+";",
+    "  option broadcast-address "+info.broadcast+";",
+    "  default-lease-time 86400;","  max-lease-time 604800;","}"].join("\n");
+  var kea=JSON.stringify({Dhcp4:{interfacesConfig:{interfaces:["eth0"]},
+    leaseDatabase:{type:"memfile",persist:true,name:"/var/lib/kea/dhcp4.leases"},
+    subnet4:[{id:1,subnet:info.network+"/"+info.prefix,
+      pools:[{pool:poolParts[0]+" - "+poolParts[1]}],
+      optionData:[{name:"routers",data:gw},{name:"domain-name-servers",data:dns}]}]}},null,2);
+  return{isc:isc,kea:kea};
+}
+function vhostConfigs(domain,root,tls){
+  var nginx=["server {","    listen 80;","    server_name "+domain+" www."+domain+";",
+    tls?"    return 301 https://$host$request_uri;":"    root "+root+";\n    index index.html;\n    location / { try_files $uri $uri/ =404; }","}"];
+  if(tls)nginx=nginx.concat(["","server {","    listen 443 ssl;","    http2 on;",
+    "    server_name "+domain+" www."+domain+";","    root "+root+";","    index index.html;",
+    "    ssl_certificate /etc/letsencrypt/live/"+domain+"/fullchain.pem;",
+    "    ssl_certificate_key /etc/letsencrypt/live/"+domain+"/privkey.pem;",
+    "    location / { try_files $uri $uri/ =404; }","}"]);
+  var apache=["<VirtualHost *:80>","    ServerName "+domain,"    ServerAlias www."+domain,
+    tls?"    Redirect permanent / https://"+domain+"/":"    DocumentRoot "+root,"</VirtualHost>"];
+  if(tls)apache=apache.concat(["","<VirtualHost *:443>","    ServerName "+domain,
+    "    DocumentRoot "+root,"    SSLEngine on",
+    "    SSLCertificateFile /etc/letsencrypt/live/"+domain+"/fullchain.pem",
+    "    SSLCertificateKeyFile /etc/letsencrypt/live/"+domain+"/privkey.pem","</VirtualHost>"]);
+  return{nginx:nginx.join("\n"),apache:apache.join("\n")};
+}
+if(typeof module!=="undefined"&&module.exports){
+  module.exports={parseIpv4:parseIpv4,fmtIpv4:fmtIpv4,subnetInfo:subnetInfo,splitSubnet:splitSubnet,compareCidr:compareCidr,parseIpv6:parseIpv6,compressIpv6:compressIpv6,ipv6Info:ipv6Info,reverseName:reverseName,buildZone:buildZone,explainSpf:explainSpf,parseDnsMessage:parseDnsMessage,parsePcap:parsePcap,macInfo:macInfo,wolPacket:wolPacket,transferTime:transferTime,humanDuration:humanDuration,dhcpConfigs:dhcpConfigs,vhostConfigs:vhostConfigs,isPrivate:isPrivate};
+}
+
+/* ---- browser wiring ---- */
+if(typeof document!=="undefined"){
+function initTabs(){
+  var nav=el("tabs"),secs=document.querySelectorAll("section[data-t]");
+  secs.forEach(function(s,i){
+    var b=document.createElement("button");b.textContent=s.getAttribute("data-t");
+    if(i===0)b.className="on";
+    b.onclick=function(){secs.forEach(function(x){x.classList.remove("on");});
+      nav.querySelectorAll("button").forEach(function(x){x.classList.remove("on");});
+      s.classList.add("on");b.classList.add("on");};
+    nav.appendChild(b);
+  });
+}
+el("sngo").onclick=function(){
+  try{var i=subnetInfo(el("snin").value);
+    el("snout").textContent=[
+      "address:    "+i.addr+"/"+i.prefix+"  ("+i.private+", class "+i.class+")",
+      "network:    "+i.network+"/"+i.prefix,
+      "netmask:    "+i.netmask+"   wildcard: "+i.wildcard,
+      "broadcast:  "+i.broadcast,
+      "host range: "+i.first+" – "+i.last,
+      "addresses:  "+i.total.toLocaleString()+" total, "+i.usable.toLocaleString()+" usable"+(i.prefix>=31?" (point-to-point / host route: no network/broadcast reservation)":""),
+      "binary:     "+i.binary,
+      "reverse DNS zone: "+reverseName(i.network).split(".").slice(32-i.prefix>24?1:0).join(".")
+    ].join("\n");
+  }catch(e){el("snout").textContent="Error: "+e.message;}
+};
+el("snsplit").onclick=function(){
+  try{var r=splitSubnet(el("snin").value,+el("snsplitprefix").value);
+    el("snsplitout").textContent=r.count+" subnets of /"+el("snsplitprefix").value+(r.truncated?" (showing first 1024)":"")+":\n"+r.subnets.join("\n");
+  }catch(e){el("snsplitout").textContent="Error: "+e.message;}
+};
+el("sncmp").onclick=function(){
+  try{var r=compareCidr(el("snA").value,el("snB").value);
+    el("sncmpout").textContent=[
+      "A inside B: "+r.aInB,"B inside A: "+r.bInA,"overlap: "+r.overlap,
+      "common supernet base (AND of network addresses): "+r.supernet+" — the true summarising prefix is the longest common leading bits; check it does not swallow neighbours before advertising it."
+    ].join("\n");
+  }catch(e){el("sncmpout").textContent="Error: "+e.message;}
+};
+el("v6go").onclick=function(){
+  try{var i=ipv6Info(el("v6in").value,+el("v6prefix").value||64);
+    el("v6out").textContent=["expanded:   "+i.expanded,"compressed: "+i.compressed,
+      "type:       "+i.kind,"network:    "+i.network,"addresses in prefix: "+i.addresses,i.eui64Note,
+      "reverse DNS: "+reverseName(el("v6in").value)].join("\n");
+  }catch(e){el("v6out").textContent="Error: "+e.message;}
+};
+el("ipclassgo").onclick=function(){
+  try{var v=el("ipclass").value.trim();
+    el("ipclassout").textContent=v.indexOf(":")>=0?ipv6Info(v,64).kind:isPrivate(parseIpv4(v));
+  }catch(e){el("ipclassout").textContent="Error: "+e.message;}
+};
+el("dnsref").innerHTML="<table><tr><th>Type</th><th>What it does</th></tr>"+
+  Object.keys(DNS_TYPES).map(function(k){return"<tr><td><b>"+k+"</b></td><td>"+esc(DNS_TYPES[k])+"</td></tr>";}).join("")+"</table>";
+var lastZone="";
+el("zgo").onclick=function(){
+  lastZone=buildZone(el("zdomain").value.trim(),el("zip").value.trim(),el("zmail").value.trim());
+  el("zout").textContent=lastZone+"\n\n; reverse PTR for "+el("zip").value+":\n"+reverseName(el("zip").value.trim())+". IN PTR "+el("zdomain").value.trim()+".";
+};
+el("zdl").onclick=function(){if(lastZone)dl("db."+el("zdomain").value.trim(),lastZone,"text/plain");};
+el("spfgo").onclick=function(){el("spfout").textContent=explainSpf(el("spfin").value).join("\n");};
+el("dmarcgo").onclick=function(){
+  var rua=el("dmarcrua").value.trim();
+  el("spfout").textContent="TXT record at _dmarc:\nv=DMARC1; p="+el("dmarcp").value+"; sp="+el("dmarcp").value+
+    (rua?"; rua=mailto:"+rua:"")+"; adkim=s; aspf=s\n\nStart at p=none with reports flowing, then tighten to quarantine, then reject.";
+};
+el("dohgo").onclick=async function(){
+  var name=el("dohname").value.trim(),type=el("dohtype").value;
+  el("dohout").textContent="Querying cloudflare-dns.com…";
+  try{
+    var r=await fetch("https://cloudflare-dns.com/dns-query?name="+encodeURIComponent(name)+"&type="+type,
+      {headers:{accept:"application/dns-json"}});
+    var j=await r.json();
+    var lines=["status: "+j.Status+(j.Status===0?" (NOERROR)":j.Status===3?" (NXDOMAIN)":"")];
+    (j.Answer||[]).forEach(function(a){lines.push(a.name+"  "+a.TTL+"s  type "+a.type+"  "+a.data);});
+    if(!j.Answer)lines.push("No answers of that type.");
+    el("dohout").textContent=lines.join("\n");
+  }catch(e){el("dohout").textContent="Lookup failed (offline?): "+e.message;}
+};
+el("dnshexgo").onclick=function(){
+  try{
+    var h=el("dnshex").value.replace(/[^0-9a-fA-F]/g,"");
+    var u=new Uint8Array(h.length/2);
+    for(var i=0;i<u.length;i++)u[i]=parseInt(h.substr(i*2,2),16);
+    el("dnshexout").textContent=parseDnsMessage(u).join("\n");
+  }catch(e){el("dnshexout").textContent="Error: "+e.message;}
+};
+el("pcapgo").onclick=async function(){
+  var f=el("pcapfile").files[0];
+  if(!f){el("pcapout").textContent="Pick a .pcap file.";return;}
+  try{
+    var r=parsePcap(new Uint8Array(await f.arrayBuffer()));
+    var filter=el("pcapfilter").value.trim().toLowerCase();
+    var lines=[f.name+": "+r.packets.length+" packets, "+r.totalBytes.toLocaleString()+" bytes on the wire, link type "+r.linkType,
+      "","protocols:"];
+    Object.keys(r.protoCount).sort(function(a,b){return r.protoCount[b]-r.protoCount[a];})
+      .forEach(function(k){lines.push("  "+k.padEnd(18)+r.protoCount[k]);});
+    lines.push("","top conversations:");
+    Object.keys(r.conversations).sort(function(a,b){return r.conversations[b]-r.conversations[a];})
+      .slice(0,15).forEach(function(k){lines.push("  "+r.conversations[k]+"  "+k);});
+    lines.push("","packets"+(filter?" matching '"+filter+"'":"")+" (first 200):");
+    r.packets.filter(function(p){return!filter||p.summary.toLowerCase().indexOf(filter)>=0;})
+      .slice(0,200).forEach(function(p){lines.push("#"+p.n+" "+p.time+" "+p.len+"B  "+p.summary);});
+    el("pcapout").textContent=lines.join("\n");
+  }catch(e){el("pcapout").textContent="Parse failed: "+e.message;}
+};
+function renderPorts(){
+  var q=el("portq").value.trim().toLowerCase();
+  var seen={},rows=PORTS.filter(function(p){
+    var key=p[0]+p[1];if(seen[key])return false;seen[key]=1;
+    return!q||String(p[0]).indexOf(q)>=0||p[2].toLowerCase().indexOf(q)>=0;
+  }).sort(function(a,b){return a[0]-b[0];});
+  el("portlist").innerHTML="<table><tr><th>Port</th><th>Proto</th><th>Service</th></tr>"+
+    rows.map(function(p){return"<tr><td>"+p[0]+"</td><td>"+p[1]+"</td><td>"+esc(p[2])+"</td></tr>";}).join("")+"</table>";
+}
+el("portq").oninput=renderPorts;
+el("macgo").onclick=function(){
+  try{var m=macInfo(el("macin").value);
+    el("macout").textContent=["MAC: "+m.canonical,"OUI: "+m.oui+" — "+m.vendor,
+      "multicast bit: "+m.multicast+"   locally administered: "+m.locallyAdministered,
+      "EUI-64: "+m.eui64,"IPv6 link-local (SLAAC from this MAC): "+m.ipv6LinkLocal].join("\n");
+  }catch(e){el("macout").textContent="Error: "+e.message;}
+};
+el("macgen").onclick=function(){
+  var u=crypto.getRandomValues(new Uint8Array(6));
+  u[0]=(u[0]&0xFC)|0x02; // locally administered, unicast
+  el("macin").value=Array.from(u).map(function(b){return b.toString(16).padStart(2,"0");}).join(":");
+  el("macgo").click();
+};
+var lastWol=null;
+el("wolgo").onclick=function(){
+  try{
+    lastWol=wolPacket(el("wolmac").value,el("wolpass").value.trim()||null);
+    var mac=macInfo(el("wolmac").value).canonical;
+    el("wolout").textContent="Magic packet: "+lastWol.length+" bytes (6×0xFF + 16× MAC"+(lastWol.length>102?" + SecureOn":"")+").\n"+
+      "hex: "+Array.from(lastWol).map(function(b){return b.toString(16).padStart(2,"0");}).join(" ")+"\n\n"+
+      "Send it from a machine on the same LAN:\n"+
+      "  wakeonlan "+mac+"\n  etherwake "+mac+"\n"+
+      "  python3 -c \"import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1);s.sendto(bytes.fromhex('"+
+      Array.from(lastWol).map(function(b){return b.toString(16).padStart(2,"0");}).join("")+"'),('255.255.255.255',9))\"\n\n"+
+      "Target must have WoL enabled in firmware/OS and usually needs wired Ethernet.";
+  }catch(e){el("wolout").textContent="Error: "+e.message;}
+};
+el("woldl").onclick=function(){
+  if(!lastWol)el("wolgo").click();
+  if(lastWol)dl("wol-packet.bin",new Blob([lastWol]));
+};
+/* diagram */
+var dNodes=[],dLinks=[];
+var DICONS={router:"▣",switch:"⇄",server:"▤",pc:"🖥",laptop:"💻",phone:"📱",printer:"🖨",ap:"📶",nas:"🗄",internet:"🌐"};
+function renderDiagram(){
+  var opts=dNodes.map(function(n,i){return"<option value='"+i+"'>"+esc(n.name)+"</option>";}).join("");
+  el("dfrom").innerHTML=opts;el("dto").innerHTML=opts;
+  if(!dNodes.length){el("dsvg").innerHTML="";el("dout").textContent="No nodes yet.";return;}
+  var W=920,H=Math.max(300,120+Math.ceil(dNodes.length/4)*130);
+  var pos=dNodes.map(function(n,i){
+    var cols=Math.min(4,dNodes.length),col=i%cols,row=Math.floor(i/cols);
+    return{x:110+col*((W-220)/Math.max(1,cols-1||1)),y:80+row*130};
+  });
+  if(dNodes.length===1)pos[0].x=W/2;
+  var svg="<svg xmlns='http://www.w3.org/2000/svg' width='"+W+"' height='"+H+"' style='background:#0d1116;border:1px solid #2a3644;border-radius:8px;max-width:100%'>";
+  dLinks.forEach(function(l){
+    var a=pos[l.from],b=pos[l.to];
+    svg+="<line x1='"+a.x+"' y1='"+a.y+"' x2='"+b.x+"' y2='"+b.y+"' stroke='#2e7d5b' stroke-width='2'/>";
+    if(l.label)svg+="<text x='"+((a.x+b.x)/2)+"' y='"+((a.y+b.y)/2-6)+"' fill='#8fa3b3' font-size='12' text-anchor='middle' font-family='monospace'>"+esc(l.label)+"</text>";
+  });
+  dNodes.forEach(function(n,i){
+    svg+="<rect x='"+(pos[i].x-62)+"' y='"+(pos[i].y-30)+"' width='124' height='60' rx='10' fill='#1c242e' stroke='#33404e'/>"+
+      "<text x='"+pos[i].x+"' y='"+(pos[i].y-2)+"' fill='#d7e0e8' font-size='20' text-anchor='middle'>"+(DICONS[n.type]||"▣")+"</text>"+
+      "<text x='"+pos[i].x+"' y='"+(pos[i].y+20)+"' fill='#d7e0e8' font-size='13' text-anchor='middle' font-family='monospace'>"+esc(n.name)+"</text>";
+  });
+  svg+="</svg>";
+  el("dsvg").innerHTML=svg;
+  el("dout").textContent=dNodes.length+" nodes, "+dLinks.length+" links.";
+  return svg;
+}
+var lastSvg="";
+el("dadd").onclick=function(){
+  if(!el("dname").value.trim()){el("dout").textContent="Name the node.";return;}
+  dNodes.push({name:el("dname").value.trim(),type:el("dtype").value});
+  el("dname").value="";lastSvg=renderDiagram();
+};
+el("dlink").onclick=function(){
+  if(dNodes.length<2){el("dout").textContent="Add at least two nodes.";return;}
+  dLinks.push({from:+el("dfrom").value,to:+el("dto").value,label:el("dlabel").value.trim()});
+  lastSvg=renderDiagram();
+};
+el("dpreset").onclick=function(){
+  dNodes=[{name:"Internet",type:"internet"},{name:"Router",type:"router"},{name:"Switch",type:"switch"},
+    {name:"NAS",type:"nas"},{name:"PC",type:"pc"},{name:"Access point",type:"ap"},{name:"Printer",type:"printer"}];
+  dLinks=[{from:0,to:1,label:"WAN"},{from:1,to:2,label:"1 GbE"},{from:2,to:3,label:"1 GbE"},
+    {from:2,to:4,label:"1 GbE"},{from:2,to:5,label:"PoE"},{from:2,to:6,label:"100 MbE"}];
+  lastSvg=renderDiagram();
+};
+el("dclear").onclick=function(){dNodes=[];dLinks=[];lastSvg=renderDiagram();};
+el("dsvgdl").onclick=function(){if(lastSvg)dl("network-diagram.svg",lastSvg,"image/svg+xml");};
+el("djsondl").onclick=function(){dl("network-diagram.json",JSON.stringify({nodes:dNodes,links:dLinks},null,2),"application/json");};
+el("dimport").onchange=async function(){
+  var f=el("dimport").files[0];if(!f)return;
+  try{var j=JSON.parse(await f.text());dNodes=j.nodes||[];dLinks=j.links||[];lastSvg=renderDiagram();}
+  catch(e){el("dout").textContent="Import failed: "+e.message;}
+};
+/* configs */
+el("dhcpgo").onclick=function(){
+  try{var c=dhcpConfigs(el("dhcpsubnet").value,el("dhcppool").value,el("dhcpgw").value,el("dhcpdns").value);
+    el("dhcpout").textContent="ISC dhcpd:\n"+c.isc+"\n\nKea (kea-dhcp4.conf):\n"+c.kea;
+  }catch(e){el("dhcpout").textContent="Error: "+e.message;}
+};
+el("vgo").onclick=function(){
+  var c=vhostConfigs(el("vdomain").value.trim(),el("vroot").value.trim(),el("vtls").checked);
+  el("vout").textContent="Nginx:\n"+c.nginx+"\n\nApache:\n"+c.apache;
+};
+el("npgo").onclick=function(){
+  el("npout").textContent=["network:","  version: 2","  ethernets:","    "+el("npiface").value+":",
+    "      dhcp4: false","      addresses: ["+el("npaddr").value+"]",
+    "      routes:","        - to: default","          via: "+el("npgw").value,
+    "      nameservers:","        addresses: ["+el("npdns").value+"]"].join("\n")+
+    "\n\nApply with: sudo netplan apply   (check the interface name with: ip link)";
+};
+el("wggo").onclick=async function(){
+  var priv="REPLACE_WITH_PRIVATE_KEY_FROM_wg_genkey",pub="(generate with: wg genkey | tee privatekey | wg pubkey)";
+  try{
+    if(crypto.subtle){
+      var kp=await crypto.subtle.generateKey({name:"X25519"},true,["deriveBits"]);
+      var rawPriv=new Uint8Array(await crypto.subtle.exportKey("pkcs8",kp.privateKey));
+      var rawPub=new Uint8Array(await crypto.subtle.exportKey("raw",kp.publicKey));
+      // PKCS8 wraps the 32-byte X25519 seed at the end
+      var seed=rawPriv.subarray(rawPriv.length-32);
+      function b64(u){var s="";u.forEach(function(b){s+=String.fromCharCode(b);});return btoa(s);}
+      priv=b64(seed);pub=b64(rawPub);
+    }
+  }catch(e){/* fall through to placeholders */}
+  el("wgout").textContent=["[Interface]","PrivateKey = "+priv,"Address = "+el("wgaddr").value,
+    "DNS = 1.1.1.1","","[Peer]","PublicKey = "+(el("wgkey").value.trim()||"SERVER_PUBLIC_KEY"),
+    "Endpoint = "+el("wgend").value,"AllowedIPs = "+el("wgallow").value,"PersistentKeepalive = 25","",
+    "# this host's public key (give to the server): "+pub].join("\n");
+};
+el("sshgo").onclick=function(){
+  el("sshout").textContent=["Host "+el("sshalias").value,"    HostName "+el("sshhost").value,
+    "    User "+el("sshuser").value,"    Port "+el("sshport").value,
+    "    IdentityFile ~/.ssh/id_ed25519","    ServerAliveInterval 60"].join("\n");
+};
+/* calculators */
+el("bwgo").onclick=function(){
+  var bytes=+el("bwsize").value*(+el("bwunit").value);
+  var bps=+el("bwspeed").value*(+el("bwspeedunit").value);
+  var eff=(+el("bweff").value||100)/100;
+  el("bwout").textContent="At line rate: "+humanDuration(transferTime(bytes,bps,1))+
+    "\nAt "+el("bweff").value+"% efficiency (protocol overhead, congestion): "+humanDuration(transferTime(bytes,bps,eff))+
+    "\nEffective throughput then: "+(bps*eff/8/1e6).toFixed(1)+" MB/s. Note MB vs MiB and Mbit vs MB — the classic factor-of-8/1.07 traps.";
+};
+el("latgo").onclick=function(){
+  var rtt=+el("latrtt").value,bw=+el("latbw").value*1e6,win=+el("latwin").value*1024;
+  var bdp=bw*(rtt/1000)/8;
+  var maxRate=win*8/(rtt/1000);
+  el("latout").textContent="Bandwidth-delay product: "+(bdp/1024).toFixed(0)+" KB in flight to fill the pipe.\n"+
+    "A "+el("latwin").value+" KB window caps one TCP flow at "+(maxRate/1e6).toFixed(1)+" Mbit/s at this RTT"+
+    (maxRate<bw?" — window scaling / larger buffers needed to use the full link.":".")+
+    "\nLight in fibre: ~5 µs/km one-way, so "+rtt+" ms RTT implies roughly "+Math.round(rtt/0.01)+" km of fibre path if propagation-bound.";
+};
+el("mtugo").onclick=function(){
+  var mtu=+el("mtu").value,extra=+el("mtuenc").value;
+  var eff=extra===40?1420:mtu-extra;
+  el("mtuout").textContent="Effective MTU: "+eff+"\nMax TCP payload (MSS, IPv4): "+(eff-40)+" bytes; IPv6: "+(eff-60)+" bytes."+
+    "\nOversized packets with DF set and broken PMTUD are the classic 'some sites hang' fault.";
+};
+el("wifigo").onclick=function(){
+  var ch=+el("wifich").value;
+  if(el("wifiband").value==="24"){
+    var overlap=[];for(var c=1;c<=13;c++)if(Math.abs(c-ch)<5)overlap.push(c);
+    el("wifiout").textContent="2.4 GHz channel "+ch+" (20 MHz) overlaps channels "+overlap.join(", ")+
+      ".\nOnly 1, 6 and 11 are mutually non-overlapping in most regions. 40 MHz width on 2.4 GHz usually hurts in built-up areas.";
+  }else{
+    el("wifiout").textContent="5 GHz channel "+ch+": channels are 20 MHz and non-overlapping at 20 MHz width; "+
+      "40/80/160 MHz bonding merges neighbours (e.g. 36+40, 36-48, 36-64). DFS channels (52-144 in many regions) must vacate for radar.";
+  }
+};
+el("poego").onclick=function(){
+  var budget=+el("poebudget").value;
+  var devs=el("poedevices").value.split(",").map(function(s){return parseFloat(s)||0;});
+  var total=devs.reduce(function(a,b){return a+b;},0);
+  el("poeout").textContent="Devices: "+devs.length+", draw "+total+" W of "+budget+" W budget ("+
+    Math.round(total/budget*100)+"%). "+(total<=budget?"Fits, with "+(budget-total)+" W spare.":"OVER BUDGET by "+(total-budget)+" W — later ports will not power up.")+
+    "\nCable loss: budget a few watts per long run; 802.3af=15.4W/port, at=30W, bt=60/90W.";
+};
+el("urlgo").onclick=function(){
+  try{var u=new URL(el("urlin").value);
+    el("urlout").textContent=["protocol: "+u.protocol,"host: "+u.hostname,"port: "+(u.port||"(default)"),
+      "path: "+u.pathname,"query: "+(u.search||"(none)"),"fragment: "+(u.hash||"(none)"),
+      "username: "+(u.username||"(none)")].join("\n");
+  }catch(e){el("urlout").textContent="Not a valid absolute URL: "+e.message;}
+};
+initTabs();renderPorts();
+if("serviceWorker" in navigator)navigator.serviceWorker.register("network-sw.js").catch(function(){});
+}
+</script></body></html>

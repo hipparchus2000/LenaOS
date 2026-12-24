@@ -1,0 +1,822 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Documents</title><link rel="manifest" href="documents.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:90px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-word;max-height:440px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+.drop{border:2px dashed #33404e;border-radius:12px;padding:22px;text-align:center;color:#8fa3b3}
+canvas{background:#000;border:1px solid #33404e;max-width:100%;touch-action:none}
+.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}.card{background:#0d1116;border:1px solid #2a3644;border-radius:10px;padding:12px;margin:10px 0}
+.gridbtn{display:grid;gap:2px}.gridbtn button{padding:6px 0;background:#0d1116;color:#d7e0e8;border:1px solid #33404e;cursor:pointer;font:inherit}
+.gridbtn button.on{background:#2e7d5b;color:#fff}.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+</style></head><body><main>
+<h1>Documents</h1>
+<p class="sub">Convert, read, check and typeset documents in one offline page: Markdown/HTML/CSV/RTF/DOCX conversion, EPUB &amp; comic reading, PDF tools, BibTeX, a library catalogue and a writing surface.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-convert"><h2>Convert &amp; view text documents</h2>
+<p class="small">Paste text, or open a file (.txt .md .html .rtf .csv .tex .docx .odt — Word/OpenDocument text is extracted from the zip inside them). Everything stays in this page.</p>
+<input type="file" id="convFile"><span id="convFileMsg"></span><br>
+<textarea id="convIn" placeholder="Paste Markdown, HTML, CSV, LaTeX or plain text here…" style="min-height:160px"># Heading
+
+Some **bold** and *italic* text with a [link](https://example.org).
+
+- one
+- two
+
+| Col A | Col B |
+|---|---|
+| 1 | 2 |
+</textarea><br>
+<label>Convert to <select id="convTo">
+<option value="html">HTML (from Markdown)</option>
+<option value="text">Plain text (from HTML/Markdown)</option>
+<option value="mdtable">Markdown table (from CSV)</option>
+<option value="latextable">LaTeX table (from CSV)</option>
+<option value="latex">LaTeX (from Markdown, basic)</option>
+<option value="man">Man page skeleton (from Markdown)</option>
+<option value="stats">Text statistics</option>
+</select></label>
+<button class="act" id="convGo">Convert</button>
+<button class="plain" id="convDl">Download result</button>
+<h3>Result</h3><pre id="convOut"></pre>
+<h3>Rendered preview</h3><div class="card" id="convPreview"></div>
+</section>
+
+<section id="tab-read"><h2>Read ebooks &amp; comics</h2>
+<h3>EPUB reader</h3>
+<p class="small">Opens a real .epub: reads the zip, follows META-INF/container.xml to the OPF, lists the spine in reading order and renders chapters as text. DRM-protected books will not open — nothing can open those honestly.</p>
+<input type="file" id="epubFile" accept=".epub"><span id="epubMsg"></span>
+<div class="row"><button class="plain" id="epubPrev">◀ Chapter</button>
+<select id="epubChapters"></select><button class="plain" id="epubNext">Chapter ▶</button>
+<label>Text size <input type="range" id="epubSize" min="13" max="26" value="17"></label></div>
+<div class="card" id="epubText" style="line-height:1.55;max-height:560px;overflow:auto">No book loaded.</div>
+<h3>EPUB check (epubcheck-lite)</h3><pre id="epubCheck">Load an EPUB to validate its structure.</pre>
+<h3>Comic reader (.cbz)</h3>
+<p class="small">A .cbz is a zip of page images; pages are shown in filename order. (.cbr/RAR is not readable in a page.)</p>
+<input type="file" id="cbzFile" accept=".cbz,.zip"><span id="cbzMsg"></span><br>
+<button class="plain" id="cbzPrev">◀ Page</button><button class="plain" id="cbzNext">Page ▶</button>
+<span id="cbzPage"></span><br><img id="cbzImg" alt="Comic page" style="max-width:100%;border:1px solid #33404e">
+</section>
+
+<section id="tab-pdf"><h2>PDF tools</h2>
+<p class="small">Inspect a PDF (version, pages, metadata, extracted text where streams are plain or Flate), merge several simple PDFs, or make a PDF from text. Encrypted PDFs and PDFs using object streams/xref streams are reported, not mangled — qpdf/Ghostscript remain the right tools for those.</p>
+<input type="file" id="pdfFile" accept=".pdf"><pre id="pdfOut">No PDF loaded.</pre>
+<button class="plain" id="pdfText">Extract text</button><pre id="pdfTextOut"></pre>
+<h3>Merge PDFs (merge-lite)</h3>
+<input type="file" id="pdfMergeFiles" accept=".pdf" multiple>
+<button class="act" id="pdfMerge">Merge &amp; download</button><span id="pdfMergeMsg"></span>
+<h3>Make a PDF from text</h3>
+<label>Title <input id="pdfTitle" value="My document" size="30"></label><br>
+<textarea id="pdfBody" placeholder="Write or paste text. Blank lines start new paragraphs."></textarea><br>
+<button class="act" id="pdfMake">Download PDF</button><span id="pdfMakeMsg"></span>
+</section>
+
+<section id="tab-bib"><h2>Bibliography (BibTeX)</h2>
+<p class="small">Parse, search, add, deduplicate and format references. Stored in this browser; import/export .bib.</p>
+<input type="file" id="bibFile" accept=".bib,.txt">
+<button class="plain" id="bibSample">Load sample</button>
+<button class="plain" id="bibExport">Export .bib</button>
+<button class="plain" id="bibHtml">Export HTML bibliography</button>
+<button class="plain" id="bibDedupe">Remove duplicates</button><br>
+<label>Search <input id="bibSearch" size="24"></label>
+<label>Style <select id="bibStyle"><option value="apa">APA-ish</option><option value="chicago">Chicago-ish</option><option value="plain">Plain</option></select></label>
+<pre id="bibOut">No references yet.</pre>
+<h3>Add a reference</h3>
+<label>Type <select id="bibType"><option>article</option><option>book</option><option>inproceedings</option><option>misc</option></select></label>
+<label>Key <input id="bibKey" size="16" placeholder="smith2020"></label>
+<label>Author <input id="bibAuthor" size="24" placeholder="Smith, Jane and Doe, John"></label>
+<label>Title <input id="bibTitle" size="30"></label>
+<label>Year <input id="bibYear" size="6"></label>
+<label>Journal/Publisher <input id="bibVenue" size="24"></label>
+<button class="act" id="bibAdd">Add</button><span id="bibMsg"></span>
+</section>
+
+<section id="tab-library"><h2>Document library</h2>
+<p class="small">A small catalogue (calibre/paperwork spirit): title, author, tags, notes, search. Metadata only — files stay where they are. Import a CSV with title,author,tags columns.</p>
+<label>Title <input id="libTitle" size="28"></label><label>Author <input id="libAuthor" size="20"></label>
+<label>Tags <input id="libTags" size="20" placeholder="history, wales"></label>
+<button class="act" id="libAdd">Add to library</button><br>
+<label>Search <input id="libSearch" size="24"></label>
+<input type="file" id="libCsv" accept=".csv">
+<button class="plain" id="libExport">Export CSV</button>
+<div id="libOut"></div>
+</section>
+
+<section id="tab-write"><h2>Write, edit &amp; typeset</h2>
+<p class="small">A plain writing surface with live counts, an outline from # headings, screenplay (Fountain-lite) preview, slide splitting on ---, and a paginated typeset preview you can print or save as PDF via the PDF tab.</p>
+<textarea id="writeIn" style="min-height:220px" placeholder="# Title
+
+Write here. Markdown headings build the outline."></textarea>
+<p id="writeCounts" class="small"></p>
+<button class="plain" id="writeSave">Save draft (browser)</button>
+<button class="plain" id="writeLoad">Load draft</button>
+<button class="plain" id="writeMd">Download .md</button>
+<button class="plain" id="writeHtml">Download .html</button>
+<label>Preview <select id="writeMode"><option value="page">Typeset page</option><option value="slides">Slides</option><option value="fountain">Screenplay (Fountain-lite)</option></select></label>
+<button class="act" id="writePreviewBtn">Preview</button>
+<h3>Outline</h3><pre id="writeOutline"></pre>
+<h3>Preview</h3><div class="card" id="writePreview" style="line-height:1.55"></div>
+<h3>LaTeX editor-lite</h3>
+<p class="small">Write LaTeX; preview renders headings, emphasis, lists, maths as styled text (not real TeX — no TeX engine fits honestly in one file), and the checker tab lints it (chktex-lite).</p>
+<textarea id="texIn" style="min-height:120px">\section{Introduction}
+This is \textbf{bold} and \emph{emphasised}, with maths $E = mc^2$.
+\begin{itemize}
+\item First point
+\item Second point \cite{smith2020}
+\end{itemize}</textarea><br>
+<button class="act" id="texPreviewBtn">Preview LaTeX</button>
+<div class="card" id="texPreview" style="line-height:1.55"></div>
+</section>
+
+<section id="tab-check"><h2>Check documents</h2>
+<p class="small">Readability (Flesch), sentence length, repeated words, weasel/passive hints, spelling against a small built-in wordlist plus your own words, LaTeX lint (chktex-lite) and a word-level diff (latexdiff-lite). A small wordlist means spelling flags are suggestions, not verdicts.</p>
+<textarea id="checkIn" placeholder="Paste text or LaTeX to check…"></textarea><br>
+<label>Your extra words (comma separated) <input id="checkWords" size="30" placeholder="Aberystwyth, LenaOS"></label>
+<button class="act" id="checkGo">Check text</button>
+<button class="plain" id="checkTex">Lint as LaTeX</button>
+<pre id="checkOut"></pre>
+<h3>Compare two versions (word diff)</h3>
+<textarea id="diffA" placeholder="Old version"></textarea>
+<textarea id="diffB" placeholder="New version"></textarea><br>
+<button class="act" id="diffGo">Diff</button><div class="card" id="diffOut"></div>
+</section>
+
+<section id="tab-about"><h2>Coverage — what Documents does and does not do</h2>
+<table><tr><th>Debian documents function (12)</th><th>In Documents</th></tr>
+<tr><td>Document converter</td><td>Markdown→HTML/LaTeX/man skeleton, HTML→text, CSV→Markdown/LaTeX tables, RTF→text, .docx/.odt text extraction. Not pandoc: no .doc binary, MOBI, DVI or TeX compilation.</td></tr>
+<tr><td>Document viewer</td><td>Text/Markdown/HTML preview, EPUB and CBZ reading, PDF info + text extraction. No DjVu/CHM/PostScript rendering, no full PDF page rendering (the browser's own PDF viewer does that better).</td></tr>
+<tr><td>Document preparation tool</td><td>Markdown writing with outline, slides, man skeleton, LaTeX-lite preview. No DocBook/AsciiDoc toolchain, no texinfo build.</td></tr>
+<tr><td>Document editor</td><td>Writing surface with counts, drafts in browser, Fountain screenplay preview. Not Manuskript/Plume project management.</td></tr>
+<tr><td>LaTeX editor</td><td>LaTeX-lite preview + chktex-style lint. No real TeX engine, so no compiled PDF from LaTeX — use TeXstudio/TeX Live for that.</td></tr>
+<tr><td>Bibliography manager</td><td>BibTeX parse/search/add/dedupe, APA/Chicago-ish formatting, .bib and HTML export. No online DOI lookup (offline page).</td></tr>
+<tr><td>Document library/collection manager</td><td>Metadata catalogue with tags, search, CSV import/export. Does not manage/convert ebook files like calibre.</td></tr>
+<tr><td>Ebook/comic reader</td><td>EPUB (zip+OPF spine, chapter navigation, text sizing) and CBZ page reader. No DRM, no MOBI/AZW, no CBR/RAR.</td></tr>
+<tr><td>PDF manipulation tool</td><td>Info, metadata, text extraction, merge-lite for simple unencrypted PDFs, PDF creation from text. No encryption, form filling, OCR or Ghostscript-grade repair.</td></tr>
+<tr><td>Typesetting system</td><td>Paginated preview + own PDF writer (Helvetica, wrapped text). Not TeX/groff: no hyphenation engine, floats or maths typesetting.</td></tr>
+<tr><td>Ebook editor</td><td>Not included beyond reading/checking: editing EPUB internals (Sigil/PageEdit) needs a full XHTML editor; the checker validates structure instead.</td></tr>
+<tr><td>Text/document checking tool</td><td>Readability, repeated-word and style hints, small-wordlist spelling, LaTeX lint, EPUB structure check, word diff. Not a full grammar checker or epubcheck.</td></tr>
+</table>
+<p class="small">Clean-room, one HTML file, offline. Your documents never leave the page.</p>
+</section>
+
+</main>
+<script>
+'use strict';
+
+/* ---------- core logic (exported for tests) ---------- */
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function inlineMd(s){s=esc(s);
+ s=s.replace(/`([^`]+)`/g,'<code>$1</code>');
+ s=s.replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>');
+ s=s.replace(/\*([^*]+)\*/g,'<em>$1</em>');
+ s=s.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g,'<a href="$2">$1</a>');
+ return s;}
+function mdToHtml(md){var lines=String(md).split(/\r?\n/),out=[],i=0;
+ function isTableRow(l){return /^\s*\|.*\|\s*$/.test(l);}
+ while(i<lines.length){var l=lines[i];
+  if(/^\s*$/.test(l)){i++;continue;}
+  var h=/^(#{1,6})\s+(.*)$/.exec(l);
+  if(h){out.push('<h'+h[1].length+'>'+inlineMd(h[2])+'</h'+h[1].length+'>');i++;continue;}
+  if(/^---+$/.test(l.trim())){out.push('<hr>');i++;continue;}
+  if(/^```/.test(l)){var code=[];i++;
+   while(i<lines.length&&!/^```/.test(lines[i]))code.push(lines[i++]);
+   i++;out.push('<pre>'+esc(code.join('\n'))+'</pre>');continue;}
+  if(isTableRow(l)&&i+1<lines.length&&/^\s*\|[\s:|-]+\|\s*$/.test(lines[i+1])){
+   var head=l.trim().replace(/^\||\|$/g,'').split('|').map(function(c){return c.trim();});
+   i+=2;var rows=[];
+   while(i<lines.length&&isTableRow(lines[i])){
+    rows.push(lines[i].trim().replace(/^\||\|$/g,'').split('|').map(function(c){return c.trim();}));i++;}
+   out.push('<table><tr>'+head.map(function(c){return '<th>'+inlineMd(c)+'</th>';}).join('')+'</tr>'+
+    rows.map(function(r){return '<tr>'+r.map(function(c){return '<td>'+inlineMd(c)+'</td>';}).join('')+'</tr>';}).join('')+'</table>');
+   continue;}
+  if(/^\s*[-*]\s+/.test(l)){var items=[];
+   while(i<lines.length&&/^\s*[-*]\s+/.test(lines[i]))
+    items.push('<li>'+inlineMd(lines[i++].replace(/^\s*[-*]\s+/,''))+'</li>');
+   out.push('<ul>'+items.join('')+'</ul>');continue;}
+  if(/^\s*\d+\.\s+/.test(l)){var items2=[];
+   while(i<lines.length&&/^\s*\d+\.\s+/.test(lines[i]))
+    items2.push('<li>'+inlineMd(lines[i++].replace(/^\s*\d+\.\s+/,''))+'</li>');
+   out.push('<ol>'+items2.join('')+'</ol>');continue;}
+  if(/^>\s?/.test(l)){var q=[];
+   while(i<lines.length&&/^>\s?/.test(lines[i]))q.push(lines[i++].replace(/^>\s?/,''));
+   out.push('<blockquote>'+inlineMd(q.join(' '))+'</blockquote>');continue;}
+  var para=[l];i++;
+  while(i<lines.length&&!/^\s*$/.test(lines[i])&&!/^(#{1,6})\s/.test(lines[i])&&
+        !/^\s*[-*]\s+/.test(lines[i]))para.push(lines[i++]);
+  out.push('<p>'+inlineMd(para.join(' '))+'</p>');}
+ return out.join('\n');}
+function htmlToText(html){var s=String(html)
+ .replace(/<script[\s\S]*?<\/script>/gi,'').replace(/<style[\s\S]*?<\/style>/gi,'')
+ .replace(/<\/(p|div|h[1-6]|li|tr|blockquote)>/gi,'\n')
+ .replace(/<br\s*\/?>/gi,'\n').replace(/<[^>]+>/g,'')
+ .replace(/&nbsp;/g,' ').replace(/&amp;/g,'&').replace(/&lt;/g,'<')
+ .replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'");
+ return s.replace(/[ \t]+/g,' ').replace(/\n{3,}/g,'\n\n').trim();}
+function wordsOf(t){return String(t).toLowerCase().match(/[a-z']+/g)||[];}
+function syllables(w){w=w.replace(/[^a-z]/g,'');if(w.length<=3)return 1;
+ w=w.replace(/(?:[^laeiouy]e|ed|es)$/,'').replace(/^y/,'');
+ var m=w.match(/[aeiouy]{1,2}/g);return Math.max(1,m?m.length:1);}
+function textStats(t){var words=wordsOf(t);
+ var sentences=(String(t).match(/[.!?]+(\s|$)/g)||[]).length||(words.length?1:0);
+ var syl=words.reduce(function(a,w){return a+syllables(w);},0);
+ var flesch=words.length?206.835-1.015*(words.length/sentences)-84.6*(syl/words.length):0;
+ var freq={};words.forEach(function(w){freq[w]=(freq[w]||0)+1;});
+ var top=Object.keys(freq).sort(function(a,b){return freq[b]-freq[a];}).slice(0,10)
+  .map(function(w){return w+' ('+freq[w]+')';});
+ return {chars:String(t).length,words:words.length,sentences:sentences,
+  avgSentenceWords:sentences?+(words.length/sentences).toFixed(1):0,
+  readingMinutes:+(words.length/200).toFixed(1),
+  flesch:+flesch.toFixed(1),uniqueWords:Object.keys(freq).length,top:top};}
+function parseCsv(text){var rows=[],row=[],cur='',q=false,s=String(text);
+ for(var i=0;i<s.length;i++){var c=s[i];
+  if(q){if(c==='"'){if(s[i+1]==='"'){cur+='"';i++;}else q=false;}else cur+=c;}
+  else if(c==='"')q=true;
+  else if(c===','){row.push(cur);cur='';}
+  else if(c==='\n'){row.push(cur);rows.push(row);row=[];cur='';}
+  else if(c!=='\r')cur+=c;}
+ if(cur||row.length){row.push(cur);rows.push(row);}
+ return rows.filter(function(r){return r.length>1||r[0]!=='';});}
+function csvToMarkdown(text){var rows=parseCsv(text);if(!rows.length)return '';
+ var w=Math.max.apply(null,rows.map(function(r){return r.length;}));
+ function fmt(r){var cells=[];for(var i=0;i<w;i++)cells.push((r[i]||'').replace(/\|/g,'\\|'));
+  return '| '+cells.join(' | ')+' |';}
+ return [fmt(rows[0]),'|'+'---|'.repeat(w)].concat(rows.slice(1).map(fmt)).join('\n');}
+function csvToLatex(text){var rows=parseCsv(text);if(!rows.length)return '';
+ var w=Math.max.apply(null,rows.map(function(r){return r.length;}));
+ function e(c){return String(c||'').replace(/([&%$#_{}])/g,'\\$1');}
+ return '\\begin{tabular}{'+'l'.repeat(w)+'}\n\\hline\n'+
+  rows.map(function(r){var cells=[];for(var i=0;i<w;i++)cells.push(e(r[i]));
+   return cells.join(' & ')+' \\\\';}).join('\n\\hline\n')+
+  '\n\\hline\n\\end{tabular}';}
+function mdToLatex(md){return String(md).split(/\r?\n/).map(function(l){
+ var h=/^(#{1,3})\s+(.*)$/.exec(l);
+ if(h)return '\\'+['section','subsection','subsubsection'][h[1].length-1]+'{'+h[2]+'}';
+ l=l.replace(/\*\*([^*]+)\*\*/g,'\\textbf{$1}')
+    .replace(/\*([^*]+)\*/g,'\\emph{$1}')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g,'\\href{$2}{$1}');
+ if(/^\s*[-*]\s+/.test(l))return '\\item '+l.replace(/^\s*[-*]\s+/,'');
+ return l;}).join('\n');}
+function mdToMan(md){var title=(/^#\s+(.*)$/m.exec(md)||[])[1]||'UNTITLED';
+ var body=String(md).replace(/^#\s+.*$/m,'').split(/\r?\n/).map(function(l){
+  var h=/^##\s+(.*)$/.exec(l);if(h)return '.SH '+h[1].toUpperCase();
+  return l.replace(/\*\*([^*]+)\*\*/g,'\\fB$1\\fR').replace(/\*([^*]+)\*/g,'\\fI$1\\fR');}).join('\n');
+ return '.TH '+title.toUpperCase().replace(/\s+/g,'-')+' 1\n.SH NAME\n'+title+'\n.SH DESCRIPTION\n'+body;}
+function rtfToText(rtf){var s=String(rtf);
+ s=s.replace(/\\'([0-9a-f]{2})/gi,function(_,h){return String.fromCharCode(parseInt(h,16));});
+ s=s.replace(/\\par[d]?\b/g,'\n').replace(/\\tab\b/g,'\t')
+    .replace(/\{\\\*[^}]*\}/g,'')
+    .replace(/\\[a-z]+-?\d* ?/gi,'').replace(/[{}]/g,'');
+ return s.replace(/\n{3,}/g,'\n\n').trim();}
+/* ZIP (EPUB/CBZ/DOCX/ODT) */
+function parseZip(b){var dv=new DataView(b.buffer,b.byteOffset,b.byteLength);
+ var eocd=-1;
+ for(var i=b.length-22;i>=Math.max(0,b.length-66000);i--)
+  if(dv.getUint32(i,true)===0x06054b50){eocd=i;break;}
+ if(eocd<0)return null;
+ var count=dv.getUint16(eocd+10,true),off=dv.getUint32(eocd+16,true),entries=[];
+ for(var n=0;n<count;n++){if(dv.getUint32(off,true)!==0x02014b50)break;
+  var method=dv.getUint16(off+10,true),comp=dv.getUint32(off+20,true),
+      size=dv.getUint32(off+24,true),nl=dv.getUint16(off+28,true),
+      el=dv.getUint16(off+30,true),cl=dv.getUint16(off+32,true),
+      lho=dv.getUint32(off+42,true);
+  var name=new TextDecoder().decode(b.subarray(off+46,off+46+nl));
+  entries.push({name:name,method:method,compSize:comp,size:size,localOffset:lho});
+  off+=46+nl+el+cl;}
+ return {entries:entries,
+  entry:function(name){return entries.find(function(e){return e.name===name;})||null;}};}
+function zipEntryData(b,entry){var dv=new DataView(b.buffer,b.byteOffset,b.byteLength);
+ var o=entry.localOffset;
+ if(dv.getUint32(o,true)!==0x04034b50)return null;
+ var nl=dv.getUint16(o+26,true),el=dv.getUint16(o+28,true);
+ return b.subarray(o+30+nl+el,o+30+nl+el+entry.compSize);}
+function inflateRaw(bytes){if(typeof DecompressionStream==='undefined')
+  return Promise.reject(new Error('DecompressionStream not available in this browser'));
+ var ds=new DecompressionStream('deflate-raw');
+ var stream=new Blob([bytes]).stream().pipeThrough(ds);
+ return new Response(stream).arrayBuffer().then(function(ab){return new Uint8Array(ab);});}
+function zipRead(b,entry){var data=zipEntryData(b,entry);
+ if(!data)return Promise.reject(new Error('bad local header for '+entry.name));
+ if(entry.method===0)return Promise.resolve(new Uint8Array(data));
+ if(entry.method===8)return inflateRaw(data);
+ return Promise.reject(new Error('unsupported zip method '+entry.method+' for '+entry.name));}
+function xmlText(xml,tag){var m=new RegExp('<(?:[a-z]+:)?'+tag+'[^>]*>([\\s\\S]*?)</(?:[a-z]+:)?'+tag+'>').exec(xml);
+ return m?htmlToText(m[1]):'';}
+function parseOpf(opf,opfPath){var dir=opfPath.indexOf('/')>=0?opfPath.replace(/[^/]*$/,''):'';
+ var items={};var re=/<item\s[^>]*>/g,m;
+ while((m=re.exec(opf))){var tag=m[0];
+  var id=/id="([^"]+)"/.exec(tag),href=/href="([^"]+)"/.exec(tag),
+      type=/media-type="([^"]+)"/.exec(tag);
+  if(id&&href)items[id[1]]={href:decodeURIComponent(href[1]),type:type?type[1]:''};}
+ var spine=[];var sre=/<itemref\s[^>]*idref="([^"]+)"/g;
+ while((m=sre.exec(opf)))if(items[m[1]])spine.push(dir+items[m[1]].href);
+ return {title:xmlText(opf,'title'),creator:xmlText(opf,'creator'),
+  language:xmlText(opf,'language'),items:items,spine:spine};}
+function epubCheck(zip,opfInfo){var problems=[],names=zip.entries.map(function(e){return e.name;});
+ if(!zip.entry('mimetype'))problems.push('missing mimetype entry');
+ else if(zip.entries[0].name!=='mimetype')problems.push('mimetype is not the first entry');
+ if(!zip.entry('META-INF/container.xml'))problems.push('missing META-INF/container.xml');
+ if(!opfInfo)problems.push('no readable OPF package document');
+ else{if(!opfInfo.title)problems.push('OPF has no dc:title');
+  if(!opfInfo.spine.length)problems.push('OPF spine is empty');
+  opfInfo.spine.forEach(function(p){if(names.indexOf(p)<0)
+   problems.push('spine file missing from zip: '+p);});}
+ return problems;}
+function docxXmlToText(xml){return htmlToText(String(xml)
+ .replace(/<\/w:p>/g,'\n').replace(/<w:tab[^>]*\/>/g,'\t'));}
+/* BibTeX */
+function parseBibtex(text){var entries=[],s=String(text),i=0;
+ while(true){var at=s.indexOf('@',i);if(at<0)break;
+  var m=/@(\w+)\s*\{\s*([^,\s]+)\s*,/.exec(s.slice(at));
+  if(!m){i=at+1;continue;}
+  var start=at+m[0].length,depth=1,j=start;
+  while(j<s.length&&depth>0){if(s[j]==='{')depth++;else if(s[j]==='}')depth--;j++;}
+  var body=s.slice(start,j-1),fields={};
+  var re=/(\w+)\s*=\s*(\{[^{}]*\}|"[^"]*"|[^,}]+)/g,fm;
+  while((fm=re.exec(body)))fields[fm[1].toLowerCase()]=
+   fm[2].trim().replace(/^\{|^\s*"|"\s*$|\}$/g,'').replace(/\s+/g,' ');
+  entries.push({type:m[1].toLowerCase(),key:m[2],fields:fields});
+  i=j;}
+ return entries;}
+function bibToString(entries){return entries.map(function(e){
+ return '@'+e.type+'{'+e.key+',\n'+Object.keys(e.fields).map(function(k){
+  return '  '+k+' = {'+e.fields[k]+'}';}).join(',\n')+'\n}';}).join('\n\n')+'\n';}
+function formatBib(e,style){var f=e.fields;
+ var author=(f.author||'Unknown').replace(/\s+and\s+/g,', ');
+ var year=f.year||'n.d.',title=f.title||'Untitled';
+ var venue=f.journal||f.booktitle||f.publisher||'';
+ if(style==='apa')return author+' ('+year+'). '+title+'.'+(venue?' '+venue+'.':'');
+ if(style==='chicago')return author+'. "'+title+'."'+(venue?' '+venue:'')+
+  (venue?',':'')+' '+year+'.';
+ return author+', '+title+(venue?', '+venue:'')+', '+year+'.';}
+/* PDF */
+function latin1(b){var s='';for(var i=0;i<b.length;i+=8192)
+ s+=String.fromCharCode.apply(null,b.subarray(i,i+8192));return s;}
+function parsePdfInfo(b){var s=latin1(b);
+ var ver=/^%PDF-(\d+\.\d+)/.exec(s);
+ if(!ver)return null;
+ var pages=(s.match(/\/Type\s*\/Page(?![a-zA-Z])/g)||[]).length;
+ var countM=/\/Type\s*\/Pages[\s\S]{0,200}?\/Count\s+(\d+)/.exec(s);
+ function meta(k){var m=new RegExp('/'+k+'\\s*\\(([^)]*)\\)').exec(s);
+  return m?m[1].replace(/\\([()\\])/g,'$1'):'';}
+ return {version:ver[1],bytes:b.length,pages:pages,
+  declaredPages:countM?+countM[1]:null,title:meta('Title'),author:meta('Author'),
+  producer:meta('Producer'),creator:meta('Creator'),
+  encrypted:/\/Encrypt\b/.test(s),objectStreams:/\/ObjStm\b/.test(s),
+  xrefStream:/\/XRef\b/.test(s)};}
+function pdfEscape(s){return String(s).replace(/\\/g,'\\\\').replace(/\(/g,'\\(')
+ .replace(/\)/g,'\\)').replace(/[^\x20-\x7E]/g,'?');}
+function buildPdf(title,body){var lines=[];
+ String(body).split(/\n/).forEach(function(para){
+  if(!para.trim()){lines.push('');return;}
+  var words=para.split(/\s+/),cur='';
+  words.forEach(function(w){if((cur+' '+w).length>92){lines.push(cur);cur=w;}
+   else cur=cur?cur+' '+w:w;});
+  if(cur)lines.push(cur);});
+ var perPage=46,pages=[];
+ for(var i=0;i<lines.length;i+=perPage)pages.push(lines.slice(i,i+perPage));
+ if(!pages.length)pages=[[]];
+ var objs=[]; /* 1 catalog, 2 pages, then per page: page+content, last font+info */
+ var fontId=3+pages.length*2,infoId=fontId+1;
+ var kids=pages.map(function(_,i){return (3+i*2)+' 0 R';}).join(' ');
+ objs[1]='<< /Type /Catalog /Pages 2 0 R >>';
+ objs[2]='<< /Type /Pages /Kids ['+kids+'] /Count '+pages.length+' >>';
+ pages.forEach(function(pl,i){
+  var content='BT /F1 11 Tf 50 792 Td 14 TL '+
+   pl.map(function(l){return '('+pdfEscape(l)+') Tj T*';}).join(' ')+' ET';
+  objs[3+i*2]='<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] '+
+   '/Resources << /Font << /F1 '+fontId+' 0 R >> >> /Contents '+(4+i*2)+' 0 R >>';
+  objs[4+i*2]={stream:content};});
+ objs[fontId]='<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>';
+ objs[infoId]='<< /Title ('+pdfEscape(title||'Document')+') /Producer (Documents) >>';
+ var out='%PDF-1.4\n',offsets=[];
+ for(var id=1;id<=infoId;id++){offsets[id]=out.length;
+  var o=objs[id];
+  if(o&&o.stream)out+=id+' 0 obj\n<< /Length '+o.stream.length+' >>\nstream\n'+
+   o.stream+'\nendstream\nendobj\n';
+  else out+=id+' 0 obj\n'+o+'\nendobj\n';}
+ var xref=out.length;
+ out+='xref\n0 '+(infoId+1)+'\n0000000000 65535 f \n';
+ for(var k=1;k<=infoId;k++)out+=String(offsets[k]).padStart(10,'0')+' 00000 n \n';
+ out+='trailer\n<< /Size '+(infoId+1)+' /Root 1 0 R /Info '+infoId+' 0 R >>\n'+
+  'startxref\n'+xref+'\n%%EOF\n';
+ var bytes=new Uint8Array(out.length);
+ for(var j=0;j<out.length;j++)bytes[j]=out.charCodeAt(j)&0xFF;
+ return bytes;}
+function extractPdfObjects(b){var s=latin1(b),objs={},re=/(\d+)\s+(\d+)\s+obj\b/g,m;
+ while((m=re.exec(s))){var end=s.indexOf('endobj',m.index);
+  if(end<0)break;
+  objs[+m[1]]=s.slice(m.index+m[0].length,end).trim();}
+ return objs;}
+function mergePdfs(list){var allObjs=[],pageIds=[],nextId=3;
+ list.forEach(function(b){var info=parsePdfInfo(b);
+  if(!info)throw new Error('not a PDF');
+  if(info.encrypted)throw new Error('encrypted PDF cannot be merged here');
+  if(info.objectStreams)throw new Error('PDF uses object streams; use qpdf for this one');
+  var objs=extractPdfObjects(b),ids=Object.keys(objs).map(Number);
+  if(!ids.length)throw new Error('no plain objects found (xref stream PDF?)');
+  var map={};ids.forEach(function(id){map[id]=nextId++;});
+  ids.forEach(function(id){var body=objs[id];
+   var isPage=/\/Type\s*\/Page(?![a-zA-Z])/.test(body);
+   var isPages=/\/Type\s*\/Pages(?![a-zA-Z])/.test(body);
+   var isCatalog=/\/Type\s*\/Catalog(?![a-zA-Z])/.test(body);
+   if(isPages||isCatalog)return;
+   body=body.replace(/(\d+)\s+(\d+)\s+R/g,function(_,n){
+    return map[+n]?map[+n]+' 0 R':_ ;});
+   if(isPage){body=body.replace(/\/Parent\s+\d+\s+0\s+R/,'/Parent 2 0 R');
+    if(!/\/Parent/.test(body))body=body.replace(/>>\s*$/,'/Parent 2 0 R >>');
+    pageIds.push(map[id]);}
+   allObjs[map[id]]=body;});});
+ if(!pageIds.length)throw new Error('no pages found to merge');
+ allObjs[1]='<< /Type /Catalog /Pages 2 0 R >>';
+ allObjs[2]='<< /Type /Pages /Kids ['+pageIds.map(function(id){
+  return id+' 0 R';}).join(' ')+'] /Count '+pageIds.length+' >>';
+ var maxId=Math.max.apply(null,Object.keys(allObjs).map(Number));
+ var out='%PDF-1.4\n',offsets=[];
+ for(var id=1;id<=maxId;id++){if(!allObjs[id])continue;
+  offsets[id]=out.length;out+=id+' 0 obj\n'+allObjs[id]+'\nendobj\n';}
+ var xref=out.length;
+ out+='xref\n0 '+(maxId+1)+'\n0000000000 65535 f \n';
+ for(var k=1;k<=maxId;k++)out+=offsets[k]?
+  String(offsets[k]).padStart(10,'0')+' 00000 n \n':'0000000000 65535 f \n';
+ out+='trailer\n<< /Size '+(maxId+1)+' /Root 1 0 R >>\nstartxref\n'+xref+'\n%%EOF\n';
+ var bytes=new Uint8Array(out.length);
+ for(var j=0;j<out.length;j++)bytes[j]=out.charCodeAt(j)&0xFF;
+ return {bytes:bytes,pages:pageIds.length};}
+function pdfTextFromContent(s){var out=[],re=/\((?:\\.|[^()\\])*\)\s*Tj/g,m;
+ while((m=re.exec(s)))out.push(m[0].replace(/\s*Tj$/,'').slice(1,-1)
+  .replace(/\\([()\\])/g,'$1'));
+ var re2=/\[((?:\([^)]*\)|[^\]])*)\]\s*TJ/g;
+ while((m=re2.exec(s))){var parts=m[1].match(/\((?:\\.|[^()\\])*\)/g)||[];
+  out.push(parts.map(function(p){return p.slice(1,-1);}).join(''));}
+ return out.join('\n');}
+/* Checking */
+var COMMON=('the of and a an in is it you that he was for on are as with his they i at be this have from or one had by word but not what all were we when your can said there use each which she do how their if will up other about out many then them these so some her would make like him into time has look two more write go see number no way could people my than first water been call who oil its now find long down day did get come made may part over new sound take only little work know place year live me back give most very after thing our just name good sentence man think say great where help through much before line right too mean old any same tell boy follow came want show also around form three small set put end does another well large must big even such because turn here why ask went men read need land different home us move try kind hand picture again change off play spell air away animal house point page letter mother answer found study still learn should world high every near add food between own below country plant last school father keep tree never start city earth eye light thought head under story saw left few while along might close something seem next hard open example begin life always those both paper together got group often run document documents page pages text file files word words chapter book books author title year data use used using work works system systems program software computer user users time day days way ways part parts point points case cases fact facts hand hands house place places week weeks company system program question questions night nights point government number numbers system').split(' ');
+function spellCheck(text,extra){var known={};
+ COMMON.forEach(function(w){known[w]=true;});
+ (extra||[]).forEach(function(w){known[w.toLowerCase()]=true;});
+ var unknown={};
+ wordsOf(text).forEach(function(w){var clean=w.replace(/'s$/,'');
+  if(clean.length>2&&!known[clean])unknown[clean]=(unknown[clean]||0)+1;});
+ return Object.keys(unknown).sort().map(function(w){return {word:w,count:unknown[w]};});}
+function checkText(text,extra){var stats=textStats(text),issues=[];
+ var repeated=String(text).match(/\b(\w+)\s+\1\b/gi)||[];
+ if(repeated.length)issues.push('Repeated words: '+repeated.slice(0,8).join(', '));
+ var longSentences=String(text).split(/[.!?]+/).filter(function(s){
+  return wordsOf(s).length>35;}).length;
+ if(longSentences)issues.push(longSentences+' sentence(s) over 35 words.');
+ var passive=(String(text).match(/\b(is|are|was|were|be|been)\s+\w+ed\b/gi)||[]).length;
+ if(passive)issues.push(passive+' possible passive construction(s).');
+ var weasel=(String(text).match(/\b(very|really|just|quite|rather|somewhat|basically|actually)\b/gi)||[]).length;
+ if(weasel)issues.push(weasel+' weasel/filler word(s) (very, really, just…).');
+ if(stats.flesch<50&&stats.words>30)issues.push('Flesch reading ease '+stats.flesch+' — fairly hard going.');
+ var unknown=spellCheck(text,extra);
+ return {stats:stats,issues:issues,unknown:unknown};}
+function checkLatex(tex){var issues=[],s=String(tex);
+ var depth=0;for(var i=0;i<s.length;i++){if(s[i]==='{'&&s[i-1]!=='\\')depth++;
+  if(s[i]==='}'&&s[i-1]!=='\\')depth--;if(depth<0){issues.push('Unmatched } near position '+i);depth=0;}}
+ if(depth>0)issues.push(depth+' unclosed { brace(s).');
+ var dollars=(s.match(/(^|[^\\])\$/g)||[]).length;
+ if(dollars%2)issues.push('Odd number of $ — maths mode may be unclosed.');
+ if(/\s\\cite/.test(s))issues.push('Use ~\\cite{...} (non-breaking space) before citations.');
+ if(/\.\s+[a-z]/.test(s))issues.push('Sentence starting lowercase after full stop?');
+ var begins={},m,re=/\\begin\{(\w+\*?)\}/g;
+ while((m=re.exec(s)))begins[m[1]]=(begins[m[1]]||0)+1;
+ re=/\\end\{(\w+\*?)\}/g;
+ while((m=re.exec(s)))begins[m[1]]=(begins[m[1]]||0)-1;
+ Object.keys(begins).forEach(function(k){if(begins[k]!==0)
+  issues.push('Environment '+k+' begin/end mismatch ('+begins[k]+').');});
+ if(/\\(section|chapter)\{[^}]*\.\}/.test(s))issues.push('Full stop at end of a heading.');
+ if(!issues.length)issues.push('No lint problems found (chktex-lite checks only).');
+ return issues;}
+function wordDiff(a,b){var A=String(a).split(/\s+/).filter(Boolean),
+ B=String(b).split(/\s+/).filter(Boolean);
+ var n=A.length,m=B.length;
+ if(n*m>400000)return [{type:'same',text:'(too large to diff word by word)'}];
+ var dp=[];for(var i=0;i<=n;i++){dp.push(new Array(m+1).fill(0));}
+ for(i=n-1;i>=0;i--)for(var j=m-1;j>=0;j--)
+  dp[i][j]=A[i]===B[j]?dp[i+1][j+1]+1:Math.max(dp[i+1][j],dp[i][j+1]);
+ var out=[],x=0,y=0;
+ while(x<n&&y<m){if(A[x]===B[y]){out.push({type:'same',text:A[x]});x++;y++;}
+  else if(dp[x+1][y]>=dp[x][y+1])out.push({type:'del',text:A[x++]});
+  else out.push({type:'add',text:B[y++]});}
+ while(x<n)out.push({type:'del',text:A[x++]});
+ while(y<m)out.push({type:'add',text:B[y++]});
+ return out;}
+function latexPreview(tex){var s=String(tex);
+ s=s.replace(/\\(section|chapter)\{([^}]*)\}/g,'\n# $2\n')
+    .replace(/\\subsection\{([^}]*)\}/g,'\n## $1\n')
+    .replace(/\\textbf\{([^}]*)\}/g,'**$1**')
+    .replace(/\\emph\{([^}]*)\}/g,'*$1*')
+    .replace(/\\textit\{([^}]*)\}/g,'*$1*')
+    .replace(/\\item\s*/g,'- ')
+    .replace(/\\begin\{[^}]*\}|\\end\{[^}]*\}/g,'')
+    .replace(/\\cite\{([^}]*)\}/g,'[$1]')
+    .replace(/\$([^$]+)\$/g,'`$1`')
+    .replace(/\\\\/g,'\n');
+ return mdToHtml(s);}
+function fountainPreview(text){return String(text).split(/\n{2,}/).map(function(block){
+ var lines=block.trim().split('\n');
+ if(/^(INT\.|EXT\.|INT\/EXT)/i.test(lines[0]))
+  return '<p><strong>'+esc(block.trim())+'</strong></p>';
+ if(lines.length>1&&lines[0]===lines[0].toUpperCase()&&/[A-Z]/.test(lines[0])&&lines[0].length<30)
+  return '<p style="text-align:center">'+esc(lines[0])+'<br>'+esc(lines.slice(1).join(' '))+'</p>';
+ if(/^>/.test(block.trim()))return '<p style="text-align:right">'+esc(block.trim().replace(/^>\s*/,''))+'</p>';
+ return '<p>'+esc(block.trim())+'</p>';}).join('\n');}
+function outline(md){return String(md).split(/\r?\n/)
+ .filter(function(l){return /^#{1,6}\s+/.test(l);})
+ .map(function(l){var m=/^(#{1,6})\s+(.*)$/.exec(l);
+  return '  '.repeat(m[1].length-1)+m[2];}).join('\n');}
+
+/* ---------- UI ---------- */
+if(typeof document!=='undefined'){
+var $=function(id){return document.getElementById(id);};
+var TABS=[['convert','Convert'],['read','Read EPUB/comics'],['pdf','PDF'],
+ ['bib','Bibliography'],['library','Library'],['write','Write & typeset'],
+ ['check','Check'],['about','Coverage']];
+TABS.forEach(function(t,i){var b=document.createElement('button');b.textContent=t[1];
+ if(i===0)b.className='on';
+ b.onclick=function(){document.querySelectorAll('nav button').forEach(function(x){x.className='';});
+  b.className='on';document.querySelectorAll('section').forEach(function(s){
+   s.className=s.id==='tab-'+t[0]?'on':'';});};
+ $('tabs').appendChild(b);});
+document.querySelector('section').className='on';
+function download(name,data,type){var a=document.createElement('a');
+ a.href=URL.createObjectURL(new Blob([data],{type:type||'text/plain'}));
+ a.download=name;a.click();setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+function readBytes(file){return file.arrayBuffer().then(function(ab){return new Uint8Array(ab);});}
+/* Convert */
+var convResult='',convExt='txt';
+$('convFile').onchange=function(){var f=this.files[0];if(!f)return;
+ var name=f.name.toLowerCase();
+ if(name.endsWith('.docx')||name.endsWith('.odt')){
+  readBytes(f).then(function(b){var zip=parseZip(b);
+   if(!zip){$('convFileMsg').textContent='Not a valid zip-based document.';return;}
+   var entry=zip.entry('word/document.xml')||zip.entry('content.xml');
+   if(!entry){$('convFileMsg').textContent='No document.xml/content.xml inside.';return;}
+   zipRead(b,entry).then(function(data){
+    $('convIn').value=docxXmlToText(new TextDecoder().decode(data));
+    $('convFileMsg').textContent='Extracted text from '+f.name;});});}
+ else f.text().then(function(t){$('convIn').value=t;
+  $('convFileMsg').textContent='Loaded '+f.name;});};
+$('convGo').onclick=function(){var input=$('convIn').value,to=$('convTo').value;
+ if(to==='html'){convResult=mdToHtml(input);convExt='html';
+  $('convPreview').innerHTML=convResult;}
+ else if(to==='text'){convResult=/<\w+/.test(input)?htmlToText(input):
+   htmlToText(mdToHtml(input));convExt='txt';
+  $('convPreview').innerHTML='<pre>'+esc(convResult)+'</pre>';}
+ else if(to==='mdtable'){convResult=csvToMarkdown(input);convExt='md';
+  $('convPreview').innerHTML=mdToHtml(convResult);}
+ else if(to==='latextable'){convResult=csvToLatex(input);convExt='tex';
+  $('convPreview').innerHTML='<pre>'+esc(convResult)+'</pre>';}
+ else if(to==='latex'){convResult=mdToLatex(input);convExt='tex';
+  $('convPreview').innerHTML='<pre>'+esc(convResult)+'</pre>';}
+ else if(to==='man'){convResult=mdToMan(input);convExt='1';
+  $('convPreview').innerHTML='<pre>'+esc(convResult)+'</pre>';}
+ else{var st=textStats(input);
+  convResult=JSON.stringify(st,null,1);convExt='txt';
+  $('convPreview').innerHTML='<p>'+st.words+' words, '+st.sentences+
+   ' sentences, ~'+st.readingMinutes+' min read, Flesch '+st.flesch+'.</p>';}
+ $('convOut').textContent=convResult;};
+$('convDl').onclick=function(){download('converted.'+convExt,convResult);};
+/* EPUB */
+var epub={bytes:null,zip:null,opf:null,chapters:[],idx:0};
+function showChapter(i){if(!epub.chapters.length)return;
+ epub.idx=Math.max(0,Math.min(epub.chapters.length-1,i));
+ $('epubChapters').value=String(epub.idx);
+ var path=epub.chapters[epub.idx],entry=epub.zip.entry(path);
+ if(!entry){$('epubText').textContent='Missing chapter file: '+path;return;}
+ zipRead(epub.bytes,entry).then(function(data){
+  var html=new TextDecoder().decode(data);
+  var bodyM=/<body[^>]*>([\s\S]*?)<\/body>/i.exec(html);
+  var text=htmlToText(bodyM?bodyM[1]:html);
+  $('epubText').style.fontSize=$('epubSize').value+'px';
+  $('epubText').innerHTML=text.split(/\n{2,}/).map(function(p){
+   return '<p>'+esc(p)+'</p>';}).join('')||'<p>(empty chapter)</p>';
+  $('epubText').scrollTop=0;})
+ .catch(function(e){$('epubText').textContent='Could not read chapter: '+e.message;});}
+$('epubFile').onchange=function(){var f=this.files[0];if(!f)return;
+ readBytes(f).then(function(b){epub.bytes=b;epub.zip=parseZip(b);
+  if(!epub.zip){$('epubMsg').textContent='Not a zip/EPUB file.';return;}
+  var container=epub.zip.entry('META-INF/container.xml');
+  var opfPath='content.opf';
+  var getOpf=function(){var entry=epub.zip.entry(opfPath);
+   if(!entry){$('epubMsg').textContent='OPF not found: '+opfPath;
+    $('epubCheck').textContent=epubCheck(epub.zip,null).join('\n');return;}
+   zipRead(b,entry).then(function(data){
+    epub.opf=parseOpf(new TextDecoder().decode(data),opfPath);
+    epub.chapters=epub.opf.spine;
+    $('epubMsg').textContent=(epub.opf.title||f.name)+
+     (epub.opf.creator?' — '+epub.opf.creator:'')+
+     ' ('+epub.chapters.length+' chapters)';
+    var sel=$('epubChapters');sel.innerHTML='';
+    epub.chapters.forEach(function(p,i){var o=document.createElement('option');
+     o.value=i;o.textContent=(i+1)+'. '+p.split('/').pop();sel.appendChild(o);});
+    var problems=epubCheck(epub.zip,epub.opf);
+    $('epubCheck').textContent=problems.length?
+     'Problems:\n- '+problems.join('\n- '):
+     'Structure OK: mimetype, container, OPF, spine all present.';
+    showChapter(0);});};
+  if(container)zipRead(b,container).then(function(data){
+   var m=/full-path="([^"]+)"/.exec(new TextDecoder().decode(data));
+   if(m)opfPath=m[1];getOpf();});
+  else getOpf();});};
+$('epubPrev').onclick=function(){showChapter(epub.idx-1);};
+$('epubNext').onclick=function(){showChapter(epub.idx+1);};
+$('epubChapters').onchange=function(){showChapter(+this.value);};
+$('epubSize').oninput=function(){$('epubText').style.fontSize=this.value+'px';};
+/* CBZ */
+var cbz={bytes:null,pages:[],idx:0,url:null};
+function showCbz(i){if(!cbz.pages.length)return;
+ cbz.idx=Math.max(0,Math.min(cbz.pages.length-1,i));
+ var entry=cbz.pages[cbz.idx];
+ zipRead(cbz.bytes,entry).then(function(data){
+  if(cbz.url)URL.revokeObjectURL(cbz.url);
+  var type=/\.png$/i.test(entry.name)?'image/png':
+   (/\.gif$/i.test(entry.name)?'image/gif':'image/jpeg');
+  cbz.url=URL.createObjectURL(new Blob([data],{type:type}));
+  $('cbzImg').src=cbz.url;
+  $('cbzPage').textContent='Page '+(cbz.idx+1)+'/'+cbz.pages.length+' — '+entry.name;});}
+$('cbzFile').onchange=function(){var f=this.files[0];if(!f)return;
+ readBytes(f).then(function(b){cbz.bytes=b;var zip=parseZip(b);
+  if(!zip){$('cbzMsg').textContent='Not a zip/CBZ file.';return;}
+  cbz.pages=zip.entries.filter(function(e){
+   return /\.(jpe?g|png|gif|webp)$/i.test(e.name);})
+   .sort(function(a,b2){return a.name.localeCompare(b2.name,undefined,{numeric:true});});
+  $('cbzMsg').textContent=cbz.pages.length+' pages.';
+  showCbz(0);});};
+$('cbzPrev').onclick=function(){showCbz(cbz.idx-1);};
+$('cbzNext').onclick=function(){showCbz(cbz.idx+1);};
+/* PDF */
+var pdfBytes=null;
+$('pdfFile').onchange=function(){var f=this.files[0];if(!f)return;
+ readBytes(f).then(function(b){pdfBytes=b;var info=parsePdfInfo(b);
+  $('pdfOut').textContent=info?
+   [f.name,'PDF '+info.version+', '+info.bytes+' bytes',
+    'Pages: '+info.pages+(info.declaredPages&&info.declaredPages!==info.pages?
+     ' (declared '+info.declaredPages+')':''),
+    info.title?'Title: '+info.title:'',
+    info.author?'Author: '+info.author:'',
+    info.producer?'Producer: '+info.producer:'',
+    info.encrypted?'ENCRYPTED':'',
+    info.objectStreams?'Uses object streams (merge-lite will refuse)':'',
+    info.xrefStream?'Uses xref stream':''].filter(Boolean).join('\n'):
+   'Not a PDF file.';});};
+$('pdfText').onclick=function(){if(!pdfBytes){$('pdfTextOut').textContent='Load a PDF first.';return;}
+ var s=latin1(pdfBytes),chunks=[],re=/stream\r?\n/g,m,pending=[];
+ while((m=re.exec(s))){var start=m.index+m[0].length;
+  var end=s.indexOf('endstream',start);if(end<0)break;
+  var header=s.slice(Math.max(0,m.index-300),m.index);
+  var raw=pdfBytes.subarray(start,end);
+  /* trim trailing newline before endstream */
+  while(raw.length&&(raw[raw.length-1]===10||raw[raw.length-1]===13))
+   raw=raw.subarray(0,raw.length-1);
+  if(/FlateDecode/.test(header))
+   pending.push(inflateRaw(raw).then(function(d){
+    return pdfTextFromContent(latin1(d));}).catch(function(){return '';}));
+  else pending.push(Promise.resolve(pdfTextFromContent(latin1(raw))));}
+ Promise.all(pending).then(function(parts){
+  var text=parts.filter(Boolean).join('\n---\n');
+  $('pdfTextOut').textContent=text||'No extractable text (scanned images need OCR, which this page does not do).';});};
+$('pdfMerge').onclick=function(){var files=Array.from($('pdfMergeFiles').files||[]);
+ if(files.length<2){$('pdfMergeMsg').textContent='Choose at least two PDFs.';return;}
+ Promise.all(files.map(readBytes)).then(function(list){
+  try{var r=mergePdfs(list);
+   download('merged.pdf',r.bytes,'application/pdf');
+   $('pdfMergeMsg').textContent='Merged '+r.pages+' pages.';}
+  catch(e){$('pdfMergeMsg').textContent='Merge failed: '+e.message;}});};
+$('pdfMake').onclick=function(){
+ var bytes=buildPdf($('pdfTitle').value,$('pdfBody').value);
+ download(($('pdfTitle').value||'document').replace(/\W+/g,'-')+'.pdf',
+  bytes,'application/pdf');
+ $('pdfMakeMsg').textContent='PDF made ('+bytes.length+' bytes).';};
+/* Bibliography */
+var bib=[];
+try{bib=JSON.parse(localStorage.getItem('documents-bib')||'[]');}catch(e){}
+function saveBib(){try{localStorage.setItem('documents-bib',JSON.stringify(bib));}catch(e){}}
+function showBib(){var q=$('bibSearch').value.toLowerCase();
+ var list=bib.filter(function(e){return !q||
+  JSON.stringify(e).toLowerCase().indexOf(q)>=0;});
+ $('bibOut').textContent=list.length?list.map(function(e){
+  return '['+e.key+'] '+formatBib(e,$('bibStyle').value);}).join('\n\n'):
+  'No references match.';
+ saveBib();}
+$('bibSearch').oninput=showBib;$('bibStyle').onchange=showBib;
+$('bibFile').onchange=function(){var f=this.files[0];if(!f)return;
+ f.text().then(function(t){var parsed=parseBibtex(t);
+  bib=bib.concat(parsed);showBib();
+  $('bibMsg').textContent='Imported '+parsed.length+' references.';});};
+$('bibSample').onclick=function(){bib=bib.concat(parseBibtex(
+ '@article{smith2020, author={Smith, Jane and Doe, John}, title={A Study of Harbours}, journal={Journal of Coasts}, year={2020}}\n'+
+ '@book{evans2018, author={Evans, Mary}, title={Welsh Stone Houses}, publisher={Aber Press}, year={2018}}'));
+ showBib();};
+$('bibAdd').onclick=function(){var key=$('bibKey').value.trim()||
+  (($('bibAuthor').value.split(/[,\s]/)[0]||'ref').toLowerCase()+$('bibYear').value);
+ var fields={author:$('bibAuthor').value,title:$('bibTitle').value,
+  year:$('bibYear').value};
+ if($('bibVenue').value)fields[$('bibType').value==='book'?'publisher':'journal']=$('bibVenue').value;
+ bib.push({type:$('bibType').value,key:key,fields:fields});
+ showBib();$('bibMsg').textContent='Added '+key+'.';};
+$('bibExport').onclick=function(){download('references.bib',bibToString(bib));};
+$('bibHtml').onclick=function(){download('bibliography.html',
+ '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Bibliography</title></head><body>\n'+
+ bib.map(function(e){return '<p>'+esc(formatBib(e,$('bibStyle').value))+'</p>';}).join('\n')+
+ '\n</body></html>','text/html');};
+$('bibDedupe').onclick=function(){var seen={},before=bib.length;
+ bib=bib.filter(function(e){var k=(e.fields.title||e.key).toLowerCase();
+  if(seen[k])return false;seen[k]=true;return true;});
+ showBib();$('bibMsg').textContent='Removed '+(before-bib.length)+' duplicates.';};
+showBib();
+/* Library */
+var lib=[];
+try{lib=JSON.parse(localStorage.getItem('documents-library')||'[]');}catch(e){}
+function showLib(){var q=$('libSearch').value.toLowerCase();
+ var list=lib.filter(function(e){return !q||
+  (e.title+' '+e.author+' '+e.tags).toLowerCase().indexOf(q)>=0;});
+ $('libOut').innerHTML=list.length?'<table><tr><th>Title</th><th>Author</th><th>Tags</th><th></th></tr>'+
+  list.map(function(e){var i=lib.indexOf(e);
+   return '<tr><td>'+esc(e.title)+'</td><td>'+esc(e.author)+'</td><td>'+
+    esc(e.tags)+'</td><td><button class="plain" data-libdel="'+i+'">Delete</button></td></tr>';}).join('')+'</table>':
+  '<p class="small">Library is empty.</p>';
+ document.querySelectorAll('[data-libdel]').forEach(function(b){
+  b.onclick=function(){lib.splice(+b.dataset.libdel,1);showLib();};});
+ try{localStorage.setItem('documents-library',JSON.stringify(lib));}catch(e){}}
+$('libAdd').onclick=function(){if(!$('libTitle').value.trim())return;
+ lib.push({title:$('libTitle').value,author:$('libAuthor').value,tags:$('libTags').value});
+ $('libTitle').value=$('libAuthor').value=$('libTags').value='';showLib();};
+$('libSearch').oninput=showLib;
+$('libCsv').onchange=function(){var f=this.files[0];if(!f)return;
+ f.text().then(function(t){var rows=parseCsv(t);
+  var start=/title/i.test(rows[0][0])?1:0;
+  rows.slice(start).forEach(function(r){
+   if(r[0])lib.push({title:r[0],author:r[1]||'',tags:r[2]||''});});
+  showLib();});};
+$('libExport').onclick=function(){download('library.csv',
+ 'title,author,tags\n'+lib.map(function(e){
+  return [e.title,e.author,e.tags].map(function(v){
+   return '"'+String(v).replace(/"/g,'""')+'"';}).join(',');}).join('\n'));};
+showLib();
+/* Write */
+function writeCounts(){var t=$('writeIn').value,st=textStats(t);
+ $('writeCounts').textContent=st.words+' words · '+st.sentences+
+  ' sentences · ~'+st.readingMinutes+' min read · Flesch '+st.flesch;
+ $('writeOutline').textContent=outline(t)||'(no # headings yet)';}
+$('writeIn').oninput=writeCounts;writeCounts();
+$('writeSave').onclick=function(){try{
+ localStorage.setItem('documents-draft',$('writeIn').value);
+ $('writeCounts').textContent+=' — draft saved.';}catch(e){}};
+$('writeLoad').onclick=function(){try{
+ $('writeIn').value=localStorage.getItem('documents-draft')||'';writeCounts();}catch(e){}};
+$('writeMd').onclick=function(){download('draft.md',$('writeIn').value);};
+$('writeHtml').onclick=function(){download('draft.html',
+ '<!DOCTYPE html><html><head><meta charset="utf-8"><title>Draft</title></head><body>\n'+
+ mdToHtml($('writeIn').value)+'\n</body></html>','text/html');};
+$('writePreviewBtn').onclick=function(){var mode=$('writeMode').value,t=$('writeIn').value;
+ if(mode==='slides')$('writePreview').innerHTML=t.split(/\n---\n/).map(function(s,i){
+   return '<div class="card"><p class="small">Slide '+(i+1)+'</p>'+mdToHtml(s)+'</div>';}).join('');
+ else if(mode==='fountain')$('writePreview').innerHTML=fountainPreview(t);
+ else $('writePreview').innerHTML='<div style="max-width:640px;margin:auto;background:#fff;color:#111;padding:36px;border-radius:4px">'+
+   mdToHtml(t)+'</div>';};
+$('texPreviewBtn').onclick=function(){
+ $('texPreview').innerHTML=latexPreview($('texIn').value);};
+/* Check */
+$('checkGo').onclick=function(){var extra=$('checkWords').value.split(',')
+ .map(function(w){return w.trim();}).filter(Boolean);
+ var r=checkText($('checkIn').value,extra);
+ $('checkOut').textContent=
+  r.stats.words+' words, '+r.stats.sentences+' sentences, avg '+
+  r.stats.avgSentenceWords+' words/sentence, Flesch '+r.stats.flesch+
+  ', ~'+r.stats.readingMinutes+' min read.\n'+
+  (r.issues.length?'Issues:\n- '+r.issues.join('\n- '):'No style issues found.')+
+  '\nWords not in the small built-in list (check spelling / add your words): '+
+  (r.unknown.length?r.unknown.slice(0,40).map(function(u){
+    return u.word+(u.count>1?'×'+u.count:'');}).join(', '):'none');};
+$('checkTex').onclick=function(){
+ $('checkOut').textContent=checkLatex($('checkIn').value).join('\n');};
+$('diffGo').onclick=function(){var d=wordDiff($('diffA').value,$('diffB').value);
+ $('diffOut').innerHTML=d.map(function(p){
+  if(p.type==='add')return '<ins style="background:#2e7d5b;color:#fff">'+esc(p.text)+'</ins>';
+  if(p.type==='del')return '<del style="background:#8b3434;color:#fff">'+esc(p.text)+'</del>';
+  return esc(p.text);}).join(' ');};
+if('serviceWorker' in navigator){
+ navigator.serviceWorker.register('documents-sw.js').catch(function(){});}
+}
+if(typeof module!=='undefined'&&module.exports){
+ module.exports={mdToHtml:mdToHtml,htmlToText:htmlToText,textStats:textStats,
+  parseCsv:parseCsv,csvToMarkdown:csvToMarkdown,csvToLatex:csvToLatex,
+  mdToLatex:mdToLatex,mdToMan:mdToMan,rtfToText:rtfToText,parseZip:parseZip,
+  parseOpf:parseOpf,epubCheck:epubCheck,parseBibtex:parseBibtex,
+  bibToString:bibToString,formatBib:formatBib,parsePdfInfo:parsePdfInfo,
+  buildPdf:buildPdf,mergePdfs:mergePdfs,pdfTextFromContent:pdfTextFromContent,
+  checkText:checkText,checkLatex:checkLatex,wordDiff:wordDiff,
+  latexPreview:latexPreview,fountainPreview:fountainPreview,outline:outline};}
+
+</script>
+</body></html>

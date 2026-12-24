@@ -1,3 +1,4 @@
+<!-- LENAOS-LINK: 721d38f9-f786-55ad-9d17-fa4aa1bf9ef2 component=sheet area=office-sheet -->
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -5421,10 +5422,17 @@ function insertChart() {
         return;
     }
     pushUndo();
-    charts.push({ id: ++chartSeq, type, range, title });
+    const chart = { id: ++chartSeq, type, range, title };
+    charts.push(chart);
     renderCharts();
     markDirty();
     closeChartModal();
+    // Charts render below the grid; bring the new one into view so
+    // Insert Chart visibly does something.
+    const el = document.querySelector(
+        '#chartsArea [data-chart-id="' + chart.id + '"]');
+    if (el && el.scrollIntoView)
+        try { el.scrollIntoView({ block: 'center' }); } catch (e) { /* older engines */ }
 }
 /* Legacy entry point: creates a snapshot chart from explicit data. */
 function createChart(type, data, title) {

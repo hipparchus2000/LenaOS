@@ -1,0 +1,645 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Misc</title><link rel="manifest" href="misc.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:80px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre;max-height:480px}
+table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+canvas{background:#000;border:1px solid #33404e;max-width:100%}
+.spin{display:inline-block;animation:spin 2s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
+</style></head><body><main>
+<h1>Misc</h1>
+<p class="sub">Debian's miscellaneous &amp; novelty corner, rebuilt in one page: banner text, cowsay, fortune, matrix rain, a procedural bonsai, toys, and the handful of genuine utilities hiding in that section (beeper, egg timer, member picker). Clearly labelled novelty — nothing here pretends to be a productivity tool.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-banner" data-t="Banner &amp; ASCII" class="on"><h2>Banner text (figlet-style)</h2>
+<input id="bannerin" size="34" value="HELLO">
+<label>Fill character <input id="bannerfill" size="3" value="#"></label>
+<button class="act" id="bannergo">Make banner</button>
+<button class="plain" id="bannercopy">Copy</button>
+<pre id="bannerout"></pre>
+<h3>Boxed text (boxes-style)</h3>
+<input id="boxin" size="40" value="Text in a box">
+<select id="boxstyle"><option value="single">single ─ │</option><option value="double">double ═ ║</option><option value="ascii">ascii - |</option><option value="stars">stars *</option></select>
+<button class="plain" id="boxgo">Box it</button><pre id="boxout"></pre>
+<h3>Image → ASCII art</h3>
+<input type="file" id="asciiimg" accept="image/*">
+<label>Width <input id="asciiwidth" size="5" value="100"></label>
+<label><input type="checkbox" id="asciiinvert"> invert</label>
+<pre id="asciiout">Pick an image; it is rendered as ASCII using its brightness. Nothing is uploaded.</pre>
+<h3>Text ↔ binary / hex (ascii2binary)</h3>
+<input id="binin" size="40" value="Hi!">
+<button class="plain" id="bingo">To binary</button>
+<button class="plain" id="hexgo">To hex</button>
+<button class="plain" id="binback">Binary/hex back to text</button>
+<pre id="binout"></pre></section>
+
+<section id="tab-cowsay" data-t="Cowsay &amp; fortune"><h2>Cowsay</h2>
+<input id="cowmsg" size="44" value="Moo. Ship it.">
+<select id="cowanimal"><option value="cow">cow</option><option value="sheep">sheep</option><option value="dragon">dragon</option><option value="tux">penguin</option><option value="owl">owl</option></select>
+<button class="act" id="cowgo">Say it</button>
+<button class="plain" id="cowfortune">Fortune + cow</button>
+<pre id="cowout"></pre>
+<h3>Fortune</h3>
+<button class="act" id="fortunego">Tell my fortune</button>
+<pre id="fortuneout"></pre>
+<h3>Jokes (pyjoke-style)</h3>
+<button class="plain" id="jokego">Tell a joke</button>
+<pre id="jokeout"></pre></section>
+
+<section id="tab-anim" data-t="Animations"><h2>Matrix rain (cmatrix)</h2>
+<canvas id="matrixcv" width="920" height="360"></canvas><br>
+<button class="act" id="matrixgo">Start rain</button>
+<button class="plain" id="matrixstop">Stop</button>
+<h3>Rainbow cat (nyancat-style, original drawing)</h3>
+<canvas id="nyancv" width="920" height="240"></canvas><br>
+<button class="act" id="nyango">Start cat</button>
+<button class="plain" id="nyanstop">Stop</button>
+<h3>Procedural bonsai (cbonsai-style)</h3>
+<label>Seed <input id="bonsaiseed" size="10" value="42"></label>
+<button class="act" id="bonsaigo">Grow tree</button>
+<button class="plain" id="bonsairandom">Random seed</button>
+<pre id="bonsaiout"></pre>
+<h3>Bouncing shapes (bb demo-style)</h3>
+<canvas id="bbcv" width="920" height="300"></canvas><br>
+<button class="plain" id="bbgo">Start demo</button>
+<button class="plain" id="bbstop">Stop</button></section>
+
+<section id="tab-toys" data-t="Toys"><h2>Magic 8-ball</h2>
+<input id="ballq" size="44" placeholder="Ask a yes/no question">
+<button class="act" id="ballgo">Shake</button>
+<pre id="ballout">The ball is silent until shaken.</pre>
+<h3>Fake identity generator (rig-style)</h3>
+<p class="small">Entirely fictional people for testing forms and fixtures. Not real personal data; do not use to impersonate anyone.</p>
+<button class="plain" id="riggo">Generate a fictional person</button>
+<pre id="rigout"></pre>
+<h3>System logo card (linuxlogo / welcome2l-style)</h3>
+<button class="plain" id="logogo">Show this machine's card</button>
+<pre id="logoout"></pre>
+<h3>Cappuccino calculator</h3>
+<label>Drinks <input id="capn" size="5" value="2"></label>
+<label>Size ml <input id="capml" size="6" value="180"></label>
+<button class="plain" id="capgo">Work out milk &amp; coffee</button>
+<pre id="capout"></pre>
+<h3>Dizzy &amp; gnome-kiss corner</h3>
+<button class="plain" id="dizzygo">Make the text dizzy</button>
+<span id="dizzytext">wheee</span>
+<button class="plain" id="kissgo">Send a kiss (gnomekiss)</button>
+<pre id="kissout">No kisses yet.</pre>
+<h3>Keyboard clicks (bucklespring-style)</h3>
+<label><input type="checkbox" id="buckle"> click on every keypress in this tab</label>
+<input id="buckleinput" size="40" placeholder="type here with the box ticked">
+<p class="small">Synthesised buckling-spring-ish clicks via WebAudio. Your neighbours will love it.</p></section>
+
+<section id="tab-utils" data-t="Utilities"><h2>Beeper (beep)</h2>
+<label>Frequency Hz <input id="beepfreq" size="8" value="880"></label>
+<label>Duration ms <input id="beepms" size="8" value="300"></label>
+<label>Wave <select id="beepwave"><option>sine</option><option>square</option><option>triangle</option><option>sawtooth</option></select></label>
+<button class="act" id="beepgo">Beep</button>
+<button class="plain" id="beepseq">Play a little tune</button>
+<pre id="beepout"></pre>
+<h3>Egg timer (gcpegg)</h3>
+<label>Minutes <input id="eggmin" size="6" value="6"></label>
+<label>Seconds <input id="eggsec" size="6" value="30"></label>
+<button class="act" id="egggo">Start timer</button>
+<button class="plain" id="eggstop">Stop</button>
+<pre id="eggout">Soft-boiled ≈ 6:30, hard ≈ 10:00, from boiling.</pre>
+<h3>Member picker (membernator-style)</h3>
+<textarea id="members" placeholder="One name per line">Ada
+Ben
+Cleo
+Dan
+Eve
+Finn</textarea>
+<button class="act" id="memberpick">Pick one at random</button>
+<label>Teams <input id="memberteams" size="4" value="2"></label>
+<button class="plain" id="memberteamsgo">Shuffle into teams</button>
+<button class="plain" id="membershuffle">Shuffle order</button>
+<pre id="memberout"></pre>
+<h3>Load-test planner (bombardier-style arithmetic)</h3>
+<p class="small">Planning numbers only — this page sends no test traffic anywhere.</p>
+<label>Target req/s <input id="loadrps" size="8" value="500"></label>
+<label>Duration s <input id="loaddur" size="8" value="60"></label>
+<label>Avg response KB <input id="loadkb" size="8" value="20"></label>
+<label>Concurrency <input id="loadconc" size="8" value="50"></label>
+<button class="plain" id="loadgo">Plan</button><pre id="loadout"></pre>
+<h3>Word &amp; text counter</h3>
+<textarea id="wctext" placeholder="Paste text"></textarea>
+<button class="plain" id="wcgo">Count</button><pre id="wcout"></pre></section>
+
+<section id="tab-about" data-t="Coverage"><h2>Coverage — what Misc does and does not do</h2>
+<table>
+<tr><th>Debian misc function</th><th>In Misc</th></tr>
+<tr><td>Novelty/toy program (11)</td><td>Banner text (figlet/sysvbanner), boxed text (boxes), image-to-ASCII (asciiart), cowsay with several animals, fortune, jokes (pyjoke), matrix rain (cmatrix/neo), rainbow cat (nyancat-style, original art), procedural bonsai (cbonsai), bouncing demo (bb), fake identities (rig), system logo card (linuxlogo/welcome2l), cappuccino ratios, dizzy text, kiss counter (gnomekiss), keyboard clicks (bucklespring), text↔binary (ascii2binary), magic 8-ball. Load-test planning arithmetic stands in for bombardier — no traffic is generated.</td></tr>
+<tr><td>Miscellaneous utility (4)</td><td>Beeper with frequency/duration/waveform (beep), egg timer with alarm (gcpegg), random member picker/team shuffler (membernator-style), plus a word counter. belenios-tool is a specialist tool for the Belenios voting system; it is not reimplemented here — voting-system administration does not belong in a novelty page, and faking it would be worse than omitting it.</td></tr>
+</table>
+<p class="small">Debian area: Miscellaneous utilities &amp; novelty — 15 families, 2 functions. ASCII-art/banner generation also appears under Text tools in the Debian list; it lives here to avoid duplication.</p>
+</section>
+</main>
+<script>
+"use strict";
+function el(id){return document.getElementById(id);}
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});}
+
+/* ---- pure logic ---- */
+var FONT={
+A:[" ### ","#   #","#####","#   #","#   #"],B:["#### ","#   #","#### ","#   #","#### "],
+C:[" ####","#    ","#    ","#    "," ####"],D:["#### ","#   #","#   #","#   #","#### "],
+E:["#####","#    ","#### ","#    ","#####"],F:["#####","#    ","#### ","#    ","#    "],
+G:[" ####","#    ","#  ##","#   #"," ### "],H:["#   #","#   #","#####","#   #","#   #"],
+I:["#####","  #  ","  #  ","  #  ","#####"],J:["  ###","    #","    #","#   #"," ### "],
+K:["#   #","#  # ","###  ","#  # ","#   #"],L:["#    ","#    ","#    ","#    ","#####"],
+M:["#   #","## ##","# # #","#   #","#   #"],N:["#   #","##  #","# # #","#  ##","#   #"],
+O:[" ### ","#   #","#   #","#   #"," ### "],P:["#### ","#   #","#### ","#    ","#    "],
+Q:[" ### ","#   #","# # #","#  # "," ## #"],R:["#### ","#   #","#### ","#  # ","#   #"],
+S:[" ####","#    "," ### ","    #","#### "],T:["#####","  #  ","  #  ","  #  ","  #  "],
+U:["#   #","#   #","#   #","#   #"," ### "],V:["#   #","#   #","#   #"," # # ","  #  "],
+W:["#   #","#   #","# # #","## ##","#   #"],X:["#   #"," # # ","  #  "," # # ","#   #"],
+Y:["#   #"," # # ","  #  ","  #  ","  #  "],Z:["#####","   # ","  #  "," #   ","#####"],
+"0":[" ### ","#  ##","# # #","##  #"," ### "],"1":["  #  "," ##  ","  #  ","  #  ","#####"],
+"2":[" ### ","#   #","   # ","  #  ","#####"],"3":["#### ","    #"," ### ","    #","#### "],
+"4":["   # ","  ## "," # # ","#####","   # "],"5":["#####","#    ","#### ","    #","#### "],
+"6":[" ### ","#    ","#### ","#   #"," ### "],"7":["#####","    #","   # ","  #  ","  #  "],
+"8":[" ### ","#   #"," ### ","#   #"," ### "],"9":[" ### ","#   #"," ####","    #"," ### "],
+" ":["     ","     ","     ","     ","     "],"!":["  #  ","  #  ","  #  ","     ","  #  "],
+".":["     ","     ","     ","     ","  #  "],"?":[" ### ","#   #","   # ","     ","  #  "],
+"'":["  #  ","  #  ","     ","     ","     "],"-":["     ","     ","#####","     ","     "],
+":":["     ","  #  ","     ","  #  ","     "],"/":["    #","   # ","  #  "," #   ","#    "]};
+function banner(text,fill){
+  fill=(fill||"#")[0]||"#";
+  var rows=["","","","",""];
+  String(text).toUpperCase().split("").forEach(function(ch){
+    var glyph=FONT[ch]||FONT["?"];
+    for(var r=0;r<5;r++)rows[r]+=glyph[r].replace(/#/g,fill)+" ";
+  });
+  return rows.map(function(r){return r.replace(/\s+$/,"");}).join("\n");
+}
+function boxText(text,style){
+  var styles={single:["─","│","┌","┐","└","┘"],double:["═","║","╔","╗","╚","╝"],
+    ascii:["-","|","+","+","+","+"],stars:["*","*","*","*","*","*"]};
+  var s=styles[style]||styles.single;
+  var lines=String(text).split("\n"),w=Math.max.apply(null,lines.map(function(l){return l.length;}));
+  var top=s[2]+s[0].repeat(w+2)+s[3],bottom=s[4]+s[0].repeat(w+2)+s[5];
+  var mid=lines.map(function(l){return s[1]+" "+l.padEnd(w)+" "+s[1];});
+  return[top].concat(mid,[bottom]).join("\n");
+}
+function wrapText(text,width){
+  var words=String(text).split(/\s+/),lines=[],cur="";
+  words.forEach(function(w){
+    if(cur&&cur.length+1+w.length>width){lines.push(cur);cur=w;}
+    else cur=cur?cur+" "+w:w;
+  });
+  if(cur)lines.push(cur);
+  return lines.length?lines:[""];
+}
+var ANIMALS={
+cow:["        \\   ^__^","         \\  (oo)\\_______","            (__)\\       )\\/\\","                ||----w |","                ||     ||"],
+sheep:["        \\","         \\  __  _","            (  \\/ )","           /|  '' |\\","          / |____| \\","             |  |"],
+dragon:["        \\","         \\  /\\_/\\","            ( o.o )  ~ ~ ~","             > ^ <  (fire, allegedly)","            /|   |\\"],
+tux:["        \\","         \\   .--.","            |o_o |","            |:_/ |","           //   \\ \\","          (|     | )","         /'\\_   _/`\\","         \\___)=(___/"],
+owl:["        \\","         \\  ,___,","            [ O.O ]","            /)   (\\","             \" \" \""]};
+function cowsay(msg,animal){
+  var lines=wrapText(msg,40);
+  var w=Math.max.apply(null,lines.map(function(l){return l.length;}));
+  var out=[" "+"_".repeat(w+2)];
+  if(lines.length===1)out.push("< "+lines[0].padEnd(w)+" >");
+  else lines.forEach(function(l,i){
+    var lft=i===0?"/":i===lines.length-1?"\\":"|";
+    var rgt=i===0?"\\":i===lines.length-1?"/":"|";
+    out.push(lft+" "+l.padEnd(w)+" "+rgt);
+  });
+  out.push(" "+"-".repeat(w+2));
+  return out.concat(ANIMALS[animal]||ANIMALS.cow).join("\n");
+}
+var FORTUNES=[
+"Ship the small version. The big version is a rumour until then.",
+"A backup you have not restored is a hope, not a backup.",
+"The bug is in the code you were sure was correct.",
+"Measure twice, deploy once, roll back calmly.",
+"Your future self is a stranger. Leave them comments.",
+"Simplicity is the feature nobody lists and everybody feels.",
+"The meeting could have been a message. The message could have been silence.",
+"Entropy always collects its rent. Budget for maintenance.",
+"A clever trick today is a mystery to debug next year.",
+"Name things well and half the documentation writes itself.",
+"The demo works. Production is a different country.",
+"Cache invalidation and naming things: still the two hard problems.",
+"Read the error message. All of it. Slowly.",
+"Tests are the spec you can run.",
+"Premature optimisation is the root of much evil; premature pessimism too.",
+"Make it work, make it right, make it fast — in that order.",
+"The best code is the code you did not have to write.",
+"Automate the second time, not the first.",
+"Every abstraction leaks; choose ones that leak slowly.",
+"If it is not in version control, it does not exist.",
+"Latency is a feature. So is silence from the pager.",
+"Design for the failure you can imagine; log for the one you cannot.",
+"A queue is a promise. Mind your promises.",
+"The user is not wrong; the interface is unclear.",
+"Small tools, sharp edges, honest labels.",
+"Documentation is a love letter to whoever is on call.",
+"Delete code with the same pride you write it.",
+"The cheapest server is the one you do not need.",
+"Check the cable first. It is always, eventually, the cable.",
+"Time zones, encodings, and other people's data: handle with tongs.",
+"A prototype answers a question. Know which question.",
+"Your estimate was optimistic. It always is. Double the next one.",
+"Green tests, clean conscience, deploy on a Tuesday.",
+"The map is not the territory, and the dashboard is not the system.",
+"Ask what happens when this fails, not only when it works.",
+"Keep the change small enough to understand at 3 a.m."];
+var JOKES=[
+"Why do programmers prefer dark mode? Because light attracts bugs.",
+"There are only 10 types of people: those who understand binary and those who do not.",
+"A SQL query walks into a bar, sees two tables, and asks: mind if I join you?",
+"Why did the developer go broke? He used up all his cache.",
+"How many programmers does it take to change a light bulb? None — it is a hardware problem.",
+"I would tell you a UDP joke, but you might not get it, and I would not care.",
+"Why do Java developers wear glasses? Because they do not C#.",
+"Debugging: being the detective in a crime movie where you are also the murderer.",
+"There is no place like 127.0.0.1.",
+"Why did the function break up with the loop? Too many cycles, no closure.",
+"A programmer's partner says: go to the shop and get a loaf of bread; if they have eggs, get a dozen. He comes home with twelve loaves.",
+"Real programmers count from 0.",
+"Why was the JavaScript developer sad? He did not Node how to Express himself.",
+"Knock knock. Race condition. Who is there?",
+"It works on my machine — then we will ship your machine.",
+"Why do cows have hooves instead of feet? Because they lactose.",
+"What do you call a fish without eyes? A fsh.",
+"Why did the scarecrow win an award? He was outstanding in his field.",
+"I told my computer I needed a break; now it will not stop sending me KitKat ads.",
+"Parallel lines have so much in common. Shame they will never meet.",
+"Why did the maths book look sad? It had too many problems.",
+"What did the ocean say to the beach? Nothing, it just waved.",
+"Why do bees hum? Because they do not know the words.",
+"I'm reading a book about anti-gravity. It is impossible to put down."];
+var EIGHTBALL=["It is certain.","Without a doubt.","Yes, definitely.","Most likely.","Signs point to yes.",
+"Reply hazy, try again.","Ask again later.","Better not tell you now.","Cannot predict now.",
+"Do not count on it.","My reply is no.","Outlook not so good.","Very doubtful.","Yes.","No."];
+function seededRandom(seed){
+  var s=seed>>>0||1;
+  return function(){s=(s*1664525+1013904223)>>>0;return s/4294967296;};
+}
+function bonsai(seed){
+  var rand=seededRandom(seed);
+  var W=64,H=26,grid=[];
+  for(var y=0;y<H;y++){grid.push(new Array(W).fill(" "));}
+  function put(x,y,ch){
+    x=Math.round(x);y=Math.round(y);
+    if(x>=0&&x<W&&y>=0&&y<H)grid[y][x]=ch;
+  }
+  function branch(x,y,angle,len,depth){
+    var steps=Math.max(2,Math.round(len));
+    var cx=x,cy=y;
+    for(var i=0;i<steps;i++){
+      cx+=Math.cos(angle);cy+=Math.sin(angle)*0.55;
+      put(cx,cy,depth>3?"/":depth>1?"|":"*");
+      if(depth<=1&&rand()<0.5){
+        put(cx+(rand()*4-2),cy+(rand()*2-1),"&");
+        put(cx+(rand()*6-3),cy+(rand()*2-1),rand()<0.5?"*":"o");
+      }
+    }
+    if(depth<=0)return;
+    var spread=0.35+rand()*0.45;
+    branch(cx,cy,angle-spread,len*(0.68+rand()*0.15),depth-1);
+    branch(cx,cy,angle+spread*(0.7+rand()*0.6),len*(0.68+rand()*0.15),depth-1);
+    if(rand()<0.35)branch(cx,cy,angle+(rand()-0.5)*0.4,len*0.6,depth-1);
+  }
+  branch(W/2,H-3,-Math.PI/2,7,6);
+  // pot
+  var potY=H-2;
+  for(var x=W/2-9;x<=W/2+9;x++){put(x,potY,"=");put(x,H-1,x<W/2-6||x>W/2+6?" ":"_");}
+  put(W/2-9,H-1,"\\");put(W/2+9,H-1,"/");
+  return grid.map(function(r){return r.join("").replace(/\s+$/,"");})
+    .filter(function(l,i,arr){return l.trim()||i>arr.length-4;}).join("\n");
+}
+var FIRST=["Ada","Ben","Cleo","Dan","Eve","Finn","Gia","Hal","Ivy","Jack","Kira","Liam","Mia","Noah","Ora","Pete","Quinn","Rosa","Sam","Tara"];
+var LAST=["Ashworth","Baker","Clarke","Dawson","Ellis","Frost","Grange","Holloway","Ingram","Jennings","Kestrel","Lawson","Marsh","Netherby","Osborne","Pemberton","Quill","Ravensworth","Sterling","Thornbury"];
+var STREETS=["Mill Lane","Church Street","Station Road","Harbour View","Elm Terrace","Quarry Bank","Fenwick Close","Tannery Yard"];
+var TOWNS=["Aberystwyth","Borth","Machynlleth","Lampeter","Cardigan","Tregaron","Llanrhystud","Devil's Bridge"];
+function fakeIdentity(rand){
+  rand=rand||Math.random;
+  function pick(a){return a[Math.floor(rand()*a.length)];}
+  var first=pick(FIRST),last=pick(LAST);
+  var num=function(n){return Math.floor(rand()*Math.pow(10,n)).toString().padStart(n,"0");};
+  return{
+    name:first+" "+last,
+    email:(first+"."+last+"@example.invalid").toLowerCase(),
+    phone:"07700 900"+num(3),
+    address:(1+Math.floor(rand()*120))+" "+pick(STREETS)+", "+pick(TOWNS)+" SY23 "+num(1)+"AA",
+    dob:(1955+Math.floor(rand()*50))+"-"+String(1+Math.floor(rand()*12)).padStart(2,"0")+"-"+String(1+Math.floor(rand()*28)).padStart(2,"0"),
+    note:"fictional test fixture — example.invalid domain, Ofcom-reserved 07700 900xxx number range"
+  };
+}
+function shuffle(arr,rand){
+  rand=rand||Math.random;
+  var a=arr.slice();
+  for(var i=a.length-1;i>0;i--){var j=Math.floor(rand()*(i+1));var t=a[i];a[i]=a[j];a[j]=t;}
+  return a;
+}
+function makeTeams(names,count,rand){
+  var shuffled=shuffle(names,rand),teams=[];
+  for(var i=0;i<count;i++)teams.push([]);
+  shuffled.forEach(function(n,i){teams[i%count].push(n);});
+  return teams;
+}
+function textToBinary(s){
+  return Array.from(new TextEncoder().encode(s))
+    .map(function(b){return b.toString(2).padStart(8,"0");}).join(" ");
+}
+function binaryToText(s){
+  var bytes=String(s).trim().split(/\s+/).map(function(b){return parseInt(b,2);});
+  return new TextDecoder().decode(new Uint8Array(bytes));
+}
+function cappuccino(drinks,sizeMl){
+  var espresso=30, // per shot, ml
+      milkPer=sizeMl-espresso;
+  return{espressoMl:espresso*drinks,milkMl:milkPer*drinks,
+    coffeeGrams:18*drinks,
+    note:"classic ratio ≈ 1/3 espresso, 1/3 steamed milk, 1/3 foam; steam milk to ~60-65°C"};
+}
+function loadPlan(rps,durationS,responseKb,concurrency){
+  var total=rps*durationS;
+  var mbps=rps*responseKb*8/1000;
+  var latencyMs=concurrency/rps*1000;
+  return{totalRequests:total,bandwidthMbps:mbps,impliedLatencyMs:latencyMs,
+    note:"Little's law: concurrency = rate × latency, so "+concurrency+" in flight at "+rps+" req/s implies ~"+latencyMs.toFixed(0)+" ms mean latency. If real latency is higher, you need more concurrency to hit the rate."};
+}
+if(typeof module!=="undefined"&&module.exports){
+  module.exports={banner:banner,boxText:boxText,wrapText:wrapText,cowsay:cowsay,bonsai:bonsai,seededRandom:seededRandom,fakeIdentity:fakeIdentity,shuffle:shuffle,makeTeams:makeTeams,textToBinary:textToBinary,binaryToText:binaryToText,cappuccino:cappuccino,loadPlan:loadPlan,FORTUNES:FORTUNES,JOKES:JOKES};
+}
+
+/* ---- browser wiring ---- */
+if(typeof document!=="undefined"){
+function initTabs(){
+  var nav=el("tabs"),secs=document.querySelectorAll("section[data-t]");
+  secs.forEach(function(s,i){
+    var b=document.createElement("button");b.textContent=s.getAttribute("data-t");
+    if(i===0)b.className="on";
+    b.onclick=function(){secs.forEach(function(x){x.classList.remove("on");});
+      nav.querySelectorAll("button").forEach(function(x){x.classList.remove("on");});
+      s.classList.add("on");b.classList.add("on");};
+    nav.appendChild(b);
+  });
+}
+var audioCtx=null;
+function beep(freq,ms,wave,when){
+  audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();
+  var o=audioCtx.createOscillator(),g=audioCtx.createGain();
+  o.type=wave||"sine";o.frequency.value=freq;
+  var t=when||audioCtx.currentTime;
+  g.gain.setValueAtTime(0.18,t);
+  g.gain.exponentialRampToValueAtTime(0.001,t+ms/1000);
+  o.connect(g);g.connect(audioCtx.destination);
+  o.start(t);o.stop(t+ms/1000+0.05);
+}
+el("bannergo").onclick=function(){el("bannerout").textContent=banner(el("bannerin").value||" ",el("bannerfill").value);};
+el("bannercopy").onclick=function(){
+  if(navigator.clipboard)navigator.clipboard.writeText(el("bannerout").textContent);
+};
+el("boxgo").onclick=function(){el("boxout").textContent=boxText(el("boxin").value,el("boxstyle").value);};
+el("asciiimg").onchange=function(){
+  var f=el("asciiimg").files[0];if(!f)return;
+  var img=new Image();
+  img.onload=function(){
+    var w=Math.max(20,Math.min(200,+el("asciiwidth").value||100));
+    var h=Math.max(1,Math.round(w*img.naturalHeight/img.naturalWidth*0.5));
+    var cv=document.createElement("canvas");cv.width=w;cv.height=h;
+    var ctx=cv.getContext("2d");ctx.drawImage(img,0,0,w,h);
+    var data=ctx.getImageData(0,0,w,h).data;
+    var ramp=" .:-=+*#%@";
+    if(el("asciiinvert").checked)ramp=ramp.split("").reverse().join("");
+    var lines=[];
+    for(var y=0;y<h;y++){var line="";
+      for(var x=0;x<w;x++){var i=(y*w+x)*4;
+        var lum=(data[i]*0.299+data[i+1]*0.587+data[i+2]*0.114)/255;
+        line+=ramp[Math.min(ramp.length-1,Math.floor(lum*ramp.length))];}
+      lines.push(line);}
+    el("asciiout").textContent=lines.join("\n");
+    URL.revokeObjectURL(img.src);
+  };
+  img.src=URL.createObjectURL(f);
+};
+el("bingo").onclick=function(){el("binout").textContent=textToBinary(el("binin").value);};
+el("hexgo").onclick=function(){
+  el("binout").textContent=Array.from(new TextEncoder().encode(el("binin").value))
+    .map(function(b){return b.toString(16).padStart(2,"0");}).join(" ");
+};
+el("binback").onclick=function(){
+  var v=el("binout").textContent.trim();
+  try{
+    if(/^[01 ]+$/.test(v))el("binout").textContent=binaryToText(v);
+    else{
+      var bytes=v.split(/\s+/).map(function(h){return parseInt(h,16);});
+      el("binout").textContent=new TextDecoder().decode(new Uint8Array(bytes));
+    }
+  }catch(e){el("binout").textContent="Could not decode: "+e.message;}
+};
+function randomOf(a){return a[Math.floor(Math.random()*a.length)];}
+el("cowgo").onclick=function(){el("cowout").textContent=cowsay(el("cowmsg").value,el("cowanimal").value);};
+el("cowfortune").onclick=function(){el("cowout").textContent=cowsay(randomOf(FORTUNES),el("cowanimal").value);};
+el("fortunego").onclick=function(){el("fortuneout").textContent=randomOf(FORTUNES);};
+el("jokego").onclick=function(){el("jokeout").textContent=randomOf(JOKES);};
+/* animations */
+var timers={};
+function stopTimer(k){if(timers[k]){clearInterval(timers[k]);timers[k]=null;}}
+el("matrixgo").onclick=function(){
+  stopTimer("matrix");
+  var cv=el("matrixcv"),ctx=cv.getContext("2d");
+  var cols=Math.floor(cv.width/16),drops=new Array(cols).fill(0).map(function(){return Math.random()*40;});
+  var chars="アカサタナハマヤラワ0123456789ABCDEF<>/\\|+=*";
+  ctx.fillStyle="#000";ctx.fillRect(0,0,cv.width,cv.height);
+  timers.matrix=setInterval(function(){
+    ctx.fillStyle="rgba(0,0,0,0.08)";ctx.fillRect(0,0,cv.width,cv.height);
+    ctx.font="16px monospace";
+    for(var i=0;i<cols;i++){
+      var ch=chars[Math.floor(Math.random()*chars.length)];
+      ctx.fillStyle=Math.random()<0.05?"#c8ffd8":"#2e7d5b";
+      ctx.fillText(ch,i*16,drops[i]*16);
+      if(drops[i]*16>cv.height&&Math.random()>0.976)drops[i]=0;
+      drops[i]++;
+    }
+  },50);
+};
+el("matrixstop").onclick=function(){stopTimer("matrix");};
+el("nyango").onclick=function(){
+  stopTimer("nyan");
+  var cv=el("nyancv"),ctx=cv.getContext("2d"),t=0;
+  var rainbow=["#e33","#e83","#ee3","#3e3","#33e","#83e"];
+  timers.nyan=setInterval(function(){
+    t+=0.08;
+    ctx.fillStyle="#0b1e3a";ctx.fillRect(0,0,cv.width,cv.height);
+    ctx.fillStyle="#fff";
+    for(var s=0;s<40;s++){var sx=(s*137+t*30)%cv.width,sy=(s*53)%cv.height;
+      ctx.fillRect(cv.width-sx,sy,2,2);}
+    var cx=cv.width*0.62,cy=cv.height/2+Math.sin(t*3)*22;
+    rainbow.forEach(function(c,i){
+      ctx.fillStyle=c;
+      ctx.beginPath();
+      for(var x=0;x<cx-40;x+=14){
+        var y=cy-36+i*12+Math.sin(t*4+x/46)*7;
+        ctx.fillRect(x,y,14,11);
+      }
+      ctx.fill();
+    });
+    // pastry body + cat (original blocky drawing)
+    ctx.fillStyle="#f2c48d";ctx.fillRect(cx-42,cy-42,92,84);
+    ctx.fillStyle="#e89bb4";ctx.fillRect(cx-34,cy-34,76,68);
+    ctx.fillStyle="#888";
+    ctx.fillRect(cx+38,cy-30,44,52);            // head
+    ctx.fillRect(cx+40,cy-44,12,16);            // ears
+    ctx.fillRect(cx+66,cy-44,12,16);
+    ctx.fillRect(cx-62,cy-6,22,10);             // tail
+    ctx.fillRect(cx-30,cy+42,14,16);            // legs
+    ctx.fillRect(cx+18,cy+42,14,16);
+    ctx.fillStyle="#000";
+    ctx.fillRect(cx+50,cy-14,6,8);ctx.fillRect(cx+68,cy-14,6,8);
+    ctx.fillRect(cx+58,cy+2,10,4);
+    ctx.fillStyle="#7ee2a8";ctx.font="14px monospace";
+    ctx.fillText("rainbow cat: "+Math.floor(t)+"s of flight",12,cv.height-12);
+  },50);
+};
+el("nyanstop").onclick=function(){stopTimer("nyan");};
+el("bonsaigo").onclick=function(){el("bonsaiout").textContent=bonsai(+el("bonsaiseed").value||42);};
+el("bonsairandom").onclick=function(){
+  el("bonsaiseed").value=Math.floor(Math.random()*1000000);
+  el("bonsaigo").click();
+};
+el("bbgo").onclick=function(){
+  stopTimer("bb");
+  var cv=el("bbcv"),ctx=cv.getContext("2d"),t=0;
+  var balls=[];
+  for(var i=0;i<14;i++)balls.push({x:60+i*58,y:40+((i*37)%180),vx:2+(i%5),vy:1.5+(i%3),r:12+(i%4)*6,
+    c:["#7ee2a8","#e8c07d","#8fa3b3","#e88d7d"][i%4]});
+  timers.bb=setInterval(function(){
+    t+=0.03;
+    ctx.fillStyle="rgba(0,0,0,0.25)";ctx.fillRect(0,0,cv.width,cv.height);
+    balls.forEach(function(b){
+      b.x+=b.vx;b.y+=b.vy;b.vy+=0.12;
+      if(b.x<b.r||b.x>cv.width-b.r)b.vx*=-1;
+      if(b.y>cv.height-b.r){b.y=cv.height-b.r;b.vy*=-0.82;}
+      if(b.y<b.r)b.vy=Math.abs(b.vy);
+      ctx.fillStyle=b.c;ctx.beginPath();ctx.arc(b.x,b.y,b.r,0,7);ctx.fill();
+    });
+    ctx.fillStyle="#d7e0e8";ctx.font="28px monospace";
+    var msg="LenaOS";
+    for(var j=0;j<msg.length;j++)
+      ctx.fillText(msg[j],cv.width/2-70+j*24,cv.height/2+Math.sin(t*3+j)*26);
+  },33);
+};
+el("bbstop").onclick=function(){stopTimer("bb");};
+/* toys */
+el("ballgo").onclick=function(){
+  el("ballout").textContent=(el("ballq").value?"Q: "+el("ballq").value+"\n":"")+"🎱 "+randomOf(EIGHTBALL);
+};
+el("riggo").onclick=function(){
+  var p=fakeIdentity();
+  el("rigout").textContent="Name:    "+p.name+"\nEmail:   "+p.email+"\nPhone:   "+p.phone+
+    "\nAddress: "+p.address+"\nDOB:     "+p.dob+"\n("+p.note+")";
+};
+el("logogo").onclick=function(){
+  var n=navigator;
+  var art=["        _      ","       (_)     ","  _     _ _ __ "," | |   | | '_ \\"," | |___| | | | |"," |_____|_|_| |_|"];
+  var info=["LenaOS (browser edition)","-----------------------",
+    "Browser: "+(n.userAgent.match(/(Firefox|Chrome|Safari|Edg)\/[\d.]+/)||["unknown"])[0],
+    "Platform: "+(n.platform||"unknown"),
+    "Screen: "+screen.width+"x"+screen.height,
+    "Cores: "+(n.hardwareConcurrency||"?"),
+    "Language: "+n.language,
+    "Timezone: "+Intl.DateTimeFormat().resolvedOptions().timeZone,
+    "Uptime of this page: counting since load"];
+  var lines=art.map(function(a,i){return a.padEnd(18)+(info[i]||"");});
+  info.slice(art.length).forEach(function(s){lines.push("".padEnd(18)+s);});
+  el("logoout").textContent=lines.join("\n");
+};
+el("capgo").onclick=function(){
+  var r=cappuccino(+el("capn").value||1,+el("capml").value||180);
+  el("capout").textContent="Espresso: "+r.espressoMl+" ml total ("+r.coffeeGrams+" g ground coffee)\n"+
+    "Milk: "+r.milkMl+" ml (steam a bit extra; a third becomes foam)\n"+r.note;
+};
+el("dizzygo").onclick=function(){
+  el("dizzytext").classList.toggle("spin");
+};
+var kisses=0;
+el("kissgo").onclick=function(){
+  kisses++;
+  el("kissout").textContent="💋".repeat(Math.min(kisses,40))+"\n"+kisses+" kiss(es) sent. The gnome accepts graciously.";
+};
+el("buckleinput").addEventListener("keydown",function(){
+  if(!el("buckle").checked)return;
+  beep(1800+Math.random()*900,28,"square");
+  setTimeout(function(){beep(900+Math.random()*300,20,"triangle");},34);
+});
+/* utilities */
+el("beepgo").onclick=function(){
+  beep(+el("beepfreq").value||880,+el("beepms").value||300,el("beepwave").value);
+  el("beepout").textContent="Beeped at "+el("beepfreq").value+" Hz for "+el("beepms").value+" ms.";
+};
+el("beepseq").onclick=function(){
+  audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();
+  var notes=[523,587,659,784,659,784,1047],t=audioCtx.currentTime;
+  notes.forEach(function(f,i){beep(f,220,"triangle",t+i*0.24);});
+  el("beepout").textContent="Playing C D E G E G C'.";
+};
+var eggTimer=null,eggLeft=0;
+el("egggo").onclick=function(){
+  stopTimer("egg");
+  eggLeft=(+el("eggmin").value||0)*60+(+el("eggsec").value||0);
+  if(eggLeft<=0){el("eggout").textContent="Set a time first.";return;}
+  function show(){
+    el("eggout").textContent="🥚 "+Math.floor(eggLeft/60)+":"+String(eggLeft%60).padStart(2,"0")+" remaining";
+  }
+  show();
+  timers.egg=setInterval(function(){
+    eggLeft--;
+    if(eggLeft<=0){
+      stopTimer("egg");
+      el("eggout").textContent="🥚⏰ Time! Eggs out of the water.";
+      audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();
+      for(var i=0;i<5;i++)beep(1175,260,"sine",audioCtx.currentTime+i*0.34);
+    }else show();
+  },1000);
+};
+el("eggstop").onclick=function(){stopTimer("egg");el("eggout").textContent="Timer stopped at "+Math.floor(eggLeft/60)+":"+String(eggLeft%60).padStart(2,"0")+".";};
+function memberNames(){
+  return el("members").value.split("\n").map(function(s){return s.trim();}).filter(Boolean);
+}
+el("memberpick").onclick=function(){
+  var names=memberNames();
+  el("memberout").textContent=names.length?"Picked: "+randomOf(names)+" (from "+names.length+")":"Add some names first.";
+};
+el("memberteamsgo").onclick=function(){
+  var names=memberNames(),count=Math.max(1,+el("memberteams").value||2);
+  var teams=makeTeams(names,count);
+  el("memberout").textContent=teams.map(function(t,i){return"Team "+(i+1)+": "+t.join(", ");}).join("\n");
+};
+el("membershuffle").onclick=function(){
+  el("memberout").textContent=shuffle(memberNames()).map(function(n,i){return(i+1)+". "+n;}).join("\n");
+};
+el("loadgo").onclick=function(){
+  var r=loadPlan(+el("loadrps").value,+el("loaddur").value,+el("loadkb").value,+el("loadconc").value);
+  el("loadout").textContent="Total requests: "+r.totalRequests.toLocaleString()+
+    "\nResponse bandwidth: "+r.bandwidthMbps.toFixed(1)+" Mbit/s"+
+    "\nImplied mean latency at that concurrency: "+r.impliedLatencyMs.toFixed(0)+" ms\n"+r.note+
+    "\nOnly load-test systems you own or have written permission to test.";
+};
+el("wcgo").onclick=function(){
+  var t=el("wctext").value;
+  var words=(t.match(/\S+/g)||[]).length;
+  var sentences=(t.match(/[.!?]+/g)||[]).length;
+  el("wcout").textContent="Characters: "+t.length+" ("+t.replace(/\s/g,"").length+" without spaces)\n"+
+    "Words: "+words+"\nLines: "+(t?t.split("\n").length:0)+"\nSentences (rough): "+sentences+
+    "\nReading time at 200 wpm: "+(words/200).toFixed(1)+" minutes";
+};
+initTabs();
+el("bannergo").click();el("cowgo").click();el("bonsaigo").click();
+if("serviceWorker" in navigator)navigator.serviceWorker.register("misc-sw.js").catch(function(){});
+}
+</script></body></html>

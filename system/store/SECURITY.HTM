@@ -1,0 +1,940 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Security</title><link rel="manifest" href="security.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:80px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all;max-height:440px}
+table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}.warn{color:#e8c07d}.bad{color:#e88d7d}.good{color:#7ee2a8}
+.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}canvas{max-width:100%;border:1px solid #33404e}
+</style></head><body><main>
+<h1>Security</h1>
+<p class="sub">Password vault, hashing, file encryption, TOTP, certificates, metadata stripping, forensics, firewall rules and privacy checks. Everything runs locally in this page; nothing is sent anywhere. A browser page cannot scan your system, sniff the network or enforce policy — see Coverage for exactly where the line falls.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-vault" data-t="Vault" class="on"><h2>Password vault</h2>
+<p>Entries are encrypted with AES-256-GCM under a key derived from your master password (PBKDF2-HMAC-SHA-256, 310,000 iterations) and stored only as ciphertext in this browser's local storage. There is no recovery: lose the master password and the vault is gone. Export a backup.</p>
+<div id="vaultlocked">
+<label>Master password <input type="password" id="vmaster" size="28" autocomplete="off"></label>
+<button class="act" id="vunlock">Unlock / create vault</button>
+<pre id="vlockout">Locked. If no vault exists yet, unlocking creates an empty one with this password.</pre>
+</div>
+<div id="vaultopen" style="display:none">
+<div class="row"><input id="vsearch" placeholder="search entries" size="24">
+<button class="plain" id="vlock">Lock</button>
+<button class="plain" id="vexport">Export encrypted backup</button>
+<label class="small">Import <input type="file" id="vimport"></label></div>
+<h3>Add entry</h3>
+<input id="vtitle" placeholder="title" size="18"><input id="vuser" placeholder="username" size="18">
+<input id="vpass" placeholder="password" size="22"><button class="plain" id="vgen">Generate</button>
+<input id="vurl" placeholder="url" size="24"><input id="vnotes" placeholder="notes" size="24">
+<button class="act" id="vadd">Add entry</button>
+<pre id="vout"></pre><div id="vlist"></div>
+</div></section>
+
+<section id="tab-hash" data-t="Hash &amp; HMAC"><h2>Hashes, HMAC, key derivation</h2>
+<textarea id="htext" placeholder="Text to hash">hello</textarea>
+<div class="row"><label>Or file <input type="file" id="hfile"></label>
+<label>HMAC key <input id="hkey" size="20"></label>
+<button class="act" id="hgo">Hash</button></div>
+<pre id="hout"></pre>
+<h3>Verify a checksum</h3>
+<label>Expected hex <input id="hexpect" size="44"></label><button class="plain" id="hverify">Compare with SHA-256 above</button>
+<pre id="hverifyout"></pre>
+<h3>Password strength (estimate, local only)</h3>
+<label>Password <input type="password" id="pwtest" size="28"></label><button class="plain" id="pwgo">Estimate</button>
+<pre id="pwout">This is a rough entropy model, not a cracker. It never leaves the page.</pre>
+<h3>PBKDF2 derivation</h3>
+<label>Password <input id="kpw" size="18"></label><label>Salt <input id="ksalt" size="18" value="salt"></label>
+<label>Iterations <input id="kiter" size="8" value="100000"></label>
+<button class="plain" id="kgo">Derive 256-bit key</button><pre id="kout"></pre>
+<h3>Encoding helpers</h3>
+<textarea id="enctext" placeholder="text"></textarea>
+<button class="plain" id="encb64">To base64</button><button class="plain" id="decb64">From base64</button>
+<button class="plain" id="enchex">To hex</button><button class="plain" id="dechex">From hex</button>
+<button class="plain" id="encurl">URL-encode</button><button class="plain" id="decurl">URL-decode</button>
+<pre id="encout"></pre></section>
+
+<section id="tab-crypto" data-t="File encryption"><h2>Encrypt / decrypt a file or text</h2>
+<p>AES-256-GCM, PBKDF2-HMAC-SHA-256 (310,000 iterations), random salt and IV per file. Format: <code>LSEC1</code> magic + salt + IV + ciphertext, so this page (or any tool you write to the same spec) can decrypt it. This is not age/GPG/LUKS compatible — it is a self-contained page format, labelled as such.</p>
+<label>Password <input type="password" id="cpw" size="24"></label>
+<label>File <input type="file" id="cfile"></label>
+<button class="act" id="cenc">Encrypt file → .lsec</button>
+<button class="plain" id="cdec">Decrypt .lsec file</button>
+<pre id="cout"></pre>
+<h3>Text</h3><textarea id="ctext" placeholder="secret text"></textarea>
+<button class="act" id="ctenc">Encrypt text (base64 out)</button>
+<button class="plain" id="ctdec">Decrypt base64 text</button>
+<pre id="ctout"></pre></section>
+
+<section id="tab-totp" data-t="TOTP"><h2>TOTP / HOTP one-time codes</h2>
+<p>Standard RFC 4226/6238 codes. Secrets you add are kept in memory for this session only unless you tick the box — storing TOTP secrets next to the codes defeats the second factor, so think before persisting.</p>
+<input id="tlabel" placeholder="label" size="18">
+<input id="tsecret" placeholder="base32 secret" size="30">
+<label>Digits <select id="tdigits"><option>6</option><option>7</option><option>8</option></select></label>
+<label>Period s <input id="tperiod" size="4" value="30"></label>
+<button class="act" id="tadd">Add</button>
+<button class="plain" id="tgen">Generate a new secret</button>
+<label class="small"><input type="checkbox" id="tpersist"> persist secrets in local storage (not recommended)</label>
+<pre id="tout"></pre><div id="tlist"></div>
+<h3>Parse an otpauth:// URL</h3>
+<input id="totpurl" size="60" placeholder="otpauth://totp/Issuer:account?secret=...&amp;issuer=...">
+<button class="plain" id="tparse">Parse &amp; add</button><pre id="tparseout"></pre></section>
+
+<section id="tab-cert" data-t="Certificates"><h2>Certificate &amp; key inspector</h2>
+<p>Paste PEM (certificate, CSR or public key) or open a DER file. The page walks the ASN.1 structure, extracts serial, issuer/subject strings, validity dates, algorithm OIDs and the SHA-256 fingerprint. It does <em>not</em> verify signatures or chains — that needs a trust store a page does not have.</p>
+<textarea id="certpem" placeholder="-----BEGIN CERTIFICATE-----&#10;..."></textarea>
+<label>Or DER/PEM file <input type="file" id="certfile"></label>
+<button class="act" id="certgo">Inspect</button><pre id="certout"></pre>
+<h3>Generate a key pair (WebCrypto)</h3>
+<label>Type <select id="keytype"><option value="ec">ECDSA P-256</option><option value="rsa">RSA 2048</option><option value="ed">Ed25519 (if browser supports)</option></select></label>
+<button class="plain" id="keygen">Generate &amp; show PEM</button>
+<pre id="keyout">Private keys shown here exist only in this page. Download them somewhere safe or discard them.</pre>
+<button class="plain" id="keydlpub">Download public key</button>
+<button class="plain" id="keydlpriv">Download private key</button></section>
+
+<section id="tab-meta" data-t="Metadata"><h2>Image metadata: inspect &amp; strip</h2>
+<p>JPEG segments (including EXIF APP1, with GPS IFD detection) and PNG chunks are listed. Stripping removes JPEG APPn/COM segments and PNG text/EXIF/time chunks byte-for-byte — no recompression, so image quality is untouched. Other formats are reported honestly as unsupported.</p>
+<input type="file" id="mfile" accept="image/*">
+<button class="act" id="mstrip">Strip metadata &amp; download</button>
+<pre id="mout">No image loaded.</pre></section>
+
+<section id="tab-forensics" data-t="Forensics"><h2>Forensic helpers</h2>
+<p>String carving, magic-byte identification, entropy, hex dump and indicator extraction from any file you open. This reads files you hand it; it cannot image a disk or parse filesystem journals.</p>
+<input type="file" id="ffile">
+<label>Min string length <input id="fmin" size="4" value="6"></label>
+<button class="act" id="fgo">Analyse</button><pre id="fout"></pre>
+<h3>Timeline from files</h3>
+<p class="small">Pick several files: sorted by last-modified time, with dates also mined from text content.</p>
+<input type="file" id="tfiles" multiple><button class="plain" id="tgo">Build timeline</button>
+<pre id="tout2"></pre>
+<h3>File-integrity baseline</h3>
+<p class="small">Hash a set of files now, save the baseline, re-check later to spot changes (the AIDE/Tripwire idea, for files you supply).</p>
+<input type="file" id="ifiles" multiple>
+<button class="plain" id="ibase">Create baseline (download JSON)</button>
+<label class="small">Baseline to check against <input type="file" id="icheckfile"></label>
+<button class="plain" id="icheck">Check selected files vs baseline</button>
+<pre id="iout"></pre></section>
+
+<section id="tab-firewall" data-t="Firewall &amp; audit"><h2>Firewall rule builder</h2>
+<div class="row">
+<label>Action <select id="fwact"><option>allow</option><option>deny</option><option>reject</option></select></label>
+<label>Direction <select id="fwdir"><option>in</option><option>out</option></select></label>
+<label>Protocol <select id="fwproto"><option>tcp</option><option>udp</option><option>icmp</option><option>any</option></select></label>
+<label>Port(s) <input id="fwport" size="10" value="22"></label>
+<label>From <input id="fwfrom" size="16" placeholder="any / 192.168.1.0/24"></label>
+<label>Interface <input id="fwiface" size="8" placeholder="eth0"></label>
+<button class="act" id="fwadd">Add rule</button>
+<button class="plain" id="fwclear">Clear</button></div>
+<pre id="fwout">Rules appear here as ufw, nftables and iptables commands. Review before running anything as root.</pre>
+<h3>Config audit (paste sshd_config, a firewall dump, etc.)</h3>
+<textarea id="auditin" placeholder="Paste config text to scan for common risky settings"></textarea>
+<button class="act" id="auditgo">Scan</button><pre id="auditout"></pre>
+<h3>SSH key fingerprint</h3>
+<textarea id="sshkey" placeholder="ssh-ed25519 AAAA... comment"></textarea>
+<button class="plain" id="sshgo">Fingerprint (SHA256, as ssh-keygen shows)</button><pre id="sshout"></pre></section>
+
+<section id="tab-privacy" data-t="Privacy"><h2>Privacy checklist &amp; tools</h2>
+<div id="checklist"></div>
+<pre id="checkout"></pre>
+<h3>What this page can see about your browser</h3>
+<button class="plain" id="fpgo">Show fingerprint surface</button><pre id="fpout"></pre>
+<h3>Anonymise an IP address (anonip-style)</h3>
+<label>IP <input id="anonip" size="30" value="203.0.113.87"></label>
+<button class="plain" id="anongo">Truncate</button><pre id="anonout"></pre>
+<h3>Steganography: hide text in a PNG (LSB)</h3>
+<p class="small">Embeds text in the least-significant bits of pixel channels. Anyone who knows to look can extract it — this is obscurity, not encryption. Encrypt first if it matters.</p>
+<input type="file" id="stegfile" accept="image/png,image/jpeg">
+<input id="stegtext" size="40" placeholder="text to hide">
+<button class="act" id="steghide">Hide &amp; download PNG</button>
+<button class="plain" id="stegshow">Extract from selected image</button>
+<pre id="stegout"></pre>
+<h3>Secure randomness</h3>
+<label>Bytes <input id="randn" size="5" value="32"></label>
+<button class="plain" id="randgo">Generate (crypto.getRandomValues)</button><pre id="randout"></pre></section>
+
+<section id="tab-about" data-t="Coverage"><h2>Coverage — what Security does and does not do</h2>
+<table>
+<tr><th>Debian security function</th><th>In Security</th></tr>
+<tr><td>Security audit / vulnerability scanner (16)</td><td>Config-text audit for common risky settings. No live scanning: a page cannot probe hosts, check binaries or hunt rootkits.</td></tr>
+<tr><td>Access control / privilege (14)</td><td>Explained in the checklist only. AppArmor/SELinux/sudo are OS mechanisms a page cannot configure.</td></tr>
+<tr><td>Password &amp; credential manager (14)</td><td>Real encrypted vault (AES-GCM + PBKDF2, local storage, encrypted export/import) and TOTP. No OS keyring, smartcard or fingerprint integration.</td></tr>
+<tr><td>Authentication / identity (12)</td><td>TOTP/HOTP and otpauth parsing. No PAM, LDAP, Kerberos or biometric auth.</td></tr>
+<tr><td>Encryption &amp; cryptography (12)</td><td>File/text AES-GCM encryption, hashes, HMAC, key generation. Own labelled format; not age/GPG/LUKS compatible, no TPM/HSM.</td></tr>
+<tr><td>Firewall (12)</td><td>Rule builder emitting ufw/nftables/iptables commands for you to review and run. The page cannot enforce rules.</td></tr>
+<tr><td>Certificate &amp; key management (11)</td><td>PEM/DER ASN.1 inspection, fingerprints, key-pair generation. No ACME issuance, no chain verification, no trust store.</td></tr>
+<tr><td>Forensic analysis (11)</td><td>String carving, magic bytes, entropy, indicators, file timelines. No disk imaging or filesystem carving.</td></tr>
+<tr><td>Intrusion detection / file integrity (10)</td><td>Hash baseline create/check for files you supply. No daemon, no log monitoring, no IDS.</td></tr>
+<tr><td>Network reconnaissance (7)</td><td>Nothing live — port scanning from a page is neither possible nor offered. See Network for reference tables.</td></tr>
+<tr><td>Security testing (6)</td><td>Not included. No brute-forcing, exploitation or load testing tools.</td></tr>
+<tr><td>Directory service / LDAP (4)</td><td>Not included; needs a directory server. Checklist notes only.</td></tr>
+<tr><td>Password cracking (4)</td><td>Deliberately not included. The strength estimator shows why length matters instead.</td></tr>
+<tr><td>Disk encryption (3)</td><td>File-level encryption only. Full-disk encryption is an OS/installer job.</td></tr>
+<tr><td>System auditing (3)</td><td>Config scan only; no auditd trail.</td></tr>
+<tr><td>Anonymity &amp; privacy (2)</td><td>Checklist, fingerprint self-test, IP truncation, metadata stripping. No Tor/I2P — a page cannot anonymise your traffic.</td></tr>
+<tr><td>Hashing (2)</td><td>SHA family, HMAC, PBKDF2, checksum verification. No ssdeep/tlsh fuzzy-hash compatibility.</td></tr>
+<tr><td>SSH tool (2)</td><td>Public-key fingerprinting and config audit. No SSH client/server.</td></tr>
+<tr><td>Entropy service (1)</td><td>crypto.getRandomValues generator. The browser/OS already seeds from system entropy.</td></tr>
+<tr><td>Steganography (1)</td><td>PNG LSB hide/extract, labelled as obscurity not encryption.</td></tr>
+<tr><td>Wireless security auditing (1)</td><td>Not included; needs radio hardware access a page does not have.</td></tr>
+</table>
+<p class="small">Debian area: Security, privacy &amp; forensics — 148 families, 21 functions. Password generation lives in the store's Password Generator app; the vault here only generates passwords for its own entries.</p>
+</section>
+</main>
+<script>
+"use strict";
+function el(id){return document.getElementById(id);}
+function esc(s){return String(s).replace(/[&<>"']/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];});}
+function dl(name,content,type){var b=content instanceof Blob?content:new Blob([content],{type:type||"application/octet-stream"});var a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=name;a.click();setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+function hex(buf){return Array.from(new Uint8Array(buf)).map(function(b){return b.toString(16).padStart(2,"0");}).join("");}
+function b64(buf){var u=new Uint8Array(buf),s="";for(var i=0;i<u.length;i+=8192)s+=String.fromCharCode.apply(null,u.subarray(i,i+8192));return btoa(s);}
+function unb64(s){var bin=atob(String(s).replace(/\s/g,"")),u=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);return u;}
+function utf8(s){return new TextEncoder().encode(s);}
+function fromUtf8(u){return new TextDecoder().decode(u);}
+var subtle=(typeof crypto!=="undefined"&&crypto.subtle)?crypto.subtle:null;
+
+/* ---- pure logic (node-testable) ---- */
+function pwEntropy(pw){
+  if(!pw)return{bits:0,pool:0,label:"empty"};
+  var pool=0;
+  if(/[a-z]/.test(pw))pool+=26; if(/[A-Z]/.test(pw))pool+=26;
+  if(/[0-9]/.test(pw))pool+=10; if(/[^A-Za-z0-9]/.test(pw))pool+=33;
+  var bits=pw.length*Math.log2(pool||1);
+  var common=["password","123456","qwerty","letmein","admin","welcome","monkey","dragon","football","iloveyou"];
+  var penalty=0,low=pw.toLowerCase();
+  common.forEach(function(w){if(low.indexOf(w)>=0)penalty+=25;});
+  if(/(.)\1{2,}/.test(pw))penalty+=8;
+  if(/012|123|234|345|456|567|678|789|abc|bcd|cde/.test(low))penalty+=8;
+  bits=Math.max(0,bits-penalty);
+  var label=bits<28?"very weak":bits<40?"weak":bits<60?"fair":bits<80?"strong":"very strong";
+  return{bits:Math.round(bits*10)/10,pool:pool,label:label,penalty:penalty};
+}
+function crackTime(bits,guessesPerSec){
+  var secs=Math.pow(2,bits-1)/guessesPerSec;
+  if(secs<1)return"under a second";
+  var units=[[31557600,"years"],[86400,"days"],[3600,"hours"],[60,"minutes"],[1,"seconds"]];
+  for(var i=0;i<units.length;i++){if(secs>=units[i][0]){var v=secs/units[i][0];return (v>=1000?v.toExponential(2):v.toFixed(1))+" "+units[i][1];}}
+  return secs.toFixed(1)+" seconds";
+}
+var B32="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+function base32Decode(s){
+  s=String(s).toUpperCase().replace(/[\s=-]/g,"");
+  var bits=0,val=0,out=[];
+  for(var i=0;i<s.length;i++){var idx=B32.indexOf(s[i]);if(idx<0)throw new Error("bad base32 character: "+s[i]);
+    val=(val<<5)|idx;bits+=5;if(bits>=8){bits-=8;out.push((val>>bits)&255);}}
+  return new Uint8Array(out);
+}
+function base32Encode(u){
+  var bits=0,val=0,out="";
+  for(var i=0;i<u.length;i++){val=(val<<8)|u[i];bits+=8;while(bits>=5){bits-=5;out+=B32[(val>>bits)&31];}}
+  if(bits>0)out+=B32[(val<<(5-bits))&31];
+  return out;
+}
+function hotpFromDigest(digest,digits){
+  var o=digest[digest.length-1]&15;
+  var code=((digest[o]&127)<<24)|((digest[o+1]&255)<<16)|((digest[o+2]&255)<<8)|(digest[o+3]&255);
+  return String(code%Math.pow(10,digits)).padStart(digits,"0");
+}
+function parseOtpauth(url){
+  var m=String(url).trim().match(/^otpauth:\/\/(totp|hotp)\/([^?]*)\?(.*)$/i);
+  if(!m)throw new Error("not an otpauth:// URL");
+  var label=decodeURIComponent(m[2]),q={};
+  m[3].split("&").forEach(function(p){var i=p.indexOf("=");if(i>0)q[p.slice(0,i)]=decodeURIComponent(p.slice(i+1));});
+  if(!q.secret)throw new Error("no secret parameter");
+  return{type:m[1].toLowerCase(),label:label,secret:q.secret,issuer:q.issuer||"",digits:parseInt(q.digits||"6",10),period:parseInt(q.period||"30",10),counter:parseInt(q.counter||"0",10)};
+}
+function carveStrings(u,minLen){
+  minLen=minLen||6;var out=[],start=-1,cur="";
+  function flush(end){if(cur.length>=minLen)out.push({offset:start,text:cur});cur="";start=-1;}
+  for(var i=0;i<u.length;i++){var c=u[i];
+    if(c>=32&&c<127){if(start<0)start=i;cur+=String.fromCharCode(c);}
+    else flush(i);}
+  flush(u.length);
+  // UTF-16LE
+  start=-1;cur="";
+  for(var j=0;j+1<u.length;j+=2){var c2=u[j];
+    if(c2>=32&&c2<127&&u[j+1]===0){if(start<0)start=j;cur+=String.fromCharCode(c2);}
+    else{if(cur.length>=minLen)out.push({offset:start,text:cur,utf16:true});cur="";start=-1;}}
+  if(cur.length>=minLen)out.push({offset:start,text:cur,utf16:true});
+  return out.sort(function(a,b){return a.offset-b.offset;});
+}
+function shannonEntropy(u){
+  if(!u.length)return 0;var counts=new Array(256).fill(0);
+  for(var i=0;i<u.length;i++)counts[u[i]]++;
+  var e=0;counts.forEach(function(c){if(c){var p=c/u.length;e-=p*Math.log2(p);}});
+  return Math.round(e*1000)/1000;
+}
+function magicType(u){
+  function starts(bytes,off){off=off||0;for(var i=0;i<bytes.length;i++)if(u[off+i]!==bytes[i])return false;return true;}
+  if(starts([0x89,0x50,0x4E,0x47]))return"PNG image";
+  if(starts([0xFF,0xD8,0xFF]))return"JPEG image";
+  if(starts([0x47,0x49,0x46,0x38]))return"GIF image";
+  if(starts([0x25,0x50,0x44,0x46]))return"PDF document";
+  if(starts([0x50,0x4B,0x03,0x04]))return"ZIP archive (or docx/xlsx/jar/apk)";
+  if(starts([0x1F,0x8B]))return"gzip archive";
+  if(starts([0x42,0x5A,0x68]))return"bzip2 archive";
+  if(starts([0xFD,0x37,0x7A,0x58,0x5A]))return"xz archive";
+  if(starts([0x37,0x7A,0xBC,0xAF]))return"7-Zip archive";
+  if(starts([0x52,0x61,0x72,0x21]))return"RAR archive";
+  if(starts([0x7F,0x45,0x4C,0x46]))return"ELF executable";
+  if(starts([0x4D,0x5A]))return"Windows PE executable (MZ)";
+  if(starts([0x53,0x51,0x4C,0x69,0x74,0x65]))return"SQLite database";
+  if(starts([0x49,0x44,0x33])||starts([0xFF,0xFB]))return"MP3 audio";
+  if(starts([0x66,0x74,0x79,0x70],4))return"MP4/MOV video (ftyp)";
+  if(starts([0x52,0x49,0x46,0x46]))return"RIFF (WAV/AVI/WebP)";
+  if(starts([0x4C,0x53,0x45,0x43,0x31]))return"LenaOS Security encrypted file (LSEC1)";
+  return"unknown / plain data";
+}
+function extractIndicators(text){
+  function uniq(re){var s={},out=[],m;while((m=re.exec(text))){if(!s[m[0]]){s[m[0]]=1;out.push(m[0]);}}return out;}
+  return{
+    emails:uniq(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g),
+    urls:uniq(/https?:\/\/[^\s"'<>]+/g),
+    ipv4:uniq(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g).filter(function(ip){return ip.split(".").every(function(o){return +o<=255;});}),
+    dates:uniq(/\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?\b/g)
+  };
+}
+function jpegSegments(u){
+  if(!(u[0]===0xFF&&u[1]===0xD8))throw new Error("not a JPEG");
+  var segs=[],i=2;
+  while(i+3<u.length){
+    if(u[i]!==0xFF){i++;continue;}
+    var marker=u[i+1];
+    if(marker===0xD9){segs.push({marker:"FFD9",name:"EOI",offset:i,length:2});break;}
+    if(marker===0xDA){segs.push({marker:"FFDA",name:"SOS (image data follows)",offset:i,length:u.length-i});break;}
+    var len=(u[i+2]<<8)|u[i+3];
+    var names={0xE0:"APP0 (JFIF)",0xE1:"APP1 (EXIF/XMP)",0xE2:"APP2 (ICC)",0xDB:"DQT",0xC0:"SOF0",0xC2:"SOF2",0xC4:"DHT",0xDD:"DRI",0xFE:"COM (comment)"};
+    segs.push({marker:"FF"+marker.toString(16).toUpperCase().padStart(2,"0"),name:names[marker]||("APP"+(marker-0xE0)),offset:i,length:len+2,code:marker});
+    i+=len+2;
+  }
+  return segs;
+}
+function stripJpeg(u){
+  var segs=jpegSegments(u),out=[u.subarray(0,2)],removed=[];
+  segs.forEach(function(s){
+    var drop=(s.code>=0xE1&&s.code<=0xEF)||s.code===0xFE;
+    if(drop)removed.push(s.marker+" "+s.name);
+    else out.push(u.subarray(s.offset,s.offset+s.length));
+  });
+  var total=out.reduce(function(a,b){return a+b.length;},0),res=new Uint8Array(total),p=0;
+  out.forEach(function(c){res.set(c,p);p+=c.length;});
+  return{data:res,removed:removed};
+}
+function pngChunks(u){
+  if(!(u[0]===0x89&&u[1]===0x50))throw new Error("not a PNG");
+  var chunks=[],i=8;
+  while(i+8<=u.length){
+    var len=((u[i]<<24)|(u[i+1]<<16)|(u[i+2]<<8)|u[i+3])>>>0;
+    var type=String.fromCharCode(u[i+4],u[i+5],u[i+6],u[i+7]);
+    chunks.push({type:type,offset:i,length:len,total:len+12});
+    i+=len+12;if(type==="IEND")break;
+  }
+  return chunks;
+}
+function stripPng(u){
+  var drop={tEXt:1,iTXt:1,zTXt:1,eXIf:1,tIME:1},chunks=pngChunks(u);
+  var out=[u.subarray(0,8)],removed=[];
+  chunks.forEach(function(c){
+    if(drop[c.type])removed.push(c.type);
+    else out.push(u.subarray(c.offset,c.offset+c.total));
+  });
+  var total=out.reduce(function(a,b){return a+b.length;},0),res=new Uint8Array(total),p=0;
+  out.forEach(function(c){res.set(c,p);p+=c.length;});
+  return{data:res,removed:removed};
+}
+var OID_NAMES={"1.2.840.113549.1.1.1":"rsaEncryption","1.2.840.113549.1.1.11":"sha256WithRSAEncryption","1.2.840.113549.1.1.12":"sha384WithRSAEncryption","1.2.840.113549.1.1.5":"sha1WithRSAEncryption","1.2.840.10045.2.1":"ecPublicKey","1.2.840.10045.4.3.2":"ecdsa-with-SHA256","1.3.101.112":"Ed25519","2.5.4.3":"CN","2.5.4.6":"C","2.5.4.7":"L","2.5.4.8":"ST","2.5.4.10":"O","2.5.4.11":"OU","2.5.4.5":"serialNumber","1.2.840.113549.1.9.1":"emailAddress","2.5.29.17":"subjectAltName","2.5.29.19":"basicConstraints","2.5.29.15":"keyUsage","2.5.29.37":"extKeyUsage","1.3.6.1.5.5.7.1.1":"authorityInfoAccess"};
+function decodeOid(u){
+  if(!u.length)return"";
+  var parts=[Math.floor(u[0]/40),u[0]%40],v=0;
+  for(var i=1;i<u.length;i++){v=(v<<7)|(u[i]&127);if(!(u[i]&128)){parts.push(v);v=0;}}
+  return parts.join(".");
+}
+function parseAsn1(u,off,end,depth){
+  depth=depth||0;var nodes=[];
+  while(off<end){
+    var start=off,tag=u[off++];if(off>=end)break;
+    var lenByte=u[off++],len;
+    if(lenByte&128){var n=lenByte&127;len=0;for(var i=0;i<n;i++)len=(len<<8)|u[off++];}
+    else len=lenByte;
+    var node={tag:tag,offset:start,length:len,valueStart:off,valueEnd:Math.min(off+len,end),depth:depth};
+    var constructed=!!(tag&0x20);
+    if(constructed&&depth<8)node.children=parseAsn1(u,off,node.valueEnd,depth+1);
+    nodes.push(node);off=node.valueEnd;
+    if(len===0&&!constructed)break;
+  }
+  return nodes;
+}
+function asn1Summary(u){
+  var roots=parseAsn1(u,0,u.length,0),lines=[],strings=[],oids=[],dates=[];
+  function walk(nodes){
+    nodes.forEach(function(n){
+      var v=u.subarray(n.valueStart,n.valueEnd);
+      if(n.tag===0x06){var oid=decodeOid(v);oids.push(oid+(OID_NAMES[oid]?" ("+OID_NAMES[oid]+")":""));}
+      else if(n.tag===0x13||n.tag===0x16||n.tag===0x0C||n.tag===0x14||n.tag===0x1A){
+        var s=fromUtf8(v);if(s.trim())strings.push(s);}
+      else if(n.tag===0x17||n.tag===0x18){var d=fromUtf8(v);dates.push(d);}
+      else if(n.tag===0x02&&v.length>1&&v.length<=20){strings.push("integer/serial: "+hex(v));}
+      if(n.children)walk(n.children);
+    });
+  }
+  walk(roots);
+  return{strings:strings,oids:oids,dates:dates,topLevel:roots.length};
+}
+function anonIp(ip){
+  ip=String(ip).trim();
+  var v4=ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if(v4)return v4[1]+"."+v4[2]+"."+v4[3]+".0/24  (and "+v4[1]+"."+v4[2]+".0.0/16)";
+  if(ip.indexOf(":")>=0){
+    var parts=ip.split(":");
+    return parts.slice(0,3).join(":")+"::/48 (approx: first 3 groups kept)";
+  }
+  throw new Error("not an IP address");
+}
+function auditConfig(text){
+  var rules=[
+    [/PermitRootLogin\s+yes/i,"high","SSH root login permitted (PermitRootLogin yes)"],
+    [/PasswordAuthentication\s+yes/i,"medium","SSH password authentication enabled — keys are safer"],
+    [/PermitEmptyPasswords\s+yes/i,"high","SSH empty passwords permitted"],
+    [/Protocol\s+1\b/i,"high","SSH protocol 1 (broken) referenced"],
+    [/\bALL\s+ALL\s*=\s*\(ALL\)\s+NOPASSWD/i,"high","sudo NOPASSWD for everyone"],
+    [/bind-address\s*=\s*0\.0\.0\.0/i,"medium","service bound to all interfaces (0.0.0.0)"],
+    [/(?:^|\s)(?:allow|ACCEPT)[^\n]*\b(?:23|21|3389|5900)\b/im,"medium","firewall allows a legacy/remote-desktop port (21/23/3389/5900)"],
+    [/ssl_protocols[^;]*\b(?:SSLv3|TLSv1(?:\.0|\.1)?)\b/i,"medium","old TLS/SSL protocol enabled"],
+    [/ServerTokens\s+Full/i,"low","web server version disclosure (ServerTokens Full)"],
+    [/autoindex\s+on/i,"low","directory listing enabled (autoindex on)"],
+    [/password\s*=\s*\S+/i,"medium","a plaintext password appears in this text"],
+    [/BEGIN (?:RSA |EC )?PRIVATE KEY/,"high","a private key is present in this text — treat as compromised if shared"],
+    [/StrictHostKeyChecking\s+no/i,"medium","SSH host-key checking disabled (MITM risk)"],
+    [/NOPASSWD/i,"low","sudo NOPASSWD present — check it is narrowly scoped"]
+  ];
+  var findings=[];
+  rules.forEach(function(r){if(r[0].test(text))findings.push({severity:r[1],message:r[2]});});
+  return findings;
+}
+function fwCommands(rules){
+  var ufw=[],nft=[],ipt=[];
+  rules.forEach(function(r){
+    var port=r.port&&r.proto!=="icmp"?" port "+r.port:"";
+    var from=r.from&&r.from!=="any"?" from "+r.from:"";
+    var iface=r.iface?" on "+r.iface:"";
+    ufw.push("ufw "+r.action+" "+r.dir+iface+from+(r.proto!=="any"?" proto "+r.proto:"")+port);
+    var verdict=r.action==="allow"?"accept":r.action;
+    nft.push("nft add rule inet filter "+(r.dir==="in"?"input":"output")+
+      (r.iface?" iifname \""+r.iface+"\"":"")+
+      (r.from&&r.from!=="any"?" ip saddr "+r.from:"")+
+      (r.proto!=="any"?" "+r.proto+(r.port&&r.proto!=="icmp"?" dport "+r.port:""):"")+" "+verdict);
+    ipt.push("iptables -A "+(r.dir==="in"?"INPUT":"OUTPUT")+
+      (r.iface?" -i "+r.iface:"")+(r.from&&r.from!=="any"?" -s "+r.from:"")+
+      (r.proto!=="any"?" -p "+r.proto:"")+(r.port&&r.proto!=="icmp"?" --dport "+r.port:"")+
+      " -j "+(r.action==="allow"?"ACCEPT":r.action.toUpperCase()));
+  });
+  return{ufw:ufw,nft:nft,iptables:ipt};
+}
+function stegCapacity(w,h){return Math.floor(w*h*3/8)-4;}
+function stegEmbed(pixels,text){
+  var data=utf8(text),need=(data.length+4)*8;
+  if(need>pixels.length/4*3)throw new Error("image too small: holds "+stegCapacity(1,1)+"… need "+data.length+" bytes");
+  var payload=new Uint8Array(4+data.length);
+  payload[0]=(data.length>>>24)&255;payload[1]=(data.length>>>16)&255;payload[2]=(data.length>>>8)&255;payload[3]=data.length&255;
+  payload.set(data,4);
+  var bit=0;
+  for(var i=0;i<pixels.length&&bit<payload.length*8;i++){
+    if(i%4===3)continue;
+    var b=(payload[bit>>3]>>(7-(bit&7)))&1;
+    pixels[i]=(pixels[i]&0xFE)|b;bit++;
+  }
+  return pixels;
+}
+function stegExtract(pixels){
+  var bytes=[],cur=0,n=0,total=null;
+  for(var i=0;i<pixels.length;i++){
+    if(i%4===3)continue;
+    cur=(cur<<1)|(pixels[i]&1);n++;
+    if(n===8){bytes.push(cur);cur=0;n=0;
+      if(bytes.length===4){total=((bytes[0]<<24)|(bytes[1]<<16)|(bytes[2]<<8)|bytes[3])>>>0;
+        if(total>10000000)throw new Error("no plausible hidden text (length field "+total+")");}
+      if(total!==null&&bytes.length>=4+total)break;}
+  }
+  if(total===null||bytes.length<4+total)throw new Error("no hidden text found");
+  return fromUtf8(new Uint8Array(bytes.slice(4,4+total)));
+}
+if(typeof module!=="undefined"&&module.exports){
+  module.exports={pwEntropy:pwEntropy,crackTime:crackTime,base32Decode:base32Decode,base32Encode:base32Encode,hotpFromDigest:hotpFromDigest,parseOtpauth:parseOtpauth,carveStrings:carveStrings,shannonEntropy:shannonEntropy,magicType:magicType,extractIndicators:extractIndicators,jpegSegments:jpegSegments,stripJpeg:stripJpeg,pngChunks:pngChunks,stripPng:stripPng,decodeOid:decodeOid,parseAsn1:parseAsn1,anonIp:anonIp,auditConfig:auditConfig,fwCommands:fwCommands,stegEmbed:stegEmbed,stegExtract:stegExtract};
+}
+
+/* ---- browser wiring ---- */
+if(typeof document!=="undefined"){
+function initTabs(){
+  var nav=el("tabs"),secs=document.querySelectorAll("section[data-t]");
+  secs.forEach(function(s,i){
+    var b=document.createElement("button");b.textContent=s.getAttribute("data-t");
+    if(i===0)b.className="on";
+    b.onclick=function(){secs.forEach(function(x){x.classList.remove("on");});
+      nav.querySelectorAll("button").forEach(function(x){x.classList.remove("on");});
+      s.classList.add("on");b.classList.add("on");};
+    nav.appendChild(b);
+  });
+}
+function needCrypto(out){if(!subtle){el(out).textContent="WebCrypto is unavailable here (needs a secure context: https or localhost). Hashing/encryption cannot run.";return false;}return true;}
+async function deriveKey(pw,salt,iter){
+  var km=await subtle.importKey("raw",utf8(pw),"PBKDF2",false,["deriveKey"]);
+  return subtle.deriveKey({name:"PBKDF2",salt:salt,iterations:iter||310000,hash:"SHA-256"},km,{name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+}
+async function encryptBytes(pw,data){
+  var salt=crypto.getRandomValues(new Uint8Array(16)),iv=crypto.getRandomValues(new Uint8Array(12));
+  var key=await deriveKey(pw,salt);
+  var ct=new Uint8Array(await subtle.encrypt({name:"AES-GCM",iv:iv},key,data));
+  var out=new Uint8Array(5+16+12+ct.length);
+  out.set(utf8("LSEC1"),0);out.set(salt,5);out.set(iv,21);out.set(ct,33);
+  return out;
+}
+async function decryptBytes(pw,u){
+  if(fromUtf8(u.subarray(0,5))!=="LSEC1")throw new Error("not an LSEC1 file");
+  var key=await deriveKey(pw,u.subarray(5,21));
+  return new Uint8Array(await subtle.decrypt({name:"AES-GCM",iv:u.subarray(21,33)},key,u.subarray(33)));
+}
+function genPassword(len){
+  var chars="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%^&*-_=+";
+  var u=crypto.getRandomValues(new Uint8Array(len||20)),s="";
+  for(var i=0;i<u.length;i++)s+=chars[u[i]%chars.length];
+  return s;
+}
+/* vault */
+var vaultEntries=null,vaultPw=null;
+async function saveVault(){
+  var enc=await encryptBytes(vaultPw,utf8(JSON.stringify(vaultEntries)));
+  localStorage.setItem("security-vault-v1",b64(enc));
+}
+function renderVault(){
+  var q=(el("vsearch").value||"").toLowerCase();
+  var rows=vaultEntries.map(function(e,i){return{e:e,i:i};})
+    .filter(function(x){return !q||(x.e.title+" "+x.e.user+" "+x.e.url).toLowerCase().indexOf(q)>=0;});
+  el("vlist").innerHTML=rows.length?"<table><tr><th>Title</th><th>User</th><th>Password</th><th>URL</th><th>Notes</th><th></th></tr>"+
+    rows.map(function(x){return"<tr><td>"+esc(x.e.title)+"</td><td>"+esc(x.e.user)+"</td><td><code>"+esc(x.e.pass)+"</code></td><td>"+esc(x.e.url)+"</td><td>"+esc(x.e.notes)+"</td><td><button class='plain' data-del='"+x.i+"'>Delete</button></td></tr>";}).join("")+"</table>"
+    :"<p class='small'>No entries.</p>";
+  el("vlist").querySelectorAll("[data-del]").forEach(function(b){
+    b.onclick=async function(){vaultEntries.splice(+b.getAttribute("data-del"),1);await saveVault();renderVault();el("vout").textContent="Deleted and re-encrypted.";};
+  });
+}
+el("vunlock").onclick=async function(){
+  if(!needCrypto("vlockout"))return;
+  var pw=el("vmaster").value;
+  if(pw.length<8){el("vlockout").textContent="Master password must be at least 8 characters (longer is much better).";return;}
+  var stored=localStorage.getItem("security-vault-v1");
+  try{
+    if(stored){vaultEntries=JSON.parse(fromUtf8(await decryptBytes(pw,unb64(stored))));}
+    else{vaultEntries=[];vaultPw=pw;await saveVault();}
+    vaultPw=pw;
+    el("vaultlocked").style.display="none";el("vaultopen").style.display="block";
+    el("vout").textContent=(stored?"Vault unlocked. ":"New vault created. ")+vaultEntries.length+" entries. Strength of master password: "+pwEntropy(pw).label+" (~"+pwEntropy(pw).bits+" bits by the rough model).";
+    renderVault();
+  }catch(e){el("vlockout").textContent="Unlock failed: wrong master password or corrupt vault.";}
+};
+el("vlock").onclick=function(){vaultEntries=null;vaultPw=null;el("vmaster").value="";
+  el("vaultlocked").style.display="block";el("vaultopen").style.display="none";el("vlockout").textContent="Locked.";};
+el("vgen").onclick=function(){el("vpass").value=genPassword(20);};
+el("vadd").onclick=async function(){
+  if(!el("vtitle").value){el("vout").textContent="Give the entry a title.";return;}
+  vaultEntries.push({title:el("vtitle").value,user:el("vuser").value,pass:el("vpass").value,url:el("vurl").value,notes:el("vnotes").value});
+  await saveVault();renderVault();
+  ["vtitle","vuser","vpass","vurl","vnotes"].forEach(function(id){el(id).value="";});
+  el("vout").textContent="Entry added and vault re-encrypted ("+vaultEntries.length+" entries).";
+};
+el("vsearch").oninput=renderVault;
+el("vexport").onclick=function(){
+  var stored=localStorage.getItem("security-vault-v1");
+  if(stored)dl("security-vault-backup.json",JSON.stringify({format:"LSEC1-vault",data:stored},null,2),"application/json");
+};
+el("vimport").onchange=async function(){
+  var f=el("vimport").files[0];if(!f)return;
+  try{var j=JSON.parse(await f.text());
+    if(j.format!=="LSEC1-vault"||!j.data)throw new Error("not a vault backup");
+    localStorage.setItem("security-vault-v1",j.data);
+    el("vout").textContent="Backup imported. Lock and unlock with its master password to use it.";
+  }catch(e){el("vout").textContent="Import failed: "+e.message;}
+};
+/* hash */
+var lastSha256="";
+el("hgo").onclick=async function(){
+  if(!needCrypto("hout"))return;
+  var data;
+  if(el("hfile").files[0])data=new Uint8Array(await el("hfile").files[0].arrayBuffer());
+  else data=utf8(el("htext").value);
+  var lines=["bytes: "+data.length];
+  for(var alg of["SHA-1","SHA-256","SHA-384","SHA-512"]){
+    var d=hex(await subtle.digest(alg,data));
+    if(alg==="SHA-256")lastSha256=d;
+    lines.push(alg.padEnd(8)+d+(alg==="SHA-1"?"   (broken for security use; shown for legacy checksums)":""));
+  }
+  if(el("hkey").value){
+    var k=await subtle.importKey("raw",utf8(el("hkey").value),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+    lines.push("HMAC-SHA-256  "+hex(await subtle.sign("HMAC",k,data)));
+  }
+  el("hout").textContent=lines.join("\n");
+};
+el("hverify").onclick=function(){
+  var exp=el("hexpect").value.trim().toLowerCase();
+  el("hverifyout").textContent=!lastSha256?"Hash something first.":
+    (exp===lastSha256?"MATCH — SHA-256 equals the expected value.":"NO MATCH.\ncomputed: "+lastSha256+"\nexpected: "+exp);
+};
+el("pwgo").onclick=function(){
+  var r=pwEntropy(el("pwtest").value);
+  el("pwout").textContent="~"+r.bits+" bits ("+r.label+"), character pool "+r.pool+(r.penalty?", penalties applied: -"+r.penalty+" bits for common/sequential patterns":"")+
+    "\nAverage crack time at 10 guesses/s (online, throttled): "+crackTime(r.bits,10)+
+    "\nAt 10^10 guesses/s (offline, fast hash, good GPU rig): "+crackTime(r.bits,1e10)+
+    "\nAt 10^4 guesses/s (offline, slow hash like bcrypt/argon2): "+crackTime(r.bits,1e4)+
+    "\nModel only: real attackers use dictionaries and leaked-password lists first.";
+};
+el("kgo").onclick=async function(){
+  if(!needCrypto("kout"))return;
+  var km=await subtle.importKey("raw",utf8(el("kpw").value),"PBKDF2",false,["deriveBits"]);
+  var bits=await subtle.deriveBits({name:"PBKDF2",salt:utf8(el("ksalt").value),iterations:+el("kiter").value||100000,hash:"SHA-256"},km,256);
+  el("kout").textContent=hex(bits);
+};
+function encOp(fn){return function(){try{el("encout").textContent=fn(el("enctext").value);}catch(e){el("encout").textContent="Error: "+e.message;}};}
+el("encb64").onclick=encOp(function(s){return b64(utf8(s));});
+el("decb64").onclick=encOp(function(s){return fromUtf8(unb64(s));});
+el("enchex").onclick=encOp(function(s){return hex(utf8(s));});
+el("dechex").onclick=encOp(function(s){var u=new Uint8Array(s.replace(/\s/g,"").length/2);for(var i=0;i<u.length;i++)u[i]=parseInt(s.substr(i*2,2),16);return fromUtf8(u);});
+el("encurl").onclick=encOp(function(s){return encodeURIComponent(s);});
+el("decurl").onclick=encOp(function(s){return decodeURIComponent(s);});
+/* file crypto */
+el("cenc").onclick=async function(){
+  if(!needCrypto("cout"))return;
+  var f=el("cfile").files[0];if(!f||!el("cpw").value){el("cout").textContent="Pick a file and enter a password.";return;}
+  var enc=await encryptBytes(el("cpw").value,new Uint8Array(await f.arrayBuffer()));
+  dl(f.name+".lsec",new Blob([enc]));
+  el("cout").textContent="Encrypted "+f.name+" ("+f.size+" bytes) → "+f.name+".lsec ("+enc.length+" bytes).";
+};
+el("cdec").onclick=async function(){
+  if(!needCrypto("cout"))return;
+  var f=el("cfile").files[0];if(!f||!el("cpw").value){el("cout").textContent="Pick the .lsec file and enter its password.";return;}
+  try{var dec=await decryptBytes(el("cpw").value,new Uint8Array(await f.arrayBuffer()));
+    dl(f.name.replace(/\.lsec$/,"")||"decrypted",new Blob([dec]));
+    el("cout").textContent="Decrypted to "+dec.length+" bytes (AES-GCM tag verified).";
+  }catch(e){el("cout").textContent="Decryption failed: wrong password or corrupt file (GCM authentication).";}
+};
+el("ctenc").onclick=async function(){
+  if(!needCrypto("ctout"))return;
+  if(!el("cpw").value){el("ctout").textContent="Enter a password above.";return;}
+  el("ctout").textContent=b64(await encryptBytes(el("cpw").value,utf8(el("ctext").value)));
+};
+el("ctdec").onclick=async function(){
+  if(!needCrypto("ctout"))return;
+  try{el("ctout").textContent=fromUtf8(await decryptBytes(el("cpw").value,unb64(el("ctext").value)));}
+  catch(e){el("ctout").textContent="Decryption failed: wrong password or not LSEC1 base64.";}
+};
+/* TOTP */
+var totpEntries=[];
+try{totpEntries=JSON.parse(localStorage.getItem("security-totp-v1")||"[]");}catch(e){totpEntries=[];}
+async function totpCode(secret,digits,period,when){
+  var counter=Math.floor((when||Date.now())/1000/period);
+  var msg=new Uint8Array(8);var c=counter;
+  for(var i=7;i>=0;i--){msg[i]=c&255;c=Math.floor(c/256);}
+  var k=await subtle.importKey("raw",base32Decode(secret),{name:"HMAC",hash:"SHA-1"},false,["sign"]);
+  var sig=new Uint8Array(await subtle.sign("HMAC",k,msg));
+  return hotpFromDigest(sig,digits);
+}
+async function renderTotp(){
+  if(!totpEntries.length){el("tlist").innerHTML="<p class='small'>No TOTP entries yet.</p>";return;}
+  var rows=[];
+  for(var i=0;i<totpEntries.length;i++){var e=totpEntries[i];
+    try{var code=await totpCode(e.secret,e.digits,e.period);
+      var left=e.period-Math.floor(Date.now()/1000)%e.period;
+      rows.push("<tr><td>"+esc(e.label)+"</td><td><code style='font-size:20px'>"+code+"</code></td><td>"+left+"s left</td><td><button class='plain' data-tdel='"+i+"'>Remove</button></td></tr>");
+    }catch(err){rows.push("<tr><td>"+esc(e.label)+"</td><td colspan='3' class='bad'>"+esc(err.message)+"</td></tr>");}
+  }
+  el("tlist").innerHTML="<table>"+rows.join("")+"</table>";
+  el("tlist").querySelectorAll("[data-tdel]").forEach(function(b){
+    b.onclick=function(){totpEntries.splice(+b.getAttribute("data-tdel"),1);persistTotp();renderTotp();};
+  });
+}
+function persistTotp(){
+  if(el("tpersist").checked)localStorage.setItem("security-totp-v1",JSON.stringify(totpEntries));
+  else localStorage.removeItem("security-totp-v1");
+}
+el("tadd").onclick=function(){
+  if(!needCrypto("tout"))return;
+  try{base32Decode(el("tsecret").value);}catch(e){el("tout").textContent=e.message;return;}
+  totpEntries.push({label:el("tlabel").value||"account",secret:el("tsecret").value.replace(/\s/g,""),digits:+el("tdigits").value,period:+el("tperiod").value||30});
+  persistTotp();renderTotp();el("tout").textContent="Added. Codes refresh every second.";
+};
+el("tgen").onclick=function(){
+  var s=base32Encode(crypto.getRandomValues(new Uint8Array(20)));
+  el("tsecret").value=s;
+  el("tout").textContent="New secret (160-bit). otpauth URL:\notpauth://totp/"+encodeURIComponent(el("tlabel").value||"account")+"?secret="+s+"&digits="+el("tdigits").value+"&period="+(el("tperiod").value||30);
+};
+el("tparse").onclick=function(){
+  try{var p=parseOtpauth(el("totpurl").value);
+    totpEntries.push({label:(p.issuer?p.issuer+":":"")+p.label,secret:p.secret,digits:p.digits,period:p.period});
+    persistTotp();renderTotp();
+    el("tparseout").textContent="Added "+p.type.toUpperCase()+" entry '"+p.label+"' ("+p.digits+" digits, "+p.period+"s).";
+  }catch(e){el("tparseout").textContent="Parse failed: "+e.message;}
+};
+setInterval(function(){if(totpEntries.length&&el("tab-totp").classList.contains("on"))renderTotp();},1000);
+/* certificates */
+function pemToDer(pem){
+  var m=pem.match(/-----BEGIN ([^-]+)-----([\s\S]*?)-----END \1-----/);
+  if(!m)throw new Error("no PEM block found");
+  return{label:m[1].trim(),der:unb64(m[2])};
+}
+async function inspectCert(der,label){
+  var s=asn1Summary(der);
+  var fp=hex(await subtle.digest("SHA-256",der));
+  var lines=["type: "+label,"DER bytes: "+der.length,"SHA-256 fingerprint: "+fp.replace(/(..)/g,"$1:").slice(0,-1),
+    "","Strings found (subject/issuer names, serials):"];
+  s.strings.slice(0,40).forEach(function(x){lines.push("  "+x);});
+  lines.push("","Validity / date fields (raw ASN.1 time):");
+  s.dates.forEach(function(d){lines.push("  "+d);});
+  lines.push("","Algorithm & extension OIDs:");
+  Array.from(new Set(s.oids)).forEach(function(o){lines.push("  "+o);});
+  lines.push("","Note: structure only — signature and chain are NOT verified.");
+  return lines.join("\n");
+}
+el("certgo").onclick=async function(){
+  if(!needCrypto("certout"))return;
+  try{
+    if(el("certfile").files[0]){
+      var u=new Uint8Array(await el("certfile").files[0].arrayBuffer());
+      var asText=fromUtf8(u);
+      if(asText.indexOf("-----BEGIN")>=0){var p=pemToDer(asText);el("certout").textContent=await inspectCert(p.der,p.label);}
+      else el("certout").textContent=await inspectCert(u,"DER file");
+    }else{
+      var p2=pemToDer(el("certpem").value);
+      el("certout").textContent=await inspectCert(p2.der,p2.label);
+    }
+  }catch(e){el("certout").textContent="Could not parse: "+e.message;}
+};
+var lastPub="",lastPriv="";
+function pemWrap(label,der){
+  var b=b64(der),lines=[];
+  for(var i=0;i<b.length;i+=64)lines.push(b.slice(i,i+64));
+  return"-----BEGIN "+label+"-----\n"+lines.join("\n")+"\n-----END "+label+"-----";
+}
+el("keygen").onclick=async function(){
+  if(!needCrypto("keyout"))return;
+  var t=el("keytype").value,alg,usages=["sign","verify"];
+  if(t==="ec")alg={name:"ECDSA",namedCurve:"P-256"};
+  else if(t==="rsa")alg={name:"RSASSA-PKCS1-v1_5",modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:"SHA-256"};
+  else alg={name:"Ed25519"};
+  try{
+    var kp=await subtle.generateKey(alg,true,usages);
+    lastPub=pemWrap("PUBLIC KEY",await subtle.exportKey("spki",kp.publicKey));
+    lastPriv=pemWrap("PRIVATE KEY",await subtle.exportKey("pkcs8",kp.privateKey));
+    el("keyout").textContent=lastPub+"\n\n"+lastPriv;
+  }catch(e){el("keyout").textContent="Key generation failed in this browser: "+e.message;}
+};
+el("keydlpub").onclick=function(){if(lastPub)dl("public-key.pem",lastPub,"text/plain");};
+el("keydlpriv").onclick=function(){if(lastPriv)dl("private-key.pem",lastPriv,"text/plain");};
+/* metadata */
+var metaData=null,metaName="";
+el("mfile").onchange=async function(){
+  var f=el("mfile").files[0];if(!f)return;
+  metaData=new Uint8Array(await f.arrayBuffer());metaName=f.name;
+  var lines=[f.name+" — "+f.size+" bytes — "+magicType(metaData)];
+  try{
+    if(metaData[0]===0xFF&&metaData[1]===0xD8){
+      jpegSegments(metaData).forEach(function(s){lines.push(s.marker+"  "+s.name+"  @"+s.offset+"  "+s.length+" bytes");});
+      var txt=fromUtf8(metaData.subarray(0,Math.min(metaData.length,200000)));
+      if(txt.indexOf("Exif")>=0)lines.push("EXIF block present"+(/GPS/.test(txt)?" — GPS markers found in raw scan":"")+". Strip before sharing.");
+    }else if(metaData[0]===0x89&&metaData[1]===0x50){
+      pngChunks(metaData).forEach(function(c){
+        var extra="";
+        if(c.type==="tEXt"||c.type==="iTXt")extra="  "+fromUtf8(metaData.subarray(c.offset+8,c.offset+8+Math.min(c.length,120))).replace(/[^\x20-\x7E]/g,"·");
+        lines.push(c.type+"  @"+c.offset+"  "+c.length+" bytes"+extra);});
+    }else lines.push("Only JPEG and PNG segment/chunk inspection is implemented; other formats are not stripped.");
+  }catch(e){lines.push("Parse error: "+e.message);}
+  el("mout").textContent=lines.join("\n");
+};
+el("mstrip").onclick=function(){
+  if(!metaData){el("mout").textContent="Load an image first.";return;}
+  try{
+    var r=(metaData[0]===0xFF)?stripJpeg(metaData):stripPng(metaData);
+    dl(metaName.replace(/(\.[^.]+)$/,"-clean$1"),new Blob([r.data]));
+    el("mout").textContent="Removed: "+(r.removed.join(", ")||"nothing — already clean")+"\n"+metaData.length+" → "+r.data.length+" bytes. No recompression.";
+  }catch(e){el("mout").textContent="Strip failed: "+e.message;}
+};
+/* forensics */
+el("fgo").onclick=async function(){
+  var f=el("ffile").files[0];if(!f){el("fout").textContent="Pick a file.";return;}
+  var u=new Uint8Array(await f.arrayBuffer());
+  var strings=carveStrings(u,+el("fmin").value||6);
+  var allText=strings.map(function(s){return s.text;}).join("\n");
+  var ind=extractIndicators(allText);
+  var lines=[f.name+" — "+u.length+" bytes — "+magicType(u),
+    "entropy: "+shannonEntropy(u)+" bits/byte"+(shannonEntropy(u)>7.5?" (high: compressed or encrypted)":""),
+    "strings carved: "+strings.length+" (showing first 120)"];
+  if(subtle)lines.push("SHA-256: "+hex(await subtle.digest("SHA-256",u)));
+  lines.push("","emails: "+(ind.emails.join(", ")||"none"),
+    "urls: "+(ind.urls.slice(0,20).join("\n  ")||"none"),
+    "IPv4: "+(ind.ipv4.join(", ")||"none"),
+    "dates: "+(ind.dates.slice(0,20).join(", ")||"none"),"");
+  strings.slice(0,120).forEach(function(s){
+    lines.push("0x"+s.offset.toString(16).padStart(8,"0")+(s.utf16?" [utf16]":"")+"  "+s.text.slice(0,160));});
+  lines.push("","hex (first 512 bytes):");
+  for(var i=0;i<Math.min(u.length,512);i+=16){
+    var chunk=u.subarray(i,i+16);
+    lines.push(i.toString(16).padStart(8,"0")+"  "+Array.from(chunk).map(function(b){return b.toString(16).padStart(2,"0");}).join(" ").padEnd(48)+"  "+Array.from(chunk).map(function(b){return b>=32&&b<127?String.fromCharCode(b):".";}).join(""));
+  }
+  el("fout").textContent=lines.join("\n");
+};
+el("tgo").onclick=async function(){
+  var files=Array.from(el("tfiles").files);
+  if(!files.length){el("tout2").textContent="Pick files first.";return;}
+  var events=[];
+  for(var f of files){
+    events.push({when:f.lastModified,what:f.name+" modified ("+f.size+" bytes)"});
+    if(f.size<2000000){
+      var text=await f.text().catch(function(){return"";});
+      extractIndicators(text).dates.slice(0,10).forEach(function(d){
+        var t=Date.parse(d);if(!isNaN(t))events.push({when:t,what:"date in "+f.name+": "+d});});
+    }
+  }
+  events.sort(function(a,b){return a.when-b.when;});
+  el("tout2").textContent=events.map(function(e){return new Date(e.when).toISOString()+"  "+e.what;}).join("\n");
+};
+async function hashFiles(files){
+  var out={};
+  for(var f of files)out[f.name]=hex(await subtle.digest("SHA-256",await f.arrayBuffer()));
+  return out;
+}
+el("ibase").onclick=async function(){
+  if(!needCrypto("iout"))return;
+  var files=Array.from(el("ifiles").files);
+  if(!files.length){el("iout").textContent="Pick files first.";return;}
+  var base=await hashFiles(files);
+  dl("integrity-baseline.json",JSON.stringify({created:new Date().toISOString(),algorithm:"SHA-256",files:base},null,2),"application/json");
+  el("iout").textContent="Baseline for "+files.length+" files downloaded. Store it somewhere the files' attacker cannot also edit.";
+};
+el("icheck").onclick=async function(){
+  if(!needCrypto("iout"))return;
+  var files=Array.from(el("ifiles").files),bf=el("icheckfile").files[0];
+  if(!files.length||!bf){el("iout").textContent="Pick the files and the baseline JSON.";return;}
+  try{
+    var base=JSON.parse(await bf.text()).files,now=await hashFiles(files),lines=[];
+    Object.keys(base).forEach(function(name){
+      if(!(name in now))lines.push("MISSING   "+name);
+      else if(now[name]!==base[name])lines.push("CHANGED   "+name);
+      else lines.push("ok        "+name);});
+    Object.keys(now).forEach(function(name){if(!(name in base))lines.push("NEW       "+name);});
+    el("iout").textContent=lines.join("\n");
+  }catch(e){el("iout").textContent="Check failed: "+e.message;}
+};
+/* firewall */
+var fwRules=[];
+function renderFw(){
+  if(!fwRules.length){el("fwout").textContent="No rules yet.";return;}
+  var c=fwCommands(fwRules);
+  el("fwout").textContent="ufw:\n"+c.ufw.join("\n")+"\n\nnftables:\n"+c.nft.join("\n")+"\n\niptables:\n"+c.iptables.join("\n")+
+    "\n\nReview before running as root. Default-deny inbound plus only the allows you need is the usual shape.";
+}
+el("fwadd").onclick=function(){
+  fwRules.push({action:el("fwact").value,dir:el("fwdir").value,proto:el("fwproto").value,port:el("fwport").value.trim(),from:el("fwfrom").value.trim(),iface:el("fwiface").value.trim()});
+  renderFw();
+};
+el("fwclear").onclick=function(){fwRules=[];renderFw();};
+el("auditgo").onclick=function(){
+  var f=auditConfig(el("auditin").value);
+  el("auditout").textContent=f.length?f.map(function(x){return"["+x.severity.toUpperCase()+"] "+x.message;}).join("\n")
+    :"No known risky patterns found. That is not a clean bill of health — this is a short pattern list, not a scanner.";
+};
+el("sshgo").onclick=async function(){
+  if(!needCrypto("sshout"))return;
+  var parts=el("sshkey").value.trim().split(/\s+/);
+  if(parts.length<2){el("sshout").textContent="Paste a full public key line: type, base64, comment.";return;}
+  try{
+    var der=unb64(parts[1]);
+    var digest=await subtle.digest("SHA-256",der);
+    el("sshout").textContent=parts[0]+"  SHA256:"+b64(digest).replace(/=+$/,"")+"  "+(parts[2]||"")+"\n("+der.length+" bytes of key material; compare with ssh-keygen -lf)";
+  }catch(e){el("sshout").textContent="Could not decode key: "+e.message;}
+};
+/* privacy */
+var CHECKS=["Unique password per site, stored in a vault (this page's, or a dedicated manager)",
+"Two-factor authentication on email, banking and code-hosting accounts",
+"Operating system and browser set to auto-update",
+"Full-disk encryption on (LUKS / BitLocker / FileVault) — an OS job, not this page",
+"Backups that are offline or versioned, and a restore you have actually tested",
+"Strip photo metadata before sharing (Metadata tab)",
+"Review app permissions: location, microphone, contacts",
+"Browser: block third-party cookies; consider a content blocker",
+"Email: check SPF/DKIM/DMARC on domains you own (Network app builds these)",
+"Home router: changed admin password, current firmware, WPA2/WPA3 only",
+"SSH: key-only login, root login off (Firewall & audit tab scans configs)",
+"Old accounts deleted rather than abandoned with live passwords"];
+function renderChecks(){
+  var saved=[];try{saved=JSON.parse(localStorage.getItem("security-checklist-v1")||"[]");}catch(e){}
+  el("checklist").innerHTML=CHECKS.map(function(c,i){
+    return"<label style='display:block;margin:6px 0'><input type='checkbox' data-check='"+i+"'"+(saved[i]?" checked":"")+"> "+esc(c)+"</label>";}).join("");
+  el("checklist").querySelectorAll("[data-check]").forEach(function(b){
+    b.onchange=function(){var s=CHECKS.map(function(_,i){return el("checklist").querySelector("[data-check='"+i+"']").checked;});
+      localStorage.setItem("security-checklist-v1",JSON.stringify(s));checkScore(s);};
+  });
+  checkScore(saved);
+}
+function checkScore(s){
+  var n=s.filter(Boolean).length;
+  el("checkout").textContent=n+" / "+CHECKS.length+" done. The unchecked ones are your list, in roughly the order that matters.";
+}
+el("fpgo").onclick=function(){
+  var n=navigator;
+  el("fpout").textContent=[
+    "user agent: "+n.userAgent,
+    "platform: "+(n.platform||"?")+"   language: "+n.language+"   languages: "+(n.languages||[]).join(","),
+    "screen: "+screen.width+"x"+screen.height+" @"+(window.devicePixelRatio||1)+"x, colour depth "+screen.colorDepth,
+    "timezone: "+Intl.DateTimeFormat().resolvedOptions().timeZone+" (UTC offset "+(-new Date().getTimezoneOffset()/60)+"h)",
+    "CPU cores reported: "+(n.hardwareConcurrency||"?")+"   touch points: "+(n.maxTouchPoints||0),
+    "cookies enabled: "+n.cookieEnabled+"   do-not-track: "+(n.doNotTrack||"unset"),
+    "online: "+n.onLine,
+    "","Any website you visit can read all of this without asking. Combined, it can single out a browser even with cookies blocked."
+  ].join("\n");
+};
+el("anongo").onclick=function(){
+  try{el("anonout").textContent=anonIp(el("anonip").value);}
+  catch(e){el("anonout").textContent=e.message;}
+};
+function loadImagePixels(file,cb){
+  var img=new Image();
+  img.onload=function(){
+    var cv=document.createElement("canvas");cv.width=img.naturalWidth;cv.height=img.naturalHeight;
+    var ctx=cv.getContext("2d");ctx.drawImage(img,0,0);
+    cb(cv,ctx,ctx.getImageData(0,0,cv.width,cv.height));
+    URL.revokeObjectURL(img.src);
+  };
+  img.onerror=function(){el("stegout").textContent="Could not load that image.";};
+  img.src=URL.createObjectURL(file);
+}
+el("steghide").onclick=function(){
+  var f=el("stegfile").files[0];
+  if(!f||!el("stegtext").value){el("stegout").textContent="Pick an image and enter text.";return;}
+  loadImagePixels(f,function(cv,ctx,imageData){
+    try{
+      stegEmbed(imageData.data,el("stegtext").value);
+      ctx.putImageData(imageData,0,0);
+      cv.toBlob(function(b){dl("hidden.png",b);},"image/png");
+      el("stegout").textContent="Hidden "+utf8(el("stegtext").value).length+" bytes in a "+cv.width+"x"+cv.height+" image (capacity ~"+stegCapacity(cv.width,cv.height)+" bytes). Saved as PNG — JPEG recompression would destroy it.";
+    }catch(e){el("stegout").textContent=e.message+" Capacity of this image: ~"+stegCapacity(cv.width,cv.height)+" bytes.";}
+  });
+};
+el("stegshow").onclick=function(){
+  var f=el("stegfile").files[0];
+  if(!f){el("stegout").textContent="Pick the PNG first.";return;}
+  loadImagePixels(f,function(cv,ctx,imageData){
+    try{el("stegout").textContent="Extracted: "+stegExtract(imageData.data);}
+    catch(e){el("stegout").textContent=e.message;}
+  });
+};
+el("randgo").onclick=function(){
+  var n=Math.max(1,Math.min(1024,+el("randn").value||32));
+  var u=crypto.getRandomValues(new Uint8Array(n));
+  el("randout").textContent="hex:    "+hex(u)+"\nbase64: "+b64(u);
+};
+initTabs();renderChecks();renderTotp();
+if("serviceWorker" in navigator)navigator.serviceWorker.register("security-sw.js").catch(function(){});
+}
+</script></body></html>

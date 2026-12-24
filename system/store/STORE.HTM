@@ -1,11 +1,11 @@
 <!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
+<html lang="en"><head><link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%23263238'/%3E%3Ctext x='50' y='68' font-size='55' text-anchor='middle' fill='white'%3EL%3C/text%3E%3C/svg%3E"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>LenaOS App Store</title>
 <style>body{font-family:sans-serif;background:#f5f5f5;color:#212f3d;margin:0;padding:20px}main{max-width:900px;margin:auto}input,select{font-size:16px;padding:8px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px;margin-top:16px}.card{background:#fff;border-radius:12px;padding:16px}.icon{font-size:44px}.perms{color:#666;font-size:13px}button{background:#212f3d;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;margin-right:6px}button:disabled{background:#999}</style>
 </head><body><main>
 <h1>LenaOS App Store</h1>
-<p>Curated single-file apps. Every app works offline, declares its permissions, and is hash-pinned in the catalog. Install saves it to your apps folder (APPS/INSTALLED on LenaOS; browser storage here) - audit or remove any time below.</p>
+<p>Curated single-file apps. Every app works offline, declares its permissions, and is hash-pinned in the catalog. Install saves it to your apps folder (APPS/ADDED on LenaOS; browser storage here) - audit or remove any time below.</p>
 <p><input id=q placeholder="Search apps..." size="30"> <select id=cat><option value="">All categories</option></select></p>
 <div class="grid" id=grid></div>
 <h2>Installed</h2><ul id=installed></ul>
@@ -19,7 +19,7 @@ var FALLBACK={
     {
       "id": "unit-converter",
       "name": "Unit Converter",
-      "icon": "\ud83d\udccf",
+      "icon": "📏",
       "category": "utilities",
       "description": "Convert length, mass and temperature, offline.",
       "version": "1.0.0",
@@ -27,7 +27,7 @@ var FALLBACK={
       "manifest": "unit-converter.manifest.json",
       "service_worker": "unit-converter-sw.js",
       "permissions": [
-        "storage.private", "network.none"
+        "none"
       ],
       "offline": true,
       "size_bytes": 1291,
@@ -36,7 +36,7 @@ var FALLBACK={
     {
       "id": "tip-splitter",
       "name": "Tip Splitter",
-      "icon": "\ud83e\uddfe",
+      "icon": "🧾",
       "category": "utilities",
       "description": "Split a bill and tip between any number of people.",
       "version": "1.0.0",
@@ -44,7 +44,7 @@ var FALLBACK={
       "manifest": "tip-splitter.manifest.json",
       "service_worker": "tip-splitter-sw.js",
       "permissions": [
-        "storage.private", "network.none"
+        "none"
       ],
       "offline": true,
       "size_bytes": 1266,
@@ -53,7 +53,7 @@ var FALLBACK={
     {
       "id": "password-generator",
       "name": "Password Generator",
-      "icon": "\ud83d\udd11",
+      "icon": "🔑",
       "category": "utilities",
       "description": "Strong random passwords generated on this device only.",
       "version": "1.0.0",
@@ -61,7 +61,7 @@ var FALLBACK={
       "manifest": "password-generator.manifest.json",
       "service_worker": "password-generator-sw.js",
       "permissions": [
-        "storage.private", "network.none"
+        "none"
       ],
       "offline": true,
       "size_bytes": 1333,
@@ -70,7 +70,7 @@ var FALLBACK={
     {
       "id": "pomodoro",
       "name": "Pomodoro Timer",
-      "icon": "\ud83c\udf45",
+      "icon": "🍅",
       "category": "productivity",
       "description": "25-minute focus timer with breaks.",
       "version": "1.0.0",
@@ -78,7 +78,7 @@ var FALLBACK={
       "manifest": "pomodoro.manifest.json",
       "service_worker": "pomodoro-sw.js",
       "permissions": [
-        "storage.private", "notifications"
+        "notifications (optional)"
       ],
       "offline": true,
       "size_bytes": 1467,
@@ -87,7 +87,7 @@ var FALLBACK={
     {
       "id": "habit-tracker",
       "name": "Habit Tracker",
-      "icon": "\u2705",
+      "icon": "✅",
       "category": "productivity",
       "description": "Tick off daily habits; stored only on this device.",
       "version": "1.0.0",
@@ -95,7 +95,7 @@ var FALLBACK={
       "manifest": "habit-tracker.manifest.json",
       "service_worker": "habit-tracker-sw.js",
       "permissions": [
-        "storage.private"
+        "local storage"
       ],
       "offline": true,
       "size_bytes": 1642,
@@ -104,7 +104,7 @@ var FALLBACK={
     {
       "id": "shopping-list",
       "name": "Shopping List",
-      "icon": "\ud83d\uded2",
+      "icon": "🛒",
       "category": "productivity",
       "description": "Simple offline shopping list with tick-off.",
       "version": "1.0.0",
@@ -112,7 +112,7 @@ var FALLBACK={
       "manifest": "shopping-list.manifest.json",
       "service_worker": "shopping-list-sw.js",
       "permissions": [
-        "storage.private"
+        "local storage"
       ],
       "offline": true,
       "size_bytes": 1656,
@@ -121,7 +121,7 @@ var FALLBACK={
     {
       "id": "dice-roller",
       "name": "Dice Roller",
-      "icon": "\ud83c\udfb2",
+      "icon": "🎲",
       "category": "games",
       "description": "Roll any dice, from d4 to d100.",
       "version": "1.0.0",
@@ -129,7 +129,7 @@ var FALLBACK={
       "manifest": "dice-roller.manifest.json",
       "service_worker": "dice-roller-sw.js",
       "permissions": [
-        "storage.private", "network.none"
+        "none"
       ],
       "offline": true,
       "size_bytes": 1126,
@@ -138,7 +138,7 @@ var FALLBACK={
     {
       "id": "metronome",
       "name": "Metronome",
-      "icon": "\ud83c\udfb5",
+      "icon": "🎵",
       "category": "music",
       "description": "Steady click from 40 to 208 bpm.",
       "version": "1.0.0",
@@ -146,16 +146,16 @@ var FALLBACK={
       "manifest": "metronome.manifest.json",
       "service_worker": "metronome-sw.js",
       "permissions": [
-        "storage.private", "audio.playback"
+        "audio"
       ],
       "offline": true,
-      "size_bytes": 1657,
-      "sha256": "1d476b469f4451adb79ac43a41a01375912b433c10245e32c535ec8772260b03"
+      "size_bytes": 1923,
+      "sha256": "f58d4a648ebcfae47abf27f395f19086cb0db786512c50e6377cd2bd7a5b0001"
     },
     {
       "id": "colour-picker",
       "name": "Colour Picker",
-      "icon": "\ud83c\udfa8",
+      "icon": "🎨",
       "category": "utilities",
       "description": "Pick a colour, get hex and RGB, build a palette.",
       "version": "1.0.0",
@@ -163,7 +163,7 @@ var FALLBACK={
       "manifest": "colour-picker.manifest.json",
       "service_worker": "colour-picker-sw.js",
       "permissions": [
-        "storage.private"
+        "local storage"
       ],
       "offline": true,
       "size_bytes": 1586,
@@ -172,7 +172,7 @@ var FALLBACK={
     {
       "id": "morse-code",
       "name": "Morse Code",
-      "icon": "\ud83d\udce1",
+      "icon": "📡",
       "category": "utilities",
       "description": "Translate text to and from Morse code.",
       "version": "1.0.0",
@@ -180,16 +180,457 @@ var FALLBACK={
       "manifest": "morse-code.manifest.json",
       "service_worker": "morse-code-sw.js",
       "permissions": [
-        "storage.private", "network.none"
+        "none"
       ],
       "offline": true,
       "size_bytes": 1443,
       "sha256": "60c02c25d070734afb38cbbf03bccb0f3a5be6c5041fec2f42d6a583369c4cc9"
+    },
+    {
+      "id": "retro",
+      "name": "Retro",
+      "icon": "🕹️",
+      "category": "Retro computing & emulation",
+      "description": "Retro disk images (FAT/D64/ADF/Apple/TAP), CHIP-8 and 6502 emulators, ANSI terminal, BASIC tools, ROM identification, Fidonet and a text adventure.",
+      "version": "1.0.0",
+      "file": "retro.html",
+      "manifest": "retro.manifest.json",
+      "service_worker": "retro-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 54442,
+      "sha256": "c476f00ca0c0ab09f5927b5dad14b2dfa6515e21210a759693f072d29663f580"
+    },
+    {
+      "id": "playbox",
+      "name": "Playbox",
+      "icon": "🎮",
+      "category": "Games & play",
+      "description": "Nineteen game genres in one page: puzzle, arcade, platform, board and cards, shmup, racing, strategy, adventure, roguelike, kids and a level editor.",
+      "version": "1.0.0",
+      "file": "playbox.html",
+      "manifest": "playbox.manifest.json",
+      "service_worker": "playbox-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 68632,
+      "sha256": "0a253ba6232e6690be76a82fe34cbb812304303e6e784ab65a3feee604b96c55"
+    },
+    {
+      "id": "documents",
+      "name": "Documents",
+      "icon": "📄",
+      "category": "Documents, publishing & reading",
+      "description": "Convert, read EPUB/CBZ, inspect and merge PDF, BibTeX, library, writing and checking tools.",
+      "version": "1.0.0",
+      "file": "documents.html",
+      "manifest": "documents.manifest.json",
+      "service_worker": "documents-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 52649,
+      "sha256": "d3564c519b2ab71db37b5d825de57729fdaae803090915440f4c6418d6cda92a"
+    },
+    {
+      "id": "organiser",
+      "name": "Organiser",
+      "icon": "🗂️",
+      "category": "Personal productivity, finance & home",
+      "description": "Contacts, tasks, diary, double-entry finance, home inventory, genealogy, projects, time and health log.",
+      "version": "1.0.0",
+      "file": "organiser.html",
+      "manifest": "organiser.manifest.json",
+      "service_worker": "organiser-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 46853,
+      "sha256": "629101c0c3d39a5a6abd6a1a2cc18d0a9d3f03c3650086c45e6a3b4696098d42"
+    },
+    {
+      "id": "learn",
+      "name": "Learn",
+      "icon": "🎓",
+      "category": "Education, reference & learning",
+      "description": "Flashcards, typing, dictionary, maths, geography, languages, code exercises and an exam maker.",
+      "version": "1.0.0",
+      "file": "learn.html",
+      "manifest": "learn.manifest.json",
+      "service_worker": "learn-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 52976,
+      "sha256": "15a840e860b6ce62584e7ccf1022a92965b48a8272a9c7638e489ba595610da8"
+    },
+    {
+      "id": "audio",
+      "name": "Audio",
+      "icon": "🎧",
+      "category": "Audio & music",
+      "description": "Record, edit, synth, drums, MIDI, ABC notation, ID3 tags, podcasts, DJ decks and a tuner.",
+      "version": "1.0.0",
+      "file": "audio.html",
+      "manifest": "audio.manifest.json",
+      "service_worker": "audio-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 60122,
+      "sha256": "e945b0f5125158b95ad8c09a30a74afcb8744312187eadc6d34331a45da132c9"
+    },
+    {
+      "id": "video",
+      "name": "Video",
+      "icon": "🎬",
+      "category": "Video, photography & images",
+      "description": "Player with trim and bookmarks, subtitles, EXIF, batch image tools, media info and capture.",
+      "version": "1.0.0",
+      "file": "video.html",
+      "manifest": "video.manifest.json",
+      "service_worker": "video-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 32666,
+      "sha256": "46612bb7b7aee64319bbc5a1e2af2d20725230ccd82ae99b9a566b03d9582607"
+    },
+    {
+      "id": "graphics",
+      "name": "Graphics",
+      "icon": "🖌️",
+      "category": "Graphics, CAD, 3D & design",
+      "description": "Vector and raster drawing, OBJ/STL 3D viewer, CAD sketch with DXF export, colour and patterns.",
+      "version": "1.0.0",
+      "file": "graphics.html",
+      "manifest": "graphics.manifest.json",
+      "service_worker": "graphics-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 39537,
+      "sha256": "9436d78f837bbba52bb3a4b1d29c7bfbca31a9a774294177d37d57863b08c2a7"
+    },
+    {
+      "id": "electronics",
+      "name": "Electronics",
+      "icon": "🔌",
+      "category": "Electronics, embedded & radio",
+      "description": "Circuit calculators, logic simulator, Gerber viewer, ham radio, SDR waterfall and embedded tools.",
+      "version": "1.0.0",
+      "file": "electronics.html",
+      "manifest": "electronics.manifest.json",
+      "service_worker": "electronics-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 51504,
+      "sha256": "2edcf4027f4186c845aaeda07677890f7992b10d1ba0414d84919135af68c1a0"
+    },
+    {
+      "id": "science",
+      "name": "Science",
+      "icon": "🔬",
+      "category": "Science, mathematics & engineering",
+      "description": "Graphing, matrices, statistics, units, periodic table, chemistry, bio, astronomy and physics.",
+      "version": "1.0.0",
+      "file": "science.html",
+      "manifest": "science.manifest.json",
+      "service_worker": "science-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 51737,
+      "sha256": "d1ce376c0f73a495b0c0a0fb0e86ce4af19bec8e6e8974c388acf168bd4ed19d"
+    },
+    {
+      "id": "maps",
+      "name": "Maps",
+      "icon": "🗺️",
+      "category": "Maps, weather, time & environment",
+      "description": "Offline GPX/KML/GeoJSON maps, coordinates and OS grid, world clock, weather data, sun and tides.",
+      "version": "1.0.0",
+      "file": "maps.html",
+      "manifest": "maps.manifest.json",
+      "service_worker": "maps-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 40545,
+      "sha256": "34e762122224b6e24fe52f7756f9aa63c0f8383bb8b36ebfda54a582bc7f911b"
+    },
+    {
+      "id": "comms",
+      "name": "Comms",
+      "icon": "✉️",
+      "category": "Mail, messaging & communications",
+      "description": "mbox/EML reader and composer, chat logs, feeds, contacts, spam rules and list archives.",
+      "version": "1.0.0",
+      "file": "comms.html",
+      "manifest": "comms.manifest.json",
+      "service_worker": "comms-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 41706,
+      "sha256": "de97f035949d6334a7bba87bf4141ae7876b005a2a245e15c14c8254ac25c223"
+    },
+    {
+      "id": "web",
+      "name": "Web",
+      "icon": "🌐",
+      "category": "Web, internet services & downloads",
+      "description": "Downloads, torrent and magnet tools, URL and HTTP tools, bookmarks, page saver and feeds.",
+      "version": "1.0.0",
+      "file": "web.html",
+      "manifest": "web.manifest.json",
+      "service_worker": "web-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 46758,
+      "sha256": "526056c075d7ba42e2f2ea6e194cfec021435bceeab2f7781412a9d54346cf29"
+    },
+    {
+      "id": "text-tools",
+      "name": "TextTools",
+      "icon": "🔤",
+      "category": "Text, markup & structured-data tools",
+      "description": "Editor, regex, diff and merge, JSON/YAML/TOML/XML/CSV, markup, encoding and spell-check.",
+      "version": "1.0.0",
+      "file": "text-tools.html",
+      "manifest": "text-tools.manifest.json",
+      "service_worker": "text-tools-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 57376,
+      "sha256": "66c1f856bccb0a9418a9ad233b40350fc67b0e58cd2fa652d1a21ba1b0089186"
+    },
+    {
+      "id": "files",
+      "name": "Files",
+      "icon": "🗄️",
+      "category": "Files, archives & storage",
+      "description": "ZIP/TAR/gzip archives, file manager, checksums, hex editor, ISO and partition tables.",
+      "version": "1.0.0",
+      "file": "files.html",
+      "manifest": "files.manifest.json",
+      "service_worker": "files-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 39769,
+      "sha256": "8743b59fd9045b46b033eed25d6de97f3085dd9f5fab1c51123e7931194f3b68"
+    },
+    {
+      "id": "backup",
+      "name": "Backup",
+      "icon": "💾",
+      "category": "Backup, sync & recovery",
+      "description": "Snapshot manifests and diffs, backup plan scripts, file carver, sync conflicts and restore checks.",
+      "version": "1.0.0",
+      "file": "backup.html",
+      "manifest": "backup.manifest.json",
+      "service_worker": "backup-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 31949,
+      "sha256": "189f795b7f6b63079470f2217c93af9ed54a1fdac24400fc919e7ad78ea0c97a"
+    },
+    {
+      "id": "print",
+      "name": "Print",
+      "icon": "🖨️",
+      "category": "Printing, scanning & fonts",
+      "description": "Booklet imposition, labels and cards, font viewer, scan-to-PDF and printer test page.",
+      "version": "1.0.0",
+      "file": "print.html",
+      "manifest": "print.manifest.json",
+      "service_worker": "print-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 37015,
+      "sha256": "430c2e03d087f2feccb014cb3ddf200f1c8193a39770c4ab6d1bf76ce3879028"
+    },
+    {
+      "id": "desktop",
+      "name": "Desktop",
+      "icon": "🖥️",
+      "category": "Desktop, window management & accessibility",
+      "description": "Window playground and tiling, launcher builder, accessibility tools, screenshot annotator and themes.",
+      "version": "1.0.0",
+      "file": "desktop.html",
+      "manifest": "desktop.manifest.json",
+      "service_worker": "desktop-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 41316,
+      "sha256": "4689b3f1cfc6be4be8f40cfba2a970bddef6d302cfe1d3316b72f8960f7d1ffa"
+    },
+    {
+      "id": "shell",
+      "name": "Shell",
+      "icon": "🐚",
+      "category": "Shells, terminals & command-line utilities",
+      "description": "A real mini-shell over an in-memory filesystem, cheat-sheets, cron builder and script linter.",
+      "version": "1.0.0",
+      "file": "shell.html",
+      "manifest": "shell.manifest.json",
+      "service_worker": "shell-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 50940,
+      "sha256": "6a610992600b575006b0b5b897bbd55ef662a1fd45e071ff9d85ccb201db564f"
+    },
+    {
+      "id": "sysadmin",
+      "name": "SysAdmin",
+      "icon": "🛠️",
+      "category": "Operating system & system administration",
+      "description": "Permissions, systemd and GRUB builders, log and package analysis, config validators, disks and RAID.",
+      "version": "1.0.0",
+      "file": "sysadmin.html",
+      "manifest": "sysadmin.manifest.json",
+      "service_worker": "sysadmin-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 43966,
+      "sha256": "ffaf3459d1801a05126306be744b2f7c400e79775d220f62ced193e0bfc5ee8a"
+    },
+    {
+      "id": "monitor",
+      "name": "Monitor",
+      "icon": "📈",
+      "category": "Monitoring, diagnostics & performance",
+      "description": "Metrics charts, process analysis, benchmarks, SLA and alert rules, hardware and SMART reports.",
+      "version": "1.0.0",
+      "file": "monitor.html",
+      "manifest": "monitor.manifest.json",
+      "service_worker": "monitor-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 37720,
+      "sha256": "f9b92da6a49021f2a040e28280e0a8a473885a1da34e193e60d31d71ecde78d4"
+    },
+    {
+      "id": "security",
+      "name": "Security",
+      "icon": "🔐",
+      "category": "Security, privacy & forensics",
+      "description": "Encrypted vault, hashes, file encryption, TOTP, certificates, metadata stripping and forensics.",
+      "version": "1.0.0",
+      "file": "security.html",
+      "manifest": "security.manifest.json",
+      "service_worker": "security-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 57803,
+      "sha256": "ab15ac9148f0c54f8625928c752cb9019502108aeb3a44ae73c75da440de3e1f"
+    },
+    {
+      "id": "network",
+      "name": "Network",
+      "icon": "🕸️",
+      "category": "Networking & network services",
+      "description": "Subnets, DNS, pcap analysis, ports and MAC, Wake-on-LAN, diagrams and config generators.",
+      "version": "1.0.0",
+      "file": "network.html",
+      "manifest": "network.manifest.json",
+      "service_worker": "network-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 55771,
+      "sha256": "10185fac446f42b8e43c307fd48a2c7eb2b875f7b01cf09d96bf27a66655202d"
+    },
+    {
+      "id": "database",
+      "name": "Database",
+      "icon": "🗃️",
+      "category": "Databases & data infrastructure",
+      "description": "A working SQL playground, CSV/JSON import, schema designer with DDL and ER diagram, dump analysis.",
+      "version": "1.0.0",
+      "file": "database.html",
+      "manifest": "database.manifest.json",
+      "service_worker": "database-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 53366,
+      "sha256": "6088904689fc6fff736c8f76733dd20bb7f7be0ef205b78859a9f8959cfad817"
+    },
+    {
+      "id": "virtualisation",
+      "name": "Virtualisation",
+      "icon": "📦",
+      "category": "Virtualisation, containers & cloud",
+      "description": "Dockerfile and Compose builders, QEMU command generator, cloud costs, image layers and Kubernetes.",
+      "version": "1.0.0",
+      "file": "virtualisation.html",
+      "manifest": "virtualisation.manifest.json",
+      "service_worker": "virtualisation-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 40059,
+      "sha256": "9d27dce1fb4c3eddbd59edbf74e2f6707963cc86cb133ccc59f6768b2710d678"
+    },
+    {
+      "id": "misc",
+      "name": "Misc",
+      "icon": "🎲",
+      "category": "Miscellaneous utilities & novelty",
+      "description": "Banner and ASCII art, cowsay and fortunes, animations, toys, beeper, egg timer and member picker.",
+      "version": "1.0.0",
+      "file": "misc.html",
+      "manifest": "misc.manifest.json",
+      "service_worker": "misc-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 35345,
+      "sha256": "ed3427c54778d02808be56683a44d62347ceae6c8168a76db34fb6cb49de03c0"
     }
   ]
 };
 var catalog=FALLBACK.apps;
-function file83(a){var stem=a.file.replace(/\.html?$/i,'').replace(/-/g,'').toUpperCase().slice(0,8);return stem+'.HTM';}
 function installed(){try{return JSON.parse(localStorage.getItem('lenaos-installed')||'[]');}catch(e){return[];}}
 function saveInstalled(x){localStorage.setItem('lenaos-installed',JSON.stringify(x));}
 function draw(){
@@ -201,7 +642,7 @@ function draw(){
   d.innerHTML='<div class="icon">'+a.icon+'</div><h3>'+a.name+'</h3><p>'+a.description+'</p><p class="perms">'+a.category+' - v'+a.version+' - '+a.size_bytes+' bytes<br>Permissions: '+a.permissions.join(', ')+'<br>Offline: yes</p>';
   var b=document.createElement('button');b.textContent=isIn?'Installed':'Install';b.disabled=isIn;
   b.onclick=function(){install(a);};d.appendChild(b);
-  var o=document.createElement('button');o.textContent='Open';o.onclick=function(){location.href='/APPS/ADDED/'+file83(a);};d.appendChild(o);
+  var o=document.createElement('button');o.textContent='Open';o.onclick=function(){location.href=a.file;};d.appendChild(o);
   g.appendChild(d);});
  var ul=document.getElementById('installed');ul.innerHTML=inst.length?'':'<li>None yet</li>';
  inst.forEach(function(i){var li=document.createElement('li');li.textContent=i.name+' v'+i.version+' - '+i.file+' - sha256 '+i.sha256.slice(0,12)+'... ';
@@ -212,8 +653,8 @@ function install(a){
  // Fetch the single file, verify its pinned hash when WebCrypto is
  // available, then record it in the installed registry. On LenaOS
  // the same install is done by the kernel: store install <id>
- // copies STORE/<file> to APPS/INSTALLED/ after hash verification.
- fetch(file83(a)).then(function(r){return r.text();}).then(function(text){
+ // copies STORE/<file> to APPS/ADDED/ after hash verification.
+ fetch(a.file).then(function(r){return r.text();}).then(function(text){
   function done(){var inst=installed();inst.push({id:a.id,name:a.name,version:a.version,file:a.file,sha256:a.sha256});saveInstalled(inst);draw();}
   if(window.crypto&&crypto.subtle){crypto.subtle.digest('SHA-256',new TextEncoder().encode(text)).then(function(h){
    var hex=Array.from(new Uint8Array(h)).map(function(x){return ('0'+x.toString(16)).slice(-2);}).join('');

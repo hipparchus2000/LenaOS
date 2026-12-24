@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Video</title><link rel="manifest" href="video.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:90px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all;max-height:420px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+.drop{border:2px dashed #33404e;border-radius:12px;padding:22px;text-align:center;color:#8fa3b3}
+.drop.over{border-color:#2e7d5b;color:#fff}canvas{background:#000;border:1px solid #33404e;max-width:100%}
+video{max-width:100%;background:#000;border:1px solid #33404e}.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}
+img.thumb{max-width:180px;max-height:140px;border:1px solid #33404e;margin:4px}
+</style></head><body><main>
+<h1>Video</h1>
+<p class="sub">Video player with trim points and bookmarks, frame grabs, subtitle editing, EXIF, batch image resize/convert, slideshow, camera/screen capture and media-file inspection. Everything runs locally in this page; nothing is uploaded. Codecs are whatever your browser can decode — that is the honest limit.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-player"><h2>Player, trim &amp; bookmarks</h2>
+<p>Open a video (or audio) file your browser can play — typically MP4/H.264, WebM, Ogg. Set trim in/out points and loop just that range, add named bookmarks (saved in this browser), step frame by frame, change speed, grab the current frame as PNG, or record the trimmed range to a WebM clip where the browser supports it.</p>
+<input type="file" id="vidfile" accept="video/*,audio/*"><br>
+<video id="vid" controls width="880"></video>
+<div>
+<button class="plain" id="vplay">Play/Pause</button>
+<button class="plain" id="vback">−10s</button><button class="plain" id="vfwd">+10s</button>
+<button class="plain" id="vframeb">◀ frame</button><button class="plain" id="vframef">frame ▶</button>
+<label>Speed <select id="vspeed"><option>0.25</option><option>0.5</option><option selected>1</option><option>1.5</option><option>2</option><option>4</option></select></label>
+<label><input type="checkbox" id="vloop"> Loop trim range</label>
+</div>
+<div>
+<label>Trim in (s) <input id="vin" size="8" value="0"></label><button class="plain" id="vsetin">Set to now</button>
+<label>Trim out (s) <input id="vout" size="8" value=""></label><button class="plain" id="vsetout">Set to now</button>
+<button class="plain" id="vgoin">Go to in</button>
+<button class="act" id="vgrab">Grab frame PNG</button>
+<button class="act" id="vrecord">Record trim range → WebM</button>
+</div>
+<pre id="vinfo">No file loaded.</pre>
+<h3>Bookmarks</h3>
+<label>Name <input id="bmname" size="24" placeholder="e.g. best bit"></label>
+<button class="act" id="bmadd">Add bookmark at current time</button>
+<button class="plain" id="bmexport">Export bookmarks JSON</button>
+<div id="bmlist"></div>
+<h3>Playlist / slideshow of clips</h3>
+<p class="small">Pick several files; they play in turn. This is also the slideshow engine for stills in the Images tab.</p>
+<input type="file" id="plfiles" multiple accept="video/*,audio/*">
+<button class="plain" id="plnext">Next in playlist</button><pre id="plout"></pre>
+</section>
+
+<section id="tab-subs"><h2>Subtitles — SRT / WebVTT</h2>
+<p>Parse, inspect, shift in time, stretch (fix PAL/NTSC drift), renumber, strip formatting, and convert SRT ⇄ WebVTT. Load a file or paste text.</p>
+<input type="file" id="subfile" accept=".srt,.vtt,.txt">
+<textarea id="subin" placeholder="1&#10;00:00:01,000 --&gt; 00:00:03,500&#10;Hello world"></textarea><br>
+<label>Shift by ms <input id="subshift" size="8" value="0"></label>
+<label>Scale times × <input id="subscale" size="8" value="1"></label>
+<label><input type="checkbox" id="substrip"> Strip &lt;i&gt;/&lt;b&gt; tags</label>
+<button class="act" id="subgo">Apply &amp; show</button>
+<button class="plain" id="substats">Statistics</button>
+<button class="plain" id="subdlsrt">Download .srt</button>
+<button class="plain" id="subdlvtt">Download .vtt</button>
+<button class="plain" id="subattach">Attach as track to player</button>
+<pre id="subout"></pre>
+</section>
+
+<section id="tab-images"><h2>Images — EXIF, batch resize/convert, slideshow</h2>
+<h3>EXIF / image header inspection</h3>
+<p>Reads JPEG EXIF (camera, exposure, GPS, date), PNG chunks and GIF header directly from the bytes — no upload.</p>
+<input type="file" id="exiffile" accept="image/*"><pre id="exifout">No image loaded.</pre>
+<h3>Batch resize / convert</h3>
+<label>Max width <input id="bw" size="6" value="1024"></label>
+<label>Max height <input id="bh" size="6" value="1024"></label>
+<label>Format <select id="bfmt"><option value="image/png">PNG</option><option value="image/jpeg">JPEG</option><option value="image/webp">WebP</option></select></label>
+<label>Quality <input id="bq" size="4" value="0.85"></label>
+<label><input type="checkbox" id="bgrey"> Greyscale</label>
+<label><input type="checkbox" id="binvert"> Invert</label><br>
+<input type="file" id="bfiles" multiple accept="image/*">
+<button class="act" id="bgo">Convert all &amp; download each</button>
+<div id="bout"></div>
+<h3>Slideshow</h3>
+<input type="file" id="slfiles" multiple accept="image/*">
+<label>Seconds each <input id="slsecs" size="4" value="3"></label>
+<button class="act" id="slgo">Start slideshow</button>
+<button class="plain" id="slstop">Stop</button>
+<button class="plain" id="slfull">Fullscreen image</button><br>
+<img id="slimg" class="thumb" style="max-width:100%;max-height:520px" alt="slideshow">
+<pre id="slout"></pre>
+<h3>Image analysis (lite)</h3>
+<p class="small">Histogram, mean colour, dominant colours and edge count from the last EXIF/batch image — the honest browser-sized slice of ImageJ-style analysis.</p>
+<button class="plain" id="anago">Analyse loaded image</button>
+<canvas id="anacv" width="512" height="160"></canvas><pre id="anaout"></pre>
+</section>
+
+<section id="tab-info"><h2>Media info — container parsing</h2>
+<p>Parses MP4/MOV box structure (ftyp, moov, mvhd duration, track headers, codec boxes), WebM/Matroska EBML ids, WAV and MP3 headers, and image dimensions, straight from bytes.</p>
+<input type="file" id="infofile"><pre id="infoout">No file loaded.</pre>
+</section>
+
+<section id="tab-capture"><h2>Camera, screen &amp; surveillance-lite</h2>
+<p>Webcam preview with snapshot and motion detection (frame differencing — a zoneminder in miniature, in-page only), and screen recording where the browser allows it. Permission is asked by the browser; nothing leaves the page unless you download it.</p>
+<button class="act" id="camgo">Start camera</button>
+<button class="plain" id="camstop">Stop</button>
+<button class="plain" id="camsnap">Snapshot PNG</button>
+<label><input type="checkbox" id="cammotion"> Motion detection</label><br>
+<video id="camvid" autoplay muted playsinline width="640"></video>
+<canvas id="camcv" width="320" height="240" style="display:none"></canvas>
+<pre id="camout"></pre>
+<h3>Screen recording</h3>
+<button class="act" id="scrgo">Record screen → WebM</button>
+<button class="plain" id="scrstop">Stop &amp; download</button>
+<pre id="scrout"></pre>
+<p class="small">Broadcast/TV tuners and streaming servers cannot be done from a page: there is no tuner hardware access and no listening socket. See Coverage.</p>
+</section>
+
+<section id="tab-about"><h2>Coverage — what Video does and does not do</h2>
+<p>Debian area: Video, photography &amp; images — 23 families, 9 functions (source sweep was rate-limited; Video section entirely missing, so this is a floor).</p>
+<table>
+<tr><th>Debian function</th><th>In Video</th></tr>
+<tr><td>Media streaming tool/server (5)</td><td>Not possible: a page cannot listen on a socket or serve RTSP/DLNA. It can play files and record clips to hand to a real server (gerbera, rtsp-server).</td></tr>
+<tr><td>Video capture/webcam tool (4)</td><td>Yes: getUserMedia preview, snapshots, motion detection. No device-specific controls (cheese/kamoso effects, gatos tuner cards).</td></tr>
+<tr><td>Broadcast receiver/TV tuner tool (3)</td><td>No: browsers expose no DVB/tuner hardware. Nothing here receives broadcast TV or teletext.</td></tr>
+<tr><td>Media/video player (3)</td><td>Yes: browser-codec playback (MP4/WebM/Ogg typically), trim loop, bookmarks, speed, frame step, playlist, frame grab, clip recording. No DVD/Blu-ray, no exotic codecs (clapper/parole use GStreamer).</td></tr>
+<tr><td>Image analysis tool (2)</td><td>Lite: histogram, mean/dominant colour, edge count, EXIF. Not ImageJ — no measurement calibration, plugins or stacks; no graph digitising (engauge).</td></tr>
+<tr><td>Screen recording/screenshot tool (2)</td><td>Yes where permitted: getDisplayMedia recording to WebM, frame/snapshot PNG. The browser always asks; no silent capture, no annotation suite.</td></tr>
+<tr><td>Subtitle editor (2)</td><td>Yes for SRT/WebVTT: parse, shift, scale, strip tags, convert, stats, attach to player. No ASS styling, OCR or waveform timing (gaupol/subtitlecomposer go further).</td></tr>
+<tr><td>Graphics/video processing tool (1)</td><td>Partial: batch resize/convert/greyscale/invert via canvas, trim-range recording. No transcoding pipeline, filters graph or batch video effects.</td></tr>
+<tr><td>Video surveillance system (1)</td><td>Miniature only: one camera, in-page motion detection and snapshots. No multi-camera recording, zones, alerts or retention (zoneminder).</td></tr>
+</table>
+<p class="small">Also here because they belong with the above: EXIF/GPS reading, MP4/WebM/WAV/MP3 container inspection, image slideshow.</p>
+</section>
+</main>
+<script>
+'use strict';
+function $(id){return document.getElementById(id);}
+function download(name,data,type){var blob=(data instanceof Blob)?data:new Blob([data],{type:type||'application/octet-stream'});var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+function fmtTime(s){if(!isFinite(s))return '?';s=Math.max(0,s);var h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h?h+':':'')+String(m).padStart(2,'0')+':'+x.toFixed(2).padStart(5,'0');}
+/* ---- subtitles ---- */
+function parseSubTime(t){var m=/(\d+):(\d\d):(\d\d)[,.](\d{1,3})/.exec(t);if(!m)return null;return (+m[1])*3600000+(+m[2])*60000+(+m[3])*1000+ +String(m[4]).padEnd(3,'0');}
+function fmtSubTime(ms,vtt){ms=Math.max(0,Math.round(ms));var h=Math.floor(ms/3600000),m=Math.floor(ms%3600000/60000),s=Math.floor(ms%60000/1000),x=ms%1000;return String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')+':'+String(s).padStart(2,'0')+(vtt?'.':',')+String(x).padStart(3,'0');}
+function parseSubs(text){
+ var cues=[],blocks=String(text).replace(/\r\n?/g,'\n').split(/\n\n+/);
+ blocks.forEach(function(b){var lines=b.split('\n').filter(function(l){return l.trim()!=='';});
+  var ti=lines.findIndex(function(l){return l.indexOf('-->')>=0;});
+  if(ti<0)return;var parts=lines[ti].split('-->');
+  var start=parseSubTime(parts[0]),end=parseSubTime(parts[1]||'');
+  if(start===null||end===null)return;
+  cues.push({start:start,end:end,text:lines.slice(ti+1).join('\n')});});
+ cues.sort(function(a,b){return a.start-b.start;});return cues;}
+function transformSubs(cues,shiftMs,scale,strip){
+ return cues.map(function(c){var t=c.text;
+  if(strip)t=t.replace(/<[^>]+>/g,'').replace(/\{\\[^}]*\}/g,'');
+  return {start:c.start*scale+shiftMs,end:c.end*scale+shiftMs,text:t};})
+  .filter(function(c){return c.end>0;});}
+function subsToSRT(cues){return cues.map(function(c,i){return (i+1)+'\n'+fmtSubTime(c.start)+' --> '+fmtSubTime(c.end)+'\n'+c.text;}).join('\n\n')+'\n';}
+function subsToVTT(cues){return 'WEBVTT\n\n'+cues.map(function(c){return fmtSubTime(c.start,true)+' --> '+fmtSubTime(c.end,true)+'\n'+c.text;}).join('\n\n')+'\n';}
+function subStats(cues){if(!cues.length)return 'No cues.';
+ var chars=0,words=0,fast=0,overlap=0;
+ cues.forEach(function(c,i){chars+=c.text.length;words+=c.text.split(/\s+/).filter(Boolean).length;
+  var dur=(c.end-c.start)/1000;if(dur>0&&c.text.length/dur>25)fast++;
+  if(i&&c.start<cues[i-1].end)overlap++;});
+ return cues.length+' cues, '+fmtSubTime(cues[0].start)+' → '+fmtSubTime(cues[cues.length-1].end)+
+  '\n'+words+' words, '+chars+' chars, mean '+(chars/cues.length).toFixed(1)+' chars/cue'+
+  '\n'+fast+' cues over 25 chars/sec (hard to read), '+overlap+' overlapping cues';}
+/* ---- EXIF ---- */
+function parseEXIF(b){
+ var out={};
+ if(b.length<4||b[0]!==0xFF||b[1]!==0xD8)return out;
+ var o=2;
+ while(o+4<b.length){if(b[o]!==0xFF)break;var marker=b[o+1],len=(b[o+2]<<8)|b[o+3];
+  if(marker===0xE1&&o+10<b.length&&String.fromCharCode(b[o+4],b[o+5],b[o+6],b[o+7])==='Exif'){
+   parseTIFF(b,o+10,out);break;}
+  if(marker===0xC0||marker===0xC2){out.Height=(b[o+5]<<8)|b[o+6];out.Width=(b[o+7]<<8)|b[o+8];}
+  o+=2+len;}
+ return out;}
+function parseTIFF(b,base,out){
+ var le=b[base]===0x49; /* II little, MM big */
+ function u16(x){return le?(b[x]|(b[x+1]<<8)):((b[x]<<8)|b[x+1]);}
+ function u32(x){return le?((b[x]|(b[x+1]<<8)|(b[x+2]<<16)|(b[x+3]<<24))>>>0):(((b[x]<<24)|(b[x+1]<<16)|(b[x+2]<<8)|b[x+3])>>>0);}
+ var names={0x010F:'Make',0x0110:'Model',0x0112:'Orientation',0x0132:'DateTime',0x013B:'Artist',
+  0x829A:'ExposureTime',0x829D:'FNumber',0x8827:'ISO',0x9003:'DateTimeOriginal',0x920A:'FocalLength',
+  0xA002:'PixelXDimension',0xA003:'PixelYDimension',0x0100:'ImageWidth',0x0101:'ImageLength'};
+ function readIFD(off,gps){
+  if(off<=0||base+off+2>b.length)return;var n=u16(base+off);
+  for(var i=0;i<n;i++){var e=base+off+2+i*12;if(e+12>b.length)break;
+   var tag=u16(e),type=u16(e+2),count=u32(e+4);
+   var sizes={1:1,2:1,3:2,4:4,5:8,7:1,9:4,10:8};var total=(sizes[type]||1)*count;
+   var vo=total<=4?e+8:base+u32(e+8);if(vo>b.length)continue;
+   var val=null;
+   if(type===2){val='';for(var j=0;j<count&&vo+j<b.length;j++){if(!b[vo+j])break;val+=String.fromCharCode(b[vo+j]);}}
+   else if(type===3)val=u16(vo);else if(type===4||type===9)val=u32(vo);
+   else if(type===5||type===10){var num=u32(vo),den=u32(vo+4);val=den?(num/den):0;
+     if(count===3){var v2=u32(vo+8)/(u32(vo+12)||1),v3=u32(vo+16)/(u32(vo+20)||1);
+       val=num/(den||1)+v2/60+v3/3600;}}
+   else if(type===1||type===7)val=b[vo];
+   if(tag===0x8769){readIFD(u32(e+8),false);continue;}
+   if(tag===0x8825){readIFD(u32(e+8),true);continue;}
+   var key=gps?('GPS_'+tag.toString(16)):names[tag];
+   if(gps&&tag===2)key='GPSLatitude';if(gps&&tag===4)key='GPSLongitude';
+   if(gps&&(tag===1||tag===3))key=(tag===1?'GPSLatRef':'GPSLonRef');
+   if(key&&val!==null&&val!=='')out[key]=(typeof val==='number'&&val%1)?+val.toFixed(6):val;}}
+ readIFD(u32(base+4),false);
+ if(out.GPSLatitude!==undefined&&out.GPSLatRef==='S')out.GPSLatitude=-Math.abs(out.GPSLatitude);
+ if(out.GPSLongitude!==undefined&&out.GPSLonRef==='W')out.GPSLongitude=-Math.abs(out.GPSLongitude);}
+/* ---- media containers ---- */
+function ascii(b,o,n){var s='';for(var i=0;i<n&&o+i<b.length;i++)s+=String.fromCharCode(b[o+i]);return s;}
+function parseMP4(b){
+ var lines=[];
+ function walk(start,end,depth){
+  var o=start,guard=0;
+  while(o+8<=end&&guard++<500){var size=((b[o]<<24)|(b[o+1]<<16)|(b[o+2]<<8)|b[o+3])>>>0;
+   var type=ascii(b,o+4,4);var hdr=8;
+   if(size===1){size=Number((BigInt((b[o+8]<<24|b[o+9]<<16|b[o+10]<<8|b[o+11])>>>0)<<32n)|BigInt((b[o+12]<<24|b[o+13]<<16|b[o+14]<<8|b[o+15])>>>0));hdr=16;}
+   else if(size===0)size=end-o;
+   if(size<8||o+size>end+8)break;
+   var extra='';
+   if(type==='ftyp')extra='major '+ascii(b,o+8,4)+' minor '+(((b[o+12]<<24)|(b[o+13]<<16)|(b[o+14]<<8)|b[o+15])>>>0)+' compatible '+ascii(b,o+16,Math.min(size-16,32));
+   if(type==='mvhd'||type==='tkhd'||type==='mdhd'){var ver=b[o+8];
+     if(ver===0){var ts=((b[o+20]<<24)|(b[o+21]<<16)|(b[o+22]<<8)|b[o+23])>>>0;
+       var du=((b[o+24]<<24)|(b[o+25]<<16)|(b[o+26]<<8)|b[o+27])>>>0;
+       if(ts)extra='timescale '+ts+' duration '+(du/ts).toFixed(2)+'s';}
+     if(type==='tkhd'&&size>=8){var w=((b[o+size-8]<<24)|(b[o+size-7]<<16)|(b[o+size-6]<<8)|b[o+size-5])>>>0;
+       var h=((b[o+size-4]<<24)|(b[o+size-3]<<16)|(b[o+size-2]<<8)|b[o+size-1])>>>0;
+       if(w||h)extra+=' '+(w/65536)+'×'+(h/65536);}}
+   if(type==='hdlr')extra='handler '+ascii(b,o+16,4);
+   lines.push('  '.repeat(depth)+type+' @'+o+' '+size+' bytes '+extra);
+   if(['moov','trak','mdia','minf','stbl','edts','dinf','udta','meta'].indexOf(type)>=0)
+     walk(o+hdr+(type==='meta'?4:0),Math.min(o+size,end),depth+1);
+   if(type==='stsd'&&o+16<end)lines.push('  '.repeat(depth+1)+'codec entry: '+ascii(b,o+20,4));
+   o+=size;}}
+ walk(0,b.length,0);return lines;}
+function mediaInfo(name,b){
+ var out=[name+' — '+b.length+' bytes'];
+ if(ascii(b,4,4)==='ftyp'||ascii(b,4,4)==='moov'||ascii(b,4,4)==='mdat'||ascii(b,4,4)==='free'){
+  out.push('MP4/MOV (ISO-BMFF)');out=out.concat(parseMP4(b));}
+ else if(b[0]===0x1A&&b[1]===0x45&&b[2]===0xDF&&b[3]===0xA3){
+  out.push('WebM/Matroska (EBML)');
+  var s=ascii(b,0,Math.min(b.length,4096));
+  ['webm','matroska'].forEach(function(x){if(s.indexOf(x)>=0)out.push('DocType contains: '+x);});
+  ['V_VP8','V_VP9','V_AV1','A_OPUS','A_VORBIS'].forEach(function(x){if(s.indexOf(x)>=0)out.push('codec id seen: '+x);});}
+ else if(ascii(b,0,4)==='RIFF'&&ascii(b,8,4)==='WAVE'){
+  var ch=b[22]|(b[23]<<8),rate=(b[24]|(b[25]<<8)|(b[26]<<16)|(b[27]<<24))>>>0,bits=b[34]|(b[35]<<8);
+  out.push('WAV: '+ch+' channels, '+rate+' Hz, '+bits+' bits, approx '+((b.length-44)/(rate*ch*(bits/8)||1)).toFixed(2)+'s');}
+ else if(ascii(b,0,3)==='ID3'||(b[0]===0xFF&&(b[1]&0xE0)===0xE0))out.push('MP3 audio'+(ascii(b,0,3)==='ID3'?' with ID3 tag v2.'+b[3]+'.'+b[4]:' (frame sync, no ID3)'));
+ else if(b[0]===0xFF&&b[1]===0xD8){out.push('JPEG image');var ex=parseEXIF(b);
+  Object.keys(ex).forEach(function(k){out.push(k+': '+ex[k]);});}
+ else if(ascii(b,1,3)==='PNG'){out.push('PNG image');
+  if(b.length>24)out.push('dimensions '+(((b[16]<<24)|(b[17]<<16)|(b[18]<<8)|b[19])>>>0)+'×'+(((b[20]<<24)|(b[21]<<16)|(b[22]<<8)|b[23])>>>0)+' bitdepth '+b[24]+' colourtype '+b[25]);
+  var o=8;while(o+8<b.length){var len=((b[o]<<24)|(b[o+1]<<16)|(b[o+2]<<8)|b[o+3])>>>0;
+   out.push('chunk '+ascii(b,o+4,4)+' '+len+' bytes');if(ascii(b,o+4,4)==='IEND')break;o+=12+len;if(o>b.length)break;}}
+ else if(ascii(b,0,3)==='GIF')out.push('GIF image '+(b[6]|(b[7]<<8))+'×'+(b[8]|(b[9]<<8))+' '+ascii(b,0,6));
+ else out.push('Unrecognised container. First bytes: '+Array.from(b.slice(0,16)).map(function(x){return x.toString(16).padStart(2,'0');}).join(' '));
+ return out.join('\n');}
+function fitSize(w,h,maxW,maxH){var s=Math.min(1,maxW/w,maxH/h);return {w:Math.max(1,Math.round(w*s)),h:Math.max(1,Math.round(h*s))};}
+function histogram(data){ /* RGBA */
+ var r=new Array(256).fill(0),g=new Array(256).fill(0),bl=new Array(256).fill(0),n=0,sr=0,sg=0,sb=0;
+ for(var i=0;i+3<data.length;i+=4){r[data[i]]++;g[data[i+1]]++;bl[data[i+2]]++;sr+=data[i];sg+=data[i+1];sb+=data[i+2];n++;}
+ return {r:r,g:g,b:bl,n:n,mean:n?[sr/n,sg/n,sb/n]:[0,0,0]};}
+function motionScore(prev,cur){if(!prev||prev.length!==cur.length)return 0;
+ var s=0,n=0;for(var i=0;i<cur.length;i+=4){s+=Math.abs(cur[i]-prev[i])+Math.abs(cur[i+1]-prev[i+1])+Math.abs(cur[i+2]-prev[i+2]);n++;}
+ return n?s/(n*3):0;}
+if(typeof document!=='undefined'){
+var TABS=[['player','Player'],['subs','Subtitles'],['images','Images'],['info','Media info'],['capture','Capture'],['about','Coverage']];
+var nav=$('tabs');
+TABS.forEach(function(t,i){var b=document.createElement('button');b.textContent=t[1];if(!i)b.className='on';
+ b.onclick=function(){nav.querySelectorAll('button').forEach(function(x){x.classList.remove('on');});b.classList.add('on');
+  document.querySelectorAll('section').forEach(function(s){s.classList.remove('on');});
+  $('tab-'+t[0]).classList.add('on');};nav.appendChild(b);});
+$('tab-player').classList.add('on');
+var vid=$('vid'),curName='',playlist=[],plIdx=0,lastImage=null;
+function loadVideoFile(f){curName=f.name;vid.src=URL.createObjectURL(f);
+ $('vinfo').textContent=f.name+' — '+f.size+' bytes, '+(f.type||'unknown type');
+ vid.onloadedmetadata=function(){$('vinfo').textContent+='\nduration '+fmtTime(vid.duration)+
+  (vid.videoWidth?' video '+vid.videoWidth+'×'+vid.videoHeight:' (audio only)');
+  if(!$('vout').value)$('vout').value=vid.duration.toFixed(2);renderBookmarks();};}
+$('vidfile').onchange=function(){if(this.files[0])loadVideoFile(this.files[0]);};
+$('plfiles').onchange=function(){playlist=Array.from(this.files);plIdx=0;
+ $('plout').textContent=playlist.map(function(f,i){return (i+1)+'. '+f.name;}).join('\n');
+ if(playlist.length)loadVideoFile(playlist[0]);};
+function plNext(){if(plIdx+1<playlist.length){plIdx++;loadVideoFile(playlist[plIdx]);vid.play();}}
+$('plnext').onclick=plNext;vid.onended=function(){if(playlist.length)plNext();};
+$('vplay').onclick=function(){vid.paused?vid.play():vid.pause();};
+$('vback').onclick=function(){vid.currentTime=Math.max(0,vid.currentTime-10);};
+$('vfwd').onclick=function(){vid.currentTime+=10;};
+$('vframeb').onclick=function(){vid.pause();vid.currentTime=Math.max(0,vid.currentTime-1/30);};
+$('vframef').onclick=function(){vid.pause();vid.currentTime+=1/30;};
+$('vspeed').onchange=function(){vid.playbackRate=parseFloat(this.value);};
+$('vsetin').onclick=function(){$('vin').value=vid.currentTime.toFixed(2);};
+$('vsetout').onclick=function(){$('vout').value=vid.currentTime.toFixed(2);};
+$('vgoin').onclick=function(){vid.currentTime=parseFloat($('vin').value)||0;vid.play();};
+vid.ontimeupdate=function(){var a=parseFloat($('vin').value),b=parseFloat($('vout').value);
+ if($('vloop').checked&&isFinite(b)&&vid.currentTime>=b){vid.currentTime=a||0;}};
+$('vgrab').onclick=function(){if(!vid.videoWidth){$('vinfo').textContent='No video frame to grab.';return;}
+ var c=document.createElement('canvas');c.width=vid.videoWidth;c.height=vid.videoHeight;
+ c.getContext('2d').drawImage(vid,0,0);
+ c.toBlob(function(bl){download((curName||'frame')+'-'+vid.currentTime.toFixed(2)+'s.png',bl);},'image/png');};
+$('vrecord').onclick=function(){
+ if(!vid.captureStream||typeof MediaRecorder==='undefined'){$('vinfo').textContent='captureStream/MediaRecorder not supported in this browser.';return;}
+ var a=parseFloat($('vin').value)||0,b=parseFloat($('vout').value)||vid.duration;
+ vid.currentTime=a;var rec=new MediaRecorder(vid.captureStream()),chunks=[];
+ rec.ondataavailable=function(e){if(e.data.size)chunks.push(e.data);};
+ rec.onstop=function(){download('clip-'+a+'-'+b+'.webm',new Blob(chunks,{type:'video/webm'}));
+  $('vinfo').textContent='Recorded trim range '+a+'s–'+b+'s to WebM.';};
+ rec.start();vid.play();
+ var iv=setInterval(function(){if(vid.currentTime>=b||vid.ended){clearInterval(iv);vid.pause();rec.stop();}},200);};
+function bmKey(){return 'video-bookmarks:'+(curName||'none');}
+function getBM(){try{return JSON.parse(localStorage.getItem(bmKey())||'[]');}catch(e){return[];}}
+function renderBookmarks(){var list=getBM(),div=$('bmlist');div.innerHTML='';
+ list.forEach(function(bm,i){var row=document.createElement('div');
+  row.textContent=fmtTime(bm.t)+' — '+bm.name+' ';
+  var go=document.createElement('button');go.className='plain';go.textContent='Go';
+  go.onclick=function(){vid.currentTime=bm.t;vid.play();};
+  var del=document.createElement('button');del.className='plain';del.textContent='Delete';
+  del.onclick=function(){var l=getBM();l.splice(i,1);localStorage.setItem(bmKey(),JSON.stringify(l));renderBookmarks();};
+  row.appendChild(go);row.appendChild(del);div.appendChild(row);});
+ if(!list.length)div.textContent='No bookmarks for this file yet.';}
+$('bmadd').onclick=function(){var l=getBM();
+ l.push({t:+vid.currentTime.toFixed(2),name:$('bmname').value||('mark '+(l.length+1))});
+ l.sort(function(x,y){return x.t-y.t;});localStorage.setItem(bmKey(),JSON.stringify(l));renderBookmarks();};
+$('bmexport').onclick=function(){download('bookmarks.json',JSON.stringify({file:curName,bookmarks:getBM()},null,1),'application/json');};
+renderBookmarks();
+/* subtitles */
+function curCues(){return transformSubs(parseSubs($('subin').value),
+ parseFloat($('subshift').value)||0,parseFloat($('subscale').value)||1,$('substrip').checked);}
+$('subfile').onchange=function(){var f=this.files[0];if(!f)return;
+ f.text().then(function(t){$('subin').value=t;$('subout').textContent=subStats(parseSubs(t));});};
+$('subgo').onclick=function(){$('subout').textContent=subsToSRT(curCues());};
+$('substats').onclick=function(){$('subout').textContent=subStats(curCues());};
+$('subdlsrt').onclick=function(){download('subtitles.srt',subsToSRT(curCues()),'text/plain');};
+$('subdlvtt').onclick=function(){download('subtitles.vtt',subsToVTT(curCues()),'text/vtt');};
+$('subattach').onclick=function(){var old=vid.querySelector('track');if(old)old.remove();
+ var tr=document.createElement('track');tr.kind='subtitles';tr.label='Video app';tr.default=true;
+ tr.src=URL.createObjectURL(new Blob([subsToVTT(curCues())],{type:'text/vtt'}));
+ vid.appendChild(tr);if(vid.textTracks[0])vid.textTracks[0].mode='showing';
+ $('subout').textContent='Attached to player (switch to Player tab).';};
+/* images */
+function fileBytes(f){return f.arrayBuffer().then(function(ab){return new Uint8Array(ab);});}
+$('exiffile').onchange=function(){var f=this.files[0];if(!f)return;lastImage=f;
+ fileBytes(f).then(function(b){$('exifout').textContent=mediaInfo(f.name,b);});};
+$('infofile').onchange=function(){var f=this.files[0];if(!f)return;
+ fileBytes(f).then(function(b){$('infoout').textContent=mediaInfo(f.name,b);});};
+$('bgo').onclick=function(){var files=Array.from($('bfiles').files);
+ if(!files.length){$('bout').textContent='Choose images first.';return;}
+ $('bout').innerHTML='';
+ files.forEach(function(f){var img=new Image();
+  img.onload=function(){var fit=fitSize(img.naturalWidth,img.naturalHeight,
+    parseInt($('bw').value)||1024,parseInt($('bh').value)||1024);
+   var c=document.createElement('canvas');c.width=fit.w;c.height=fit.h;
+   var ctx=c.getContext('2d');ctx.drawImage(img,0,0,fit.w,fit.h);
+   if($('bgrey').checked||$('binvert').checked){var d=ctx.getImageData(0,0,fit.w,fit.h);
+    for(var i=0;i<d.data.length;i+=4){
+     if($('bgrey').checked){var y=0.299*d.data[i]+0.587*d.data[i+1]+0.114*d.data[i+2];
+      d.data[i]=d.data[i+1]=d.data[i+2]=y;}
+     if($('binvert').checked){d.data[i]=255-d.data[i];d.data[i+1]=255-d.data[i+1];d.data[i+2]=255-d.data[i+2];}}
+    ctx.putImageData(d,0,0);}
+   var fmt=$('bfmt').value,ext=fmt.split('/')[1].replace('jpeg','jpg');
+   c.toBlob(function(bl){var name=f.name.replace(/\.[^.]+$/,'')+'-'+fit.w+'x'+fit.h+'.'+ext;
+     download(name,bl);
+     var p=document.createElement('div');p.textContent=name+' ('+bl.size+' bytes, was '+f.size+')';
+     $('bout').appendChild(p);},fmt,parseFloat($('bq').value)||0.85);
+   URL.revokeObjectURL(img.src);};
+  img.src=URL.createObjectURL(f);});};
+var slTimer=null,slIdx=0,slURLs=[];
+$('slgo').onclick=function(){var files=Array.from($('slfiles').files);
+ if(!files.length){$('slout').textContent='Choose images first.';return;}
+ slURLs.forEach(function(u){URL.revokeObjectURL(u);});
+ slURLs=files.map(function(f){return URL.createObjectURL(f);});slIdx=0;
+ function show(){$('slimg').src=slURLs[slIdx];
+  $('slout').textContent=(slIdx+1)+'/'+files.length+' '+files[slIdx].name;
+  slIdx=(slIdx+1)%files.length;}
+ show();clearInterval(slTimer);
+ slTimer=setInterval(show,(parseFloat($('slsecs').value)||3)*1000);};
+$('slstop').onclick=function(){clearInterval(slTimer);};
+$('slfull').onclick=function(){if($('slimg').requestFullscreen)$('slimg').requestFullscreen();};
+$('anago').onclick=function(){var f=lastImage||$('bfiles').files[0];
+ if(!f){$('anaout').textContent='Load an image in EXIF or batch first.';return;}
+ var img=new Image();img.onload=function(){
+  var c=document.createElement('canvas');var fit=fitSize(img.naturalWidth,img.naturalHeight,256,256);
+  c.width=fit.w;c.height=fit.h;var ctx=c.getContext('2d');ctx.drawImage(img,0,0,fit.w,fit.h);
+  var d=ctx.getImageData(0,0,fit.w,fit.h),h=histogram(d.data);
+  var cv=$('anacv'),x=cv.getContext('2d');x.fillStyle='#000';x.fillRect(0,0,512,160);
+  [['r','#f66'],['g','#6f6'],['b','#66f']].forEach(function(ch){
+   var max=Math.max.apply(null,h[ch[0]]);x.strokeStyle=ch[1];x.beginPath();
+   for(var i=0;i<256;i++){var y=160-(h[ch[0]][i]/max)*155;i?x.lineTo(i*2,y):x.moveTo(0,y);}x.stroke();});
+  var edges=0;for(var j=0;j+4<d.data.length;j+=4)
+   if(Math.abs(d.data[j]-d.data[j+4])>40)edges++;
+  $('anaout').textContent=f.name+' '+img.naturalWidth+'×'+img.naturalHeight+
+   '\nmean RGB '+h.mean.map(function(v){return v.toFixed(1);}).join(', ')+
+   '\nstrong horizontal edges: '+edges+' of '+h.n+' sampled pixels ('+(100*edges/h.n).toFixed(1)+'%)';
+  URL.revokeObjectURL(img.src);};
+ img.src=URL.createObjectURL(f);};
+/* capture */
+var camStream=null,prevFrame=null,motionTimer=null;
+$('camgo').onclick=function(){
+ if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+  $('camout').textContent='getUserMedia not available (needs secure context / permission).';return;}
+ navigator.mediaDevices.getUserMedia({video:true,audio:false}).then(function(s){
+  camStream=s;$('camvid').srcObject=s;$('camout').textContent='Camera running.';
+  clearInterval(motionTimer);prevFrame=null;
+  motionTimer=setInterval(function(){if(!$('cammotion').checked)return;
+   var cv=$('camcv'),ctx=cv.getContext('2d');
+   ctx.drawImage($('camvid'),0,0,cv.width,cv.height);
+   var cur=ctx.getImageData(0,0,cv.width,cv.height).data;
+   var score=motionScore(prevFrame,cur);
+   if(prevFrame&&score>8)$('camout').textContent='MOTION '+new Date().toLocaleTimeString()+
+     ' score '+score.toFixed(1)+' (mean channel change)';
+   prevFrame=new Uint8ClampedArray(cur);},500);
+ }).catch(function(e){$('camout').textContent='Camera refused: '+e.message;});};
+$('camstop').onclick=function(){if(camStream)camStream.getTracks().forEach(function(t){t.stop();});
+ clearInterval(motionTimer);$('camout').textContent='Camera stopped.';};
+$('camsnap').onclick=function(){var v=$('camvid');if(!v.videoWidth){$('camout').textContent='Camera not running.';return;}
+ var c=document.createElement('canvas');c.width=v.videoWidth;c.height=v.videoHeight;
+ c.getContext('2d').drawImage(v,0,0);
+ c.toBlob(function(bl){download('snapshot.png',bl);},'image/png');};
+var scrRec=null,scrChunks=[];
+$('scrgo').onclick=function(){
+ if(!navigator.mediaDevices||!navigator.mediaDevices.getDisplayMedia){
+  $('scrout').textContent='getDisplayMedia not available in this browser.';return;}
+ navigator.mediaDevices.getDisplayMedia({video:true}).then(function(s){
+  scrChunks=[];scrRec=new MediaRecorder(s);
+  scrRec.ondataavailable=function(e){if(e.data.size)scrChunks.push(e.data);};
+  scrRec.onstop=function(){download('screen.webm',new Blob(scrChunks,{type:'video/webm'}));
+   s.getTracks().forEach(function(t){t.stop();});$('scrout').textContent='Saved screen.webm';};
+  scrRec.start();$('scrout').textContent='Recording screen…';
+ }).catch(function(e){$('scrout').textContent='Screen capture refused: '+e.message;});};
+$('scrstop').onclick=function(){if(scrRec&&scrRec.state!=='inactive')scrRec.stop();};
+if('serviceWorker' in navigator){navigator.serviceWorker.register('video-sw.js').catch(function(){});}
+}
+if(typeof module!=='undefined'&&module.exports){
+ module.exports={parseSubs:parseSubs,transformSubs:transformSubs,subsToSRT:subsToSRT,
+  subsToVTT:subsToVTT,subStats:subStats,parseEXIF:parseEXIF,parseMP4:parseMP4,
+  mediaInfo:mediaInfo,fitSize:fitSize,histogram:histogram,motionScore:motionScore,fmtTime:fmtTime};}
+</script>
+</body></html>

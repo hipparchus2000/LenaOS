@@ -1,0 +1,806 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Science</title><link rel="manifest" href="science.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:90px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all;max-height:420px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+canvas{background:#0d1116;border:1px solid #33404e;max-width:100%}.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}
+.ptable{display:grid;grid-template-columns:repeat(18,1fr);gap:2px}
+.ptable button{padding:4px 0;font-size:11px;background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:4px;cursor:pointer;font-family:inherit}
+.ptable .gap{background:transparent;border:0}
+</style></head><body><main>
+<h1>Science</h1>
+<p class="sub">Graphing calculator, matrices, statistics, units and constants, the periodic table, chemistry balancing, astronomy, physics simulators, coordinate conversion and DNA/protein sequence tools. All local, all offline — and honest about what needs a cluster (see Coverage).</p>
+<nav id="tabs"></nav>
+
+<section id="tab-graph"><h2>Graphing calculator &amp; plotting</h2>
+<p>Plot up to three functions of x. Functions: sin cos tan asin acos atan sinh cosh tanh exp log ln sqrt abs floor ceil round, constants pi e. Operators + − * / ^ and parentheses. Also numeric derivative/integral and root-finding at a point.</p>
+<label>y1 = <input id="gf1" size="30" value="sin(x)"></label><br>
+<label>y2 = <input id="gf2" size="30" value="cos(2*x)/2"></label><br>
+<label>y3 = <input id="gf3" size="30" value=""></label><br>
+<label>x from <input id="gx0" size="7" value="-6.28"></label>
+<label>to <input id="gx1" size="7" value="6.28"></label>
+<label>y from <input id="gy0" size="7" value="-1.5"></label>
+<label>to <input id="gy1" size="7" value="1.5"></label>
+<button class="act" id="ggo">Plot</button>
+<button class="plain" id="gpng">Download PNG</button><br>
+<canvas id="gcv" width="880" height="480"></canvas>
+<h3>Evaluate / calculus (uses y1)</h3>
+<label>x = <input id="gxv" size="8" value="1"></label>
+<button class="plain" id="geval">f(x), f′(x)</button>
+<label>Integrate a <input id="gia" size="7" value="0"></label>
+<label>b <input id="gib" size="7" value="3.14159"></label>
+<button class="plain" id="gint">∫ f dx (Simpson)</button>
+<button class="plain" id="groot">Find root near x</button>
+<pre id="gout"></pre>
+<h3>Plot data (CSV)</h3>
+<textarea id="gdata" placeholder="x,y&#10;0,1&#10;1,2.7&#10;2,7.4"></textarea><br>
+<input type="file" id="gdatafile" accept=".csv,.txt,.tsv">
+<button class="act" id="gdatago">Scatter + linear fit</button>
+<pre id="gdataout"></pre>
+</section>
+
+<section id="tab-matrix"><h2>Matrices, linear algebra &amp; statistics</h2>
+<p>Matrices as rows separated by semicolons or newlines, entries by spaces/commas. Determinant, inverse, transpose, multiply, solve Ax=b, eigenvalues for 2×2.</p>
+<textarea id="ma" style="min-height:60px">2 1
+1 3</textarea>
+<textarea id="mb" style="min-height:60px">1 0
+0 1</textarea><br>
+<button class="act" id="mdet">det(A)</button>
+<button class="plain" id="minv">A⁻¹</button>
+<button class="plain" id="mtrans">Aᵀ</button>
+<button class="plain" id="mmul">A×B</button>
+<button class="plain" id="madd">A+B</button>
+<button class="plain" id="meig">Eigenvalues (2×2)</button>
+<label>b vector <input id="mvec" size="14" value="5, 10"></label>
+<button class="plain" id="msolve">Solve Ax=b</button>
+<pre id="mout"></pre>
+<h3>Statistics</h3>
+<textarea id="sdata" placeholder="Numbers separated by spaces, commas or newlines">4 8 15 16 23 42</textarea><br>
+<button class="act" id="sgo">Describe</button>
+<button class="plain" id="shist">Histogram</button><br>
+<canvas id="scv" width="880" height="240"></canvas>
+<pre id="sout"></pre>
+<h3>Regression (x,y pairs, one per line)</h3>
+<textarea id="rdata" style="min-height:60px">1,2.1
+2,3.9
+3,6.2
+4,7.8</textarea><br>
+<button class="act" id="rgo">Linear regression</button><pre id="rout"></pre>
+<h3>Number theory</h3>
+<label>n <input id="ntn" size="14" value="360"></label>
+<button class="plain" id="ntgo">Factorise, primes, gcd helpers</button>
+<label>m <input id="ntm" size="10" value="84"></label>
+<pre id="ntout"></pre>
+</section>
+
+<section id="tab-units"><h2>Units, constants &amp; periodic table</h2>
+<h3>Unit converter</h3>
+<label>Value <input id="uval" size="12" value="1"></label>
+<label>From <select id="ufrom"></select></label>
+<label>To <select id="uto"></select></label>
+<button class="act" id="ugo">Convert</button><pre id="uout"></pre>
+<h3>Physical constants</h3>
+<div id="constants"></div>
+<h3>Periodic table (click an element)</h3>
+<div class="ptable" id="ptable"></div>
+<pre id="pout">Click an element.</pre>
+<label>Search <input id="psearch" size="16" placeholder="iron, Fe, 26"></label>
+<button class="plain" id="psearchgo">Find</button>
+</section>
+
+<section id="tab-chem"><h2>Chemistry &amp; biology</h2>
+<h3>Equation balancer</h3>
+<label>Equation <input id="cheq" size="44" value="C3H8 + O2 -> CO2 + H2O"></label>
+<button class="act" id="chgo">Balance</button><pre id="chout"></pre>
+<h3>Molar mass / composition</h3>
+<label>Formula <input id="chformula" size="24" value="Ca(OH)2"></label>
+<button class="plain" id="chmass">Molar mass</button><pre id="chmassout"></pre>
+<h3>DNA / RNA / protein</h3>
+<textarea id="bioin" placeholder=">example&#10;ATGGCCATTGTAATGGGCCGCTGAAAGGGTGCCCGATAG">&gt;example
+ATGGCCATTGTAATGGGCCGCTGAAAGGGTGCCCGATAG</textarea><br>
+<input type="file" id="biofile" accept=".fasta,.fa,.txt">
+<button class="act" id="biogo">Analyse FASTA</button>
+<button class="plain" id="biotrans">Translate (frame +1)</button>
+<button class="plain" id="biorev">Reverse complement</button>
+<button class="plain" id="bioorf">Find ORFs</button>
+<pre id="bioout"></pre>
+</section>
+
+<section id="tab-astro"><h2>Astronomy &amp; physics</h2>
+<h3>Sun &amp; Moon</h3>
+<label>Date <input id="adate" type="date"></label>
+<label>Lat <input id="alat" size="9" value="52.41"></label>
+<label>Lon <input id="alon" size="9" value="-4.09"></label>
+<button class="act" id="ago">Sunrise/sunset, moon phase</button><pre id="aout"></pre>
+<h3>Physics simulators</h3>
+<label>Sim <select id="psim"><option value="pendulum">Pendulum</option><option value="projectile">Projectile</option><option value="orbit">Orbit (two-body)</option></select></label>
+<label>Length m / speed m/s <input id="pp1" size="7" value="1"></label>
+<label>Angle ° <input id="pp2" size="7" value="30"></label>
+<label>Gravity <input id="pp3" size="7" value="9.81"></label>
+<button class="act" id="pgo">Run</button>
+<button class="plain" id="pstop">Stop</button><br>
+<canvas id="pcv" width="880" height="420"></canvas>
+<pre id="pout"></pre>
+<h3>Equations</h3>
+<label>Mass kg <input id="eqm" size="9" value="1"></label>
+<label>Velocity m/s <input id="eqv" size="9" value="10"></label>
+<button class="plain" id="eqgo">KE, momentum, E=mc², de Broglie</button><pre id="eqout"></pre>
+</section>
+
+<section id="tab-gis"><h2>GIS &amp; coordinates</h2>
+<label>Lat <input id="glat" size="11" value="52.4149"></label>
+<label>Lon <input id="glon" size="11" value="-4.0886"></label>
+<button class="act" id="gconv">Convert</button><pre id="gconvout"></pre>
+<h3>Distance &amp; bearing</h3>
+<label>Lat2 <input id="glat2" size="11" value="51.5074"></label>
+<label>Lon2 <input id="glon2" size="11" value="-0.1278"></label>
+<button class="plain" id="gdist">Haversine distance</button><pre id="gdistout"></pre>
+<p class="small">Full GIS (QGIS/GRASS/GDAL) lives in the Maps app for GPX/KML/GeoJSON; this tab is the coordinate arithmetic.</p>
+</section>
+
+<section id="tab-about"><h2>Coverage — what Science does and does not do</h2>
+<p>Debian area: Science, mathematics &amp; engineering — 241 families, 25 functions. Most of Debian science is specialist research code; this page covers the general-purpose core honestly and names the rest.</p>
+<table>
+<tr><th>Debian function</th><th>In Science</th></tr>
+<tr><td>Plotting/visualisation (23)</td><td>Function plotting (3 curves), CSV scatter + fit, histogram. No 3D volume rendering or publication pipeline (gnuplot, paraview, veusz).</td></tr>
+<tr><td>Optimisation/constraint solver (16)</td><td>No LP/SAT/SMT solvers (glpk, highs, z3, minisat). Root-finding and regression only.</td></tr>
+<tr><td>Specialised science/maths tool (16)</td><td>Unit converter, constants, number theory. No arbitrary-precision or special-function libraries.</td></tr>
+<tr><td>Genomics/sequence analysis (14)</td><td>FASTA parse, GC content, translation, reverse complement, ORF finding. No alignment, assembly or variant calling (bwa, samtools, blast) — those are pipelines, not a page.</td></tr>
+<tr><td>Computer algebra system (13)</td><td>Numeric only: evaluate, derivative/integral numerically, matrices. No symbolic algebra (maxima, gap, pari-gp, singular).</td></tr>
+<tr><td>Medical/biosignal analysis (13)</td><td>Not covered: no DICOM, MRI or EEG analysis (dcmtk, mrtrix3, edfbrowser).</td></tr>
+<tr><td>Molecular/chemistry modelling (13)</td><td>Periodic table, molar mass, equation balancing. No 3D molecular modelling, docking or quantum chemistry (avogadro, gromacs, quantum-espresso).</td></tr>
+<tr><td>Scientific simulation (12)</td><td>Pendulum, projectile and two-body orbit toys with real integration. No CFD/FDTD/neutronics (meep, openfoam, mcstas).</td></tr>
+<tr><td>Graph algorithm tool (11)</td><td>Not covered (metis, nauty, planarity).</td></tr>
+<tr><td>Astronomy/astrophysics (10)</td><td>Sunrise/sunset/solar noon, moon phase/age, Julian date. No planetarium, FITS handling or plate solving (stellarium, kstars, astrometry.net).</td></tr>
+<tr><td>Polyhedra/lattice (10)</td><td>Not covered (polymake, qhull, fplll).</td></tr>
+<tr><td>Scientific data format/conversion (10)</td><td>CSV/FASTA in, PNG/JSON-ish out. No HDF5/netCDF/FITS (hdf5-tools, netcdf-bin).</td></tr>
+<tr><td>Statistical analysis (10)</td><td>Descriptive statistics, histogram, linear regression, correlation. No modelling/Bayesian inference (gretl, pspp, jags).</td></tr>
+<tr><td>Algebraic geometry/polynomial (9)</td><td>Not covered (macaulay2, msolve, qepcad).</td></tr>
+<tr><td>Theorem prover/proof assistant (9)</td><td>Not covered (coq, hol-light, metamath).</td></tr>
+<tr><td>Finite-element/PDE/mesh (7)</td><td>Not covered (fenics, gmsh, freefem).</td></tr>
+<tr><td>Numerical computation (7)</td><td>Graphing calculator, matrices, Simpson integration, Newton root-finding. No Octave/Scilab language.</td></tr>
+<tr><td>Scientific data analysis (7)</td><td>CSV scatter/fit and stats. No large-scale or domain pipelines.</td></tr>
+<tr><td>Geometry tool (6)</td><td>Coordinate conversion and haversine. No dynamic geometry (kig, geogebra is education area). CAD sketch is in Graphics.</td></tr>
+<tr><td>Integer factorisation/prime (6)</td><td>Trial-division factorisation, primality, gcd/lcm for modest n. No ECM sieve (gmp-ecm, primesieve).</td></tr>
+<tr><td>Scientific notebook/workflow (5)</td><td>Not covered (jupyter, snakemake).</td></tr>
+<tr><td>Computational topology (4)</td><td>Not covered.</td></tr>
+<tr><td>Machine learning (4)</td><td>Linear regression only. No ML frameworks.</td></tr>
+<tr><td>Mass spectrometry/proteomics (4)</td><td>Protein translation only. No spectra analysis.</td></tr>
+<tr><td>Hardware device control (2)</td><td>Not covered (INDI telescope control etc.).</td></tr>
+</table>
+</section>
+</main>
+<script>
+'use strict';
+function $(id){return document.getElementById(id);}
+function download(name,data,type){var blob=(data instanceof Blob)?data:new Blob([data],{type:type||'application/octet-stream'});var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+/* expression evaluator (no eval) */
+function tokeniseExpr(s){
+ var tokens=[],i=0;
+ while(i<s.length){var c=s[i];
+  if(/\s/.test(c)){i++;continue;}
+  if(/[\d.]/.test(c)){var j=i;while(j<s.length&&/[\d.]/.test(s[j]))j++;
+   if(s[j]==='e'||s[j]==='E'){var k=j+1;if(s[k]==='+'||s[k]==='-')k++;
+    if(/\d/.test(s[k]||'')){j=k;while(j<s.length&&/\d/.test(s[j]))j++;}}
+   tokens.push({t:'num',v:parseFloat(s.slice(i,j))});i=j;continue;}
+  if(/[A-Za-z_]/.test(c)){var j2=i;while(j2<s.length&&/[A-Za-z0-9_]/.test(s[j2]))j2++;
+   tokens.push({t:'name',v:s.slice(i,j2)});i=j2;continue;}
+  if('+-*/^(),'.indexOf(c)>=0){tokens.push({t:c});i++;continue;}
+  throw new Error('bad character: '+c);}
+ return tokens;}
+var FUNCS={sin:Math.sin,cos:Math.cos,tan:Math.tan,asin:Math.asin,acos:Math.acos,
+ atan:Math.atan,sinh:Math.sinh,cosh:Math.cosh,tanh:Math.tanh,exp:Math.exp,
+ log:function(x){return Math.log10(x);},ln:Math.log,sqrt:Math.sqrt,abs:Math.abs,
+ floor:Math.floor,ceil:Math.ceil,round:Math.round};
+function compileExpr(s){
+ var tokens=tokeniseExpr(s),pos=0;
+ function peek(){return tokens[pos];}
+ function parseAdd(){var n=parseMul();
+  while(peek()&&(peek().t==='+'||peek().t==='-')){var op=tokens[pos++].t;
+   n={op:op,a:n,b:parseMul()};}return n;}
+ function parseMul(){var n=parsePow();
+  while(peek()&&(peek().t==='*'||peek().t==='/')){var op=tokens[pos++].t;
+   n={op:op,a:n,b:parsePow()};}return n;}
+ function parsePow(){var n=parseUnary();
+  if(peek()&&peek().t==='^'){pos++;n={op:'^',a:n,b:parsePow()};}return n;}
+ function parseUnary(){if(peek()&&peek().t==='-'){pos++;return {op:'neg',a:parseUnary()};}
+  if(peek()&&peek().t==='+'){pos++;return parseUnary();}return parseAtom();}
+ function parseAtom(){var tk=tokens[pos++];
+  if(!tk)throw new Error('unexpected end');
+  if(tk.t==='num')return {op:'num',v:tk.v};
+  if(tk.t==='('){var n=parseAdd();
+   if(!peek()||peek().t!==')')throw new Error('missing )');pos++;return n;}
+  if(tk.t==='name'){
+   if(peek()&&peek().t==='('){pos++;var arg=parseAdd();
+    if(!peek()||peek().t!==')')throw new Error('missing )');pos++;
+    if(!FUNCS[tk.v])throw new Error('unknown function '+tk.v);
+    return {op:'call',fn:tk.v,a:arg};}
+   return {op:'var',v:tk.v};}
+  throw new Error('unexpected token');}
+ var ast=parseAdd();
+ if(pos!==tokens.length)throw new Error('trailing tokens');
+ function ev(n,x){switch(n.op){
+   case 'num':return n.v;
+   case 'var':if(n.v==='x')return x;if(n.v==='pi')return Math.PI;
+     if(n.v==='e')return Math.E;throw new Error('unknown name '+n.v);
+   case 'neg':return -ev(n.a,x);
+   case '+':return ev(n.a,x)+ev(n.b,x);
+   case '-':return ev(n.a,x)-ev(n.b,x);
+   case '*':return ev(n.a,x)*ev(n.b,x);
+   case '/':return ev(n.a,x)/ev(n.b,x);
+   case '^':return Math.pow(ev(n.a,x),ev(n.b,x));
+   case 'call':return FUNCS[n.fn](ev(n.a,x));}}
+ return function(x){return ev(ast,x);};}
+function derivative(f,x){var h=1e-6;return (f(x+h)-f(x-h))/(2*h);}
+function integrate(f,a,b,n){n=n||1000;if(n%2)n++;
+ var h=(b-a)/n,s=f(a)+f(b);
+ for(var i=1;i<n;i++)s+=(i%2?4:2)*f(a+i*h);
+ return s*h/3;}
+function findRoot(f,x0){var x=x0;
+ for(var i=0;i<100;i++){var fx=f(x),d=derivative(f,x);
+  if(Math.abs(fx)<1e-12)return x;
+  if(d===0||!isFinite(d))break;
+  var nx=x-fx/d;if(Math.abs(nx-x)<1e-12)return nx;x=nx;}
+ return x;}
+/* matrices */
+function parseMatrix(text){
+ return text.trim().split(/[;\n]+/).filter(function(r){return r.trim();})
+  .map(function(r){return r.trim().split(/[\s,]+/).filter(Boolean).map(Number);});}
+function matMul(A,B){var n=A.length,m=B[0].length,k=B.length,out=[];
+ for(var i=0;i<n;i++){out.push([]);
+  for(var j=0;j<m;j++){var s=0;for(var t=0;t<k;t++)s+=A[i][t]*B[t][j];out[i].push(s);}}
+ return out;}
+function matDet(A){var n=A.length;
+ if(n===1)return A[0][0];
+ if(n===2)return A[0][0]*A[1][1]-A[0][1]*A[1][0];
+ var M=A.map(function(r){return r.slice();}),det=1;
+ for(var i=0;i<n;i++){var piv=i;
+  for(var r=i;r<n;r++)if(Math.abs(M[r][i])>Math.abs(M[piv][i]))piv=r;
+  if(Math.abs(M[piv][i])<1e-14)return 0;
+  if(piv!==i){var tmp=M[i];M[i]=M[piv];M[piv]=tmp;det*=-1;}
+  det*=M[i][i];
+  for(var r2=i+1;r2<n;r2++){var f=M[r2][i]/M[i][i];
+   for(var c=i;c<n;c++)M[r2][c]-=f*M[i][c];}}
+ return det;}
+function matInverse(A){var n=A.length;
+ var M=A.map(function(r,i){return r.slice().concat(
+  Array.from({length:n},function(_,j){return i===j?1:0;}));});
+ for(var i=0;i<n;i++){var piv=i;
+  for(var r=i;r<n;r++)if(Math.abs(M[r][i])>Math.abs(M[piv][i]))piv=r;
+  if(Math.abs(M[piv][i])<1e-14)return null;
+  var tmp=M[i];M[i]=M[piv];M[piv]=tmp;
+  var d=M[i][i];for(var c=0;c<2*n;c++)M[i][c]/=d;
+  for(var r2=0;r2<n;r2++){if(r2===i)continue;var f=M[r2][i];
+   for(var c2=0;c2<2*n;c2++)M[r2][c2]-=f*M[i][c2];}}
+ return M.map(function(r){return r.slice(n);});}
+function solveLinear(A,b){var inv=matInverse(A);if(!inv)return null;
+ return inv.map(function(row){return row.reduce(function(s,v,i){return s+v*b[i];},0);});}
+function eigen2(A){var tr=A[0][0]+A[1][1],det=matDet(A);
+ var disc=tr*tr/4-det;
+ if(disc<0)return [{re:tr/2,im:Math.sqrt(-disc)},{re:tr/2,im:-Math.sqrt(-disc)}];
+ return [{re:tr/2+Math.sqrt(disc),im:0},{re:tr/2-Math.sqrt(disc),im:0}];}
+function fmtMat(A){return A.map(function(r){return r.map(function(v){
+ return (+v.toFixed(6)).toString();}).join('\t');}).join('\n');}
+/* statistics */
+function parseNumbers(text){return (String(text).match(/-?\d+(\.\d+)?([eE][-+]?\d+)?/g)||[]).map(Number);}
+function describe(data){var n=data.length;
+ if(!n)return null;
+ var sorted=data.slice().sort(function(a,b){return a-b;});
+ var mean=data.reduce(function(a,b){return a+b;},0)/n;
+ var varPop=data.reduce(function(s,v){return s+(v-mean)*(v-mean);},0)/n;
+ var varSamp=n>1?data.reduce(function(s,v){return s+(v-mean)*(v-mean);},0)/(n-1):0;
+ function quantile(q){var pos=(n-1)*q,base=Math.floor(pos);
+  return sorted[base]+(sorted[Math.min(base+1,n-1)]-sorted[base])*(pos-base);}
+ var counts={};data.forEach(function(v){counts[v]=(counts[v]||0)+1;});
+ var mode=Object.keys(counts).sort(function(a,b){return counts[b]-counts[a];})[0];
+ return {n:n,mean:mean,median:quantile(0.5),q1:quantile(0.25),q3:quantile(0.75),
+  min:sorted[0],max:sorted[n-1],range:sorted[n-1]-sorted[0],
+  sdPop:Math.sqrt(varPop),sdSamp:Math.sqrt(varSamp),mode:+mode,modeCount:counts[mode],
+  sum:data.reduce(function(a,b){return a+b;},0)};}
+function linRegress(pts){var n=pts.length;
+ var mx=pts.reduce(function(s,p){return s+p[0];},0)/n;
+ var my=pts.reduce(function(s,p){return s+p[1];},0)/n;
+ var sxy=0,sxx=0,syy=0;
+ pts.forEach(function(p){sxy+=(p[0]-mx)*(p[1]-my);sxx+=(p[0]-mx)*(p[0]-mx);syy+=(p[1]-my)*(p[1]-my);});
+ var slope=sxy/sxx,intercept=my-slope*mx;
+ return {slope:slope,intercept:intercept,r:sxy/Math.sqrt(sxx*syy),
+  r2:(sxy*sxy)/(sxx*syy),n:n};}
+function factorise(n){n=Math.abs(Math.floor(n));var out={},d=2;
+ while(d*d<=n){while(n%d===0){out[d]=(out[d]||0)+1;n/=d;}d+=d===2?1:2;}
+ if(n>1)out[n]=(out[n]||0)+1;return out;}
+function isPrime(n){if(n<2)return false;
+ for(var d=2;d*d<=n;d+=d===2?1:2)if(n%d===0)return false;return true;}
+function gcd(a,b){a=Math.abs(a);b=Math.abs(b);while(b){var t=a%b;a=b;b=t;}return a;}
+/* units: factor to SI base per category */
+var UNITS={
+ length:{m:1,km:1000,cm:0.01,mm:0.001,um:1e-6,nm:1e-9,mile:1609.344,yard:0.9144,
+  foot:0.3048,inch:0.0254,'nautical mile':1852,AU:1.495978707e11,'light-year':9.4607e15,parsec:3.0857e16},
+ mass:{kg:1,g:0.001,mg:1e-6,tonne:1000,lb:0.45359237,oz:0.028349523,stone:6.35029318,
+  'atomic mass unit':1.66053906660e-27},
+ time:{s:1,ms:0.001,us:1e-6,minute:60,hour:3600,day:86400,year:31557600},
+ speed:{'m/s':1,'km/h':1/3.6,mph:0.44704,knot:0.514444,'speed of light':299792458},
+ energy:{J:1,kJ:1000,MJ:1e6,cal:4.184,kcal:4184,Wh:3600,kWh:3.6e6,eV:1.602176634e-19,BTU:1055.06},
+ power:{W:1,kW:1000,MW:1e6,hp:745.7},
+ pressure:{Pa:1,kPa:1000,bar:1e5,atm:101325,mmHg:133.322,psi:6894.76},
+ area:{'m2':1,'km2':1e6,hectare:1e4,acre:4046.856,'ft2':0.092903},
+ volume:{'m3':1,litre:0.001,ml:1e-6,'gallon (imp)':0.00454609,'gallon (US)':0.00378541,'ft3':0.0283168},
+ angle:{rad:1,deg:Math.PI/180,arcmin:Math.PI/10800,arcsec:Math.PI/648000,grad:Math.PI/200},
+ frequency:{Hz:1,kHz:1e3,MHz:1e6,GHz:1e9,rpm:1/60},
+ data:{byte:1,kB:1e3,MB:1e6,GB:1e9,TB:1e12,KiB:1024,MiB:1048576,GiB:1073741824,bit:0.125}};
+function convertUnit(value,from,to){
+ for(var cat in UNITS){if(from in UNITS[cat]&&to in UNITS[cat])
+  return value*UNITS[cat][from]/UNITS[cat][to];}
+ if(from==='C'&&to==='F')return value*9/5+32;
+ if(from==='F'&&to==='C')return (value-32)*5/9;
+ if(from==='C'&&to==='K')return value+273.15;
+ if(from==='K'&&to==='C')return value-273.15;
+ if(from==='F'&&to==='K')return (value-32)*5/9+273.15;
+ if(from==='K'&&to==='F')return (value-273.15)*9/5+32;
+ return NaN;}
+var CONSTANTS=[
+ ['Speed of light c','299 792 458 m/s (exact)'],
+ ['Planck constant h','6.62607015×10⁻³⁴ J·s (exact)'],
+ ['Elementary charge e','1.602176634×10⁻¹⁹ C (exact)'],
+ ['Boltzmann constant k','1.380649×10⁻²³ J/K (exact)'],
+ ['Avogadro constant','6.02214076×10²³ /mol (exact)'],
+ ['Gravitational constant G','6.67430×10⁻¹¹ m³/(kg·s²)'],
+ ['Standard gravity g','9.80665 m/s²'],
+ ['Electron mass','9.1093837×10⁻³¹ kg'],
+ ['Proton mass','1.67262192×10⁻²⁷ kg'],
+ ['Vacuum permittivity ε₀','8.8541878128×10⁻¹² F/m'],
+ ['Gas constant R','8.314462618 J/(mol·K)'],
+ ['Stefan–Boltzmann σ','5.670374419×10⁻⁸ W/(m²·K⁴)']];
+/* periodic table: Z,symbol,name,mass,group,period,category */
+var ELEMENTS_RAW='1,H,Hydrogen,1.008,1,1,nonmetal;2,He,Helium,4.003,18,1,noble;3,Li,Lithium,6.94,1,2,alkali;4,Be,Beryllium,9.012,2,2,alkaline;5,B,Boron,10.81,13,2,metalloid;6,C,Carbon,12.011,14,2,nonmetal;7,N,Nitrogen,14.007,15,2,nonmetal;8,O,Oxygen,15.999,16,2,nonmetal;9,F,Fluorine,18.998,17,2,halogen;10,Ne,Neon,20.180,18,2,noble;11,Na,Sodium,22.990,1,3,alkali;12,Mg,Magnesium,24.305,2,3,alkaline;13,Al,Aluminium,26.982,13,3,metal;14,Si,Silicon,28.085,14,3,metalloid;15,P,Phosphorus,30.974,15,3,nonmetal;16,S,Sulfur,32.06,16,3,nonmetal;17,Cl,Chlorine,35.45,17,3,halogen;18,Ar,Argon,39.948,18,3,noble;19,K,Potassium,39.098,1,4,alkali;20,Ca,Calcium,40.078,2,4,alkaline;21,Sc,Scandium,44.956,3,4,transition;22,Ti,Titanium,47.867,4,4,transition;23,V,Vanadium,50.942,5,4,transition;24,Cr,Chromium,51.996,6,4,transition;25,Mn,Manganese,54.938,7,4,transition;26,Fe,Iron,55.845,8,4,transition;27,Co,Cobalt,58.933,9,4,transition;28,Ni,Nickel,58.693,10,4,transition;29,Cu,Copper,63.546,11,4,transition;30,Zn,Zinc,65.38,12,4,transition;31,Ga,Gallium,69.723,13,4,metal;32,Ge,Germanium,72.630,14,4,metalloid;33,As,Arsenic,74.922,15,4,metalloid;34,Se,Selenium,78.971,16,4,nonmetal;35,Br,Bromine,79.904,17,4,halogen;36,Kr,Krypton,83.798,18,4,noble;37,Rb,Rubidium,85.468,1,5,alkali;38,Sr,Strontium,87.62,2,5,alkaline;39,Y,Yttrium,88.906,3,5,transition;40,Zr,Zirconium,91.224,4,5,transition;41,Nb,Niobium,92.906,5,5,transition;42,Mo,Molybdenum,95.95,6,5,transition;43,Tc,Technetium,98,7,5,transition;44,Ru,Ruthenium,101.07,8,5,transition;45,Rh,Rhodium,102.91,9,5,transition;46,Pd,Palladium,106.42,10,5,transition;47,Ag,Silver,107.87,11,5,transition;48,Cd,Cadmium,112.41,12,5,transition;49,In,Indium,114.82,13,5,metal;50,Sn,Tin,118.71,14,5,metal;51,Sb,Antimony,121.76,15,5,metalloid;52,Te,Tellurium,127.60,16,5,metalloid;53,I,Iodine,126.90,17,5,halogen;54,Xe,Xenon,131.29,18,5,noble;55,Cs,Caesium,132.91,1,6,alkali;56,Ba,Barium,137.33,2,6,alkaline;57,La,Lanthanum,138.91,3,6,lanthanide;58,Ce,Cerium,140.12,4,6,lanthanide;59,Pr,Praseodymium,140.91,5,6,lanthanide;60,Nd,Neodymium,144.24,6,6,lanthanide;61,Pm,Promethium,145,7,6,lanthanide;62,Sm,Samarium,150.36,8,6,lanthanide;63,Eu,Europium,151.96,9,6,lanthanide;64,Gd,Gadolinium,157.25,10,6,lanthanide;65,Tb,Terbium,158.93,11,6,lanthanide;66,Dy,Dysprosium,162.50,12,6,lanthanide;67,Ho,Holmium,164.93,13,6,lanthanide;68,Er,Erbium,167.26,14,6,lanthanide;69,Tm,Thulium,168.93,15,6,lanthanide;70,Yb,Ytterbium,173.05,16,6,lanthanide;71,Lu,Lutetium,174.97,17,6,lanthanide;72,Hf,Hafnium,178.49,4,6,transition;73,Ta,Tantalum,180.95,5,6,transition;74,W,Tungsten,183.84,6,6,transition;75,Re,Rhenium,186.21,7,6,transition;76,Os,Osmium,190.23,8,6,transition;77,Ir,Iridium,192.22,9,6,transition;78,Pt,Platinum,195.08,10,6,transition;79,Au,Gold,196.97,11,6,transition;80,Hg,Mercury,200.59,12,6,transition;81,Tl,Thallium,204.38,13,6,metal;82,Pb,Lead,207.2,14,6,metal;83,Bi,Bismuth,208.98,15,6,metal;84,Po,Polonium,209,16,6,metal;85,At,Astatine,210,17,6,halogen;86,Rn,Radon,222,18,6,noble;87,Fr,Francium,223,1,7,alkali;88,Ra,Radium,226,2,7,alkaline;89,Ac,Actinium,227,3,7,actinide;90,Th,Thorium,232.04,4,7,actinide;91,Pa,Protactinium,231.04,5,7,actinide;92,U,Uranium,238.03,6,7,actinide;93,Np,Neptunium,237,7,7,actinide;94,Pu,Plutonium,244,8,7,actinide;95,Am,Americium,243,9,7,actinide;96,Cm,Curium,247,10,7,actinide;97,Bk,Berkelium,247,11,7,actinide;98,Cf,Californium,251,12,7,actinide;99,Es,Einsteinium,252,13,7,actinide;100,Fm,Fermium,257,14,7,actinide;101,Md,Mendelevium,258,15,7,actinide;102,No,Nobelium,259,16,7,actinide;103,Lr,Lawrencium,266,17,7,actinide;104,Rf,Rutherfordium,267,4,7,transition;105,Db,Dubnium,268,5,7,transition;106,Sg,Seaborgium,269,6,7,transition;107,Bh,Bohrium,270,7,7,transition;108,Hs,Hassium,277,8,7,transition;109,Mt,Meitnerium,278,9,7,unknown;110,Ds,Darmstadtium,281,10,7,unknown;111,Rg,Roentgenium,282,11,7,unknown;112,Cn,Copernicium,285,12,7,unknown;113,Nh,Nihonium,286,13,7,unknown;114,Fl,Flerovium,289,14,7,unknown;115,Mc,Moscovium,290,15,7,unknown;116,Lv,Livermorium,293,16,7,unknown;117,Ts,Tennessine,294,17,7,unknown;118,Og,Oganesson,294,18,7,unknown';
+var ELEMENTS=ELEMENTS_RAW.split(';').map(function(s){var p=s.split(',');
+ return {z:+p[0],sym:p[1],name:p[2],mass:+p[3],group:+p[4],period:+p[5],cat:p[6]};});
+var BY_SYM={};ELEMENTS.forEach(function(e){BY_SYM[e.sym]=e;});
+function parseFormula(f){
+ var i=0;
+ function parseGroup(endChar){var counts={};
+  while(i<f.length&&f[i]!==endChar){
+   if(f[i]==='('||f[i]==='['){var close=f[i]==='('?')':']';i++;
+    var sub=parseGroup(close);i++;
+    var mult=readNum();
+    Object.keys(sub).forEach(function(k){counts[k]=(counts[k]||0)+sub[k]*mult;});}
+   else if(/[A-Z]/.test(f[i])){var sym=f[i++];
+    if(i<f.length&&/[a-z]/.test(f[i]))sym+=f[i++];
+    var n=readNum();counts[sym]=(counts[sym]||0)+n;}
+   else i++;}
+  return counts;}
+ function readNum(){var s='';while(i<f.length&&/\d/.test(f[i]))s+=f[i++];
+  return s?parseInt(s,10):1;}
+ return parseGroup(null);}
+function molarMass(f){var counts=parseFormula(f),total=0,unknown=[];
+ Object.keys(counts).forEach(function(sym){
+  if(BY_SYM[sym])total+=BY_SYM[sym].mass*counts[sym];else unknown.push(sym);});
+ return {mass:total,counts:counts,unknown:unknown};}
+function balanceEquation(eq){
+ var sides=eq.split(/->|=>|=/);
+ if(sides.length!==2)throw new Error('use -> between sides');
+ function species(s){return s.split('+').map(function(x){return x.trim();}).filter(Boolean);}
+ var left=species(sides[0]),right=species(sides[1]);
+ var all=left.concat(right);
+ var elements=[];var comps=all.map(function(sp){
+   var clean=sp.replace(/^\d+\s*/,'');
+   var c=parseFormula(clean);
+   Object.keys(c).forEach(function(e){if(elements.indexOf(e)<0)elements.push(e);});
+   return c;});
+ /* solve M x = 0 via rational-ish Gaussian elimination, last coeff = 1 */
+ var n=all.length,m=elements.length;
+ var A=elements.map(function(el){return comps.map(function(c,i){
+   return (c[el]||0)*(i<left.length?1:-1);});});
+ /* RREF */
+ var rows=A.map(function(r){return r.slice();}),pivots=[],r=0;
+ for(var c=0;c<n&&r<m;c++){var piv=-1;
+  for(var i=r;i<m;i++)if(Math.abs(rows[i][c])>1e-9){piv=i;break;}
+  if(piv<0)continue;
+  var tmp=rows[r];rows[r]=rows[piv];rows[piv]=tmp;
+  var d=rows[r][c];for(var j=0;j<n;j++)rows[r][j]/=d;
+  for(var i2=0;i2<m;i2++){if(i2!==r&&Math.abs(rows[i2][c])>1e-9){
+   var f=rows[i2][c];for(var j2=0;j2<n;j2++)rows[i2][j2]-=f*rows[r][j2];}}
+  pivots.push(c);r++;}
+ var free=[];for(var c2=0;c2<n;c2++)if(pivots.indexOf(c2)<0)free.push(c2);
+ if(free.length!==1)throw new Error('cannot balance uniquely ('+free.length+' free variables)');
+ var x=new Array(n).fill(0);x[free[0]]=1;
+ pivots.forEach(function(pc,row){x[pc]=-rows[row][free[0]];});
+ /* scale to integers */
+ for(var scale=1;scale<=1000;scale++){
+  if(x.every(function(v){return Math.abs(v*scale-Math.round(v*scale))<1e-6;})){
+   x=x.map(function(v){return Math.round(v*scale);});break;}}
+ var g=x.reduce(function(a,b){return gcd(a,b);});
+ if(g>1)x=x.map(function(v){return v/g;});
+ if(x.some(function(v){return v<=0;}))throw new Error('no positive balance');
+ return {left:left,right:right,coeffs:x,
+  text:left.map(function(s,i){return (x[i]>1?x[i]+' ':'')+s.replace(/^\d+\s*/,'');}).join(' + ')+
+   ' -> '+right.map(function(s,i){var k=x[left.length+i];
+    return (k>1?k+' ':'')+s.replace(/^\d+\s*/,'');}).join(' + ')};}
+/* bio */
+function parseFASTA(text){
+ var records=[],cur=null;
+ text.split('\n').forEach(function(line){line=line.trim();
+  if(line[0]==='>'){cur={name:line.slice(1),seq:''};records.push(cur);}
+  else if(line){if(!cur){cur={name:'sequence',seq:''};records.push(cur);}
+   cur.seq+=line.replace(/\s/g,'').toUpperCase();}});
+ return records;}
+var CODONS={TTT:'F',TTC:'F',TTA:'L',TTG:'L',CTT:'L',CTC:'L',CTA:'L',CTG:'L',
+ ATT:'I',ATC:'I',ATA:'I',ATG:'M',GTT:'V',GTC:'V',GTA:'V',GTG:'V',
+ TCT:'S',TCC:'S',TCA:'S',TCG:'S',CCT:'P',CCC:'P',CCA:'P',CCG:'P',
+ ACT:'T',ACC:'T',ACA:'T',ACG:'T',GCT:'A',GCC:'A',GCA:'A',GCG:'A',
+ TAT:'Y',TAC:'Y',TAA:'*',TAG:'*',CAT:'H',CAC:'H',CAA:'Q',CAG:'Q',
+ AAT:'N',AAC:'N',AAA:'K',AAG:'K',GAT:'D',GAC:'D',GAA:'E',GAG:'E',
+ TGT:'C',TGC:'C',TGA:'*',TGG:'W',CGT:'R',CGC:'R',CGA:'R',CGG:'R',
+ AGT:'S',AGC:'S',AGA:'R',AGG:'R',GGT:'G',GGC:'G',GGA:'G',GGG:'G'};
+function translate(seq,frame){seq=seq.replace(/U/g,'T');var out='';
+ for(var i=frame||0;i+2<seq.length;i+=3)
+  out+=CODONS[seq.substr(i,3)]||'X';
+ return out;}
+function revComp(seq){var map={A:'T',T:'A',C:'G',G:'C',U:'A',N:'N'};
+ return seq.split('').reverse().map(function(c){return map[c]||'N';}).join('');}
+function seqStats(seq){var counts={};
+ seq.split('').forEach(function(c){counts[c]=(counts[c]||0)+1;});
+ var gc=((counts.G||0)+(counts.C||0))/Math.max(1,seq.length);
+ return {length:seq.length,counts:counts,gc:gc};}
+function findORFs(seq,minAa){minAa=minAa||10;var orfs=[];
+ [seq,revComp(seq)].forEach(function(s,strand){
+  for(var frame=0;frame<3;frame++){
+   var prot=translate(s,frame),start=-1;
+   for(var i=0;i<prot.length;i++){
+    if(prot[i]==='M'&&start<0)start=i;
+    if(prot[i]==='*'&&start>=0){
+     if(i-start>=minAa)orfs.push({strand:strand?'-':'+',frame:frame+1,
+      start:start*3+frame,end:i*3+frame+3,protein:prot.slice(start,i)});
+     start=-1;}}}});
+ return orfs.sort(function(a,b){return b.protein.length-a.protein.length;});}
+/* astronomy */
+function julianDate(date){return date.getTime()/86400000+2440587.5;}
+function sunTimes(date,lat,lon){
+ /* NOAA approximation */
+ var rad=Math.PI/180;
+ var start=new Date(date.getFullYear(),0,0);
+ var doy=Math.floor((date-start)/86400000);
+ var lngHour=lon/15;
+ function calc(isRise){var t=doy+((isRise?6:18)-lngHour)/24;
+  var M=(0.9856*t)-3.289;
+  var L=M+1.916*Math.sin(M*rad)+0.020*Math.sin(2*M*rad)+282.634;
+  L=((L%360)+360)%360;
+  var RA=Math.atan(0.91764*Math.tan(L*rad))/rad;
+  RA=((RA%360)+360)%360;RA+=Math.floor(L/90)*90-Math.floor(RA/90)*90;RA/=15;
+  var sinDec=0.39782*Math.sin(L*rad),cosDec=Math.cos(Math.asin(sinDec));
+  var cosH=(Math.cos(90.833*rad)-sinDec*Math.sin(lat*rad))/(cosDec*Math.cos(lat*rad));
+  if(cosH>1||cosH<-1)return null;
+  var H=isRise?360-Math.acos(cosH)/rad:Math.acos(cosH)/rad;H/=15;
+  var T=H+RA-0.06571*t-6.622;
+  var UT=((T-lngHour)%24+24)%24;return UT;}
+ var rise=calc(true),set=calc(false);
+ var noon=(rise!==null&&set!==null)?(rise+set)/2:null;
+ return {sunriseUTC:rise,sunsetUTC:set,solarNoonUTC:noon,
+  dayLength:(rise!==null&&set!==null)?set-rise:null};}
+function moonPhase(date){
+ var synodic=29.530588853;
+ var known=Date.UTC(2000,0,6,18,14)/86400000;
+ var age=((date.getTime()/86400000-known)%synodic+synodic)%synodic;
+ var illum=(1-Math.cos(2*Math.PI*age/synodic))/2;
+ var names=['New','Waxing crescent','First quarter','Waxing gibbous','Full',
+  'Waning gibbous','Last quarter','Waning crescent'];
+ return {age:age,illumination:illum,
+  name:names[Math.floor(((age/synodic)*8+0.5))%8]};}
+function haversine(lat1,lon1,lat2,lon2){var R=6371,rad=Math.PI/180;
+ var dLat=(lat2-lat1)*rad,dLon=(lon2-lon1)*rad;
+ var a=Math.sin(dLat/2)*Math.sin(dLat/2)+
+  Math.cos(lat1*rad)*Math.cos(lat2*rad)*Math.sin(dLon/2)*Math.sin(dLon/2);
+ var dist=2*R*Math.asin(Math.sqrt(a));
+ var y=Math.sin(dLon)*Math.cos(lat2*rad);
+ var x=Math.cos(lat1*rad)*Math.sin(lat2*rad)-Math.sin(lat1*rad)*Math.cos(lat2*rad)*Math.cos(dLon);
+ var bearing=((Math.atan2(y,x)/rad)+360)%360;
+ return {km:dist,bearing:bearing};}
+function dms(decimal){var sign=decimal<0?'-':'',a=Math.abs(decimal);
+ var d=Math.floor(a),m=Math.floor((a-d)*60),s=((a-d)*60-m)*60;
+ return sign+d+'° '+m+"' "+s.toFixed(1)+'"';}
+if(typeof document!=='undefined'){
+var TABS=[['graph','Graphing'],['matrix','Matrices & stats'],['units','Units & elements'],['chem','Chem & bio'],['astro','Astro & physics'],['gis','Coordinates'],['about','Coverage']];
+var nav=$('tabs');
+TABS.forEach(function(t,i){var b=document.createElement('button');b.textContent=t[1];if(!i)b.className='on';
+ b.onclick=function(){nav.querySelectorAll('button').forEach(function(x){x.classList.remove('on');});b.classList.add('on');
+  document.querySelectorAll('section').forEach(function(s){s.classList.remove('on');});
+  $('tab-'+t[0]).classList.add('on');};nav.appendChild(b);});
+$('tab-graph').classList.add('on');
+function plotAxes(x,cv,x0,x1,y0,y1){
+ x.fillStyle='#0d1116';x.fillRect(0,0,cv.width,cv.height);
+ x.strokeStyle='#2a3644';x.lineWidth=1;
+ for(var i=0;i<=10;i++){var px=i/10*cv.width,py=i/10*cv.height;
+  x.beginPath();x.moveTo(px,0);x.lineTo(px,cv.height);x.stroke();
+  x.beginPath();x.moveTo(0,py);x.lineTo(cv.width,py);x.stroke();}
+ x.strokeStyle='#8fa3b3';
+ var zx=(0-x0)/(x1-x0)*cv.width,zy=cv.height-(0-y0)/(y1-y0)*cv.height;
+ if(zx>=0&&zx<=cv.width){x.beginPath();x.moveTo(zx,0);x.lineTo(zx,cv.height);x.stroke();}
+ if(zy>=0&&zy<=cv.height){x.beginPath();x.moveTo(0,zy);x.lineTo(cv.width,zy);x.stroke();}
+ x.fillStyle='#8fa3b3';x.font='12px monospace';
+ x.fillText(x0.toPrecision(3),4,cv.height-4);
+ x.fillText(x1.toPrecision(3),cv.width-56,cv.height-4);
+ x.fillText(y1.toPrecision(3),4,14);x.fillText(y0.toPrecision(3),4,cv.height-18);}
+$('ggo').onclick=function(){
+ var cv=$('gcv'),x=cv.getContext('2d');
+ var x0=parseFloat($('gx0').value),x1=parseFloat($('gx1').value),
+     y0=parseFloat($('gy0').value),y1=parseFloat($('gy1').value);
+ plotAxes(x,cv,x0,x1,y0,y1);
+ var colours=['#7ee2a8','#7ea8c9','#e2a87e'],msgs=[];
+ ['gf1','gf2','gf3'].forEach(function(id,idx){
+  var expr=$(id).value.trim();if(!expr)return;
+  try{var f=compileExpr(expr);
+   x.strokeStyle=colours[idx];x.lineWidth=2;x.beginPath();var pen=false;
+   for(var px=0;px<=cv.width;px++){var xv=x0+(x1-x0)*px/cv.width,yv=f(xv);
+    if(!isFinite(yv)||yv<y0-(y1-y0)||yv>y1+(y1-y0)){pen=false;continue;}
+    var py=cv.height-(yv-y0)/(y1-y0)*cv.height;
+    pen?x.lineTo(px,py):x.moveTo(px,py);pen=true;}
+   x.stroke();msgs.push('y'+(idx+1)+' = '+expr);}
+  catch(e){msgs.push('y'+(idx+1)+' error: '+e.message);}});
+ $('gout').textContent=msgs.join('\n');};
+$('gpng').onclick=function(){$('gcv').toBlob(function(b){download('graph.png',b);});};
+function y1fn(){return compileExpr($('gf1').value);}
+$('geval').onclick=function(){try{var f=y1fn(),xv=parseFloat($('gxv').value);
+  $('gout').textContent='f('+xv+') = '+f(xv)+'\nf′('+xv+') ≈ '+derivative(f,xv);}
+ catch(e){$('gout').textContent='Error: '+e.message;}};
+$('gint').onclick=function(){try{var f=y1fn();
+  $('gout').textContent='∫ from '+$('gia').value+' to '+$('gib').value+' ≈ '+
+   integrate(f,parseFloat($('gia').value),parseFloat($('gib').value));}
+ catch(e){$('gout').textContent='Error: '+e.message;}};
+$('groot').onclick=function(){try{var f=y1fn(),r=findRoot(f,parseFloat($('gxv').value));
+  $('gout').textContent='root x ≈ '+r+'  (f(x) = '+f(r)+')';}
+ catch(e){$('gout').textContent='Error: '+e.message;}};
+$('gdatafile').onchange=function(){var f=this.files[0];if(f)
+ f.text().then(function(t){$('gdata').value=t;});};
+$('gdatago').onclick=function(){
+ var pts=[];
+ $('gdata').value.split('\n').forEach(function(line){
+  var nums=line.match(/-?\d+(\.\d+)?([eE][-+]?\d+)?/g);
+  if(nums&&nums.length>=2)pts.push([+nums[0],+nums[1]]);});
+ if(pts.length<2){$('gdataout').textContent='Need at least 2 numeric rows.';return;}
+ var xs=pts.map(function(p){return p[0];}),ys=pts.map(function(p){return p[1];});
+ var x0=Math.min.apply(null,xs),x1=Math.max.apply(null,xs),
+     y0=Math.min.apply(null,ys),y1=Math.max.apply(null,ys);
+ var cv=$('gcv'),x=cv.getContext('2d');plotAxes(x,cv,x0,x1,y0,y1);
+ x.fillStyle='#7ee2a8';
+ pts.forEach(function(p){var px=(p[0]-x0)/(x1-x0||1)*cv.width,
+  py=cv.height-(p[1]-y0)/(y1-y0||1)*cv.height;
+  x.beginPath();x.arc(px,py,3,0,7);x.fill();});
+ var reg=linRegress(pts);
+ x.strokeStyle='#e2a87e';x.beginPath();
+ [[x0,reg.slope*x0+reg.intercept],[x1,reg.slope*x1+reg.intercept]].forEach(function(p,i){
+  var px=(p[0]-x0)/(x1-x0||1)*cv.width,py=cv.height-(p[1]-y0)/(y1-y0||1)*cv.height;
+  i?x.lineTo(px,py):x.moveTo(px,py);});
+ x.stroke();
+ $('gdataout').textContent=pts.length+' points\ny = '+reg.slope.toPrecision(5)+'x + '+
+  reg.intercept.toPrecision(5)+'\nr = '+reg.r.toFixed(4)+', r² = '+reg.r2.toFixed(4);};
+/* matrices */
+function getA(){return parseMatrix($('ma').value);}
+function getB(){return parseMatrix($('mb').value);}
+$('mdet').onclick=function(){$('mout').textContent='det(A) = '+matDet(getA());};
+$('minv').onclick=function(){var inv=matInverse(getA());
+ $('mout').textContent=inv?('A⁻¹ =\n'+fmtMat(inv)):'Singular — no inverse.';};
+$('mtrans').onclick=function(){var A=getA();
+ $('mout').textContent='Aᵀ =\n'+fmtMat(A[0].map(function(_,j){
+  return A.map(function(r){return r[j];});}));};
+$('mmul').onclick=function(){try{$('mout').textContent='A×B =\n'+fmtMat(matMul(getA(),getB()));}
+ catch(e){$('mout').textContent='Error: '+e.message;}};
+$('madd').onclick=function(){var A=getA(),B=getB();
+ $('mout').textContent='A+B =\n'+fmtMat(A.map(function(r,i){
+  return r.map(function(v,j){return v+B[i][j];});}));};
+$('meig').onclick=function(){var A=getA();
+ if(A.length!==2){$('mout').textContent='2×2 only here.';return;}
+ var e=eigen2(A);
+ $('mout').textContent=e.map(function(v,i){return 'λ'+(i+1)+' = '+v.re+
+  (v.im?' '+(v.im>0?'+':'−')+' '+Math.abs(v.im)+'i':'');}).join('\n');};
+$('msolve').onclick=function(){var b=$('mvec').value.split(/[\s,]+/).filter(Boolean).map(Number);
+ var sol=solveLinear(getA(),b);
+ $('mout').textContent=sol?('x = ['+sol.map(function(v){
+  return (+v.toFixed(6));}).join(', ')+']'):'No unique solution.';};
+$('sgo').onclick=function(){var d=describe(parseNumbers($('sdata').value));
+ $('sout').textContent=d?('n='+d.n+' sum='+d.sum+'\nmean '+d.mean.toPrecision(6)+
+  ' median '+d.median+' mode '+d.mode+' (×'+d.modeCount+')'+
+  '\nmin '+d.min+' Q1 '+d.q1+' Q3 '+d.q3+' max '+d.max+' range '+d.range+
+  '\nsd (population) '+d.sdPop.toPrecision(6)+'  sd (sample) '+d.sdSamp.toPrecision(6)):'No numbers.';};
+$('shist').onclick=function(){var data=parseNumbers($('sdata').value);
+ if(!data.length)return;
+ var bins=Math.min(30,Math.max(5,Math.ceil(Math.sqrt(data.length))));
+ var mn=Math.min.apply(null,data),mx=Math.max.apply(null,data),w=(mx-mn)/bins||1;
+ var counts=new Array(bins).fill(0);
+ data.forEach(function(v){counts[Math.min(bins-1,Math.floor((v-mn)/w))]++;});
+ var cv=$('scv'),x=cv.getContext('2d');
+ x.fillStyle='#0d1116';x.fillRect(0,0,cv.width,cv.height);
+ var maxC=Math.max.apply(null,counts),bw=cv.width/bins;
+ x.fillStyle='#2e7d5b';
+ counts.forEach(function(c,i){var h=c/maxC*(cv.height-40);
+  x.fillRect(i*bw+2,cv.height-20-h,bw-4,h);});
+ x.fillStyle='#8fa3b3';x.font='12px monospace';
+ x.fillText(mn.toPrecision(4),4,cv.height-4);
+ x.fillText(mx.toPrecision(4),cv.width-60,cv.height-4);
+ $('sgo').onclick();};
+$('rgo').onclick=function(){var pts=[];
+ $('rdata').value.split('\n').forEach(function(line){
+  var nums=line.match(/-?\d+(\.\d+)?/g);
+  if(nums&&nums.length>=2)pts.push([+nums[0],+nums[1]]);});
+ var reg=linRegress(pts);
+ $('rout').textContent='y = '+reg.slope.toPrecision(6)+'x + '+reg.intercept.toPrecision(6)+
+  '\nr = '+reg.r.toFixed(5)+', r² = '+reg.r2.toFixed(5)+', n = '+reg.n;};
+$('ntgo').onclick=function(){var n=parseInt($('ntn').value,10),m=parseInt($('ntm').value,10);
+ var f=factorise(n);
+ $('ntout').textContent=n+' = '+Object.keys(f).map(function(p){
+   return f[p]>1?p+'^'+f[p]:p;}).join(' × ')+
+  '\nprime? '+(isPrime(n)?'yes':'no')+
+  (m?'\ngcd('+n+','+m+') = '+gcd(n,m)+', lcm = '+(n*m/gcd(n,m)):'');};
+/* units */
+(function(){var names=[];
+ Object.keys(UNITS).forEach(function(cat){
+  Object.keys(UNITS[cat]).forEach(function(u){names.push(u);});});
+ names=names.concat(['C','F','K']);
+ ['ufrom','uto'].forEach(function(id){var sel=$(id);
+  names.forEach(function(u){var o=document.createElement('option');
+   o.value=u;o.textContent=u;sel.appendChild(o);});});
+ $('ufrom').value='mile';$('uto').value='km';})();
+$('ugo').onclick=function(){var v=convertUnit(parseFloat($('uval').value),
+  $('ufrom').value,$('uto').value);
+ $('uout').textContent=isFinite(v)?($('uval').value+' '+$('ufrom').value+' = '+
+  v.toPrecision(8)+' '+$('uto').value):
+  'Those units are not in the same category.';};
+$('constants').innerHTML='<table>'+CONSTANTS.map(function(c){
+ return '<tr><td>'+c[0]+'</td><td>'+c[1]+'</td></tr>';}).join('')+'</table>';
+var CAT_COLOURS={alkali:'#5b3a3a',alkaline:'#5b4a2a',transition:'#3a4a5b',metal:'#3a5b4a',
+ metalloid:'#4a5b3a',nonmetal:'#2e5b4a',halogen:'#5b3a5b',noble:'#3a3a6b',
+ lanthanide:'#5b3a4a',actinide:'#6b3a3a',unknown:'#444'};
+(function(){var grid=$('ptable'),cells={};
+ ELEMENTS.forEach(function(e){
+  /* lanthanides/actinides already carry display group 3..17 in data for periods 6/7;
+     main-block period 6/7 elements shift right naturally by group */
+  var row=e.period;
+  if((e.z>=57&&e.z<=71)||(e.z>=89&&e.z<=103))row=e.period+2;
+  cells[row+','+e.group]=e;});
+ for(var r=1;r<=9;r++){if(r===8)continue;
+  for(var c=1;c<=18;c++){var e=cells[r+','+c];
+   if(!e){var d=document.createElement('div');d.className='gap';grid.appendChild(d);continue;}
+   (function(e){var b=document.createElement('button');
+    b.textContent=e.sym;b.title=e.z+' '+e.name;
+    b.style.background=CAT_COLOURS[e.cat]||'#1c242e';
+    b.onclick=function(){$('pout').textContent=e.z+' '+e.name+' ('+e.sym+')'+
+     '\natomic mass '+e.mass+' u\ngroup '+e.group+', period '+e.period+', '+e.cat;};
+    grid.appendChild(b);})(e);}}})();
+$('psearchgo').onclick=function(){var q=$('psearch').value.trim().toLowerCase();
+ var e=ELEMENTS.find(function(el){return el.name.toLowerCase()===q||
+  el.sym.toLowerCase()===q||String(el.z)===q;});
+ $('pout').textContent=e?(e.z+' '+e.name+' ('+e.sym+'), mass '+e.mass+
+  ' u, group '+e.group+', period '+e.period+', '+e.cat):'Not found.';};
+/* chem/bio */
+$('chgo').onclick=function(){try{
+  $('chout').textContent=balanceEquation($('cheq').value).text;}
+ catch(e){$('chout').textContent='Cannot balance: '+e.message;}};
+$('chmass').onclick=function(){var r=molarMass($('chformula').value);
+ $('chmassout').textContent=$('chformula').value+': '+r.mass.toFixed(3)+' g/mol\n'+
+  Object.keys(r.counts).map(function(s){return s+' ×'+r.counts[s]+
+   (BY_SYM[s]?' ('+(BY_SYM[s].mass*r.counts[s]).toFixed(2)+' g, '+
+    (100*BY_SYM[s].mass*r.counts[s]/r.mass).toFixed(1)+'%)':'');}).join('\n')+
+  (r.unknown.length?'\nunknown symbols: '+r.unknown.join(', '):'');};
+$('biofile').onchange=function(){var f=this.files[0];if(f)
+ f.text().then(function(t){$('bioin').value=t;});};
+$('biogo').onclick=function(){var recs=parseFASTA($('bioin').value);
+ $('bioout').textContent=recs.map(function(r){var s=seqStats(r.seq);
+  return r.name+'\nlength '+s.length+'  GC '+(s.gc*100).toFixed(1)+'%\n'+
+   Object.keys(s.counts).sort().map(function(k){
+    return k+': '+s.counts[k];}).join('  ');}).join('\n\n');};
+$('biotrans').onclick=function(){var recs=parseFASTA($('bioin').value);
+ $('bioout').textContent=recs.map(function(r){
+  return r.name+'\n'+translate(r.seq,0);}).join('\n\n');};
+$('biorev').onclick=function(){var recs=parseFASTA($('bioin').value);
+ $('bioout').textContent=recs.map(function(r){
+  return '>'+r.name+' reverse-complement\n'+revComp(r.seq);}).join('\n\n');};
+$('bioorf').onclick=function(){var recs=parseFASTA($('bioin').value);
+ $('bioout').textContent=recs.map(function(r){
+  var orfs=findORFs(r.seq,5);
+  return r.name+': '+orfs.length+' ORFs (≥5 aa)\n'+orfs.slice(0,10).map(function(o){
+   return o.strand+' frame '+o.frame+' '+o.start+'..'+o.end+' ('+
+    o.protein.length+' aa) '+o.protein.slice(0,60);}).join('\n');}).join('\n\n');};
+/* astro/physics */
+$('adate').value=new Date().toISOString().slice(0,10);
+function fmtUTC(h){if(h===null)return '— (polar day/night)';
+ var hh=Math.floor(h),mm=Math.round((h-hh)*60);
+ if(mm===60){hh++;mm=0;}
+ return String(hh%24).padStart(2,'0')+':'+String(mm).padStart(2,'0')+' UTC';}
+$('ago').onclick=function(){var d=new Date($('adate').value+'T12:00:00Z');
+ var lat=parseFloat($('alat').value),lon=parseFloat($('alon').value);
+ var s=sunTimes(d,lat,lon),m=moonPhase(d);
+ $('aout').textContent='Julian date '+julianDate(d).toFixed(2)+
+  '\nsunrise '+fmtUTC(s.sunriseUTC)+'  solar noon '+fmtUTC(s.solarNoonUTC)+
+  '  sunset '+fmtUTC(s.sunsetUTC)+
+  (s.dayLength!==null?'\nday length '+s.dayLength.toFixed(2)+' h':'')+
+  '\nmoon: '+m.name+', age '+m.age.toFixed(1)+' days, illumination '+
+  (m.illumination*100).toFixed(0)+'%'+
+  '\n(times UTC — add your timezone offset; NOAA approximation, ±a few minutes)';};
+var simTimer=null;
+$('pstop').onclick=function(){clearInterval(simTimer);};
+$('pgo').onclick=function(){clearInterval(simTimer);
+ var kind=$('psim').value,p1=parseFloat($('pp1').value),
+     ang=parseFloat($('pp2').value)*Math.PI/180,g=parseFloat($('pp3').value)||9.81;
+ var cv=$('pcv'),x=cv.getContext('2d');
+ if(kind==='pendulum'){var L=p1,theta=ang,omega=0,dt=0.005,trail=[];
+  var period=2*Math.PI*Math.sqrt(L/g);
+  $('pout').textContent='Pendulum L='+L+' m, small-angle period '+period.toFixed(3)+
+   ' s (integrated with full sin θ, so large angles run slower).';
+  simTimer=setInterval(function(){
+   for(var i=0;i<8;i++){var alpha=-(g/L)*Math.sin(theta);
+    omega+=alpha*dt;theta+=omega*dt;}
+   x.fillStyle='#0d1116';x.fillRect(0,0,cv.width,cv.height);
+   var px=cv.width/2,py=40,scale=Math.min(320/L,320);
+   var bx=px+L*scale*Math.sin(theta),by=py+L*scale*Math.cos(theta);
+   trail.push([bx,by]);if(trail.length>120)trail.shift();
+   x.strokeStyle='#33404e';x.beginPath();
+   trail.forEach(function(p,i){i?x.lineTo(p[0],p[1]):x.moveTo(p[0],p[1]);});x.stroke();
+   x.strokeStyle='#d7e0e8';x.beginPath();x.moveTo(px,py);x.lineTo(bx,by);x.stroke();
+   x.fillStyle='#7ee2a8';x.beginPath();x.arc(bx,by,12,0,7);x.fill();},30);}
+ else if(kind==='projectile'){var v=p1,t=0,dt2=0.02;
+  var range=v*v*Math.sin(2*ang)/g,height=Math.pow(v*Math.sin(ang),2)/(2*g),
+      flight=2*v*Math.sin(ang)/g;
+  $('pout').textContent='Projectile v='+v+' m/s at '+$('pp2').value+'°: range '+
+   range.toFixed(2)+' m, max height '+height.toFixed(2)+' m, flight '+flight.toFixed(2)+
+   ' s (no air resistance).';
+  simTimer=setInterval(function(){t+=dt2;if(t>flight)t=0;
+   x.fillStyle='#0d1116';x.fillRect(0,0,cv.width,cv.height);
+   var sx=(cv.width-60)/Math.max(range,1),sy=(cv.height-80)/Math.max(height,1);
+   var s=Math.min(sx,sy*2);
+   x.strokeStyle='#33404e';x.beginPath();
+   for(var tt=0;tt<=flight;tt+=flight/100){
+    var X=30+v*Math.cos(ang)*tt*s,Y=cv.height-40-(v*Math.sin(ang)*tt-0.5*g*tt*tt)*s;
+    tt?x.lineTo(X,Y):x.moveTo(X,Y);}
+   x.stroke();
+   var bx=30+v*Math.cos(ang)*t*s,by=cv.height-40-(v*Math.sin(ang)*t-0.5*g*t*t)*s;
+   x.fillStyle='#7ee2a8';x.beginPath();x.arc(bx,by,8,0,7);x.fill();
+   x.strokeStyle='#8fa3b3';x.beginPath();
+   x.moveTo(0,cv.height-40);x.lineTo(cv.width,cv.height-40);x.stroke();},30);}
+ else{var px2=1,py2=0,vx=0,vy=0.85,dt3=0.002,trail2=[];
+  $('pout').textContent='Two-body orbit, GM=1 units, leapfrog integration. '+
+   'Try editing speed via Angle field? No — fixed demo orbit, energy should stay near-constant.';
+  simTimer=setInterval(function(){
+   for(var i=0;i<20;i++){var r=Math.hypot(px2,py2),a=-1/(r*r*r);
+    vx+=a*px2*dt3;vy+=a*py2*dt3;px2+=vx*dt3;py2+=vy*dt3;}
+   x.fillStyle='#0d1116';x.fillRect(0,0,cv.width,cv.height);
+   var cx=cv.width/2,cy=cv.height/2,sc=160;
+   trail2.push([cx+px2*sc,cy+py2*sc]);if(trail2.length>600)trail2.shift();
+   x.strokeStyle='#33404e';x.beginPath();
+   trail2.forEach(function(p,i){i?x.lineTo(p[0],p[1]):x.moveTo(p[0],p[1]);});x.stroke();
+   x.fillStyle='#e2c87e';x.beginPath();x.arc(cx,cy,10,0,7);x.fill();
+   x.fillStyle='#7ee2a8';x.beginPath();x.arc(cx+px2*sc,cy+py2*sc,6,0,7);x.fill();},30);}};
+$('eqgo').onclick=function(){var m=parseFloat($('eqm').value),v=parseFloat($('eqv').value);
+ var c=299792458,h=6.62607015e-34;
+ $('eqout').textContent='kinetic energy ½mv² = '+(0.5*m*v*v)+' J'+
+  '\nmomentum mv = '+(m*v)+' kg·m/s'+
+  '\nrest energy mc² = '+(m*c*c).toExponential(4)+' J'+
+  '\nde Broglie λ = h/(mv) = '+(h/(m*v)).toExponential(4)+' m';};
+/* gis */
+$('gconv').onclick=function(){var lat=parseFloat($('glat').value),lon=parseFloat($('glon').value);
+ $('gconvout').textContent='decimal '+lat+', '+lon+
+  '\nDMS '+dms(lat)+', '+dms(lon)+
+  '\nradians '+(lat*Math.PI/180).toFixed(6)+', '+(lon*Math.PI/180).toFixed(6);};
+$('gdist').onclick=function(){var r=haversine(parseFloat($('glat').value),
+  parseFloat($('glon').value),parseFloat($('glat2').value),parseFloat($('glon2').value));
+ $('gdistout').textContent='great-circle distance '+r.km.toFixed(2)+' km ('+
+  (r.km*0.621371).toFixed(2)+' miles), initial bearing '+r.bearing.toFixed(1)+'°';};
+$('ggo').onclick();
+if('serviceWorker' in navigator){navigator.serviceWorker.register('science-sw.js').catch(function(){});}
+}
+if(typeof module!=='undefined'&&module.exports){
+ module.exports={compileExpr:compileExpr,derivative:derivative,integrate:integrate,
+  findRoot:findRoot,parseMatrix:parseMatrix,matMul:matMul,matDet:matDet,
+  matInverse:matInverse,solveLinear:solveLinear,eigen2:eigen2,parseNumbers:parseNumbers,
+  describe:describe,linRegress:linRegress,factorise:factorise,isPrime:isPrime,gcd:gcd,
+  convertUnit:convertUnit,ELEMENTS:ELEMENTS,parseFormula:parseFormula,molarMass:molarMass,
+  balanceEquation:balanceEquation,parseFASTA:parseFASTA,translate:translate,
+  revComp:revComp,seqStats:seqStats,findORFs:findORFs,julianDate:julianDate,
+  sunTimes:sunTimes,moonPhase:moonPhase,haversine:haversine,dms:dms};}
+</script>
+</body></html>

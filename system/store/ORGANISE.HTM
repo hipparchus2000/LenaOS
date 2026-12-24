@@ -1,0 +1,783 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Organiser</title><link rel="manifest" href="organiser.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:90px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-word;max-height:440px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+.drop{border:2px dashed #33404e;border-radius:12px;padding:22px;text-align:center;color:#8fa3b3}
+canvas{background:#000;border:1px solid #33404e;max-width:100%;touch-action:none}
+.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}.card{background:#0d1116;border:1px solid #2a3644;border-radius:10px;padding:12px;margin:10px 0}
+.gridbtn{display:grid;gap:2px}.gridbtn button{padding:6px 0;background:#0d1116;color:#d7e0e8;border:1px solid #33404e;cursor:pointer;font:inherit}
+.gridbtn button.on{background:#2e7d5b;color:#fff}.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+</style></head><body><main>
+<h1>Organiser</h1>
+<p class="sub">Contacts, tasks, calendar, diary, double-entry finance, home inventory, recipes, genealogy, Gantt planning, time tracking and a health log — one offline page, data in your browser.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-people"><h2>Contacts, tasks, diary &amp; calendar</h2>
+<p class="small">All stored in this browser only. Import/export vCards (.vcf) and todo.txt.</p>
+<h3>Contacts</h3>
+<label>Name <input id="ctName" size="22"></label><label>Phone <input id="ctPhone" size="16"></label>
+<label>Email <input id="ctEmail" size="24"></label><label>Notes <input id="ctNotes" size="20"></label>
+<button class="act" id="ctAdd">Add contact</button><br>
+<label>Search <input id="ctSearch" size="20"></label>
+<input type="file" id="ctFile" accept=".vcf,.txt">
+<button class="plain" id="ctExport">Export vCards</button>
+<div id="ctOut"></div>
+<h3>Tasks (todo.txt style)</h3>
+<label>Task <input id="taskText" size="34" placeholder="Ring the dentist"></label>
+<label>Priority <select id="taskPri"><option value="">—</option><option>A</option><option>B</option><option>C</option></select></label>
+<label>Due <input id="taskDue" type="date"></label>
+<label>Project <input id="taskProj" size="12" placeholder="house"></label>
+<button class="act" id="taskAdd">Add task</button>
+<button class="plain" id="taskExport">Export todo.txt</button>
+<input type="file" id="taskFile" accept=".txt">
+<div id="taskOut"></div>
+<h3>Calendar</h3>
+<div class="row"><button class="plain" id="calPrev">◀ Month</button><b id="calTitle"></b><button class="plain" id="calNext">Month ▶</button></div>
+<div id="calOut"></div>
+<label>Event <input id="evText" size="28"></label><label>Date <input id="evDate" type="date"></label>
+<button class="act" id="evAdd">Add event</button>
+<h3>Diary / journal</h3>
+<label>Date <input id="diaryDate" type="date"></label><br>
+<textarea id="diaryText" placeholder="Dear diary…"></textarea><br>
+<button class="act" id="diarySave">Save entry</button>
+<label>Search diary <input id="diarySearch" size="20"></label>
+<pre id="diaryOut"></pre>
+<h3>Bookmarks</h3>
+<label>Title <input id="bmTitle" size="24"></label><label>URL <input id="bmUrl" size="34" placeholder="https://…"></label>
+<label>Tags <input id="bmTags" size="16"></label>
+<button class="act" id="bmAdd">Add bookmark</button>
+<div id="bmOut"></div>
+</section>
+
+<section id="tab-finance"><h2>Personal finance</h2>
+<p class="small">Double-entry-lite: every transaction has two accounts (from → to), so balances always sum to zero — the GnuCash/Beancount idea without the weight. Not banking: no bank connection, no payments.</p>
+<h3>Ledger</h3>
+<label>Date <input id="txDate" type="date"></label>
+<label>Description <input id="txDesc" size="24"></label>
+<label>Amount £ <input id="txAmt" type="number" step="0.01" style="width:90px"></label>
+<label>From <input id="txFrom" size="16" list="acctList" placeholder="Bank"></label>
+<label>To <input id="txTo" size="16" list="acctList" placeholder="Groceries"></label>
+<datalist id="acctList"></datalist>
+<button class="act" id="txAdd">Add transaction</button>
+<button class="plain" id="txSample">Load sample</button><br>
+<label>Import bank CSV <input type="file" id="txCsv" accept=".csv"></label>
+<span class="small">Columns date,description,amount (negative = spending). Imported rows go Bank ↔ Uncategorised for you to re-file.</span><br>
+<button class="plain" id="txExport">Export ledger CSV</button>
+<div id="txBalances"></div><div id="txOut"></div>
+<h3>Budget vs actual (this month)</h3>
+<label>Category <input id="budCat" size="16"></label>
+<label>Monthly £ <input id="budAmt" type="number" style="width:90px"></label>
+<button class="act" id="budAdd">Set budget</button>
+<div id="budOut"></div>
+<h3>Loan / mortgage calculator</h3>
+<label>Amount £ <input id="loanAmt" type="number" value="100000" style="width:110px"></label>
+<label>Rate %/yr <input id="loanRate" type="number" step="0.01" value="4.5" style="width:80px"></label>
+<label>Years <input id="loanYears" type="number" value="20" style="width:70px"></label>
+<button class="act" id="loanGo">Calculate</button><pre id="loanOut"></pre>
+<h3>Savings &amp; shares tracker</h3>
+<label>Holding <input id="shName" size="20"></label>
+<label>Units <input id="shUnits" type="number" step="any" style="width:90px"></label>
+<label>Price paid £ <input id="shPaid" type="number" step="any" style="width:90px"></label>
+<label>Price now £ <input id="shNow" type="number" step="any" style="width:90px"></label>
+<button class="act" id="shAdd">Add holding</button>
+<div id="shOut"></div>
+</section>
+
+<section id="tab-home"><h2>Home, collections &amp; hobbies</h2>
+<h3>Home inventory / collection manager</h3>
+<label>Item <input id="invName" size="24"></label><label>Where <input id="invWhere" size="16"></label>
+<label>Value £ <input id="invValue" type="number" step="any" style="width:90px"></label>
+<label>Category <input id="invCat" size="14" placeholder="tools / books / wine"></label>
+<button class="act" id="invAdd">Add item</button>
+<label>Search <input id="invSearch" size="18"></label>
+<button class="plain" id="invExport">Export CSV</button>
+<div id="invOut"></div>
+<h3>Recipes &amp; meal planner</h3>
+<label>Recipe <input id="recName" size="24"></label>
+<label>Serves <input id="recServes" type="number" value="4" style="width:60px"></label><br>
+<textarea id="recBody" placeholder="Ingredients, one per line, e.g.&#10;200 g flour&#10;2 eggs&#10;300 ml milk&#10;---&#10;Method…"></textarea><br>
+<button class="act" id="recAdd">Save recipe</button>
+<label>Scale selected to serve <input id="recScale" type="number" value="2" style="width:60px"></label>
+<button class="plain" id="recScaleBtn">Scale ingredients</button>
+<div id="recOut"></div><pre id="recScaled"></pre>
+<h3>Shopping list from recipes</h3>
+<button class="plain" id="shopMake">Build list from all recipes</button>
+<pre id="shopOut"></pre>
+<h3>Home network inventory</h3>
+<p class="small">A list of your devices (the erbium idea, minus actually running a server — a page cannot be your DHCP/DNS server).</p>
+<label>Device <input id="netName" size="20"></label><label>IP/MAC <input id="netAddr" size="20"></label>
+<label>Notes <input id="netNotes" size="20"></label>
+<button class="act" id="netAdd">Add device</button>
+<div id="netOut"></div>
+<h3>Hobby calculators</h3>
+<p class="small">Home-brew (brewtarget spirit): ABV from gravities. Training (goldencheetah spirit): pace/speed. Juggling siteswap checker.</p>
+<label>Original gravity <input id="brewOg" type="number" step="0.001" value="1.050" style="width:90px"></label>
+<label>Final gravity <input id="brewFg" type="number" step="0.001" value="1.010" style="width:90px"></label>
+<button class="plain" id="brewGo">ABV</button><span id="brewOut"></span><br>
+<label>Distance km <input id="trainDist" type="number" step="any" value="10" style="width:80px"></label>
+<label>Minutes <input id="trainMins" type="number" step="any" value="50" style="width:80px"></label>
+<button class="plain" id="trainGo">Pace</button><span id="trainOut"></span><br>
+<label>Siteswap <input id="jugIn" value="531" size="10"></label>
+<button class="plain" id="jugGo">Check</button><span id="jugOut"></span>
+</section>
+
+<section id="tab-genealogy"><h2>Genealogy</h2>
+<p class="small">Add people with parents, see a tree, import/export GEDCOM (the standard exchange format lifelines/gramps use).</p>
+<label>Name <input id="genName" size="22"></label>
+<label>Born <input id="genBorn" size="10" placeholder="1948"></label>
+<label>Died <input id="genDied" size="10"></label>
+<label>Father <select id="genFather"></select></label>
+<label>Mother <select id="genMother"></select></label>
+<button class="act" id="genAdd">Add person</button>
+<button class="plain" id="genSample">Load sample family</button><br>
+<input type="file" id="genFile" accept=".ged,.txt">
+<button class="plain" id="genExport">Export GEDCOM</button>
+<div id="genOut"></div>
+<h3>Tree (from a chosen root, ancestors)</h3>
+<label>Root <select id="genRoot"></select></label>
+<button class="act" id="genTreeBtn">Draw tree</button>
+<pre id="genTree"></pre>
+</section>
+
+<section id="tab-projects"><h2>Projects &amp; time tracking</h2>
+<h3>Project plan (Gantt-lite)</h3>
+<label>Task <input id="gName" size="24"></label>
+<label>Start <input id="gStart" type="date"></label>
+<label>Days <input id="gDays" type="number" value="5" style="width:70px"></label>
+<label>Depends on <select id="gDep"></select></label>
+<label>% done <input id="gPct" type="number" value="0" min="0" max="100" style="width:70px"></label>
+<button class="act" id="gAdd">Add task</button>
+<canvas id="ganttCv" width="900" height="320"></canvas>
+<div id="gOut"></div>
+<h3>Time tracking (gtimelog spirit)</h3>
+<p class="small">Start/stop a timer per activity, or log minutes by hand. Totals by activity and day.</p>
+<label>Activity <input id="timeAct" size="24" placeholder="LenaOS coding"></label>
+<button class="act" id="timeStart">Start timer</button>
+<button class="plain" id="timeStop">Stop &amp; log</button><span id="timeNow"></span><br>
+<label>Manual minutes <input id="timeMins" type="number" style="width:80px"></label>
+<button class="plain" id="timeManual">Log manually</button>
+<button class="plain" id="timeExport">Export CSV</button>
+<div id="timeOut"></div>
+<h3>Job queue (task-spooler spirit)</h3>
+<p class="small">A simple FIFO queue with priorities — a list, not a process runner (a page cannot run your shell jobs).</p>
+<label>Job <input id="jobText" size="30"></label>
+<label>Priority <input id="jobPri" type="number" value="5" style="width:60px"></label>
+<button class="act" id="jobAdd">Queue job</button>
+<button class="plain" id="jobNext">Take next job</button>
+<div id="jobOut"></div>
+</section>
+
+<section id="tab-health"><h2>Health &amp; fitness log</h2>
+<p class="small">Your own numbers, charted. This is a logbook, not medical advice and certainly not a medical practice system.</p>
+<label>Date <input id="hDate" type="date"></label>
+<label>Weight kg <input id="hWeight" type="number" step="any" style="width:90px"></label>
+<label>BP sys <input id="hSys" type="number" style="width:70px"></label>
+<label>dia <input id="hDia" type="number" style="width:70px"></label>
+<label>Steps <input id="hSteps" type="number" style="width:90px"></label>
+<button class="act" id="hAdd">Log</button><br>
+<label>Height m <input id="hHeight" type="number" step="any" value="1.75" style="width:80px"></label>
+<span id="hBmi"></span>
+<canvas id="hCv" width="900" height="280"></canvas>
+<div id="hOut"></div>
+</section>
+
+<section id="tab-about"><h2>Coverage — what Organiser does and does not do</h2>
+<table><tr><th>Debian productivity function (11)</th><th>In Organiser</th></tr>
+<tr><td>Personal organiser</td><td>Contacts, tasks (todo.txt), calendar month view, diary, bookmarks — all in localStorage. No CalDAV/CardDAV sync, no email integration (Kontact/Akonadi scale).</td></tr>
+<tr><td>Personal finance manager</td><td>Double-entry-lite ledger (balances sum to zero), bank CSV import, budgets, loan calculator, holdings tracker. No online banking (aqbanking), no tax reports, no multi-currency revaluation.</td></tr>
+<tr><td>Hobby/home project tool</td><td>Brew ABV, training pace, juggling siteswap checker. No model-railway control, no device sync (Garmin etc.).</td></tr>
+<tr><td>Personal database/collection manager</td><td>Home inventory/collections with search, values, CSV export; recipes. No barcode/online metadata lookup (Tellico-style).</td></tr>
+<tr><td>Genealogy tool</td><td>People with parents, ancestor tree, GEDCOM import/export. No sources/citations model, maps or reports like Gramps.</td></tr>
+<tr><td>Project management tool</td><td>Gantt-lite with dependencies and % done on canvas. No resource levelling or critical-path analysis (Planner).</td></tr>
+<tr><td>Contact/address-book tool</td><td>vCard import/export (2vcard spirit), search, notes.</td></tr>
+<tr><td>Health and fitness data tool</td><td>Weight/BP/steps log with chart and BMI. No wearable sync.</td></tr>
+<tr><td>Home network services</td><td>Device inventory list only. A web page cannot run DHCP/DNS/file services for your house.</td></tr>
+<tr><td>Medical practice management system</td><td><b>Not included.</b> GNUmed is a clinical system with patient records and safety obligations; faking it in a page would be irresponsible. The health tab is a personal logbook only.</td></tr>
+<tr><td>Time tracking tool</td><td>Start/stop timer, manual entries, totals, CSV export.</td></tr>
+</table>
+<p class="small">Clean-room, one HTML file, offline. Data lives in this browser's localStorage — export regularly if it matters.</p>
+</section>
+
+</main>
+<script>
+'use strict';
+
+/* ---------- core logic (exported for tests) ---------- */
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function parseVCard(text){var cards=[],cur=null;
+ String(text).replace(/\r\n[ \t]/g,'').split(/\r?\n/).forEach(function(line){
+  if(/^BEGIN:VCARD/i.test(line))cur={name:'',phone:'',email:'',notes:''};
+  else if(/^END:VCARD/i.test(line)){if(cur&&(cur.name||cur.email))cards.push(cur);cur=null;}
+  else if(cur){var m=/^([A-Z-]+)(;[^:]*)?:(.*)$/i.exec(line);if(!m)return;
+   var k=m[1].toUpperCase(),v=m[3].trim();
+   if(k==='FN')cur.name=v;else if(k==='TEL')cur.phone=v;
+   else if(k==='EMAIL')cur.email=v;else if(k==='NOTE')cur.notes=v;
+   else if(k==='N'&&!cur.name)cur.name=v.split(';').filter(Boolean).reverse().join(' ');}});
+ return cards;}
+function makeVCard(c){return 'BEGIN:VCARD\nVERSION:3.0\nFN:'+c.name+
+ (c.phone?'\nTEL:'+c.phone:'')+(c.email?'\nEMAIL:'+c.email:'')+
+ (c.notes?'\nNOTE:'+c.notes:'')+'\nEND:VCARD';}
+function parseTodoTxt(text){return String(text).split(/\r?\n/).filter(function(l){return l.trim();})
+ .map(function(l){var done=false,pri='',due='',proj='';
+  if(/^x\s+/.test(l)){done=true;l=l.replace(/^x\s+(\d{4}-\d{2}-\d{2}\s+)?/,'');}
+  var m=/^\(([A-Z])\)\s+/.exec(l);if(m){pri=m[1];l=l.slice(m[0].length);}
+  var d=/\bdue:(\d{4}-\d{2}-\d{2})/.exec(l);if(d){due=d[1];l=l.replace(d[0],'').trim();}
+  var p=/\+(\S+)/.exec(l);if(p){proj=p[1];l=l.replace(p[0],'').trim();}
+  return {text:l.trim(),done:done,pri:pri,due:due,proj:proj};});}
+function todoTxtLine(t){return (t.done?'x ':'')+(t.pri?'('+t.pri+') ':'')+t.text+
+ (t.proj?' +'+t.proj:'')+(t.due?' due:'+t.due:'');}
+function parseCsv(text){var rows=[],row=[],cur='',q=false,s=String(text);
+ for(var i=0;i<s.length;i++){var c=s[i];
+  if(q){if(c==='"'){if(s[i+1]==='"'){cur+='"';i++;}else q=false;}else cur+=c;}
+  else if(c==='"')q=true;
+  else if(c===','){row.push(cur);cur='';}
+  else if(c==='\n'){row.push(cur);rows.push(row);row=[];cur='';}
+  else if(c!=='\r')cur+=c;}
+ if(cur||row.length){row.push(cur);rows.push(row);}
+ return rows.filter(function(r){return r.length>1||r[0]!=='';});}
+function ledgerBalances(txs){var bal={};
+ txs.forEach(function(t){var amt=+t.amount||0;
+  bal[t.from]=(bal[t.from]||0)-amt;bal[t.to]=(bal[t.to]||0)+amt;});
+ Object.keys(bal).forEach(function(k){bal[k]=Math.round(bal[k]*100)/100;});
+ return bal;}
+function parseBankCsv(text){var rows=parseCsv(text);if(!rows.length)return [];
+ var head=rows[0].map(function(h){return h.toLowerCase();});
+ var di=head.findIndex(function(h){return /date/.test(h);});
+ var dsi=head.findIndex(function(h){return /desc|narrative|details|name/.test(h);});
+ var ai=head.findIndex(function(h){return /amount|value/.test(h);});
+ var start=(di>=0||ai>=0)?1:0;
+ if(di<0)di=0;if(dsi<0)dsi=1;if(ai<0)ai=2;
+ return rows.slice(start).map(function(r){
+  var amt=parseFloat(String(r[ai]||'').replace(/[£$,\s]/g,''));
+  if(isNaN(amt))return null;
+  var date=(r[di]||'').trim();
+  var m=/^(\d{2})[\/\-](\d{2})[\/\-](\d{4})$/.exec(date);
+  if(m)date=m[3]+'-'+m[2]+'-'+m[1];
+  return {date:date,desc:(r[dsi]||'').trim(),
+   amount:Math.abs(amt),
+   from:amt<0?'Bank':'Income',to:amt<0?'Uncategorised':'Bank'};})
+  .filter(Boolean);}
+function amortise(principal,annualRatePct,years){var n=Math.round(years*12);
+ var r=annualRatePct/100/12;
+ var payment=r===0?principal/n:principal*r/(1-Math.pow(1+r,-n));
+ var bal=principal,totalInterest=0;
+ for(var i=0;i<n;i++){var interest=bal*r;totalInterest+=interest;
+  bal-=payment-interest;}
+ return {monthly:Math.round(payment*100)/100,
+  totalPaid:Math.round(payment*n*100)/100,
+  totalInterest:Math.round(totalInterest*100)/100,months:n};}
+function scaleRecipe(body,fromServes,toServes){var factor=toServes/fromServes;
+ return String(body).split('\n').map(function(line){
+  return line.replace(/^(\s*)(\d+(?:\.\d+)?(?:\/\d+)?)/,function(_,sp,num){
+   var v=num.indexOf('/')>=0?num.split('/')[0]/num.split('/')[1]:parseFloat(num);
+   var scaled=v*factor;
+   return sp+(Math.round(scaled*100)/100);});}).join('\n');}
+function brewAbv(og,fg){return Math.round((og-fg)*131.25*10)/10;}
+function pace(distKm,mins){if(!distKm||!mins)return null;
+ var perKm=mins/distKm;
+ return {minPerKm:Math.round(perKm*100)/100,
+  kmh:Math.round(distKm/(mins/60)*10)/10};}
+function siteswapValid(s){var str=String(s).trim();
+ if(!/^[0-9a-z]+$/i.test(str))return {valid:false,why:'digits/letters only'};
+ var throws=str.split('').map(function(c){
+  return /[0-9]/.test(c)?+c:c.toLowerCase().charCodeAt(0)-87;});
+ var n=throws.length,sum=throws.reduce(function(a,b){return a+b;},0);
+ if(sum%n!==0)return {valid:false,why:'average is not a whole number of balls'};
+ var landing={};
+ for(var i=0;i<n;i++){var slot=(i+throws[i])%n;
+  if(landing[slot])return {valid:false,why:'two balls land on the same beat'};
+  landing[slot]=true;}
+ return {valid:true,balls:sum/n};}
+function parseGedcom(text){var people={},order=[],cur=null,curFam=null,fams=[];
+ String(text).split(/\r?\n/).forEach(function(line){
+  var m=/^(\d+)\s+(@[^@]+@\s+)?(\S+)(?:\s+(.*))?$/.exec(line.trim());
+  if(!m)return;var level=+m[1],xref=(m[2]||'').trim(),tag=m[3],val=(m[4]||'').trim();
+  if(level===0){cur=null;curFam=null;
+   if(tag==='INDI'&&xref){cur={id:xref,name:'',born:'',died:'',father:'',mother:''};
+    people[xref]=cur;order.push(xref);}
+   else if(tag==='FAM'&&xref){curFam={husb:'',wife:'',children:[]};fams.push(curFam);}}
+  else if(cur&&level===1){if(tag==='NAME')cur.name=val.replace(/\//g,'').trim();
+   else if(tag==='BIRT')cur._birt=true;
+   else if(tag==='DEAT')cur._deat=true;}
+  else if(cur&&level===2&&tag==='DATE'){
+   if(cur._birt){cur.born=val;cur._birt=false;}
+   if(cur._deat){cur.died=val;cur._deat=false;}}
+  else if(curFam&&level===1){
+   if(tag==='HUSB')curFam.husb=val;else if(tag==='WIFE')curFam.wife=val;
+   else if(tag==='CHIL')curFam.children.push(val);}});
+ fams.forEach(function(f){f.children.forEach(function(c){
+  if(people[c]){people[c].father=f.husb;people[c].mother=f.wife;}});});
+ return order.map(function(id){var p=people[id];
+  delete p._birt;delete p._deat;return p;});}
+function makeGedcom(people){var lines=['0 HEAD','1 SOUR Organiser','1 GEDC','2 VERS 5.5.1'];
+ people.forEach(function(p){lines.push('0 '+p.id+' INDI');
+  lines.push('1 NAME '+p.name);
+  if(p.born)lines.push('1 BIRT','2 DATE '+p.born);
+  if(p.died)lines.push('1 DEAT','2 DATE '+p.died);});
+ var fams={},n=0;
+ people.forEach(function(p){if(!p.father&&!p.mother)return;
+  var key=p.father+'|'+p.mother;
+  if(!fams[key])fams[key]={husb:p.father,wife:p.mother,children:[]};
+  fams[key].children.push(p.id);});
+ Object.keys(fams).forEach(function(k){var f=fams[k];n++;
+  lines.push('0 @F'+n+'@ FAM');
+  if(f.husb)lines.push('1 HUSB '+f.husb);
+  if(f.wife)lines.push('1 WIFE '+f.wife);
+  f.children.forEach(function(c){lines.push('1 CHIL '+c);});});
+ lines.push('0 TRLR');
+ return lines.join('\n')+'\n';}
+function ancestorTree(people,rootId,maxDepth){var byId={};
+ people.forEach(function(p){byId[p.id]=p;});
+ function render(id,depth,prefix){var p=byId[id];
+  if(!p)return prefix+'(unknown)';
+  var label=p.name+(p.born?' ('+p.born+(p.died?'–'+p.died:'')+')':'');
+  var out=[prefix+label];
+  if(depth<maxDepth){
+   if(p.father)out.push(render(p.father,depth+1,prefix+'  father: '));
+   if(p.mother)out.push(render(p.mother,depth+1,prefix+'  mother: '));}
+  return out.join('\n');}
+ return render(rootId,0,'');}
+function ganttLayout(tasks){if(!tasks.length)return {rows:[],min:null,max:null,days:0};
+ var starts=tasks.map(function(t){return Date.parse(t.start);});
+ var ends=tasks.map(function(t){return Date.parse(t.start)+t.days*86400000;});
+ var min=Math.min.apply(null,starts),max=Math.max.apply(null,ends);
+ var span=Math.max(1,(max-min)/86400000);
+ return {min:min,max:max,days:span,rows:tasks.map(function(t,i){
+  return {name:t.name,x:(starts[i]-min)/86400000/span,
+   w:Math.max(0.01,t.days/span),pct:t.pct||0,
+   dep:t.dep==null||t.dep===''?'':t.dep};})};}
+function timeTotals(entries){var byAct={},byDay={},total=0;
+ entries.forEach(function(e){var m=+e.minutes||0;total+=m;
+  byAct[e.activity]=(byAct[e.activity]||0)+m;
+  byDay[e.date]=(byDay[e.date]||0)+m;});
+ return {total:total,byActivity:byAct,byDay:byDay};}
+function bmi(weightKg,heightM){if(!weightKg||!heightM)return null;
+ return Math.round(weightKg/(heightM*heightM)*10)/10;}
+function monthGrid(year,month){var first=new Date(year,month,1);
+ var startDay=(first.getDay()+6)%7; /* Monday first */
+ var days=new Date(year,month+1,0).getDate();
+ var cells=[];
+ for(var i=0;i<startDay;i++)cells.push(null);
+ for(var d=1;d<=days;d++)cells.push(d);
+ while(cells.length%7)cells.push(null);
+ return cells;}
+
+/* ---------- UI ---------- */
+if(typeof document!=='undefined'){
+var $=function(id){return document.getElementById(id);};
+var TABS=[['people','Contacts & tasks'],['finance','Finance'],['home','Home & hobbies'],
+ ['genealogy','Genealogy'],['projects','Projects & time'],['health','Health log'],
+ ['about','Coverage']];
+TABS.forEach(function(t,i){var b=document.createElement('button');b.textContent=t[1];
+ if(i===0)b.className='on';
+ b.onclick=function(){document.querySelectorAll('nav button').forEach(function(x){x.className='';});
+  b.className='on';document.querySelectorAll('section').forEach(function(s){
+   s.className=s.id==='tab-'+t[0]?'on':'';});};
+ $('tabs').appendChild(b);});
+document.querySelector('section').className='on';
+function store(key,fallback){try{var v=JSON.parse(localStorage.getItem('organiser-'+key));
+ return v==null?fallback:v;}catch(e){return fallback;}}
+function save(key,v){try{localStorage.setItem('organiser-'+key,JSON.stringify(v));}catch(e){}}
+function download(name,text){var a=document.createElement('a');
+ a.href=URL.createObjectURL(new Blob([text],{type:'text/plain'}));
+ a.download=name;a.click();setTimeout(function(){URL.revokeObjectURL(a.href);},4000);}
+function today(){return new Date().toISOString().slice(0,10);}
+function table(headers,rows,delAttr){if(!rows.length)return '<p class="small">Nothing yet.</p>';
+ return '<table><tr>'+headers.map(function(h){return '<th>'+h+'</th>';}).join('')+
+  (delAttr?'<th></th>':'')+'</tr>'+rows.map(function(r,i){
+   return '<tr>'+r.map(function(c){return '<td>'+c+'</td>';}).join('')+
+    (delAttr?'<td><button class="plain" data-'+delAttr+'="'+i+'">Delete</button></td>':'')+
+    '</tr>';}).join('')+'</table>';}
+function wireDelete(attr,arr,render){document.querySelectorAll('[data-'+attr+']')
+ .forEach(function(b){b.onclick=function(){
+  arr.splice(+b.dataset[attr.replace(/-([a-z])/g,function(_,c){return c.toUpperCase();})],1);
+  render();};});}
+/* Contacts */
+var contacts=store('contacts',[]);
+function showContacts(){var q=$('ctSearch').value.toLowerCase();
+ var list=contacts.filter(function(c){return !q||
+  (c.name+' '+c.email+' '+c.notes).toLowerCase().indexOf(q)>=0;});
+ $('ctOut').innerHTML=table(['Name','Phone','Email','Notes'],
+  list.map(function(c){return [esc(c.name),esc(c.phone),esc(c.email),esc(c.notes)];}),'ctdel');
+ wireDelete('ctdel',contacts,function(){save('contacts',contacts);showContacts();});
+ save('contacts',contacts);}
+$('ctAdd').onclick=function(){if(!$('ctName').value.trim())return;
+ contacts.push({name:$('ctName').value,phone:$('ctPhone').value,
+  email:$('ctEmail').value,notes:$('ctNotes').value});
+ $('ctName').value=$('ctPhone').value=$('ctEmail').value=$('ctNotes').value='';
+ showContacts();};
+$('ctSearch').oninput=showContacts;
+$('ctFile').onchange=function(){var f=this.files[0];if(!f)return;
+ f.text().then(function(t){contacts=contacts.concat(parseVCard(t));showContacts();});};
+$('ctExport').onclick=function(){download('contacts.vcf',
+ contacts.map(makeVCard).join('\n')+'\n');};
+showContacts();
+/* Tasks */
+var tasks=store('tasks',[]);
+function showTasks(){var sorted=tasks.slice().sort(function(a,b){
+  return (a.done-b.done)||((a.pri||'Z')<(b.pri||'Z')?-1:1)||
+   String(a.due||'9999').localeCompare(String(b.due||'9999'));});
+ $('taskOut').innerHTML=sorted.length?'<table><tr><th>Done</th><th>Pri</th><th>Task</th><th>Project</th><th>Due</th><th></th></tr>'+
+  sorted.map(function(t){var i=tasks.indexOf(t);
+   var overdue=t.due&&!t.done&&t.due<today();
+   return '<tr><td><input type="checkbox" data-taskdone="'+i+'"'+(t.done?' checked':'')+'></td>'+
+    '<td>'+esc(t.pri)+'</td><td>'+(t.done?'<s>'+esc(t.text)+'</s>':esc(t.text))+'</td>'+
+    '<td>'+esc(t.proj)+'</td><td>'+(overdue?'<b style="color:#e88">'+esc(t.due)+'</b>':esc(t.due))+'</td>'+
+    '<td><button class="plain" data-taskdel="'+i+'">Delete</button></td></tr>';}).join('')+'</table>':
+  '<p class="small">No tasks.</p>';
+ document.querySelectorAll('[data-taskdone]').forEach(function(c){
+  c.onchange=function(){tasks[+c.dataset.taskdone].done=c.checked;showTasks();};});
+ wireDelete('taskdel',tasks,function(){save('tasks',tasks);showTasks();});
+ save('tasks',tasks);}
+$('taskAdd').onclick=function(){if(!$('taskText').value.trim())return;
+ tasks.push({text:$('taskText').value,done:false,pri:$('taskPri').value,
+  due:$('taskDue').value,proj:$('taskProj').value});
+ $('taskText').value='';showTasks();};
+$('taskExport').onclick=function(){download('todo.txt',
+ tasks.map(todoTxtLine).join('\n')+'\n');};
+$('taskFile').onchange=function(){var f=this.files[0];if(!f)return;
+ f.text().then(function(t){tasks=tasks.concat(parseTodoTxt(t));showTasks();});};
+showTasks();
+/* Calendar + events */
+var events=store('events',[]),calDate=new Date();
+function showCal(){var y=calDate.getFullYear(),m=calDate.getMonth();
+ $('calTitle').textContent=calDate.toLocaleString('en-GB',{month:'long',year:'numeric'});
+ var cells=monthGrid(y,m),html='<table><tr>'+['Mon','Tue','Wed','Thu','Fri','Sat','Sun']
+  .map(function(d){return '<th>'+d+'</th>';}).join('')+'</tr>';
+ for(var i=0;i<cells.length;i+=7){html+='<tr>';
+  for(var j=0;j<7;j++){var d=cells[i+j];
+   if(!d){html+='<td></td>';continue;}
+   var iso=y+'-'+String(m+1).padStart(2,'0')+'-'+String(d).padStart(2,'0');
+   var evs=events.filter(function(e){return e.date===iso;});
+   var dues=tasks.filter(function(t){return t.due===iso&&!t.done;});
+   html+='<td style="min-width:90px;vertical-align:top"><b>'+d+'</b>'+
+    evs.map(function(e){return '<br>'+esc(e.text);}).join('')+
+    dues.map(function(t){return '<br><span style="color:#ee6">⚑ '+esc(t.text)+'</span>';}).join('')+
+    '</td>';}
+  html+='</tr>';}
+ $('calOut').innerHTML=html+'</table>';
+ save('events',events);}
+$('calPrev').onclick=function(){calDate.setMonth(calDate.getMonth()-1);showCal();};
+$('calNext').onclick=function(){calDate.setMonth(calDate.getMonth()+1);showCal();};
+$('evAdd').onclick=function(){if(!$('evText').value||!$('evDate').value)return;
+ events.push({text:$('evText').value,date:$('evDate').value});
+ $('evText').value='';showCal();};
+showCal();
+/* Diary */
+var diary=store('diary',{});
+function showDiary(){var q=$('diarySearch').value.toLowerCase();
+ var dates=Object.keys(diary).sort().reverse()
+  .filter(function(d){return !q||diary[d].toLowerCase().indexOf(q)>=0;});
+ $('diaryOut').textContent=dates.length?dates.map(function(d){
+  return d+'\n'+diary[d];}).join('\n\n'):'No entries.';
+ save('diary',diary);}
+$('diaryDate').value=today();
+$('diarySave').onclick=function(){if(!$('diaryText').value.trim())return;
+ diary[$('diaryDate').value||today()]=$('diaryText').value;
+ $('diaryText').value='';showDiary();};
+$('diarySearch').oninput=showDiary;showDiary();
+/* Bookmarks */
+var bookmarks=store('bookmarks',[]);
+function showBookmarks(){$('bmOut').innerHTML=table(['Title','URL','Tags'],
+ bookmarks.map(function(b){return [esc(b.title),
+  '<a href="'+esc(b.url)+'" target="_blank" rel="noopener">'+esc(b.url)+'</a>',
+  esc(b.tags)];}),'bmdel');
+ wireDelete('bmdel',bookmarks,function(){save('bookmarks',bookmarks);showBookmarks();});
+ save('bookmarks',bookmarks);}
+$('bmAdd').onclick=function(){if(!$('bmUrl').value.trim())return;
+ var url=$('bmUrl').value.trim();
+ if(!/^https?:\/\//.test(url))url='https://'+url;
+ bookmarks.push({title:$('bmTitle').value||url,url:url,tags:$('bmTags').value});
+ $('bmTitle').value=$('bmUrl').value=$('bmTags').value='';showBookmarks();};
+showBookmarks();
+/* Finance */
+var txs=store('txs',[]),budgets=store('budgets',{});
+function money(v){return '£'+(+v).toFixed(2);}
+function showFinance(){var bal=ledgerBalances(txs);
+ var accounts=Object.keys(bal).sort();
+ $('acctList').innerHTML=accounts.map(function(a){
+  return '<option value="'+esc(a)+'">';}).join('');
+ $('txBalances').innerHTML='<h4>Balances (sum should be £0.00)</h4>'+
+  table(['Account','Balance'],accounts.map(function(a){
+   return [esc(a),money(bal[a])];}));
+ var recent=txs.slice().sort(function(a,b){
+  return String(b.date).localeCompare(String(a.date));}).slice(0,60);
+ $('txOut').innerHTML='<h4>Transactions ('+txs.length+')</h4>'+
+  table(['Date','Description','Amount','From','To'],
+   recent.map(function(t){return [esc(t.date),esc(t.desc),money(t.amount),
+    esc(t.from),esc(t.to)];}),'txdel');
+ wireDelete('txdel',txs,function(){save('txs',txs);showFinance();});
+ /* budget */
+ var month=today().slice(0,7),spent={};
+ txs.forEach(function(t){if(String(t.date).slice(0,7)===month&&t.from==='Bank')
+  spent[t.to]=(spent[t.to]||0)+(+t.amount);});
+ $('budOut').innerHTML=table(['Category','Budget','Spent ('+month+')','Left'],
+  Object.keys(budgets).map(function(c){var s=spent[c]||0;
+   return [esc(c),money(budgets[c]),money(s),money(budgets[c]-s)];}));
+ save('txs',txs);save('budgets',budgets);}
+$('txDate').value=today();
+$('txAdd').onclick=function(){var amt=parseFloat($('txAmt').value);
+ if(isNaN(amt)||!$('txFrom').value||!$('txTo').value)return;
+ txs.push({date:$('txDate').value||today(),desc:$('txDesc').value,
+  amount:Math.abs(amt),from:$('txFrom').value,to:$('txTo').value});
+ $('txDesc').value=$('txAmt').value='';showFinance();};
+$('txSample').onclick=function(){var m=today().slice(0,7);
+ txs=txs.concat([
+  {date:m+'-01',desc:'Pension',amount:1200,from:'Income',to:'Bank'},
+  {date:m+'-03',desc:'Supermarket',amount:64.20,from:'Bank',to:'Groceries'},
+  {date:m+'-05',desc:'Electricity',amount:58.10,from:'Bank',to:'Utilities'},
+  {date:m+'-07',desc:'To savings',amount:200,from:'Bank',to:'Savings'}]);
+ showFinance();};
+$('txCsv').onchange=function(){var f=this.files[0];if(!f)return;
+ f.text().then(function(t){var imported=parseBankCsv(t);
+  txs=txs.concat(imported);showFinance();
+  alert('Imported '+imported.length+' transactions into Uncategorised/Income.');});};
+$('txExport').onclick=function(){download('ledger.csv',
+ 'date,description,amount,from,to\n'+txs.map(function(t){
+  return [t.date,'"'+String(t.desc).replace(/"/g,'""')+'"',t.amount,t.from,t.to].join(',');}).join('\n'));};
+$('budAdd').onclick=function(){if(!$('budCat').value)return;
+ budgets[$('budCat').value]=parseFloat($('budAmt').value)||0;showFinance();};
+showFinance();
+$('loanGo').onclick=function(){var r=amortise(parseFloat($('loanAmt').value)||0,
+ parseFloat($('loanRate').value)||0,parseFloat($('loanYears').value)||0);
+ $('loanOut').textContent='Monthly payment '+money(r.monthly)+' over '+r.months+
+  ' months\nTotal paid '+money(r.totalPaid)+', of which interest '+money(r.totalInterest);};
+var holdings=store('holdings',[]);
+function showHoldings(){var totalPaid=0,totalNow=0;
+ var rows=holdings.map(function(h){var paid=h.units*h.paid,now=h.units*h.now;
+  totalPaid+=paid;totalNow+=now;
+  return [esc(h.name),h.units,money(paid),money(now),
+   money(now-paid)+' ('+(paid?((now-paid)/paid*100).toFixed(1):'0')+'%)'];});
+ $('shOut').innerHTML=table(['Holding','Units','Paid','Now','Gain'],rows,'shdel')+
+  (holdings.length?'<p>Total paid '+money(totalPaid)+', now '+money(totalNow)+
+   ', gain '+money(totalNow-totalPaid)+'</p>':'');
+ wireDelete('shdel',holdings,function(){save('holdings',holdings);showHoldings();});
+ save('holdings',holdings);}
+$('shAdd').onclick=function(){if(!$('shName').value)return;
+ holdings.push({name:$('shName').value,units:parseFloat($('shUnits').value)||0,
+  paid:parseFloat($('shPaid').value)||0,now:parseFloat($('shNow').value)||0});
+ showHoldings();};
+showHoldings();
+/* Home inventory */
+var inventory=store('inventory',[]);
+function showInventory(){var q=$('invSearch').value.toLowerCase();
+ var list=inventory.filter(function(e){return !q||
+  (e.name+' '+e.where+' '+e.cat).toLowerCase().indexOf(q)>=0;});
+ var total=list.reduce(function(a,e){return a+(+e.value||0);},0);
+ $('invOut').innerHTML=table(['Item','Where','Category','Value'],
+  list.map(function(e){return [esc(e.name),esc(e.where),esc(e.cat),money(e.value)];}),'invdel')+
+  '<p class="small">'+list.length+' items, total value '+money(total)+'</p>';
+ wireDelete('invdel',inventory,function(){save('inventory',inventory);showInventory();});
+ save('inventory',inventory);}
+$('invAdd').onclick=function(){if(!$('invName').value.trim())return;
+ inventory.push({name:$('invName').value,where:$('invWhere').value,
+  value:parseFloat($('invValue').value)||0,cat:$('invCat').value});
+ $('invName').value=$('invWhere').value=$('invValue').value='';showInventory();};
+$('invSearch').oninput=showInventory;
+$('invExport').onclick=function(){download('inventory.csv',
+ 'item,where,category,value\n'+inventory.map(function(e){
+  return [e.name,e.where,e.cat,e.value].join(',');}).join('\n'));};
+showInventory();
+/* Recipes */
+var recipes=store('recipes',[]),selectedRecipe=0;
+function showRecipes(){$('recOut').innerHTML=recipes.length?
+ recipes.map(function(r,i){return '<div class="card"><b>'+esc(r.name)+'</b> (serves '+
+  r.serves+') <button class="plain" data-recsel="'+i+'">Select</button>'+
+  '<button class="plain" data-recdel="'+i+'">Delete</button><pre>'+esc(r.body)+'</pre></div>';}).join(''):
+ '<p class="small">No recipes yet.</p>';
+ document.querySelectorAll('[data-recsel]').forEach(function(b){
+  b.onclick=function(){selectedRecipe=+b.dataset.recsel;
+   $('recScaled').textContent='Selected: '+recipes[selectedRecipe].name;};});
+ wireDelete('recdel',recipes,function(){save('recipes',recipes);showRecipes();});
+ save('recipes',recipes);}
+$('recAdd').onclick=function(){if(!$('recName').value.trim())return;
+ recipes.push({name:$('recName').value,serves:parseFloat($('recServes').value)||1,
+  body:$('recBody').value});
+ $('recName').value=$('recBody').value='';showRecipes();};
+$('recScaleBtn').onclick=function(){var r=recipes[selectedRecipe];
+ if(!r){$('recScaled').textContent='Select a recipe first.';return;}
+ $('recScaled').textContent=r.name+' scaled to serve '+$('recScale').value+':\n'+
+  scaleRecipe(r.body,r.serves,parseFloat($('recScale').value)||r.serves);};
+$('shopMake').onclick=function(){var lines={};
+ recipes.forEach(function(r){r.body.split('\n').forEach(function(l){
+  l=l.trim();if(l&&l!=='---'&&!/method/i.test(l))lines[l]=true;});});
+ $('shopOut').textContent=Object.keys(lines).sort().join('\n')||'No recipes yet.';};
+showRecipes();
+/* Network inventory */
+var netDevices=store('netdevices',[]);
+function showNet(){$('netOut').innerHTML=table(['Device','IP/MAC','Notes'],
+ netDevices.map(function(d){return [esc(d.name),esc(d.addr),esc(d.notes)];}),'netdel');
+ wireDelete('netdel',netDevices,function(){save('netdevices',netDevices);showNet();});
+ save('netdevices',netDevices);}
+$('netAdd').onclick=function(){if(!$('netName').value.trim())return;
+ netDevices.push({name:$('netName').value,addr:$('netAddr').value,notes:$('netNotes').value});
+ $('netName').value=$('netAddr').value=$('netNotes').value='';showNet();};
+showNet();
+/* Hobby calculators */
+$('brewGo').onclick=function(){$('brewOut').textContent=' ABV ≈ '+
+ brewAbv(parseFloat($('brewOg').value),parseFloat($('brewFg').value))+'%';};
+$('trainGo').onclick=function(){var p=pace(parseFloat($('trainDist').value),
+ parseFloat($('trainMins').value));
+ $('trainOut').textContent=p?' '+p.minPerKm+' min/km, '+p.kmh+' km/h':' —';};
+$('jugGo').onclick=function(){var r=siteswapValid($('jugIn').value);
+ $('jugOut').textContent=r.valid?' Valid siteswap, '+r.balls+' balls.':' Invalid: '+r.why;};
+/* Genealogy */
+var people=store('people',[]);
+function personOptions(sel,includeNone){var cur=sel.value;
+ sel.innerHTML=(includeNone?'<option value="">—</option>':'')+
+  people.map(function(p){return '<option value="'+esc(p.id)+'">'+esc(p.name)+'</option>';}).join('');
+ sel.value=cur;}
+function showPeople(){['genFather','genMother'].forEach(function(id){
+  personOptions($(id),true);});
+ personOptions($('genRoot'),false);
+ var byId={};people.forEach(function(p){byId[p.id]=p;});
+ $('genOut').innerHTML=table(['Name','Born','Died','Father','Mother'],
+  people.map(function(p){return [esc(p.name),esc(p.born),esc(p.died),
+   esc(byId[p.father]?byId[p.father].name:''),esc(byId[p.mother]?byId[p.mother].name:'')];}),'gendel');
+ wireDelete('gendel',people,function(){save('people',people);showPeople();});
+ save('people',people);}
+$('genAdd').onclick=function(){if(!$('genName').value.trim())return;
+ people.push({id:'@I'+(people.length+1)+Date.now()+'@',name:$('genName').value,
+  born:$('genBorn').value,died:$('genDied').value,
+  father:$('genFather').value,mother:$('genMother').value});
+ $('genName').value=$('genBorn').value=$('genDied').value='';showPeople();};
+$('genSample').onclick=function(){people=[
+ {id:'@I1@',name:'John Evans',born:'1920',died:'1990',father:'',mother:''},
+ {id:'@I2@',name:'Mary Evans',born:'1924',died:'2001',father:'',mother:''},
+ {id:'@I3@',name:'David Evans',born:'1950',died:'',father:'@I1@',mother:'@I2@'},
+ {id:'@I4@',name:'Sarah Evans',born:'1952',died:'',father:'',mother:''},
+ {id:'@I5@',name:'Emma Evans',born:'1978',died:'',father:'@I3@',mother:'@I4@'}];
+ showPeople();$('genRoot').value='@I5@';};
+$('genFile').onchange=function(){var f=this.files[0];if(!f)return;
+ f.text().then(function(t){people=parseGedcom(t);showPeople();});};
+$('genExport').onclick=function(){download('family.ged',makeGedcom(people));};
+$('genTreeBtn').onclick=function(){
+ $('genTree').textContent=people.length?
+  ancestorTree(people,$('genRoot').value,6):'Add some people first.';};
+showPeople();
+/* Gantt */
+var gtasks=store('gtasks',[]);
+function showGantt(){var sel=$('gDep'),cur=sel.value;
+ sel.innerHTML='<option value="">— none —</option>'+gtasks.map(function(t,i){
+  return '<option value="'+i+'">'+esc(t.name)+'</option>';}).join('');
+ sel.value=cur;
+ var cv=$('ganttCv'),ctx=cv.getContext('2d');
+ ctx.fillStyle='#0d1116';ctx.fillRect(0,0,900,320);
+ var layout=ganttLayout(gtasks);
+ ctx.font='13px monospace';
+ layout.rows.forEach(function(r,i){var y=24+i*30;
+  ctx.fillStyle='#d7e0e8';ctx.fillText(r.name.slice(0,22),8,y+14);
+  var x=190+r.x*680,w=Math.max(6,r.w*680);
+  ctx.fillStyle='#33404e';ctx.fillRect(x,y,w,18);
+  ctx.fillStyle='#2e7d5b';ctx.fillRect(x,y,w*r.pct/100,18);
+  if(r.dep!==''&&layout.rows[+r.dep]){var dep=layout.rows[+r.dep];
+   ctx.strokeStyle='#ee6';ctx.beginPath();
+   ctx.moveTo(190+(dep.x+dep.w)*680,24+(+r.dep)*30+18);
+   ctx.lineTo(x,y+9);ctx.stroke();}});
+ if(layout.min) {ctx.fillStyle='#8fa3b3';
+  ctx.fillText(new Date(layout.min).toISOString().slice(0,10)+'  →  '+
+   new Date(layout.max).toISOString().slice(0,10)+'  ('+Math.round(layout.days)+' days)',190,14);}
+ $('gOut').innerHTML=table(['Task','Start','Days','% done'],
+  gtasks.map(function(t){return [esc(t.name),esc(t.start),t.days,t.pct];}),'gdel');
+ wireDelete('gdel',gtasks,function(){save('gtasks',gtasks);showGantt();});
+ save('gtasks',gtasks);}
+$('gStart').value=today();
+$('gAdd').onclick=function(){if(!$('gName').value.trim())return;
+ gtasks.push({name:$('gName').value,start:$('gStart').value||today(),
+  days:Math.max(1,parseFloat($('gDays').value)||1),
+  dep:$('gDep').value,pct:Math.max(0,Math.min(100,parseFloat($('gPct').value)||0))});
+ $('gName').value='';showGantt();};
+showGantt();
+/* Time tracking */
+var timeEntries=store('time',[]),timer=null;
+function showTime(){var totals=timeTotals(timeEntries);
+ $('timeOut').innerHTML='<p>Total logged: '+(totals.total/60).toFixed(1)+' hours</p>'+
+  table(['Activity','Hours'],Object.keys(totals.byActivity).sort().map(function(a){
+   return [esc(a),(totals.byActivity[a]/60).toFixed(2)];}))+
+  table(['Date','Activity','Minutes'],timeEntries.slice(-30).reverse().map(function(e){
+   return [esc(e.date),esc(e.activity),e.minutes];}),'timedel');
+ wireDelete('timedel',timeEntries,function(){save('time',timeEntries);showTime();});
+ save('time',timeEntries);}
+$('timeStart').onclick=function(){if(timer)return;
+ timer={activity:$('timeAct').value||'Untitled',start:Date.now()};
+ $('timeNow').textContent=' Timing "'+timer.activity+'"…';};
+$('timeStop').onclick=function(){if(!timer)return;
+ var mins=Math.max(1,Math.round((Date.now()-timer.start)/60000));
+ timeEntries.push({date:today(),activity:timer.activity,minutes:mins});
+ $('timeNow').textContent=' Logged '+mins+' min.';
+ timer=null;showTime();};
+$('timeManual').onclick=function(){var mins=parseFloat($('timeMins').value);
+ if(!mins)return;
+ timeEntries.push({date:today(),activity:$('timeAct').value||'Untitled',minutes:mins});
+ showTime();};
+$('timeExport').onclick=function(){download('time.csv','date,activity,minutes\n'+
+ timeEntries.map(function(e){return [e.date,e.activity,e.minutes].join(',');}).join('\n'));};
+showTime();
+/* Job queue */
+var jobs=store('jobs',[]);
+function showJobs(){var sorted=jobs.slice().sort(function(a,b){return a.pri-b.pri;});
+ $('jobOut').innerHTML=table(['Priority','Job'],
+  sorted.map(function(j){return [j.pri,esc(j.text)];}),'jobdel');
+ wireDelete('jobdel',jobs,function(){save('jobs',jobs);showJobs();});
+ save('jobs',jobs);}
+$('jobAdd').onclick=function(){if(!$('jobText').value.trim())return;
+ jobs.push({text:$('jobText').value,pri:parseFloat($('jobPri').value)||5});
+ $('jobText').value='';showJobs();};
+$('jobNext').onclick=function(){if(!jobs.length)return;
+ jobs.sort(function(a,b){return a.pri-b.pri;});
+ var next=jobs.shift();showJobs();
+ alert('Next job: '+next.text);};
+showJobs();
+/* Health */
+var health=store('health',[]);
+function showHealth(){var cv=$('hCv'),ctx=cv.getContext('2d');
+ ctx.fillStyle='#0d1116';ctx.fillRect(0,0,900,280);
+ var pts=health.filter(function(h){return h.weight;});
+ if(pts.length>1){var ws=pts.map(function(h){return h.weight;});
+  var min=Math.min.apply(null,ws)-1,max=Math.max.apply(null,ws)+1;
+  ctx.strokeStyle='#7ee2a8';ctx.lineWidth=2;ctx.beginPath();
+  pts.forEach(function(h,i){var x=40+i*(820/(pts.length-1));
+   var y=250-(h.weight-min)/(max-min)*210;
+   if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});
+  ctx.stroke();ctx.fillStyle='#d7e0e8';ctx.font='13px monospace';
+  ctx.fillText('Weight kg: '+min.toFixed(0)+'–'+max.toFixed(0),40,20);}
+ var latest=pts[pts.length-1];
+ var b=latest?bmi(latest.weight,parseFloat($('hHeight').value)):null;
+ $('hBmi').textContent=b?' Latest BMI '+b:'';
+ $('hOut').innerHTML=table(['Date','Weight kg','BP','Steps'],
+  health.slice().reverse().map(function(h){return [esc(h.date),h.weight||'',
+   (h.sys&&h.dia)?h.sys+'/'+h.dia:'',h.steps||''];}),'hdel');
+ wireDelete('hdel',health,function(){save('health',health);showHealth();});
+ save('health',health);}
+$('hDate').value=today();
+$('hAdd').onclick=function(){health.push({date:$('hDate').value||today(),
+ weight:parseFloat($('hWeight').value)||null,
+ sys:parseFloat($('hSys').value)||null,dia:parseFloat($('hDia').value)||null,
+ steps:parseFloat($('hSteps').value)||null});
+ health.sort(function(a,b){return String(a.date).localeCompare(String(b.date));});
+ showHealth();};
+$('hHeight').oninput=showHealth;
+showHealth();
+if('serviceWorker' in navigator){
+ navigator.serviceWorker.register('organiser-sw.js').catch(function(){});}
+}
+if(typeof module!=='undefined'&&module.exports){
+ module.exports={parseVCard:parseVCard,makeVCard:makeVCard,
+  parseTodoTxt:parseTodoTxt,todoTxtLine:todoTxtLine,parseCsv:parseCsv,
+  ledgerBalances:ledgerBalances,parseBankCsv:parseBankCsv,
+  amortise:amortise,scaleRecipe:scaleRecipe,brewAbv:brewAbv,pace:pace,
+  siteswapValid:siteswapValid,parseGedcom:parseGedcom,makeGedcom:makeGedcom,
+  ancestorTree:ancestorTree,ganttLayout:ganttLayout,timeTotals:timeTotals,
+  bmi:bmi,monthGrid:monthGrid};}
+
+</script>
+</body></html>

@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Word Tiles: a Scrabble-style word game against the computer">
+<meta name="theme-color" content="#1e5631">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Word Tiles">
+<link rel="manifest" href="./scrabble.manifest.json">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='14' fill='%23e8c87a'/%3E%3Ctext x='50' y='72' font-size='58' text-anchor='middle' fill='%23333' font-family='sans-serif' font-weight='bold'%3EW%3C/text%3E%3C/svg%3E">
+<title>Word Tiles</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;background:linear-gradient(135deg,#12351f,#1e5631);min-height:100vh;color:#fff;display:flex;flex-direction:column;align-items:center;padding:12px}
+h1{margin-bottom:2px}
+.bar{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin:8px 0;align-items:center}
+button{padding:9px 14px;font-size:15px;font-weight:600;border:none;border-radius:8px;cursor:pointer;background:#e8f3e8;color:#12351f}
+button:hover{filter:brightness(1.08)}button:disabled{opacity:.45;cursor:default}
+#scores{font-size:17px;font-weight:700}
+#info{min-height:24px;text-align:center;font-weight:600}
+#board{display:grid;grid-template-columns:repeat(15,1fr);grid-template-rows:repeat(15,1fr);width:min(96vw,600px);height:min(96vw,600px);background:#2e7d46;border:3px solid #0d2a17;border-radius:6px;gap:1px;padding:2px}
+.sq{background:#cfe8d2;display:flex;align-items:center;justify-content:center;font-size:clamp(7px,1.7vw,11px);color:#557;cursor:pointer;user-select:none;position:relative;border-radius:2px;text-align:center;line-height:1}
+.sq.tw{background:#d9534f;color:#fff}.sq.dw{background:#f2b8c6}.sq.tl{background:#3d6fb4;color:#fff}.sq.dl{background:#a9cdea}.sq.star{background:#f2b8c6;font-size:16px}
+.tile{background:#e8c87a;color:#222;font-weight:800;border-radius:3px;width:92%;height:92%;display:flex;align-items:center;justify-content:center;font-size:clamp(11px,3vw,20px);box-shadow:inset 0 -2px 0 rgba(0,0,0,.25);position:relative}
+.tile small{position:absolute;right:2px;bottom:0;font-size:8px;font-weight:700}
+.tile.new{background:#ffe28a;outline:2px solid #b8860b}
+.tile.last{background:#ffd27a}
+#rack{display:flex;gap:6px;margin:12px 0 4px;min-height:52px}
+.rtile{width:48px;height:52px;background:#e8c87a;color:#222;font-weight:800;border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:24px;cursor:pointer;position:relative;box-shadow:inset 0 -3px 0 rgba(0,0,0,.25);user-select:none}
+.rtile small{position:absolute;right:4px;bottom:2px;font-size:11px}
+.rtile.sel{outline:3px solid #fff;transform:translateY(-6px)}
+.help{opacity:.85;font-size:13px;margin-top:8px;text-align:center;max-width:600px}
+#log{font-size:13px;opacity:.9;max-width:600px;text-align:center;min-height:18px}
+</style>
+</head>
+<body>
+<h1>Word Tiles</h1>
+<div id="scores"></div>
+<div id="info"></div>
+<div id="board"></div>
+<div id="rack"></div>
+<div class="bar">
+<button id="playBtn">Play word</button>
+<button id="recallBtn">Recall</button>
+<button id="shuffleBtn">Shuffle</button>
+<button id="exchangeBtn">Exchange all</button>
+<button id="passBtn">Pass</button>
+<button id="newBtn">New game</button>
+</div>
+<div id="log"></div>
+<div class="help">Tap a rack tile, then a board square. First word must cover the centre star. Build on existing words; every word formed must be in the bundled dictionary (a common-words list, not an official tournament list). Using all 7 tiles scores a 50-point bonus. Blank tiles score 0 — you choose their letter when placing.</div>
+<script>
+'use strict';
+/* Word Tiles: original Scrabble-style game. Board premiums, tile counts and
+   letter values follow the familiar crossword-tile game; code, artwork and
+   the bundled common-words dictionary are original to this file. */
+var ScrabbleLogic=(function(){
+  var VALUES={A:1,B:3,C:3,D:2,E:1,F:4,G:2,H:4,I:1,J:8,K:5,L:1,M:3,N:1,O:1,P:3,Q:10,R:1,S:1,T:1,U:1,V:4,W:4,X:8,Y:4,Z:10,'?':0};
+  var COUNTS={A:9,B:2,C:2,D:4,E:12,F:2,G:3,H:2,I:9,J:1,K:1,L:4,M:2,N:6,O:8,P:2,Q:1,R:6,S:4,T:6,U:4,V:2,W:2,X:1,Y:2,Z:1,'?':2};
+  function set(list){var o={};list.forEach(function(p){o[p]=1;});return o;}
+  var TW=set(['0,0','0,7','0,14','7,0','7,14','14,0','14,7','14,14']);
+  var DW=set(['1,1','2,2','3,3','4,4','10,10','11,11','12,12','13,13','1,13','2,12','3,11','4,10','10,4','11,3','12,2','13,1','7,7']);
+  var TL=set(['1,5','1,9','5,1','5,5','5,9','5,13','9,1','9,5','9,9','9,13','13,5','13,9']);
+  var DL=set(['0,3','0,11','2,6','2,8','3,0','3,7','3,14','6,2','6,6','6,8','6,12','7,3','7,11','8,2','8,6','8,8','8,12','11,0','11,7','11,14','12,6','12,8','14,3','14,11']);
+  function premium(r,c){var k=r+','+c;if(TW[k])return'TW';if(DW[k])return'DW';if(TL[k])return'TL';if(DL[k])return'DL';return'';}
+  var BASE=("aa ab ad ae ag ah ai al am an ar as at aw ax ay ba be bi bo by da de do ed ef eh el em en er es et ex fa fe go ha he hi ho id if in is it jo ka ko la li lo ma me mi mm mo mu my na ne no nu od oe of oh oi ok om on op or os ow ox oy pa pe pi po qi re sh si so ta ti to uh um un up us ut we wo xi xu ya ye yo za "+
+  "able about above act add afraid after again age ago agree ahead aid aim air alarm album alike alive all allow almost alone along aloud alpha also alter always amber amount ample anchor ancient anger angle angry animal ankle answer ant any apart apple apply apron arch area argue arise arm army around arrive arrow art artist ash ask asleep aspect atom attach attack attempt attend attract aunt author autumn avoid awake award aware awful axis baby back badge bag bake balance ball band bank bar bare bargain barn base basic basket bath battle bay beach beam bean bear beat beauty become bed bee beef beer before begin behave behind bell belong below belt bench bend benefit berry beside best bet better beyond bible bid big bill bind bird birth bit bite black blade blame blank blast blaze blend bless blind block blood blow blue board boat body boil bold bolt bomb bond bone book boost boot border borrow boss both bother bottle bottom bounce box boy brain branch brave bread break breath breeze brick bride bridge brief bright bring broad broken brook broom brother brown brush bubble bucket budget build bulb bulk bull bunch burden burn burst bury bus bush business busy butter button buy buyer cable cage cake calm camel camp can canal candle canvas cap capital captain car card care cargo carpet carry cart case cash cast cat catch cattle cause cave cease cedar cell cent centre chain chair chalk chance change chaos chapter charge chart chase cheap check cheese chest chicken chief child chip choice choose chop church circle cite city civil claim class clean clear clerk clever click client cliff climb clock close cloth cloud club clue coach coast coat code coffee coin cold collect colour column comb come comedy comfort comic command common company compare compete complain complete compose compound computer concern concert conduct cone confess connect consent consist constant consult contact contain content contest context control cook cool copy corn corner correct cost cotton couch count county couple course court cousin cover crack craft crash crazy cream credit creek crew crib crime crisp crop cross crowd crown crude cruel cruise crush cry culture cup cure curious current curtain curve custom cut cycle daily dairy damage damp dance danger dare dark data date dawn dead deal dear death debate debt decade decide deck declare deep deer defeat defend define degree delay deliver demand dense dent deny depart depend deposit depth deputy derive describe desert design desk detail detect develop device devote diagram dial diamond diary dice die diet differ dig dim dine dinner direct dirt dirty dish disk dismiss display distance ditch dive divide doctor dog doll domain donate door dose double doubt dove down dozen draft drag drain drama draw dream dress drift drill drink drive drop drown drum dry duck due dull dump dust duty dwarf dwell each eager eagle early earn earth ease east easy eat echo edge edit educate effort egg either elbow elder elect elegant element elephant else email embark emerge emotion employ empty enable end enemy energy engine enjoy enough enter entire entry equal equip error escape essay estate ethic evening event every evil exact exam example excess excuse exercise exist exit expand expect expense expert explain explode export expose express extend extra eye fabric face fact factor fail faint fair faith fall false fame family famous fan fancy farm fashion fast fat fate father fault favour fear feather feature february fee feed feel fellow fence fever few fibre fiction field fierce fight figure file fill film filter final finance find fine finger finish fire firm first fish fit fitness fix flag flame flash flat flavour flee fleet flesh flight float flock flood floor flour flow fluent fluid fly foam focus fog fold folk follow food fool foot force forest forget fork form formal format former fortune forward found frame free freeze frequent fresh friend frog front frost fruit fuel full fun funny fur furniture further future gain galaxy gallery game gap garage garden garlic garment gas gate gather gauge gay gear gem gender gene general genius gentle genuine gesture ghost giant gift giggle ginger giraffe girl give glad glance glare glass glide glimpse globe glory glove glow glue goat god gold golf good goose govern gown grab grace grade grain grand grant grape graph grasp grass grateful grave gray great green greet grief grin grip grit grocery ground group grove grow guard guess guest guide guilt guitar gun habit hair half hall hammer hamster hand handle hang happen happy harbour hard harm harvest hat hate have hazard head health hear heart heat heaven heavy hedge height hello helmet help hence herb here hero hidden high highway hill hint hip hire history hit hobby hockey hold hole holiday hollow home honest honey honour hook hope horn horse hospital host hotel hour house hover however huge human humour hunt hurry hurt husband ice icon idea ideal identify idle ignore ill image imagine immense immune impact impose improve impulse inch include income increase index indoor infant infect inform ingredient initial injury inner input insect inside insist inspire install instant instead insult intact intake integer intend intense interact interest internal invent invest invite iron island issue item ivory jacket jaguar jar jazz jeans jelly jewel job join joint joke journal journey joy judge juice jump jungle junior junk just keen keep kernel kettle key kick kid kidney kind kingdom kiss kit kitchen knee knife knock know label labour lace lack ladder lady lake lamp land lane language lap large laser last late laugh laundry lava law lawn lawsuit layer lazy lead leaf league lean learn leather leave lecture left leg legal legend leisure lemon lend length lens lesson let letter level lever liberty library licence lid life lift light like limb limit line link lion lip liquid list listen little live load loaf loan lobster local locate lock log lonely long look loose lose loss lot loud lounge love lower loyal luck luggage lumber lunar lunch lung luxury lyric machine mad magic magnet maid mail main major make male mall manage manner many map marble march margin marine market marriage mask mass master match material maths matter maximum may maze meadow meal mean measure meat medal media melody melt member memory mental mention menu mercy merge merit merry metal meter method middle might mild milk mill mind mine minimum minor mint minute miracle mirror miss mistake mix mobile mode model modern modest moment monitor monkey monster month mood moon moral more morning mosquito most mother motion motor mount mouse mouth move movie much mud muscle museum music must mutual mystery myth nail naked name narrow nasty nation native nature near neat neck need negative neglect neighbour neither nerve nest net network neutral never new news next nice night noble noise none noodle noon nor normal north nose notable note nothing notice notion novel now nuclear number nurse nut oak obey object oblige obscure observe obtain obvious occur ocean odd off offer officer often oil old olive olympic omit once one onion only onto open opera opinion oppose optic option orange orbit order ordinary organ origin other ought ounce our out outcome outer output outside oval oven over own owner oxygen oyster pace pack paddle page pain paint pair palace palm panda panel panic pant paper parade parent park part partner party pass past patch path patient patrol pattern pause pave pay peace peach peak peanut pear peasant pen penalty pencil people pepper perfect perform perhaps period permanent permit person pet phase phone photo phrase piano pick picture piece pig pigeon pile pilot pine pink pipe pitch pity place plain plan plane planet plant plastic plate play please pleasure pledge plenty plot plug plum plus pocket poem poet point polar pole police policy polish polite poll pond pony pool poor popular portion pose position possess post pot potato potential pound pour powder power praise pray precise predict prefer premise premium prepare present press pressure pretty prevent price pride priest prime prince print prior prison private prize problem proceed process produce profit program project promise prompt proof proper property prose protect proud prove provide public pudding pull pulp pulse pumpkin pupil purchase purity purpose push put puzzle pyramid quality quarter queen query quest question quick quiet quit quite quote rabbit raccoon race rack radar radio rail rain raise rally ramp ranch random range rapid rare rate rather raven raw reach react read ready real realm rear reason rebel recall receive recent recipe record recycle reduce reflect reform refuse region regret regular reject relax release relief rely remain remark remedy remember remind remote remove render rent repair repeat replace reply report rescue resemble reserve resist resolve resort resource respect respond rest result resume retain retire return reveal revenue review reward rhythm rib ribbon rice rich ride ridge rifle right rigid ring riot ripe rise risk rival river road roam roast robot robust rock rocket rogue role roll roof rookie room root rope rose rotate rough round route royal rub rude rug rule run rural rush rust ruthless sad saddle safe sail salad salary sale salmon salon salt same sample sand satisfy sauce save scale scan scare scene scheme school science scissors score scout scrap screen script scrub sea search season seat second secret section secure seed seek seem segment select sell send senior sense sentence separate series serious serve session set settle seven several severe sew shade shadow shaft shake shallow share shark sharp sheep sheet shelf shell sheriff shield shift shine ship shirt shock shoe shoot shop short shot should shoulder shout show shower shut shy sick side sigh sight sign signal silence silk silly silver similar simple since sing single sink sir sister site six size skate sketch ski skill skin skirt sky slab slam sleep slice slide slight slim slip slope slow small smart smell smile smoke smooth snack snail snake snap snare snow soak soap soccer social sock sofa soft soil solar soldier solid solution solve some son song soon sophisticated sorry sort soul sound soup source south space spare spark speak special species speed spell spend sphere spice spider spike spin spirit split spokesman sponsor spoon sport spot spring square squeeze stability stable stack stadium staff stage stair stake stamp stand star stare start state station status stay steady steak steal steam steel steep steer stem step stick still stir stock stomach stone stool story stove straight strange strap straw stream street stress stretch strict strike string strip stroke strong structure struggle student studio study stuff style subject submit substance subtle suburb succeed such sudden suffer sugar suggest suit summer sun super supply support suppose supreme sure surface surge surprise surround survey survive suspect sustain swallow swamp swap swarm swear sweat sweep sweet swim swing switch sword symbol symptom syrup system table tackle tail take tale talent talk tall tank tap tape target task taste tattoo tax tea teach team tear technical teen telescope tell temperature temple tempo ten tenant tend tennis tent term terrace test text than thank that thaw theatre their theme then theory therapy there thick thief thin thing think third thirst this thorn thorough though thought thousand thread threat three thrill throat through throw thumb thursday thus ticket tide tidy tie tiger tight tile till timber time tin tiny tip tire tissue title toast tobacco today toe together toilet token tomato tomorrow ton tone tongue tonight too tool tooth top topic toss total touch tough tour toward towel tower town toy trace track trade tradition traffic trail train transfer transform translate transmit transport trap travel tray tread treasure treat tree trend trial tribe trick trigger trim trio trip troop trouble truck true truly trumpet trust truth try tube tuition tumble tuna tunnel turkey turn tutor twice twin twist two type typical ugly ultimate umbrella unable unaware uncle under undo unfair unfold unhappy uniform union unique unit united universe unknown unless unlike unlock until unusual up update upgrade upon upper upset urban urge usage use used useful usual utility utmost vacant vacuum vague vain valid valley valve van various vary vast vegetable vehicle velvet vendor venture venue verb verdict version very vessel veteran via victim victory video view village vine vintage vinyl violin virtual virus visible vision visit visual vital vivid vocal voice void volcano volume vote voyage wage waist wait wake walk wall wander want war ward warm warn wash waste watch water wave way weak wealth weapon wear weather weave web wedding week weep weigh weird welcome well west wet whale what wheat wheel when where which while whip whisper white who whole whose why wide widow width wife wild will win wind window wine wing winner winter wipe wire wisdom wise wish with withdraw witness wolf woman wonder wood wool word work world worry worse worship worth would wound wrap wreck wrist write wrong yard year yellow yes yesterday yet yield yoga yogurt you young your youth zebra zero zone zoo zoom "+
+  "about above across after against along among around before behind below beneath beside between beyond during inside into like near off onto over past per plus round since through toward under until upon via within without "+
+  "cat cats dog dogs sun moon star fish bird tree leaf book word game play ball kite rain snow wind fire earth water stone river lake hill road town farm home door room wall roof floor chair table bed lamp clock watch phone key map cup hat coat shoe sock glove scarf dress shirt skirt pants jeans boot ring bell song drum flute piano violin guitar").split(/\s+/);
+  function expand(base){
+    var out={},i,w;
+    for(i=0;i<base.length;i++){w=base[i];if(w.length>=2&&w.length<=15)out[w.toUpperCase()]=1;}
+    var keys=Object.keys(out);
+    for(i=0;i<keys.length;i++){w=keys[i];
+      if(w.length<3)continue;
+      out[w+'S']=1;
+      if(/(S|X|Z|CH|SH)$/.test(w))out[w+'ES']=1;
+      if(/[^AEIOU]Y$/.test(w))out[w.slice(0,-1)+'IES']=1;
+      if(/E$/.test(w)){out[w+'D']=1;out[w.slice(0,-1)+'ING']=1;}
+      else{out[w+'ED']=1;out[w+'ING']=1;}
+    }
+    return out;
+  }
+  var DICT=expand(BASE);
+  function isWord(w){return !!DICT[w.toUpperCase()];}
+  function newBag(rng){
+    rng=rng||Math.random;var bag=[],l,i;
+    for(l in COUNTS)for(i=0;i<COUNTS[l];i++)bag.push(l);
+    for(i=bag.length-1;i>0;i--){var j=Math.floor(rng()*(i+1));var t=bag[i];bag[i]=bag[j];bag[j]=t;}
+    return bag;
+  }
+  function emptyBoard(){var b=[];for(var i=0;i<225;i++)b.push(null);return b;}
+  function validateAndScore(board,placements,firstMove){
+    if(!placements.length)return{error:'Place at least one tile.'};
+    var i,p,seen={};
+    for(i=0;i<placements.length;i++){p=placements[i];
+      if(p.r<0||p.r>14||p.c<0||p.c>14)return{error:'Off the board.'};
+      if(board[p.r*15+p.c])return{error:'Square already occupied.'};
+      var k=p.r+','+p.c;if(seen[k])return{error:'Two tiles on one square.'};seen[k]=1;
+    }
+    var sameRow=placements.every(function(q){return q.r===placements[0].r;});
+    var sameCol=placements.every(function(q){return q.c===placements[0].c;});
+    if(!sameRow&&!sameCol)return{error:'Tiles must be in one row or column.'};
+    var horiz=sameRow;
+    if(placements.length===1){
+      var r0=placements[0].r,c0=placements[0].c;
+      var hN=(c0>0&&board[r0*15+c0-1])||(c0<14&&board[r0*15+c0+1]);
+      var vN=(r0>0&&board[(r0-1)*15+c0])||(r0<14&&board[(r0+1)*15+c0]);
+      horiz=hN||!vN;
+    }
+    var nb=board.slice();
+    placements.forEach(function(q){nb[q.r*15+q.c]={letter:q.letter,blank:!!q.blank,placed:true};});
+    var fixed=horiz?placements[0].r:placements[0].c;
+    var lo=15,hi=-1;
+    placements.forEach(function(q){var v=horiz?q.c:q.r;if(v<lo)lo=v;if(v>hi)hi=v;});
+    for(i=lo;i<=hi;i++){
+      var cell=horiz?nb[fixed*15+i]:nb[i*15+fixed];
+      if(!cell)return{error:'Tiles must form one unbroken word.'};
+    }
+    if(firstMove){
+      if(!seen['7,7'])return{error:'First word must cover the centre star.'};
+      if(placements.length<2)return{error:'First word needs at least two tiles.'};
+    }else{
+      var touches=false;
+      placements.forEach(function(q){
+        [[1,0],[-1,0],[0,1],[0,-1]].forEach(function(d){
+          var rr=q.r+d[0],cc=q.c+d[1];
+          if(rr>=0&&rr<15&&cc>=0&&cc<15&&board[rr*15+cc])touches=true;
+        });
+      });
+      if(!touches)return{error:'Word must connect to tiles already on the board.'};
+    }
+    function wordAt(r,c,dr,dc){
+      while(r-dr>=0&&r-dr<15&&c-dc>=0&&c-dc<15&&nb[(r-dr)*15+(c-dc)]){r-=dr;c-=dc;}
+      var cells=[];
+      while(r>=0&&r<15&&c>=0&&c<15&&nb[r*15+c]){cells.push({r:r,c:c,cell:nb[r*15+c]});r+=dr;c+=dc;}
+      return cells;
+    }
+    function scoreWord(cells){
+      var sum=0,mult=1;
+      cells.forEach(function(x){
+        var v=x.cell.blank?0:VALUES[x.cell.letter];
+        if(x.cell.placed){
+          var pr=premium(x.r,x.c);
+          if(pr==='DL')v*=2;else if(pr==='TL')v*=3;
+          else if(pr==='DW')mult*=2;else if(pr==='TW')mult*=3;
+        }
+        sum+=v;
+      });
+      return sum*mult;
+    }
+    var words=[],total=0;
+    var main=wordAt(placements[0].r,placements[0].c,horiz?0:1,horiz?1:0);
+    if(main.length<2)return{error:'Word is too short.'};
+    var all=[main];
+    placements.forEach(function(q){
+      var cross=wordAt(q.r,q.c,horiz?1:0,horiz?0:1);
+      if(cross.length>=2)all.push(cross);
+    });
+    for(i=0;i<all.length;i++){
+      var w=all[i].map(function(x){return x.cell.letter;}).join('');
+      if(!isWord(w))return{error:'Not in the dictionary: '+w};
+      var s=scoreWord(all[i]);total+=s;words.push({word:w,score:s});
+    }
+    if(placements.length===7)total+=50;
+    return{score:total,words:words,bingo:placements.length===7};
+  }
+  function applyPlacements(board,placements){
+    placements.forEach(function(q){board[q.r*15+q.c]={letter:q.letter,blank:!!q.blank};});
+  }
+  function computerMove(board,rack,firstMove,rng){
+    rng=rng||Math.random;
+    var rackCount={},i;
+    rack.forEach(function(l){rackCount[l]=(rackCount[l]||0)+1;});
+    var candidates=[];
+    var words=Object.keys(DICT);
+    var rackSet={},boardSet={},blanks=rackCount['?']||0;
+    rack.forEach(function(l){rackSet[l]=1;});
+    board.forEach(function(cell){if(cell)boardSet[cell.letter]=1;});
+    var nearRow={},nearCol={};
+    if(firstMove){nearRow[7]=1;nearCol[7]=1;}
+    else for(var bi=0;bi<225;bi++)if(board[bi]){
+      var brw=Math.floor(bi/15),bcl=bi%15;
+      for(var dd=-1;dd<=1;dd++){nearRow[brw+dd]=1;nearCol[bcl+dd]=1;}
+    }
+    var deadline=Date.now()+2500;
+    for(var wi=0;wi<words.length;wi++){
+      if((wi&255)===0&&Date.now()>deadline)break;
+      var w=words[wi];
+      if(w.length<2||w.length>11)continue;
+      var missing={},miss=0;
+      for(i=0;i<w.length;i++){var ch=w[i];
+        if(!rackSet[ch]&&!boardSet[ch]&&!missing[ch]){missing[ch]=1;miss++;}}
+      if(miss>blanks)continue;
+      for(var horiz=0;horiz<2;horiz++){
+        for(var fixed=0;fixed<15;fixed++){
+          if(horiz?!nearRow[fixed]:!nearCol[fixed])continue;
+          for(var start=0;start+w.length<=15;start++){
+            var br=horiz?fixed:start-1,bc=horiz?start-1:fixed;
+            if(start>0&&board[br*15+bc])continue;
+            var ar=horiz?fixed:start+w.length,ac=horiz?start+w.length:fixed;
+            if(start+w.length<15&&board[ar*15+ac])continue;
+            var need={},placements=[],ok=true,usesBoard=false;
+            for(i=0;i<w.length;i++){
+              var r=horiz?fixed:start+i,c=horiz?start+i:fixed;
+              var cell=board[r*15+c];
+              if(cell){if(cell.letter!==w[i]){ok=false;break;}usesBoard=true;}
+              else{
+                if((rackCount[w[i]]||0)>(need[w[i]]||0)){need[w[i]]=(need[w[i]]||0)+1;placements.push({r:r,c:c,letter:w[i],blank:false,tile:w[i]});}
+                else if((rackCount['?']||0)>(need['?']||0)){need['?']=(need['?']||0)+1;placements.push({r:r,c:c,letter:w[i],blank:true,tile:'?'});}
+                else{ok=false;break;}
+              }
+            }
+            if(!ok||!placements.length||placements.length>rack.length)continue;
+            if(firstMove){if(fixed!==7||start>7||start+w.length<=7)continue;}
+            else if(!usesBoard){
+              var adj=false;
+              for(i=0;i<placements.length&&!adj;i++){
+                var q=placements[i];
+                [[1,0],[-1,0],[0,1],[0,-1]].forEach(function(d){
+                  var rr=q.r+d[0],cc=q.c+d[1];
+                  if(rr>=0&&rr<15&&cc>=0&&cc<15&&board[rr*15+cc])adj=true;
+                });
+              }
+              if(!adj)continue;
+            }
+            var res=validateAndScore(board,placements,firstMove);
+            if(res.error)continue;
+            candidates.push({placements:placements,score:res.score,words:res.words});
+          }
+        }
+      }
+    }
+    if(!candidates.length)return null;
+    candidates.sort(function(a,b){return b.score-a.score;});
+    var top=candidates.slice(0,Math.min(8,candidates.length));
+    var pick=top[Math.floor(Math.pow(rng(),2)*top.length)];
+    return pick;
+  }
+  return{VALUES:VALUES,COUNTS:COUNTS,premium:premium,isWord:isWord,dictSize:Object.keys(DICT).length,
+    newBag:newBag,emptyBoard:emptyBoard,validateAndScore:validateAndScore,
+    applyPlacements:applyPlacements,computerMove:computerMove};
+})();
+if(typeof module!=='undefined'&&module.exports){module.exports=ScrabbleLogic;}
+if(typeof document!=='undefined'){
+(function(){
+var L=ScrabbleLogic;
+var board,bag,racks,scores,turn,firstMove,passes,over,selected,pending,lastPlaced;
+var boardEl=document.getElementById('board'),rackEl=document.getElementById('rack');
+var infoEl=document.getElementById('info'),scoresEl=document.getElementById('scores'),logEl=document.getElementById('log');
+function drawTiles(n){var out=[];while(out.length<n&&bag.length)out.push(bag.pop());return out;}
+function newGame(){
+  board=L.emptyBoard();bag=L.newBag();
+  racks=[drawTiles(7),drawTiles(7)];scores=[0,0];turn=0;firstMove=true;passes=0;over=false;
+  selected=-1;pending=[];lastPlaced={};
+  logEl.textContent='';setInfo('Your move — first word covers the centre star.');
+  render();
+}
+function setInfo(t){infoEl.textContent=t;}
+function tileHtml(letter,blank,cls){
+  return '<div class="tile '+cls+'">'+letter+'<small>'+(blank?0:L.VALUES[letter])+'</small></div>';
+}
+function render(){
+  scoresEl.textContent='You '+scores[0]+'  ·  Computer '+scores[1]+'  ·  Bag '+bag.length;
+  boardEl.innerHTML='';
+  var pendMap={};pending.forEach(function(p){pendMap[p.r+','+p.c]=p;});
+  for(var r=0;r<15;r++)for(var c=0;c<15;c++){
+    (function(r,c){
+      var d=document.createElement('div');
+      var pr=L.premium(r,c);
+      d.className='sq'+(pr?' '+pr.toLowerCase():'')+(r===7&&c===7?' star':'');
+      var cell=board[r*15+c],p=pendMap[r+','+c];
+      if(p)d.innerHTML=tileHtml(p.letter,p.blank,'new');
+      else if(cell)d.innerHTML=tileHtml(cell.letter,cell.blank,lastPlaced[r+','+c]?'last':'');
+      else d.textContent=(r===7&&c===7)?'★':pr;
+      d.onclick=function(){boardClick(r,c);};
+      boardEl.appendChild(d);
+    })(r,c);
+  }
+  rackEl.innerHTML='';
+  racks[0].forEach(function(l,i){
+    var d=document.createElement('div');
+    d.className='rtile'+(i===selected?' sel':'');
+    d.innerHTML=(l==='?'?'':l)+'<small>'+L.VALUES[l]+'</small>';
+    d.onclick=function(){selected=(selected===i?-1:i);render();};
+    rackEl.appendChild(d);
+  });
+  var dis=over||turn!==0;
+  ['playBtn','recallBtn','shuffleBtn','exchangeBtn','passBtn'].forEach(function(id){
+    document.getElementById(id).disabled=dis;
+  });
+}
+function boardClick(r,c){
+  if(over||turn!==0)return;
+  var pi=-1;pending.forEach(function(p,i){if(p.r===r&&p.c===c)pi=i;});
+  if(pi>=0){racks[0].push(pending[pi].tile);pending.splice(pi,1);render();return;}
+  if(board[r*15+c]||selected<0)return;
+  var tile=racks[0][selected],letter=tile,blank=false;
+  if(tile==='?'){
+    var ans=(prompt('Blank tile: which letter? (A-Z)')||'').toUpperCase();
+    if(!/^[A-Z]$/.test(ans))return;
+    letter=ans;blank=true;
+  }
+  pending.push({r:r,c:c,letter:letter,blank:blank,tile:tile});
+  racks[0].splice(selected,1);selected=-1;render();
+}
+function recall(){pending.forEach(function(p){racks[0].push(p.tile);});pending=[];selected=-1;}
+function refill(who){while(racks[who].length<7&&bag.length)racks[who].push(bag.pop());}
+function endCheck(){
+  if((!bag.length&&(!racks[0].length||!racks[1].length))||passes>=6){
+    over=true;
+    var left=[0,1].map(function(w){return racks[w].reduce(function(s,l){return s+L.VALUES[l];},0);});
+    scores[0]-=left[0];scores[1]-=left[1];
+    if(!racks[0].length)scores[0]+=left[1];
+    if(!racks[1].length)scores[1]+=left[0];
+    setInfo('Game over — '+(scores[0]>scores[1]?'you win!':scores[0]<scores[1]?'computer wins.':'a draw.'));
+    return true;
+  }
+  return false;
+}
+function afterMove(who,res){
+  scores[who]+=res.score;firstMove=false;passes=0;
+  lastPlaced={};
+  refill(who);
+  logEl.textContent=(who===0?'You':'Computer')+' played '+
+    res.words.map(function(w){return w.word+' ('+w.score+')';}).join(', ')+
+    (res.bingo?' + 50 bonus':'')+' = '+res.score+'.';
+  if(endCheck()){render();return;}
+  turn=1-who;render();
+  if(turn===1)setTimeout(computerTurn,350);
+  else setInfo('Your move.');
+}
+function computerTurn(){
+  if(over)return;
+  setInfo('Computer is thinking…');
+  setTimeout(function(){
+    var move=L.computerMove(board,racks[1],firstMove);
+    if(!move){
+      if(bag.length>=7){bag=bag.concat(racks[1]);racks[1]=drawTiles(7);
+        for(var i=bag.length-1;i>0;i--){var j=Math.floor(Math.random()*(i+1));var t=bag[i];bag[i]=bag[j];bag[j]=t;}
+        logEl.textContent='Computer exchanged its tiles.';}
+      else logEl.textContent='Computer passes.';
+      passes++;lastPlaced={};
+      if(endCheck()){render();return;}
+      turn=0;setInfo('Your move.');render();return;
+    }
+    move.placements.forEach(function(p){
+      var idx=racks[1].indexOf(p.tile);if(idx>=0)racks[1].splice(idx,1);
+      lastPlaced[p.r+','+p.c]=1;
+    });
+    L.applyPlacements(board,move.placements);
+    afterMove(1,move);
+  },30);
+}
+document.getElementById('playBtn').onclick=function(){
+  var res=L.validateAndScore(board,pending,firstMove);
+  if(res.error){setInfo(res.error);return;}
+  pending.forEach(function(p){lastPlaced[p.r+','+p.c]=1;});
+  L.applyPlacements(board,pending);pending=[];selected=-1;
+  afterMove(0,res);
+};
+document.getElementById('recallBtn').onclick=function(){recall();render();};
+document.getElementById('shuffleBtn').onclick=function(){
+  recall();
+  for(var i=racks[0].length-1;i>0;i--){var j=Math.floor(Math.random()*(i+1));var t=racks[0][i];racks[0][i]=racks[0][j];racks[0][j]=t;}
+  render();
+};
+document.getElementById('exchangeBtn').onclick=function(){
+  if(bag.length<7){setInfo('Not enough tiles in the bag to exchange.');return;}
+  recall();bag=bag.concat(racks[0]);racks[0]=drawTiles(7);
+  for(var i=bag.length-1;i>0;i--){var j=Math.floor(Math.random()*(i+1));var t=bag[i];bag[i]=bag[j];bag[j]=t;}
+  passes++;lastPlaced={};logEl.textContent='You exchanged your tiles.';
+  if(endCheck()){render();return;}
+  turn=1;render();setTimeout(computerTurn,350);
+};
+document.getElementById('passBtn').onclick=function(){
+  recall();passes++;lastPlaced={};logEl.textContent='You pass.';
+  if(endCheck()){render();return;}
+  turn=1;render();setTimeout(computerTurn,350);
+};
+document.getElementById('newBtn').onclick=newGame;
+newGame();
+if('serviceWorker' in navigator){
+  try{navigator.serviceWorker.register('./scrabble-sw.js');}catch(e){}
+}
+})();
+}
+</script>
+<!-- LenaOS language support: generated by scripts/gen_i18n.py from
+     system/i18n/catalogue.txt. Do not edit by hand. -->
+<style>.lenaos-lang{position:fixed;top:6px;right:6px;z-index:99999;font-size:13px;opacity:.92;
+border-radius:6px;padding:3px 6px;background:rgba(255,255,255,.92);color:#111}</style>
+<select id="lenaosLang" class="lenaos-lang" aria-label="Language"></select>
+<script>
+(function(){
+var PHRASES={"Welcome": {"en": "Welcome", "es": "Bienvenido", "de": "Willkommen", "fr": "Bienvenue", "pt": "Bem-vindo", "it": "Benvenuto", "nl": "Welkom", "pl": "Witaj", "ru": "Добро пожаловать", "zh": "欢迎", "ja": "ようこそ", "ar": "مرحباً", "he": "ברוכים הבאים"}, "Settings": {"en": "Settings", "es": "Ajustes", "de": "Einstellungen", "fr": "Paramètres", "pt": "Definições", "it": "Impostazioni", "nl": "Instellingen", "pl": "Ustawienia", "ru": "Настройки", "zh": "设置", "ja": "設定", "ar": "الإعدادات", "he": "הגדרות"}, "Shut down": {"en": "Shut down", "es": "Apagar", "de": "Herunterfahren", "fr": "Éteindre", "pt": "Desligar", "it": "Spegnere", "nl": "Afsluiten", "pl": "Wyłącz", "ru": "Выключить", "zh": "关机", "ja": "シャットダウン", "ar": "إيقاف التشغيل", "he": "כיבוי"}, "Restart": {"en": "Restart", "es": "Reiniciar", "de": "Neustart", "fr": "Redémarrer", "pt": "Reiniciar", "it": "Riavvia", "nl": "Herstarten", "pl": "Uruchom ponownie", "ru": "Перезагрузить", "zh": "重启", "ja": "再起動", "ar": "إعادة التشغيل", "he": "הפעלה מחדש"}, "Sleep": {"en": "Sleep", "es": "Reposo", "de": "Ruhezustand", "fr": "Veille", "pt": "Suspender", "it": "Sospensione", "nl": "Slaapstand", "pl": "Uśpienie", "ru": "Сон", "zh": "睡眠", "ja": "スリープ", "ar": "السكون", "he": "שינה"}, "Copy": {"en": "Copy", "es": "Copiar", "de": "Kopieren", "fr": "Copier", "pt": "Copiar", "it": "Copia", "nl": "Kopiëren", "pl": "Kopiuj", "ru": "Копировать", "zh": "复制", "ja": "コピー", "ar": "نسخ", "he": "העתקה"}, "Paste": {"en": "Paste", "es": "Pegar", "de": "Einfügen", "fr": "Coller", "pt": "Colar", "it": "Incolla", "nl": "Plakken", "pl": "Wklej", "ru": "Вставить", "zh": "粘贴", "ja": "貼り付け", "ar": "لصق", "he": "הדבקה"}, "Cut": {"en": "Cut", "es": "Cortar", "de": "Ausschneiden", "fr": "Couper", "pt": "Cortar", "it": "Taglia", "nl": "Knippen", "pl": "Wytnij", "ru": "Вырезать", "zh": "剪切", "ja": "切り取り", "ar": "قص", "he": "גזירה"}, "Print": {"en": "Print", "es": "Imprimir", "de": "Drucken", "fr": "Imprimer", "pt": "Imprimir", "it": "Stampa", "nl": "Afdrukken", "pl": "Drukuj", "ru": "Печать", "zh": "打印", "ja": "印刷", "ar": "طباعة", "he": "הדפסה"}, "File": {"en": "File", "es": "Archivo", "de": "Datei", "fr": "Fichier", "pt": "Ficheiro", "it": "File", "nl": "Bestand", "pl": "Plik", "ru": "Файл", "zh": "文件", "ja": "ファイル", "ar": "ملف", "he": "קובץ"}, "Edit": {"en": "Edit", "es": "Editar", "de": "Bearbeiten", "fr": "Modifier", "pt": "Editar", "it": "Modifica", "nl": "Bewerken", "pl": "Edytuj", "ru": "Правка", "zh": "编辑", "ja": "編集", "ar": "تحرير", "he": "עריכה"}, "View": {"en": "View", "es": "Ver", "de": "Ansicht", "fr": "Affichage", "pt": "Ver", "it": "Vista", "nl": "Weergave", "pl": "Widok", "ru": "Вид", "zh": "查看", "ja": "表示", "ar": "عرض", "he": "תצוגה"}, "Help": {"en": "Help", "es": "Ayuda", "de": "Hilfe", "fr": "Aide", "pt": "Ajuda", "it": "Aiuto", "nl": "Help", "pl": "Pomoc", "ru": "Справка", "zh": "帮助", "ja": "ヘルプ", "ar": "مساعدة", "he": "עזרה"}, "Search": {"en": "Search", "es": "Buscar", "de": "Suchen", "fr": "Rechercher", "pt": "Pesquisar", "it": "Cerca", "nl": "Zoeken", "pl": "Wyszukaj", "ru": "Поиск", "zh": "搜索", "ja": "検索", "ar": "بحث", "he": "חיפוש"}, "Save": {"en": "Save", "es": "Guardar", "de": "Speichern", "fr": "Enregistrer", "pt": "Guardar", "it": "Salva", "nl": "Opslaan", "pl": "Zapisz", "ru": "Сохранить", "zh": "保存", "ja": "保存", "ar": "حفظ", "he": "שמירה"}, "Open": {"en": "Open", "es": "Abrir", "de": "Öffnen", "fr": "Ouvrir", "pt": "Abrir", "it": "Apri", "nl": "Openen", "pl": "Otwórz", "ru": "Открыть", "zh": "打开", "ja": "開く", "ar": "فتح", "he": "פתיחה"}, "Close": {"en": "Close", "es": "Cerrar", "de": "Schließen", "fr": "Fermer", "pt": "Fechar", "it": "Chiudi", "nl": "Sluiten", "pl": "Zamknij", "ru": "Закрыть", "zh": "关闭", "ja": "閉じる", "ar": "إغلاق", "he": "סגירה"}, "Cancel": {"en": "Cancel", "es": "Cancelar", "de": "Abbrechen", "fr": "Annuler", "pt": "Cancelar", "it": "Annulla", "nl": "Annuleren", "pl": "Anuluj", "ru": "Отмена", "zh": "取消", "ja": "キャンセル", "ar": "إلغاء", "he": "ביטול"}, "OK": {"en": "OK", "es": "Aceptar", "de": "OK", "fr": "OK", "pt": "OK", "it": "OK", "nl": "OK", "pl": "OK", "ru": "ОК", "zh": "确定", "ja": "OK", "ar": "موافق", "he": "אישור"}, "Delete": {"en": "Delete", "es": "Eliminar", "de": "Löschen", "fr": "Supprimer", "pt": "Eliminar", "it": "Elimina", "nl": "Verwijderen", "pl": "Usuń", "ru": "Удалить", "zh": "删除", "ja": "削除", "ar": "حذف", "he": "מחיקה"}, "Rename": {"en": "Rename", "es": "Renombrar", "de": "Umbenennen", "fr": "Renommer", "pt": "Renomear", "it": "Rinomina", "nl": "Hernoemen", "pl": "Zmień nazwę", "ru": "Переименовать", "zh": "重命名", "ja": "名前の変更", "ar": "إعادة تسمية", "he": "שינוי שם"}, "New": {"en": "New", "es": "Nuevo", "de": "Neu", "fr": "Nouveau", "pt": "Novo", "it": "Nuovo", "nl": "Nieuw", "pl": "Nowy", "ru": "Новый", "zh": "新建", "ja": "新規", "ar": "جديد", "he": "חדש"}, "Back": {"en": "Back", "es": "Atrás", "de": "Zurück", "fr": "Retour", "pt": "Voltar", "it": "Indietro", "nl": "Terug", "pl": "Wstecz", "ru": "Назад", "zh": "返回", "ja": "戻る", "ar": "رجوع", "he": "חזרה"}, "Home": {"en": "Home", "es": "Inicio", "de": "Startseite", "fr": "Accueil", "pt": "Início", "it": "Home", "nl": "Home", "pl": "Strona główna", "ru": "Главная", "zh": "主页", "ja": "ホーム", "ar": "الرئيسية", "he": "בית"}, "Refresh": {"en": "Refresh", "es": "Actualizar", "de": "Aktualisieren", "fr": "Actualiser", "pt": "Atualizar", "it": "Aggiorna", "nl": "Vernieuwen", "pl": "Odśwież", "ru": "Обновить", "zh": "刷新", "ja": "更新", "ar": "تحديث", "he": "רענון"}, "Install": {"en": "Install", "es": "Instalar", "de": "Installieren", "fr": "Installer", "pt": "Instalar", "it": "Installa", "nl": "Installeren", "pl": "Instaluj", "ru": "Установить", "zh": "安装", "ja": "インストール", "ar": "تثبيت", "he": "התקנה"}, "Update": {"en": "Update", "es": "Actualizar", "de": "Aktualisieren", "fr": "Mettre à jour", "pt": "Atualizar", "it": "Aggiorna", "nl": "Bijwerken", "pl": "Aktualizuj", "ru": "Обновить", "zh": "更新", "ja": "アップデート", "ar": "تحديث", "he": "עדכון"}, "Language": {"en": "Language", "es": "Idioma", "de": "Sprache", "fr": "Langue", "pt": "Idioma", "it": "Lingua", "nl": "Taal", "pl": "Język", "ru": "Язык", "zh": "语言", "ja": "言語", "ar": "اللغة", "he": "שפה"}, "Keyboard": {"en": "Keyboard", "es": "Teclado", "de": "Tastatur", "fr": "Clavier", "pt": "Teclado", "it": "Tastiera", "nl": "Toetsenbord", "pl": "Klawiatura", "ru": "Клавиатура", "zh": "键盘", "ja": "キーボード", "ar": "لوحة المفاتيح", "he": "מקלדת"}, "Weather": {"en": "Weather", "es": "Tiempo", "de": "Wetter", "fr": "Météo", "pt": "Tempo", "it": "Meteo", "nl": "Weer", "pl": "Pogoda", "ru": "Погода", "zh": "天气", "ja": "天気", "ar": "الطقس", "he": "מזג אוויר"}, "Calendar": {"en": "Calendar", "es": "Calendario", "de": "Kalender", "fr": "Calendrier", "pt": "Calendário", "it": "Calendario", "nl": "Kalender", "pl": "Kalendarz", "ru": "Календарь", "zh": "日历", "ja": "カレンダー", "ar": "التقويم", "he": "לוח שנה"}, "Clock": {"en": "Clock", "es": "Reloj", "de": "Uhr", "fr": "Horloge", "pt": "Relógio", "it": "Orologio", "nl": "Klok", "pl": "Zegar", "ru": "Часы", "zh": "时钟", "ja": "時計", "ar": "الساعة", "he": "שעון"}, "Photos": {"en": "Photos", "es": "Fotos", "de": "Fotos", "fr": "Photos", "pt": "Fotografias", "it": "Foto", "nl": "Foto's", "pl": "Zdjęcia", "ru": "Фотографии", "zh": "照片", "ja": "写真", "ar": "الصور", "he": "תמונות"}, "Music": {"en": "Music", "es": "Música", "de": "Musik", "fr": "Musique", "pt": "Música", "it": "Musica", "nl": "Muziek", "pl": "Muzyka", "ru": "Музыка", "zh": "音乐", "ja": "音楽", "ar": "الموسيقى", "he": "מוזיקה"}, "Email": {"en": "Email", "es": "Correo", "de": "E-Mail", "fr": "E-mail", "pt": "E-mail", "it": "E-mail", "nl": "E-mail", "pl": "Poczta", "ru": "Почта", "zh": "邮件", "ja": "メール", "ar": "البريد الإلكتروني", "he": "דואר אלקטרוני"}, "Notes": {"en": "Notes", "es": "Notas", "de": "Notizen", "fr": "Notes", "pt": "Notas", "it": "Note", "nl": "Notities", "pl": "Notatki", "ru": "Заметки", "zh": "笔记", "ja": "メモ", "ar": "الملاحظات", "he": "הערות"}, "Calculator": {"en": "Calculator", "es": "Calculadora", "de": "Rechner", "fr": "Calculatrice", "pt": "Calculadora", "it": "Calcolatrice", "nl": "Rekenmachine", "pl": "Kalkulator", "ru": "Калькулятор", "zh": "计算器", "ja": "電卓", "ar": "الآلة الحاسبة", "he": "מחשבון"}, "Browser": {"en": "Browser", "es": "Navegador", "de": "Browser", "fr": "Navigateur", "pt": "Navegador", "it": "Browser", "nl": "Browser", "pl": "Przeglądarka", "ru": "Браузер", "zh": "浏览器", "ja": "ブラウザ", "ar": "المتصفح", "he": "דפדפן"}, "Desktop": {"en": "Desktop", "es": "Escritorio", "de": "Desktop", "fr": "Bureau", "pt": "Ambiente de trabalho", "it": "Desktop", "nl": "Bureaublad", "pl": "Pulpit", "ru": "Рабочий стол", "zh": "桌面", "ja": "デスクトップ", "ar": "سطح المكتب", "he": "שולחן עבודה"}, "Apps": {"en": "Apps", "es": "Aplicaciones", "de": "Apps", "fr": "Applications", "pt": "Aplicações", "it": "App", "nl": "Apps", "pl": "Aplikacje", "ru": "Приложения", "zh": "应用", "ja": "アプリ", "ar": "التطبيقات", "he": "יישומים"}, "Games": {"en": "Games", "es": "Juegos", "de": "Spiele", "fr": "Jeux", "pt": "Jogos", "it": "Giochi", "nl": "Games", "pl": "Gry", "ru": "Игры", "zh": "游戏", "ja": "ゲーム", "ar": "الألعاب", "he": "משחקים"}, "Score": {"en": "Score", "es": "Puntuación", "de": "Punktestand", "fr": "Score", "pt": "Pontuação", "it": "Punteggio", "nl": "Score", "pl": "Wynik", "ru": "Счёт", "zh": "分数", "ja": "スコア", "ar": "النقاط", "he": "ניקוד"}, "New game": {"en": "New game", "es": "Nueva partida", "de": "Neues Spiel", "fr": "Nouvelle partie", "pt": "Novo jogo", "it": "Nuova partita", "nl": "Nieuw spel", "pl": "Nowa gra", "ru": "Новая игра", "zh": "新游戏", "ja": "新しいゲーム", "ar": "لعبة جديدة", "he": "משחק חדש"}, "Pause": {"en": "Pause", "es": "Pausa", "de": "Pause", "fr": "Pause", "pt": "Pausa", "it": "Pausa", "nl": "Pauze", "pl": "Pauza", "ru": "Пауза", "zh": "暂停", "ja": "一時停止", "ar": "إيقاف مؤقت", "he": "השהיה"}, "Resume": {"en": "Resume", "es": "Continuar", "de": "Fortsetzen", "fr": "Reprendre", "pt": "Continuar", "it": "Riprendi", "nl": "Hervatten", "pl": "Wznów", "ru": "Продолжить", "zh": "继续", "ja": "再開", "ar": "استئناف", "he": "המשך"}, "Level": {"en": "Level", "es": "Nivel", "de": "Level", "fr": "Niveau", "pt": "Nível", "it": "Livello", "nl": "Niveau", "pl": "Poziom", "ru": "Уровень", "zh": "等级", "ja": "レベル", "ar": "المستوى", "he": "רמה"}, "Lives": {"en": "Lives", "es": "Vidas", "de": "Leben", "fr": "Vies", "pt": "Vidas", "it": "Vite", "nl": "Levens", "pl": "Życia", "ru": "Жизни", "zh": "生命", "ja": "ライフ", "ar": "الحيوات", "he": "חיים"}, "Time": {"en": "Time", "es": "Hora", "de": "Zeit", "fr": "Heure", "pt": "Hora", "it": "Ora", "nl": "Tijd", "pl": "Czas", "ru": "Время", "zh": "时间", "ja": "時間", "ar": "الوقت", "he": "זמן"}, "Date": {"en": "Date", "es": "Fecha", "de": "Datum", "fr": "Date", "pt": "Data", "it": "Data", "nl": "Datum", "pl": "Data", "ru": "Дата", "zh": "日期", "ja": "日付", "ar": "التاريخ", "he": "תאריך"}, "Today": {"en": "Today", "es": "Hoy", "de": "Heute", "fr": "Aujourd'hui", "pt": "Hoje", "it": "Oggi", "nl": "Vandaag", "pl": "Dzisiaj", "ru": "Сегодня", "zh": "今天", "ja": "今日", "ar": "اليوم", "he": "היום"}, "Tomorrow": {"en": "Tomorrow", "es": "Mañana", "de": "Morgen", "fr": "Demain", "pt": "Amanhã", "it": "Domani", "nl": "Morgen", "pl": "Jutro", "ru": "Завтра", "zh": "明天", "ja": "明日", "ar": "غداً", "he": "מחר"}, "Yes": {"en": "Yes", "es": "Sí", "de": "Ja", "fr": "Oui", "pt": "Sim", "it": "Sì", "nl": "Ja", "pl": "Tak", "ru": "Да", "zh": "是", "ja": "はい", "ar": "نعم", "he": "כן"}, "No": {"en": "No", "es": "No", "de": "Nein", "fr": "Non", "pt": "Não", "it": "No", "nl": "Nee", "pl": "Nie", "ru": "Нет", "zh": "否", "ja": "いいえ", "ar": "لا", "he": "לא"}, "On": {"en": "On", "es": "Activado", "de": "Ein", "fr": "Activé", "pt": "Ligado", "it": "Attivo", "nl": "Aan", "pl": "Włączone", "ru": "Вкл", "zh": "开", "ja": "オン", "ar": "تشغيل", "he": "מופעל"}, "Off": {"en": "Off", "es": "Desactivado", "de": "Aus", "fr": "Désactivé", "pt": "Desligado", "it": "Disattivo", "nl": "Uit", "pl": "Wyłączone", "ru": "Выкл", "zh": "关", "ja": "オフ", "ar": "إيقاف", "he": "כבוי"}, "Volume": {"en": "Volume", "es": "Volumen", "de": "Lautstärke", "fr": "Volume", "pt": "Volume", "it": "Volume", "nl": "Volume", "pl": "Głośność", "ru": "Громкость", "zh": "音量", "ja": "音量", "ar": "مستوى الصوت", "he": "עוצמת קול"}, "Brightness": {"en": "Brightness", "es": "Brillo", "de": "Helligkeit", "fr": "Luminosité", "pt": "Brilho", "it": "Luminosità", "nl": "Helderheid", "pl": "Jasność", "ru": "Яркость", "zh": "亮度", "ja": "明るさ", "ar": "السطوع", "he": "בהירות"}, "Network": {"en": "Network", "es": "Red", "de": "Netzwerk", "fr": "Réseau", "pt": "Rede", "it": "Rete", "nl": "Netwerk", "pl": "Sieć", "ru": "Сеть", "zh": "网络", "ja": "ネットワーク", "ar": "الشبكة", "he": "רשת"}, "Battery": {"en": "Battery", "es": "Batería", "de": "Akku", "fr": "Batterie", "pt": "Bateria", "it": "Batteria", "nl": "Batterij", "pl": "Bateria", "ru": "Батарея", "zh": "电池", "ja": "バッテリー", "ar": "البطارية", "he": "סוללה"}, "User": {"en": "User", "es": "Usuario", "de": "Benutzer", "fr": "Utilisateur", "pt": "Utilizador", "it": "Utente", "nl": "Gebruiker", "pl": "Użytkownik", "ru": "Пользователь", "zh": "用户", "ja": "ユーザー", "ar": "المستخدم", "he": "משתמש"}, "Password": {"en": "Password", "es": "Contraseña", "de": "Passwort", "fr": "Mot de passe", "pt": "Palavra-passe", "it": "Password", "nl": "Wachtwoord", "pl": "Hasło", "ru": "Пароль", "zh": "密码", "ja": "パスワード", "ar": "كلمة المرور", "he": "סיסמה"}, "Log in": {"en": "Log in", "es": "Iniciar sesión", "de": "Anmelden", "fr": "Se connecter", "pt": "Iniciar sessão", "it": "Accedi", "nl": "Inloggen", "pl": "Zaloguj się", "ru": "Войти", "zh": "登录", "ja": "ログイン", "ar": "تسجيل الدخول", "he": "כניסה"}, "Log out": {"en": "Log out", "es": "Cerrar sesión", "de": "Abmelden", "fr": "Se déconnecter", "pt": "Terminar sessão", "it": "Esci", "nl": "Uitloggen", "pl": "Wyloguj się", "ru": "Выйти", "zh": "退出", "ja": "ログアウト", "ar": "تسجيل الخروج", "he": "יציאה"}, "Lock": {"en": "Lock", "es": "Bloquear", "de": "Sperren", "fr": "Verrouiller", "pt": "Bloquear", "it": "Blocca", "nl": "Vergrendelen", "pl": "Zablokuj", "ru": "Заблокировать", "zh": "锁定", "ja": "ロック", "ar": "قفل", "he": "נעילה"}, "Error": {"en": "Error", "es": "Error", "de": "Fehler", "fr": "Erreur", "pt": "Erro", "it": "Errore", "nl": "Fout", "pl": "Błąd", "ru": "Ошибка", "zh": "错误", "ja": "エラー", "ar": "خطأ", "he": "שגיאה"}, "Loading": {"en": "Loading", "es": "Cargando", "de": "Lädt", "fr": "Chargement", "pt": "A carregar", "it": "Caricamento", "nl": "Laden", "pl": "Ładowanie", "ru": "Загрузка", "zh": "加载中", "ja": "読み込み中", "ar": "جارٍ التحميل", "he": "טוען"}, "Ready": {"en": "Ready", "es": "Listo", "de": "Bereit", "fr": "Prêt", "pt": "Pronto", "it": "Pronto", "nl": "Gereed", "pl": "Gotowe", "ru": "Готово", "zh": "就绪", "ja": "準備完了", "ar": "جاهز", "he": "מוכן"}, "Done": {"en": "Done", "es": "Hecho", "de": "Fertig", "fr": "Terminé", "pt": "Concluído", "it": "Fatto", "nl": "Klaar", "pl": "Gotowe", "ru": "Готово", "zh": "完成", "ja": "完了", "ar": "تم", "he": "בוצע"}, "Add": {"en": "Add", "es": "Añadir", "de": "Hinzufügen", "fr": "Ajouter", "pt": "Adicionar", "it": "Aggiungi", "nl": "Toevoegen", "pl": "Dodaj", "ru": "Добавить", "zh": "添加", "ja": "追加", "ar": "إضافة", "he": "הוספה"}, "Remove": {"en": "Remove", "es": "Quitar", "de": "Entfernen", "fr": "Retirer", "pt": "Remover", "it": "Rimuovi", "nl": "Verwijderen", "pl": "Usuń", "ru": "Удалить", "zh": "移除", "ja": "削除", "ar": "إزالة", "he": "הסרה"}, "Temperature": {"en": "Temperature", "es": "Temperatura", "de": "Temperatur", "fr": "Température", "pt": "Temperatura", "it": "Temperatura", "nl": "Temperatuur", "pl": "Temperatura", "ru": "Температура", "zh": "温度", "ja": "気温", "ar": "درجة الحرارة", "he": "טמפרטורה"}, "Change": {"en": "Change", "es": "Cambiar", "de": "Ändern", "fr": "Changer", "pt": "Alterar", "it": "Modifica", "nl": "Wijzigen", "pl": "Zmień", "ru": "Изменить", "zh": "更改", "ja": "変更", "ar": "تغيير", "he": "שינוי"}, "Game over": {"en": "Game over", "es": "Fin del juego", "de": "Spiel vorbei", "fr": "Partie terminée", "pt": "Fim do jogo", "it": "Fine della partita", "nl": "Game over", "pl": "Koniec gry", "ru": "Игра окончена", "zh": "游戏结束", "ja": "ゲームオーバー", "ar": "انتهت اللعبة", "he": "המשחק נגמר"}, "You win": {"en": "You win", "es": "Has ganado", "de": "Du gewinnst", "fr": "Vous gagnez", "pt": "Você venceu", "it": "Hai vinto", "nl": "Je wint", "pl": "Wygrana", "ru": "Вы выиграли", "zh": "你赢了", "ja": "勝ちました", "ar": "فزت", "he": "ניצחת"}, "You lose": {"en": "You lose", "es": "Has perdido", "de": "Du verlierst", "fr": "Vous perdez", "pt": "Você perdeu", "it": "Hai perso", "nl": "Je verliest", "pl": "Przegrana", "ru": "Вы проиграли", "zh": "你输了", "ja": "負けました", "ar": "خسرت", "he": "הפסדת"}, "Start": {"en": "Start", "es": "Empezar", "de": "Start", "fr": "Commencer", "pt": "Começar", "it": "Inizia", "nl": "Start", "pl": "Start", "ru": "Старт", "zh": "开始", "ja": "スタート", "ar": "ابدأ", "he": "התחל"}, "Undo": {"en": "Undo", "es": "Deshacer", "de": "Rückgängig", "fr": "Annuler", "pt": "Desfazer", "it": "Annulla", "nl": "Ongedaan maken", "pl": "Cofnij", "ru": "Отменить", "zh": "撤销", "ja": "元に戻す", "ar": "تراجع", "he": "בטל פעולה"}, "Hint": {"en": "Hint", "es": "Pista", "de": "Hinweis", "fr": "Indice", "pt": "Dica", "it": "Suggerimento", "nl": "Hint", "pl": "Podpowiedź", "ru": "Подсказка", "zh": "提示", "ja": "ヒント", "ar": "تلميح", "he": "רמז"}, "Moves": {"en": "Moves", "es": "Movimientos", "de": "Züge", "fr": "Coups", "pt": "Jogadas", "it": "Mosse", "nl": "Zetten", "pl": "Ruchy", "ru": "Ходы", "zh": "步数", "ja": "手数", "ar": "الحركات", "he": "מהלכים"}, "Best": {"en": "Best", "es": "Mejor", "de": "Bestleistung", "fr": "Meilleur", "pt": "Melhor", "it": "Migliore", "nl": "Beste", "pl": "Najlepszy", "ru": "Лучший", "zh": "最佳", "ja": "ベスト", "ar": "الأفضل", "he": "הטוב ביותר"}, "Easy": {"en": "Easy", "es": "Fácil", "de": "Leicht", "fr": "Facile", "pt": "Fácil", "it": "Facile", "nl": "Makkelijk", "pl": "Łatwy", "ru": "Лёгкий", "zh": "简单", "ja": "簡単", "ar": "سهل", "he": "קל"}, "Medium": {"en": "Medium", "es": "Medio", "de": "Mittel", "fr": "Moyen", "pt": "Médio", "it": "Medio", "nl": "Gemiddeld", "pl": "Średni", "ru": "Средний", "zh": "中等", "ja": "普通", "ar": "متوسط", "he": "בינוני"}, "Hard": {"en": "Hard", "es": "Difícil", "de": "Schwer", "fr": "Difficile", "pt": "Difícil", "it": "Difficile", "nl": "Moeilijk", "pl": "Trudny", "ru": "Сложный", "zh": "困难", "ja": "難しい", "ar": "صعب", "he": "קשה"}, "Player": {"en": "Player", "es": "Jugador", "de": "Spieler", "fr": "Joueur", "pt": "Jogador", "it": "Giocatore", "nl": "Speler", "pl": "Gracz", "ru": "Игрок", "zh": "玩家", "ja": "プレイヤー", "ar": "اللاعب", "he": "שחקן"}, "Files": {"en": "Files", "es": "Archivos", "de": "Dateien", "fr": "Fichiers", "pt": "Ficheiros", "it": "File", "nl": "Bestanden", "pl": "Pliki", "ru": "Файлы", "zh": "文件", "ja": "ファイル", "ar": "الملفات", "he": "קבצים"}, "File Manager": {"en": "File Manager", "es": "Administrador de archivos", "de": "Dateimanager", "fr": "Gestionnaire de fichiers", "pt": "Gestor de ficheiros", "it": "Gestione file", "nl": "Bestandsbeheer", "pl": "Menedżer plików", "ru": "Файловый менеджер", "zh": "文件管理器", "ja": "ファイルマネージャー", "ar": "مدير الملفات", "he": "מנהל קבצים"}, "Notepad": {"en": "Notepad", "es": "Bloc de notas", "de": "Editor", "fr": "Bloc-notes", "pt": "Bloco de notas", "it": "Blocco note", "nl": "Kladblok", "pl": "Notatnik", "ru": "Блокнот", "zh": "记事本", "ja": "メモ帳", "ar": "المفكرة", "he": "פנקס רשימות"}, "Terminal": {"en": "Terminal", "es": "Terminal", "de": "Terminal", "fr": "Terminal", "pt": "Terminal", "it": "Terminale", "nl": "Terminal", "pl": "Terminal", "ru": "Терминал", "zh": "终端", "ja": "ターミナル", "ar": "الطرفية", "he": "מסוף"}, "Tasks": {"en": "Tasks", "es": "Tareas", "de": "Aufgaben", "fr": "Tâches", "pt": "Tarefas", "it": "Attività", "nl": "Taken", "pl": "Zadania", "ru": "Задачи", "zh": "任务", "ja": "タスク", "ar": "المهام", "he": "משימות"}, "Task Manager": {"en": "Task Manager", "es": "Administrador de tareas", "de": "Task-Manager", "fr": "Gestionnaire des tâches", "pt": "Gestor de tarefas", "it": "Gestione attività", "nl": "Taakbeheer", "pl": "Menedżer zadań", "ru": "Диспетчер задач", "zh": "任务管理器", "ja": "タスクマネージャー", "ar": "مدير المهام", "he": "מנהל משימות"}, "Users": {"en": "Users", "es": "Usuarios", "de": "Benutzer", "fr": "Utilisateurs", "pt": "Utilizadores", "it": "Utenti", "nl": "Gebruikers", "pl": "Użytkownicy", "ru": "Пользователи", "zh": "用户", "ja": "ユーザー", "ar": "المستخدمون", "he": "משתמשים"}, "User Manager": {"en": "User Manager", "es": "Administrador de usuarios", "de": "Benutzerverwaltung", "fr": "Gestion des utilisateurs", "pt": "Gestor de utilizadores", "it": "Gestione utenti", "nl": "Gebruikersbeheer", "pl": "Menedżer użytkowników", "ru": "Управление пользователями", "zh": "用户管理器", "ja": "ユーザー管理", "ar": "إدارة المستخدمين", "he": "ניהול משתמשים"}, "Paint": {"en": "Paint", "es": "Pintura", "de": "Malen", "fr": "Peinture", "pt": "Pintura", "it": "Disegno", "nl": "Tekenen", "pl": "Malowanie", "ru": "Рисование", "zh": "绘图", "ja": "ペイント", "ar": "الرسم", "he": "ציור"}, "App Store": {"en": "App Store", "es": "Tienda de aplicaciones", "de": "App Store", "fr": "Boutique d'applications", "pt": "Loja de aplicações", "it": "Negozio app", "nl": "Appwinkel", "pl": "Sklep z aplikacjami", "ru": "Магазин приложений", "zh": "应用商店", "ja": "アプリストア", "ar": "متجر التطبيقات", "he": "חנות יישומים"}, "Documents": {"en": "Documents", "es": "Documentos", "de": "Dokumente", "fr": "Documents", "pt": "Documentos", "it": "Documenti", "nl": "Documenten", "pl": "Dokumenty", "ru": "Документы", "zh": "文档", "ja": "ドキュメント", "ar": "المستندات", "he": "מסמכים"}, "Downloads": {"en": "Downloads", "es": "Descargas", "de": "Downloads", "fr": "Téléchargements", "pt": "Transferências", "it": "Download", "nl": "Downloads", "pl": "Pobrane", "ru": "Загрузки", "zh": "下载", "ja": "ダウンロード", "ar": "التنزيلات", "he": "הורדות"}, "General": {"en": "General", "es": "General", "de": "Allgemein", "fr": "Général", "pt": "Geral", "it": "Generale", "nl": "Algemeen", "pl": "Ogólne", "ru": "Общие", "zh": "通用", "ja": "一般", "ar": "عام", "he": "כללי"}, "Jobs": {"en": "Jobs", "es": "Trabajos", "de": "Aufträge", "fr": "Tâches planifiées", "pt": "Trabalhos", "it": "Attività pianificate", "nl": "Taken", "pl": "Zadania", "ru": "Задания", "zh": "作业", "ja": "ジョブ", "ar": "المهام المجدولة", "he": "עבודות"}, "Bluetooth": {"en": "Bluetooth", "es": "Bluetooth", "de": "Bluetooth", "fr": "Bluetooth", "pt": "Bluetooth", "it": "Bluetooth", "nl": "Bluetooth", "pl": "Bluetooth", "ru": "Bluetooth", "zh": "蓝牙", "ja": "Bluetooth", "ar": "البلوتوث", "he": "Bluetooth"}, "Backup": {"en": "Backup", "es": "Copia de seguridad", "de": "Sicherung", "fr": "Sauvegarde", "pt": "Cópia de segurança", "it": "Backup", "nl": "Back-up", "pl": "Kopia zapasowa", "ru": "Резервная копия", "zh": "备份", "ja": "バックアップ", "ar": "النسخ الاحتياطي", "he": "גיבוי"}, "High contrast": {"en": "High contrast", "es": "Contraste alto", "de": "Hoher Kontrast", "fr": "Contraste élevé", "pt": "Contraste elevado", "it": "Contrasto elevato", "nl": "Hoog contrast", "pl": "Wysoki kontrast", "ru": "Высокий контраст", "zh": "高对比度", "ja": "ハイコントラスト", "ar": "التباين العالي", "he": "ניגודיות גבוהה"}, "Text scale": {"en": "Text scale", "es": "Tamaño del texto", "de": "Textgröße", "fr": "Taille du texte", "pt": "Tamanho do texto", "it": "Dimensione testo", "nl": "Tekstgrootte", "pl": "Rozmiar tekstu", "ru": "Размер текста", "zh": "文字大小", "ja": "文字サイズ", "ar": "حجم النص", "he": "גודל טקסט"}, "Screen reader": {"en": "Screen reader", "es": "Lector de pantalla", "de": "Bildschirmleser", "fr": "Lecteur d'écran", "pt": "Leitor de ecrã", "it": "Lettore schermo", "nl": "Schermlezer", "pl": "Czytnik ekranu", "ru": "Экранный диктор", "zh": "屏幕阅读器", "ja": "スクリーンリーダー", "ar": "قارئ الشاشة", "he": "קורא מסך"}, "Reader voice": {"en": "Reader voice", "es": "Voz del lector", "de": "Leserstimme", "fr": "Voix du lecteur", "pt": "Voz do leitor", "it": "Voce lettore", "nl": "Lezersstem", "pl": "Głos czytnika", "ru": "Голос диктора", "zh": "朗读语音", "ja": "読み上げ音声", "ar": "صوت القارئ", "he": "קול הקורא"}, "Locale": {"en": "Locale", "es": "Configuración regional", "de": "Gebietsschema", "fr": "Paramètres régionaux", "pt": "Definições regionais", "it": "Impostazioni locali", "nl": "Landinstelling", "pl": "Ustawienia regionalne", "ru": "Локаль", "zh": "区域设置", "ja": "ロケール", "ar": "الإعدادات الإقليمية", "he": "הגדרות אזוריות"}, "Keyboard layout": {"en": "Keyboard layout", "es": "Distribución del teclado", "de": "Tastaturbelegung", "fr": "Disposition du clavier", "pt": "Esquema do teclado", "it": "Layout tastiera", "nl": "Toetsenbordindeling", "pl": "Układ klawiatury", "ru": "Раскладка клавиатуры", "zh": "键盘布局", "ja": "キーボードレイアウト", "ar": "تخطيط لوحة المفاتيح", "he": "פריסת מקלדת"}, "Wallpaper": {"en": "Wallpaper", "es": "Fondo de pantalla", "de": "Hintergrundbild", "fr": "Fond d'écran", "pt": "Papel de parede", "it": "Sfondo", "nl": "Bureaubladachtergrond", "pl": "Tapeta", "ru": "Обои", "zh": "壁纸", "ja": "壁紙", "ar": "خلفية الشاشة", "he": "רקע"}, "Dock icons": {"en": "Dock icons", "es": "Iconos del dock", "de": "Dock-Symbole", "fr": "Icônes du dock", "pt": "Ícones da dock", "it": "Icone dock", "nl": "Dockpictogrammen", "pl": "Ikony doka", "ru": "Значки дока", "zh": "程序坞图标", "ja": "ドックアイコン", "ar": "أيقونات الشريط", "he": "סמלי מעגן"}, "Drive mirror": {"en": "Drive mirror", "es": "Espejo de Drive", "de": "Drive-Spiegelung", "fr": "Miroir Drive", "pt": "Espelho do Drive", "it": "Mirror Drive", "nl": "Drive-spiegel", "pl": "Kopia Drive", "ru": "Зеркало Drive", "zh": "Drive 镜像", "ja": "Driveミラー", "ar": "مرآة Drive", "he": "שיקוף Drive"}, "On-screen keyboard": {"en": "On-screen keyboard", "es": "Teclado en pantalla", "de": "Bildschirmtastatur", "fr": "Clavier à l'écran", "pt": "Teclado no ecrã", "it": "Tastiera su schermo", "nl": "Schermtoetsenbord", "pl": "Klawiatura ekranowa", "ru": "Экранная клавиатура", "zh": "屏幕键盘", "ja": "スクリーンキーボード", "ar": "لوحة مفاتيح على الشاشة", "he": "מקלדת על המסך"}, "Microphone": {"en": "Microphone", "es": "Micrófono", "de": "Mikrofon", "fr": "Microphone", "pt": "Microfone", "it": "Microfono", "nl": "Microfoon", "pl": "Mikrofon", "ru": "Микрофон", "zh": "麦克风", "ja": "マイク", "ar": "الميكروفون", "he": "מיקרופון"}, "Wake word": {"en": "Wake word", "es": "Palabra de activación", "de": "Aktivierungswort", "fr": "Mot d'activation", "pt": "Palavra de ativação", "it": "Parola di attivazione", "nl": "Activeringswoord", "pl": "Słowo aktywacji", "ru": "Слово активации", "zh": "唤醒词", "ja": "ウェイクワード", "ar": "كلمة التنبيه", "he": "מילת הפעלה"}, "Choose your language": {"en": "Choose your language", "es": "Elige tu idioma", "de": "Wähle deine Sprache", "fr": "Choisissez votre langue", "pt": "Escolha o seu idioma", "it": "Scegli la tua lingua", "nl": "Kies je taal", "pl": "Wybierz język", "ru": "Выберите язык", "zh": "选择您的语言", "ja": "言語を選択", "ar": "اختر لغتك", "he": "בחר את השפה שלך"}, "Choose your location": {"en": "Choose your location", "es": "Elige tu ubicación", "de": "Wähle deinen Standort", "fr": "Choisissez votre emplacement", "pt": "Escolha a sua localização", "it": "Scegli la tua posizione", "nl": "Kies je locatie", "pl": "Wybierz lokalizację", "ru": "Выберите местоположение", "zh": "选择您的位置", "ja": "場所を選択", "ar": "اختر موقعك", "he": "בחר את המיקום שלך"}, "Location": {"en": "Location", "es": "Ubicación", "de": "Standort", "fr": "Emplacement", "pt": "Localização", "it": "Posizione", "nl": "Locatie", "pl": "Lokalizacja", "ru": "Местоположение", "zh": "位置", "ja": "場所", "ar": "الموقع", "he": "מיקום"}, "Continue": {"en": "Continue", "es": "Continuar", "de": "Weiter", "fr": "Continuer", "pt": "Continuar", "it": "Continua", "nl": "Doorgaan", "pl": "Kontynuuj", "ru": "Продолжить", "zh": "继续", "ja": "続ける", "ar": "متابعة", "he": "המשך"}, "Hostname": {"en": "Hostname", "es": "Nombre del equipo", "de": "Hostname", "fr": "Nom d'hôte", "pt": "Nome do anfitrião", "it": "Nome host", "nl": "Hostnaam", "pl": "Nazwa hosta", "ru": "Имя компьютера", "zh": "主机名", "ja": "ホスト名", "ar": "اسم المضيف", "he": "שם מארח"}, "Timezone": {"en": "Timezone", "es": "Zona horaria", "de": "Zeitzone", "fr": "Fuseau horaire", "pt": "Fuso horário", "it": "Fuso orario", "nl": "Tijdzone", "pl": "Strefa czasowa", "ru": "Часовой пояс", "zh": "时区", "ja": "タイムゾーン", "ar": "المنطقة الزمنية", "he": "אזור זמן"}, "Admin username": {"en": "Admin username", "es": "Usuario administrador", "de": "Admin-Benutzername", "fr": "Nom d'utilisateur admin", "pt": "Utilizador administrador", "it": "Nome utente admin", "nl": "Beheerdersnaam", "pl": "Nazwa administratora", "ru": "Имя администратора", "zh": "管理员用户名", "ja": "管理者ユーザー名", "ar": "اسم مستخدم المسؤول", "he": "שם משתמש מנהל"}, "Admin password": {"en": "Admin password", "es": "Contraseña de administrador", "de": "Admin-Passwort", "fr": "Mot de passe admin", "pt": "Palavra-passe de administrador", "it": "Password admin", "nl": "Beheerderswachtwoord", "pl": "Hasło administratora", "ru": "Пароль администратора", "zh": "管理员密码", "ja": "管理者パスワード", "ar": "كلمة مرور المسؤول", "he": "סיסמת מנהל"}, "Confirm password": {"en": "Confirm password", "es": "Confirmar contraseña", "de": "Passwort bestätigen", "fr": "Confirmer le mot de passe", "pt": "Confirmar palavra-passe", "it": "Conferma password", "nl": "Wachtwoord bevestigen", "pl": "Potwierdź hasło", "ru": "Подтвердите пароль", "zh": "确认密码", "ja": "パスワード確認", "ar": "تأكيد كلمة المرور", "he": "אישור סיסמה"}, "LenaOS first-boot setup": {"en": "LenaOS first-boot setup", "es": "Configuración inicial de LenaOS", "de": "LenaOS Ersteinrichtung", "fr": "Configuration initiale de LenaOS", "pt": "Configuração inicial do LenaOS", "it": "Configurazione iniziale di LenaOS", "nl": "LenaOS eerste installatie", "pl": "Pierwsza konfiguracja LenaOS", "ru": "Первоначальная настройка LenaOS", "zh": "LenaOS 首次设置", "ja": "LenaOS 初回セットアップ", "ar": "إعداد LenaOS الأول", "he": "הגדרה ראשונית של LenaOS"}, "Creates the admin account; default accounts are removed.": {"en": "Creates the admin account; default accounts are removed.", "es": "Crea la cuenta de administrador; las cuentas predeterminadas se eliminan.", "de": "Erstellt das Admin-Konto; Standardkonten werden entfernt.", "fr": "Crée le compte admin ; les comptes par défaut sont supprimés.", "pt": "Cria a conta de administrador; as contas predefinidas são removidas.", "it": "Crea l'account admin; gli account predefiniti vengono rimossi.", "nl": "Maakt het beheerdersaccount aan; standaardaccounts worden verwijderd.", "pl": "Tworzy konto administratora; konta domyślne są usuwane.", "ru": "Создаёт учётную запись администратора; стандартные учётные записи удаляются.", "zh": "创建管理员帐户；默认帐户将被删除。", "ja": "管理者アカウントを作成します。既定のアカウントは削除されます。", "ar": "ينشئ حساب المسؤول؛ تتم إزالة الحسابات الافتراضية.", "he": "יוצר את חשבון המנהל; חשבונות ברירת המחדל מוסרים."}, "Save As": {"en": "Save As", "es": "Guardar como", "de": "Speichern unter", "fr": "Enregistrer sous", "pt": "Guardar como", "it": "Salva con nome", "nl": "Opslaan als", "pl": "Zapisz jako", "ru": "Сохранить как", "zh": "另存为", "ja": "名前を付けて保存", "ar": "حفظ باسم", "he": "שמירה בשם"}, "Find": {"en": "Find", "es": "Buscar", "de": "Finden", "fr": "Rechercher", "pt": "Localizar", "it": "Trova", "nl": "Zoeken", "pl": "Znajdź", "ru": "Найти", "zh": "查找", "ja": "検索", "ar": "بحث", "he": "חיפוש"}, "Replace": {"en": "Replace", "es": "Reemplazar", "de": "Ersetzen", "fr": "Remplacer", "pt": "Substituir", "it": "Sostituisci", "nl": "Vervangen", "pl": "Zamień", "ru": "Заменить", "zh": "替换", "ja": "置換", "ar": "استبدال", "he": "החלפה"}, "Discard": {"en": "Discard", "es": "Descartar", "de": "Verwerfen", "fr": "Ignorer", "pt": "Descartar", "it": "Scarta", "nl": "Verwerpen", "pl": "Odrzuć", "ru": "Отбросить", "zh": "放弃", "ja": "破棄", "ar": "تجاهل", "he": "ביטול שינויים"}, "Unsaved changes": {"en": "Unsaved changes", "es": "Cambios sin guardar", "de": "Ungespeicherte Änderungen", "fr": "Modifications non enregistrées", "pt": "Alterações não guardadas", "it": "Modifiche non salvate", "nl": "Niet-opgeslagen wijzigingen", "pl": "Niezapisane zmiany", "ru": "Несохранённые изменения", "zh": "未保存的更改", "ja": "未保存の変更", "ar": "تغييرات غير محفوظة", "he": "שינויים שלא נשמרו"}, "Save before closing?": {"en": "Save before closing?", "es": "¿Guardar antes de cerrar?", "de": "Vor dem Schließen speichern?", "fr": "Enregistrer avant de fermer ?", "pt": "Guardar antes de fechar?", "it": "Salvare prima di chiudere?", "nl": "Opslaan voor het sluiten?", "pl": "Zapisać przed zamknięciem?", "ru": "Сохранить перед закрытием?", "zh": "关闭前保存吗？", "ja": "閉じる前に保存しますか？", "ar": "الحفظ قبل الإغلاق؟", "he": "לשמור לפני הסגירה؟"}, "Clear": {"en": "Clear", "es": "Borrar", "de": "Löschen", "fr": "Effacer", "pt": "Limpar", "it": "Cancella", "nl": "Wissen", "pl": "Wyczyść", "ru": "Очистить", "zh": "清除", "ja": "クリア", "ar": "مسح", "he": "ניקוי"}, "End Task": {"en": "End Task", "es": "Finalizar tarea", "de": "Aufgabe beenden", "fr": "Terminer la tâche", "pt": "Terminar tarefa", "it": "Termina attività", "nl": "Taak beëindigen", "pl": "Zakończ zadanie", "ru": "Завершить задачу", "zh": "结束任务", "ja": "タスクの終了", "ar": "إنهاء المهمة", "he": "סיום משימה"}, "Sort": {"en": "Sort", "es": "Ordenar", "de": "Sortieren", "fr": "Trier", "pt": "Ordenar", "it": "Ordina", "nl": "Sorteren", "pl": "Sortuj", "ru": "Сортировка", "zh": "排序", "ja": "並べ替え", "ar": "فرز", "he": "מיון"}, "Add User": {"en": "Add User", "es": "Añadir usuario", "de": "Benutzer hinzufügen", "fr": "Ajouter un utilisateur", "pt": "Adicionar utilizador", "it": "Aggiungi utente", "nl": "Gebruiker toevoegen", "pl": "Dodaj użytkownika", "ru": "Добавить пользователя", "zh": "添加用户", "ja": "ユーザーを追加", "ar": "إضافة مستخدم", "he": "הוספת משתמש"}, "Activate": {"en": "Activate", "es": "Activar", "de": "Aktivieren", "fr": "Activer", "pt": "Ativar", "it": "Attiva", "nl": "Activeren", "pl": "Aktywuj", "ru": "Активировать", "zh": "激活", "ja": "有効化", "ar": "تفعيل", "he": "הפעלה"}, "Admin": {"en": "Admin", "es": "Administrador", "de": "Admin", "fr": "Admin", "pt": "Administrador", "it": "Admin", "nl": "Beheerder", "pl": "Administrator", "ru": "Администратор", "zh": "管理员", "ja": "管理者", "ar": "المسؤول", "he": "מנהל"}, "Canvas": {"en": "Canvas", "es": "Lienzo", "de": "Leinwand", "fr": "Toile", "pt": "Tela", "it": "Tela", "nl": "Canvas", "pl": "Płótno", "ru": "Холст", "zh": "画布", "ja": "キャンバス", "ar": "لوحة", "he": "קנבס"}, "Size": {"en": "Size", "es": "Tamaño", "de": "Größe", "fr": "Taille", "pt": "Tamanho", "it": "Dimensione", "nl": "Grootte", "pl": "Rozmiar", "ru": "Размер", "zh": "大小", "ja": "サイズ", "ar": "الحجم", "he": "גודל"}, "Brush": {"en": "Brush", "es": "Pincel", "de": "Pinsel", "fr": "Pinceau", "pt": "Pincel", "it": "Pennello", "nl": "Kwast", "pl": "Pędzel", "ru": "Кисть", "zh": "画笔", "ja": "ブラシ", "ar": "فرشاة", "he": "מברשת"}, "Eraser": {"en": "Eraser", "es": "Borrador", "de": "Radierer", "fr": "Gomme", "pt": "Borracha", "it": "Gomma", "nl": "Gum", "pl": "Gumka", "ru": "Ластик", "zh": "橡皮擦", "ja": "消しゴム", "ar": "ممحاة", "he": "מחק"}, "Fill": {"en": "Fill", "es": "Relleno", "de": "Füllen", "fr": "Remplissage", "pt": "Preenchimento", "it": "Riempimento", "nl": "Vullen", "pl": "Wypełnienie", "ru": "Заливка", "zh": "填充", "ja": "塗りつぶし", "ar": "تعبئة", "he": "מילוי"}, "Line": {"en": "Line", "es": "Línea", "de": "Linie", "fr": "Ligne", "pt": "Linha", "it": "Linea", "nl": "Lijn", "pl": "Linia", "ru": "Линия", "zh": "线条", "ja": "直線", "ar": "خط", "he": "קו"}, "Rect": {"en": "Rect", "es": "Rectángulo", "de": "Rechteck", "fr": "Rectangle", "pt": "Retângulo", "it": "Rettangolo", "nl": "Rechthoek", "pl": "Prostokąt", "ru": "Прямоугольник", "zh": "矩形", "ja": "四角形", "ar": "مستطيل", "he": "מלבן"}, "Ellipse": {"en": "Ellipse", "es": "Elipse", "de": "Ellipse", "fr": "Ellipse", "pt": "Elipse", "it": "Ellisse", "nl": "Ellips", "pl": "Elipsa", "ru": "Эллипс", "zh": "椭圆", "ja": "楕円", "ar": "قطع ناقص", "he": "אליפסה"}, "Pick": {"en": "Pick", "es": "Seleccionar", "de": "Pipette", "fr": "Pipette", "pt": "Selecionar", "it": "Campiona", "nl": "Kiezen", "pl": "Próbkuj", "ru": "Пипетка", "zh": "取色", "ja": "スポイト", "ar": "التقاط", "he": "דגימה"}, "Text": {"en": "Text", "es": "Texto", "de": "Text", "fr": "Texte", "pt": "Texto", "it": "Testo", "nl": "Tekst", "pl": "Tekst", "ru": "Текст", "zh": "文本", "ja": "テキスト", "ar": "نص", "he": "טקסט"}, "Redo": {"en": "Redo", "es": "Rehacer", "de": "Wiederholen", "fr": "Rétablir", "pt": "Refazer", "it": "Ripeti", "nl": "Opnieuw", "pl": "Ponów", "ru": "Повторить", "zh": "重做", "ja": "やり直し", "ar": "إعادة", "he": "ביצוע מחדש"}, "entries": {"en": "entries", "es": "elementos", "de": "Einträge", "fr": "éléments", "pt": "itens", "it": "elementi", "nl": "items", "pl": "wpisów", "ru": "записей", "zh": "个条目", "ja": "件", "ar": "عناصر", "he": "פריטים"}, "(empty or not mounted)": {"en": "(empty or not mounted)", "es": "(vacío o no montado)", "de": "(leer oder nicht eingehängt)", "fr": "(vide ou non monté)", "pt": "(vazio ou não montado)", "it": "(vuoto o non montato)", "nl": "(leeg of niet aangekoppeld)", "pl": "(puste lub niepodłączone)", "ru": "(пусто или не смонтировано)", "zh": "（为空或未挂载）", "ja": "(空または未マウント)", "ar": "(فارغ أو غير مثبت)", "he": "(ריק או לא מחובר)"}, "LenaOS Browser": {"en": "LenaOS Browser", "es": "Navegador LenaOS", "de": "LenaOS Browser", "fr": "Navigateur LenaOS", "pt": "Navegador LenaOS", "it": "Browser LenaOS", "nl": "LenaOS-browser", "pl": "Przeglądarka LenaOS", "ru": "Браузер LenaOS", "zh": "LenaOS 浏览器", "ja": "LenaOS ブラウザ", "ar": "متصفح LenaOS", "he": "דפדפן LenaOS"}, "Welcome to LenaOS Browser!": {"en": "Welcome to LenaOS Browser!", "es": "¡Bienvenido al navegador LenaOS!", "de": "Willkommen im LenaOS Browser!", "fr": "Bienvenue dans le navigateur LenaOS !", "pt": "Bem-vindo ao navegador LenaOS!", "it": "Benvenuto nel browser LenaOS!", "nl": "Welkom bij de LenaOS-browser!", "pl": "Witaj w przeglądarce LenaOS!", "ru": "Добро пожаловать в браузер LenaOS!", "zh": "欢迎使用 LenaOS 浏览器！", "ja": "LenaOS ブラウザへようこそ！", "ar": "مرحباً بك في متصفح LenaOS!", "he": "ברוכים הבאים לדפדפן LenaOS!"}, "A minimal web browser built into the OS": {"en": "A minimal web browser built into the OS", "es": "Un navegador web mínimo integrado en el sistema", "de": "Ein minimaler Webbrowser im Betriebssystem", "fr": "Un navigateur web minimal intégré au système", "pt": "Um navegador web mínimo integrado no sistema", "it": "Un browser web minimale integrato nel sistema", "nl": "Een minimale webbrowser ingebouwd in het systeem", "pl": "Minimalna przeglądarka wbudowana w system", "ru": "Минимальный браузер, встроенный в систему", "zh": "内置于系统的极简网络浏览器", "ja": "OS内蔵のミニマルなWebブラウザ", "ar": "متصفح ويب بسيط مدمج في النظام", "he": "דפדפן אינטרנט מינימלי המובנה במערכת"}, "Features:": {"en": "Features:", "es": "Características:", "de": "Funktionen:", "fr": "Fonctionnalités :", "pt": "Funcionalidades:", "it": "Funzionalità:", "nl": "Functies:", "pl": "Funkcje:", "ru": "Возможности:", "zh": "功能：", "ja": "機能：", "ar": "الميزات:", "he": "תכונות:"}, "words": {"en": "words", "es": "palabras", "de": "Wörter", "fr": "mots", "pt": "palavras", "it": "parole", "nl": "woorden", "pl": "słów", "ru": "слов", "zh": "词", "ja": "単語", "ar": "كلمات", "he": "מילים"}, "chars": {"en": "chars", "es": "caracteres", "de": "Zeichen", "fr": "caractères", "pt": "caracteres", "it": "caratteri", "nl": "tekens", "pl": "znaków", "ru": "символов", "zh": "字符", "ja": "文字", "ar": "أحرف", "he": "תווים"}, "lines": {"en": "lines", "es": "líneas", "de": "Zeilen", "fr": "lignes", "pt": "linhas", "it": "righe", "nl": "regels", "pl": "wierszy", "ru": "строк", "zh": "行", "ja": "行", "ar": "أسطر", "he": "שורות"}, "Setting changed and saved": {"en": "Setting changed and saved", "es": "Ajuste cambiado y guardado", "de": "Einstellung geändert und gespeichert", "fr": "Réglage modifié et enregistré", "pt": "Definição alterada e guardada", "it": "Impostazione modificata e salvata", "nl": "Instelling gewijzigd en opgeslagen", "pl": "Ustawienie zmienione i zapisane", "ru": "Настройка изменена и сохранена", "zh": "设置已更改并保存", "ja": "設定を変更して保存しました", "ar": "تم تغيير الإعداد وحفظه", "he": "ההגדרה שונתה ונשמרה"}, "General settings (saved immediately)": {"en": "General settings (saved immediately)", "es": "Ajustes generales (se guardan al instante)", "de": "Allgemeine Einstellungen (sofort gespeichert)", "fr": "Paramètres généraux (enregistrés immédiatement)", "pt": "Definições gerais (guardadas de imediato)", "it": "Impostazioni generali (salvate subito)", "nl": "Algemene instellingen (direct opgeslagen)", "pl": "Ustawienia ogólne (zapisywane od razu)", "ru": "Общие настройки (сохраняются сразу)", "zh": "通用设置（立即保存）", "ja": "一般設定（すぐに保存）", "ar": "الإعدادات العامة (تُحفظ فوراً)", "he": "הגדרות כלליות (נשמרות מיד)"}, "Language changed": {"en": "Language changed", "es": "Idioma cambiado", "de": "Sprache geändert", "fr": "Langue modifiée", "pt": "Idioma alterado", "it": "Lingua modificata", "nl": "Taal gewijzigd", "pl": "Język zmieniony", "ru": "Язык изменён", "zh": "语言已更改", "ja": "言語を変更しました", "ar": "تم تغيير اللغة", "he": "השפה שונתה"}, "Username": {"en": "Username", "es": "Nombre de usuario", "de": "Benutzername", "fr": "Nom d'utilisateur", "pt": "Nome de utilizador", "it": "Nome utente", "nl": "Gebruikersnaam", "pl": "Nazwa użytkownika", "ru": "Имя пользователя", "zh": "用户名", "ja": "ユーザー名", "ar": "اسم المستخدم", "he": "שם משתמש"}, "Incorrect username or password": {"en": "Incorrect username or password", "es": "Usuario o contraseña incorrectos", "de": "Benutzername oder Passwort falsch", "fr": "Nom d'utilisateur ou mot de passe incorrect", "pt": "Utilizador ou palavra-passe incorretos", "it": "Nome utente o password errati", "nl": "Onjuiste gebruikersnaam of wachtwoord", "pl": "Nieprawidłowa nazwa użytkownika lub hasło", "ru": "Неверное имя пользователя или пароль", "zh": "用户名或密码不正确", "ja": "ユーザー名またはパスワードが正しくありません", "ar": "اسم المستخدم أو كلمة المرور غير صحيحة", "he": "שם משתמש או סיסמה שגויים"}}, FLAGS={"en": "🇬🇧 English", "en-US": "🇺🇸 English (US)", "es": "🇪🇸 Español", "de": "🇩🇪 Deutsch", "fr": "🇫🇷 Français", "pt": "🇵🇹 Português", "it": "🇮🇹 Italiano", "nl": "🇳🇱 Nederlands", "pl": "🇵🇱 Polski", "ru": "🇷🇺 Русский", "zh": "🇨🇳 中文", "ja": "🇯🇵 日本語", "ar": "🇪🇬 العربية", "he": "🇮🇱 עברית"};
+var sel=document.getElementById('lenaosLang');
+Object.keys(FLAGS).forEach(function(k){var o=document.createElement('option');
+o.value=k;o.textContent=FLAGS[k];sel.appendChild(o);});
+var osLang=navigator.language||'en';
+if(!FLAGS[osLang])osLang=osLang.slice(0,2);
+if(!FLAGS[osLang])osLang='en';
+// The OS locale (navigator.language, wired to Settings/onboarding)
+// wins when it has changed since the in-app picker was last used;
+// otherwise the in-app choice persists.
+var lang=localStorage.getItem('lenaos-lang');
+if(!lang||localStorage.getItem('lenaos-lang-os')!==osLang)lang=osLang;
+if(!FLAGS[lang])lang='en';
+sel.value=lang;
+function phrase(src){var m=PHRASES[src];if(!m)return src;
+ return m[lang]||m[lang.slice(0,2)]||src;}
+function tr(node){
+ if(node.nodeType===3){
+   var t=node.nodeValue, key=t.trim();
+   if(PHRASES[key]){
+     if(!node._lenaosOrig)node._lenaosOrig=key;
+     node.nodeValue=t.replace(key,phrase(node._lenaosOrig));
+   }
+ }else{
+   if(node.nodeType===1&&node.getAttribute){
+     ['placeholder','title','aria-label'].forEach(function(a){
+       var v=node.getAttribute(a);
+       if(v&&PHRASES[v.trim()]){
+         if(!node['_lenaos_'+a])node['_lenaos_'+a]=v.trim();
+         node.setAttribute(a,phrase(node['_lenaos_'+a]));
+       }});
+   }
+   if(node.childNodes){
+     for(var i=0;i<node.childNodes.length;i++)tr(node.childNodes[i]);
+   }
+ }
+}
+function apply(){document.documentElement.lang=lang;
+ var base=lang.slice(0,2);
+ document.documentElement.dir=(base==='ar'||base==='he')?'rtl':'ltr';
+ if(PHRASES[document.title.trim()]){
+   if(!document._lenaosTitle)document._lenaosTitle=document.title.trim();
+   document.title=phrase(document._lenaosTitle);}
+ tr(document.body);}
+sel.onchange=function(){lang=sel.value;
+ localStorage.setItem('lenaos-lang',lang);
+ localStorage.setItem('lenaos-lang-os',osLang);apply();};
+if(window.MutationObserver){new MutationObserver(function(m){m.forEach(function(x){
+ x.addedNodes.forEach(tr);});}).observe(document.body,
+ {childList:true,subtree:true});}
+apply();
+})();
+</script>
+</body>
+</html>

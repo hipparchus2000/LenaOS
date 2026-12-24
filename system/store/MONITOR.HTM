@@ -1,0 +1,708 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Monitor</title><link rel="manifest" href="monitor.manifest.json">
+<style>
+body{font-family:ui-monospace,Menlo,Consolas,monospace;background:#101418;color:#d7e0e8;margin:0;padding:16px}
+main{max-width:980px;margin:auto}h1{margin:0 0 4px}.sub{color:#8fa3b3;margin:0 0 12px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}nav button{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit}
+nav button.on{background:#2e7d5b;color:#fff}section{display:none;background:#161d25;border:1px solid #2a3644;border-radius:12px;padding:16px}
+section.on{display:block}button.act{background:#2e7d5b;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+button.plain{background:#1c242e;color:#d7e0e8;border:1px solid #33404e;border-radius:8px;padding:8px 12px;cursor:pointer;font:inherit;margin:4px 4px 4px 0}
+input,select,textarea{background:#0d1116;color:#d7e0e8;border:1px solid #33404e;border-radius:6px;padding:7px;font:inherit;margin:4px 4px 4px 0}
+textarea{width:96%;min-height:90px}pre{background:#0d1116;border:1px solid #2a3644;border-radius:8px;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-word;max-height:440px}
+table{border-collapse:collapse}td,th{border-bottom:1px solid #2a3644;padding:5px 10px;text-align:left;vertical-align:top}
+canvas{background:#0d1116;border:1px solid #33404e;max-width:100%}.small{color:#8fa3b3;font-size:13px}a{color:#7ee2a8}
+</style></head><body><main>
+<h1>Monitor</h1>
+<p class="sub">Monitoring, diagnostics and performance tools in one page: metrics charting, process-list analysis, in-browser benchmarks, uptime/SLA maths, alert-rule building, and hardware/SMART report parsing. It measures this browser and analyses data you paste — it cannot watch other machines or read real sensors.</p>
+<nav id="tabs"></nav>
+
+<section id="tab-charts"><h2>Metrics CSV charting</h2>
+<p class="small">Paste CSV with a header row (first column time/label, the rest numeric — e.g. exported from sysstat, vnstat, a sensor logger, or <code>top -b</code> summaries you have massaged).</p>
+<textarea id="csvin" placeholder="time,cpu,mem,load&#10;09:00,23,61,1.2&#10;09:05,41,63,1.8"></textarea><br>
+<button class="act" id="csvgo">Chart + stats</button>
+<button class="plain" id="csvsample">Load sample</button>
+<label>Threshold line <input id="csvthr" type="number" placeholder="e.g. 80"></label>
+<label>Type <select id="csvtype"><option value="line">Line</option><option value="bar">Bar</option></select></label>
+<pre id="csvout"></pre>
+<canvas id="csvcv" width="880" height="320"></canvas>
+<h3>Log tail statistics</h3>
+<p class="small">Paste log lines: counts by hour (if timestamps are present), error/warning counts, most repeated lines — the logtop/logwatch corner.</p>
+<textarea id="logtailin" placeholder="Paste log lines"></textarea><br>
+<button class="plain" id="logtailgo">Summarise</button>
+<pre id="logtailout"></pre>
+</section>
+
+<section id="tab-procs"><h2>Process list analyser</h2>
+<p class="small">Paste <code>ps aux</code> or <code>top -b -n 1</code> output from the machine you are worried about.</p>
+<textarea id="psin" placeholder="USER PID %CPU %MEM VSZ RSS TTY STAT START TIME COMMAND"></textarea><br>
+<button class="act" id="psgo">Analyse</button>
+<button class="plain" id="pssample">Load sample</button>
+<label>Cores on that machine <input id="pscores" type="number" value="4" min="1"></label>
+<pre id="psout"></pre>
+<h3>Load average interpreter</h3>
+<label>1m <input id="load1" type="number" step="0.01" value="2.40"></label>
+<label>5m <input id="load5" type="number" step="0.01" value="1.80"></label>
+<label>15m <input id="load15" type="number" step="0.01" value="1.10"></label>
+<label>Cores <input id="loadcores" type="number" value="4"></label>
+<button class="plain" id="loadgo">Interpret</button>
+<pre id="loadout"></pre>
+</section>
+
+<section id="tab-bench"><h2>Benchmark suite (this browser)</h2>
+<p class="small">Honest scope: these measure JavaScript/Canvas speed on this device — useful for comparing browsers and machines, not a substitute for sysbench/memtest on bare metal. Results are kept locally for comparison.</p>
+<button class="act" id="benchgo">Run all benchmarks</button>
+<button class="plain" id="benchclear">Clear history</button>
+<pre id="benchout">Not run yet.</pre>
+<canvas id="benchcv" width="640" height="240"></canvas>
+<pre id="benchhist"></pre>
+<h3>Network measurement parsers</h3>
+<p class="small">Paste <code>ping</code> or <code>iperf3</code> output for a plain-English summary.</p>
+<textarea id="netin" placeholder="Paste ping or iperf3 output"></textarea><br>
+<button class="plain" id="netgo">Summarise</button>
+<pre id="netout"></pre>
+</section>
+
+<section id="tab-sla"><h2>Uptime, SLA &amp; alert rules</h2>
+<h3>Allowed downtime</h3>
+<label>Target % <input id="slapct" type="number" value="99.9" step="0.01" min="90" max="100"></label>
+<button class="act" id="slago">Calculate</button>
+<pre id="slaout"></pre>
+<h3>Error budget</h3>
+<label>Window days <input id="ebdays" type="number" value="30"></label>
+<label>Downtime so far (minutes) <input id="ebdown" type="number" value="20"></label>
+<button class="plain" id="ebgo">Budget check</button>
+<pre id="ebout"></pre>
+<h3>Alert rule builder</h3>
+<label>Metric <input id="alertmetric" value="cpu_usage_percent" size="24"></label>
+<label>Operator <select id="alertop"><option value=">">&gt;</option><option value=">=">&gt;=</option><option value="<">&lt;</option></select></label>
+<label>Threshold <input id="alertthr" type="number" value="90"></label>
+<label>For minutes <input id="alertfor" type="number" value="5"></label>
+<label>Severity <select id="alertsev"><option>warning</option><option>critical</option></select></label>
+<button class="act" id="alertgo">Generate rules</button>
+<textarea id="alertout" style="min-height:200px"></textarea>
+<h3>Test a rule against a series</h3>
+<p class="small">Comma-separated values, one per minute. The rule above is applied with its “for” duration.</p>
+<textarea id="serin">70,82,91,93,95,88,92,94,96,97,99,60</textarea><br>
+<button class="plain" id="sergo">Evaluate</button>
+<pre id="serout"></pre>
+</section>
+
+<section id="tab-hw"><h2>Hardware info &amp; SMART</h2>
+<h3>This device (browser APIs, guarded)</h3>
+<button class="act" id="hwgo">Read what the browser exposes</button>
+<pre id="hwout">Not read yet. Browsers deliberately expose little: core count, approximate memory, screen, battery (sometimes), GPU string (sometimes).</pre>
+<h3>SMART report parser</h3>
+<p class="small">Paste <code>smartctl -a /dev/sda</code> output.</p>
+<textarea id="smartin" placeholder="Paste smartctl output"></textarea><br>
+<button class="act" id="smartgo">Parse SMART</button>
+<button class="plain" id="smartsample">Load sample</button>
+<pre id="smartout"></pre>
+<h3>inxi / sensor summary</h3>
+<p class="small">Paste <code>inxi -F</code> or <code>sensors</code> output for the highlights.</p>
+<textarea id="inxin" placeholder="Paste inxi or sensors output"></textarea><br>
+<button class="plain" id="inxigo">Summarise</button>
+<pre id="inxiout"></pre>
+</section>
+
+<section id="tab-about"><h2>Coverage — what Monitor does and does not do</h2>
+<table>
+<tr><th>Debian monitoring function</th><th>In Monitor</th></tr>
+<tr><td>System/resource monitor (24: atop, htop, sysstat…)</td><td>Process-list analysis from pasted ps/top, load interpretation, metrics CSV charting, browser benchmarks. No live view of any machine's processes.</td></tr>
+<tr><td>Monitoring &amp; alerting system (15: Nagios, Prometheus, Zabbix…)</td><td>Alert-rule generation (Prometheus, Nagios-style, monit), rule testing against a series, SLA/error-budget maths. It sends no alerts and scrapes no targets.</td></tr>
+<tr><td>Log viewer/analyser (14)</td><td>Log-tail summary (hourly counts, errors, repeated lines); deeper log analysis is in the SysAdmin app. No live tailing.</td></tr>
+<tr><td>Hardware &amp; sensor monitor (10)</td><td>Browser-exposed hardware facts and battery where available; sensors/inxi output summarised. No real temperature/fan/voltage sensors.</td></tr>
+<tr><td>System/hardware information (9: inxi…)</td><td>inxi output summariser plus browser hardware readout. Cannot inventory the host.</td></tr>
+<tr><td>System tracing/profiling (8)</td><td>Not included: no perf/bpf tracing from a web page.</td></tr>
+<tr><td>Network traffic monitor (6)</td><td>ping/iperf output parsers and CSV charting of exported counters. No packet capture, no per-process bandwidth.</td></tr>
+<tr><td>Performance/benchmark &amp; stress (4: sysbench, memtest86+)</td><td>CPU/memory/canvas benchmarks of this browser with history. Not bare-metal stress testing and cannot test RAM for faults.</td></tr>
+<tr><td>Hardware diagnostic (3)</td><td>SMART report parser with plain-English verdicts. It reads reports; it cannot query a drive.</td></tr>
+<tr><td>Logging/log management (3)</td><td>Analysis only; no rotation or collection.</td></tr>
+<tr><td>Network performance measurement (2: iperf3…)</td><td>iperf3/ping output summarised. The measurement itself must run on the machines involved.</td></tr>
+<tr><td>System testing/validation (2)</td><td>Alert-rule evaluation against sample series is the closest analogue; no infrastructure tests are run.</td></tr>
+</table>
+<p class="small">Clean-room single HTML file, in the spirit of the Debian packages above without copying their code.</p>
+</section>
+</main>
+<script>
+'use strict';
+/* ---------- pure logic ---------- */
+function parseCsv(text){
+ var rows=[],row=[],cur='',q=false;
+ for(var i=0;i<text.length;i++){var ch=text[i];
+  if(q){if(ch==='"'){if(text[i+1]==='"'){cur+='"';i++;}else q=false;}
+   else cur+=ch;}
+  else if(ch==='"')q=true;
+  else if(ch===','){row.push(cur);cur='';}
+  else if(ch==='\n'){row.push(cur);rows.push(row);row=[];cur='';}
+  else if(ch!=='\r')cur+=ch;}
+ if(cur!==''||row.length){row.push(cur);rows.push(row);}
+ return rows.filter(function(r){return r.join('').trim()!=='';});}
+function seriesStats(values){
+ var nums=values.filter(function(v){return !isNaN(v);});
+ if(!nums.length)return null;
+ var sorted=nums.slice().sort(function(a,b){return a-b;});
+ var sum=nums.reduce(function(s,v){return s+v;},0);
+ function pct(p){var idx=Math.min(sorted.length-1,
+   Math.floor(p/100*sorted.length));return sorted[idx];}
+ return {n:nums.length,min:sorted[0],max:sorted[sorted.length-1],
+  mean:sum/nums.length,median:pct(50),p95:pct(95),last:nums[nums.length-1]};}
+function parseMetricsCsv(text){
+ var rows=parseCsv(text);
+ if(rows.length<2)return {error:'need a header row plus data'};
+ var head=rows[0].map(function(h){return h.trim();});
+ var labels=[],series={};
+ head.slice(1).forEach(function(h){series[h]=[];});
+ rows.slice(1).forEach(function(r){
+  labels.push(r[0]);
+  head.slice(1).forEach(function(h,i){
+   series[h].push(parseFloat(r[i+1]));});});
+ return {labels:labels,series:series,names:head.slice(1)};}
+function parsePs(text){
+ var procs=[];
+ text.split('\n').forEach(function(line){
+  var m=/^(\S+)\s+(\d+)\s+([\d.]+)\s+([\d.]+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(.+)$/.exec(line.trim());
+  if(m&&m[1]!=='USER')procs.push({user:m[1],pid:+m[2],cpu:+m[3],
+   mem:+m[4],vsz:+m[5],rss:+m[6],tty:m[7],stat:m[8],start:m[9],
+   time:m[10],cmd:m[11]});
+  else{
+   var t=/^\s*(\d+)\s+(\S+)\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(\S+)\s+([\d.]+)\s+([\d.]+)\s+\S+\s+(.+)$/.exec(line);
+   if(t)procs.push({user:t[2],pid:+t[1],cpu:+t[4],mem:+t[5],vsz:0,rss:0,
+    tty:'',stat:t[3],start:'',time:'',cmd:t[6]});}});
+ return procs;}
+function analysePs(procs,cores){
+ var byCpu=procs.slice().sort(function(a,b){return b.cpu-a.cpu;});
+ var byMem=procs.slice().sort(function(a,b){return b.mem-a.mem;});
+ var zombies=procs.filter(function(p){return p.stat.indexOf('Z')>=0;});
+ var dstate=procs.filter(function(p){return p.stat.indexOf('D')>=0;});
+ var totalCpu=procs.reduce(function(s,p){return s+p.cpu;},0);
+ var totalMem=procs.reduce(function(s,p){return s+p.mem;},0);
+ var users={};
+ procs.forEach(function(p){users[p.user]=(users[p.user]||0)+1;});
+ return {count:procs.length,byCpu:byCpu,byMem:byMem,zombies:zombies,
+  dstate:dstate,totalCpu:totalCpu,totalMem:totalMem,users:users,
+  cpuPerCore:cores?totalCpu/cores:totalCpu};}
+function interpretLoad(l1,l5,l15,cores){
+ var ratio=l1/cores,trend=l1>l15*1.2?'rising':
+  l1<l15*0.8?'falling':'steady';
+ var verdict;
+ if(ratio<0.7)verdict='Comfortable: run queue well below core count.';
+ else if(ratio<1)verdict='Busy but coping: about one runnable task per core.';
+ else if(ratio<2)verdict='Overloaded: tasks are queueing for CPU (or stuck in uninterruptible I/O — check for D-state processes).';
+ else verdict='Severely overloaded: far more runnable/blocked tasks than cores.';
+ return {ratio:ratio,trend:trend,verdict:verdict};}
+function allowedDowntime(pct){
+ var down=1-pct/100;
+ return {perDayMin:down*24*60,perWeekMin:down*7*24*60,
+  perMonthMin:down*30.44*24*60,perYearHours:down*365.25*24};}
+function errorBudget(pct,windowDays,downtimeMin){
+ var allowed=(1-pct/100)*windowDays*24*60;
+ var remaining=allowed-downtimeMin;
+ return {allowedMin:allowed,remainingMin:remaining,
+  usedPct:allowed?downtimeMin/allowed*100:100,
+  exhausted:remaining<0};}
+function alertRules(o){
+ var name=o.metric.replace(/[^A-Za-z0-9_]/g,'_');
+ return '# Prometheus\n'+
+  'groups:\n  - name: monitor-app\n    rules:\n'+
+  '      - alert: '+name+'High\n'+
+  '        expr: '+o.metric+' '+o.op+' '+o.threshold+'\n'+
+  '        for: '+o.forMin+'m\n'+
+  '        labels:\n          severity: '+o.severity+'\n'+
+  '        annotations:\n          summary: "'+o.metric+' '+o.op+' '+
+  o.threshold+' for '+o.forMin+'m"\n\n'+
+  '# Nagios / monitoring-plugins check (example)\n'+
+  'define service {\n  use generic-service\n  host_name myhost\n'+
+  '  service_description '+o.metric+'\n'+
+  '  check_command check_nrpe!check_metric!'+o.metric+'!'+
+  o.threshold+'\n  max_check_attempts '+Math.max(1,o.forMin)+'\n}\n\n'+
+  '# monit\ncheck program '+name+' with path /usr/local/bin/check-'+name+'\n'+
+  '  if status != 0 for '+Math.max(1,o.forMin)+' cycles then alert\n';}
+function evaluateRule(values,op,threshold,forMin){
+ var run=0,firedAt=-1;
+ function hit(v){return op==='>'?v>threshold:
+  op==='>='?v>=threshold:v<threshold;}
+ for(var i=0;i<values.length;i++){
+  if(hit(values[i])){run++;
+   if(run>=forMin&&firedAt<0)firedAt=i;}
+  else run=0;}
+ return {fired:firedAt>=0,firedAtIndex:firedAt,
+  breaches:values.filter(hit).length};}
+function parsePing(text){
+ var m=/(\d+) packets transmitted, (\d+) (?:packets )?received, ([\d.]+)% packet loss/.exec(text);
+ var r=/rtt min\/avg\/max\/mdev = ([\d.]+)\/([\d.]+)\/([\d.]+)\/([\d.]+)/.exec(text)||
+  /round-trip min\/avg\/max\/stddev = ([\d.]+)\/([\d.]+)\/([\d.]+)\/([\d.]+)/.exec(text);
+ if(!m&&!r)return null;
+ return {sent:m?+m[1]:null,received:m?+m[2]:null,
+  lossPct:m?+m[3]:null,
+  min:r?+r[1]:null,avg:r?+r[2]:null,max:r?+r[3]:null,
+  jitter:r?+r[4]:null};}
+function parseIperf(text){
+ var results=[];
+ var re=/\[.*?\]\s+[\d.]+-[\d.]+\s+sec\s+([\d.]+)\s+([KMG])Bytes\s+([\d.]+)\s+([KMG])bits\/sec/g;
+ var m;
+ while((m=re.exec(text))!==null)
+  results.push({transfer:+m[1],transferUnit:m[2],
+   rate:+m[3],rateUnit:m[4]+'bits/sec'});
+ var sender=/([\d.]+)\s+([KMG])bits\/sec\s+\d+\s+sender/.exec(text);
+ var receiver=/([\d.]+)\s+([KMG])bits\/sec\s+receiver/.exec(text);
+ if(!results.length&&!sender)return null;
+ return {intervals:results,
+  sender:sender?sender[1]+' '+sender[2]+'bits/sec':null,
+  receiver:receiver?receiver[1]+' '+receiver[2]+'bits/sec':null};}
+function parseSmart(text){
+ var out={attributes:[],verdicts:[],overall:null,model:null,
+  serial:null,powerOnHours:null,tempC:null};
+ var m;
+ if((m=/Device Model:\s*(.+)/.exec(text)))out.model=m[1].trim();
+ if((m=/Model Number:\s*(.+)/.exec(text)))out.model=m[1].trim();
+ if((m=/Serial Number:\s*(.+)/.exec(text)))out.serial=m[1].trim();
+ if((m=/SMART overall-health self-assessment test result:\s*(\S+)/.exec(text)))
+  out.overall=m[1];
+ if((m=/Percentage Used:\s*(\d+)%/.exec(text)))
+  out.percentUsed=+m[1];
+ text.split('\n').forEach(function(line){
+  var a=/^\s*(\d+)\s+(\S+)\s+0x[0-9a-fA-F]+\s+(\d+)\s+(\d+)\s+(\d+)\s+\S+\s+\S+\s+-\s+(\d+)/.exec(line);
+  if(a)out.attributes.push({id:+a[1],name:a[2],value:+a[3],
+   worst:+a[4],thresh:+a[5],raw:+a[6]});});
+ function attr(id){return out.attributes.filter(function(x){
+  return x.id===id;})[0];}
+ var realloc=attr(5),pending=attr(197),offline=attr(198),
+     hours=attr(9),temp=attr(194)||attr(190),crc=attr(199);
+ if(hours)out.powerOnHours=hours.raw;
+ if(temp)out.tempC=temp.raw&0xFF;
+ if(out.overall)out.verdicts.push('Overall SMART: '+out.overall+
+  (out.overall==='PASSED'?' (necessary, not sufficient — see attributes)':
+   ' — back up now and replace the drive'));
+ if(realloc)out.verdicts.push('Reallocated sectors: '+realloc.raw+
+  (realloc.raw===0?' — good':realloc.raw<10?
+   ' — some bad sectors remapped; watch it, keep backups current':
+   ' — many; drive is deteriorating'));
+ if(pending)out.verdicts.push('Pending sectors: '+pending.raw+
+  (pending.raw===0?' — good':' — sectors waiting to be remapped; a bad sign'));
+ if(offline)out.verdicts.push('Offline uncorrectable: '+offline.raw+
+  (offline.raw===0?' — good':' — data already unreadable in places'));
+ if(crc&&crc.raw>0)out.verdicts.push('UDMA CRC errors: '+crc.raw+
+  ' — usually a cable/connector problem, not the platter');
+ if(out.tempC!==null)out.verdicts.push('Temperature: '+out.tempC+'°C'+
+  (out.tempC>55?' — hot; improve airflow':''));
+ if(out.percentUsed!==undefined)out.verdicts.push(
+  'NVMe wear: '+out.percentUsed+'% of rated endurance used'+
+  (out.percentUsed>90?' — plan replacement':''));
+ out.attributes.forEach(function(a){
+  if(a.thresh>0&&a.value<=a.thresh)
+   out.verdicts.push('Attribute '+a.id+' '+a.name+' is at/below its '+
+    'failure threshold ('+a.value+' ≤ '+a.thresh+')');});
+ return out;}
+function logSummary(text){
+ var lines=text.split('\n').filter(function(l){return l.trim();});
+ var hours=new Array(24).fill(0),hasHours=false;
+ var errors=0,warnings=0,counts={};
+ lines.forEach(function(l){
+  var hm=/(?:^|\s)([01]\d|2[0-3]):[0-5]\d:[0-5]\d/.exec(l);
+  if(hm){hours[+hm[1]]++;hasHours=true;}
+  if(/\b(error|fail|fatal|denied|refused)\b/i.test(l))errors++;
+  if(/\bwarn/i.test(l))warnings++;
+  var key=l.replace(/\d+/g,'#').slice(0,120);
+  counts[key]=(counts[key]||0)+1;});
+ var repeated=Object.keys(counts).map(function(k){return [k,counts[k]];})
+  .sort(function(a,b){return b[1]-a[1];}).slice(0,8);
+ return {lines:lines.length,hours:hours,hasHours:hasHours,
+  errors:errors,warnings:warnings,repeated:repeated};}
+function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
+ .replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+
+/* ---------- UI ---------- */
+if(typeof document!=='undefined'){
+var $=function(id){return document.getElementById(id);};
+var TABS=[['charts','Charts'],['procs','Processes'],['bench','Benchmarks'],
+ ['sla','SLA & alerts'],['hw','Hardware & SMART'],['about','Coverage']];
+TABS.forEach(function(t,i){var b=document.createElement('button');
+ b.textContent=t[1];if(i===0)b.className='on';
+ b.onclick=function(){document.querySelectorAll('nav button').forEach(
+  function(x){x.className='';});b.className='on';
+  document.querySelectorAll('section').forEach(function(s){
+   s.className=s.id==='tab-'+t[0]?'on':'';});};
+ $('tabs').appendChild(b);});
+document.querySelector('section').className='on';
+function store(k,v){try{if(v===undefined)return JSON.parse(
+ localStorage.getItem('monitor-'+k)||'null');
+ localStorage.setItem('monitor-'+k,JSON.stringify(v));}catch(e){return null;}}
+
+/* charts */
+$('csvsample').onclick=function(){
+ var lines=['time,cpu,mem,load'];
+ for(var i=0;i<36;i++){
+  var cpu=Math.round(35+28*Math.sin(i/5)+((i*37)%13));
+  var mem=Math.round(58+i*0.4+((i*17)%5));
+  var load=(cpu/28).toFixed(2);
+  lines.push(String(9+Math.floor(i/6)).padStart(2,'0')+':'+
+   String((i%6)*10).padStart(2,'0')+','+cpu+','+mem+','+load);}
+ $('csvin').value=lines.join('\n');};
+$('csvgo').onclick=function(){
+ var r=parseMetricsCsv($('csvin').value);
+ if(r.error){$('csvout').textContent='Error: '+r.error;return;}
+ var lines=[r.labels.length+' points, '+r.names.length+' series.'];
+ r.names.forEach(function(name){
+  var s=seriesStats(r.series[name]);
+  if(s)lines.push(name+': min '+s.min+'  mean '+s.mean.toFixed(1)+
+   '  median '+s.median+'  p95 '+s.p95+'  max '+s.max+
+   '  last '+s.last);});
+ $('csvout').textContent=lines.join('\n');
+ var cv=$('csvcv'),ctx=cv.getContext('2d');
+ var W=cv.width,H=cv.height,pad=44;
+ ctx.fillStyle='#0d1116';ctx.fillRect(0,0,W,H);
+ var all=[];
+ r.names.forEach(function(n){all=all.concat(
+  r.series[n].filter(function(v){return !isNaN(v);}));});
+ var thr=parseFloat($('csvthr').value);
+ if(!isNaN(thr))all.push(thr);
+ var min=Math.min.apply(null,all),max=Math.max.apply(null,all);
+ if(min===max){min-=1;max+=1;}
+ var span=max-min;min-=span*0.08;max+=span*0.08;
+ function X(i){return pad+(W-pad-14)*i/Math.max(1,r.labels.length-1);}
+ function Y(v){return H-28-(H-56)*(v-min)/(max-min);}
+ ctx.strokeStyle='#2a3644';ctx.fillStyle='#8fa3b3';
+ ctx.font='11px monospace';
+ for(var g=0;g<=4;g++){var v=min+(max-min)*g/4,y=Y(v);
+  ctx.beginPath();ctx.moveTo(pad,y);ctx.lineTo(W-14,y);ctx.stroke();
+  ctx.fillText(v.toFixed(0),6,y+4);}
+ if(!isNaN(thr)){ctx.strokeStyle='#ff5555';ctx.setLineDash([6,4]);
+  ctx.beginPath();ctx.moveTo(pad,Y(thr));ctx.lineTo(W-14,Y(thr));
+  ctx.stroke();ctx.setLineDash([]);
+  ctx.fillStyle='#ff8888';ctx.fillText('threshold '+thr,pad+6,Y(thr)-5);}
+ var colours=['#7ee2a8','#6ab8ff','#ffb86a','#ff8ab0','#c39aff','#ffe27a'];
+ r.names.forEach(function(name,si){
+  ctx.strokeStyle=colours[si%colours.length];
+  ctx.fillStyle=colours[si%colours.length];
+  ctx.lineWidth=2;
+  if($('csvtype').value==='bar'){
+   var bw=Math.max(2,(W-pad-14)/r.labels.length/r.names.length-1);
+   r.series[name].forEach(function(v,i){
+    if(isNaN(v))return;
+    ctx.fillRect(X(i)+si*bw,Y(v),bw,Y(Math.max(min,0))-Y(v));});
+  }else{
+   ctx.beginPath();var started=false;
+   r.series[name].forEach(function(v,i){
+    if(isNaN(v)){started=false;return;}
+    if(!started){ctx.moveTo(X(i),Y(v));started=true;}
+    else ctx.lineTo(X(i),Y(v));});
+   ctx.stroke();}
+  ctx.fillText('— '+name,pad+si*130,16);});
+ ctx.fillStyle='#8fa3b3';
+ [0,Math.floor(r.labels.length/2),r.labels.length-1].forEach(function(i){
+  ctx.fillText(r.labels[i]||'',X(i)-14,H-8);});};
+$('logtailgo').onclick=function(){
+ var r=logSummary($('logtailin').value);
+ var lines=[r.lines+' lines, '+r.errors+' error-ish, '+
+  r.warnings+' warnings.'];
+ if(r.hasHours){
+  var max=Math.max.apply(null,r.hours.concat([1]));
+  lines.push('Per hour:');
+  r.hours.forEach(function(h,i){if(h)
+   lines.push('  '+String(i).padStart(2,'0')+':00 '+
+    '█'.repeat(Math.round(30*h/max))+' '+h);});}
+ lines.push('Most repeated (digits normalised):');
+ r.repeated.forEach(function(p){
+  lines.push('  '+p[1]+'× '+p[0]);});
+ $('logtailout').textContent=lines.join('\n');};
+
+/* processes */
+$('pssample').onclick=function(){
+ $('psin').value=
+ 'USER       PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND\n'+
+ 'root         1  0.0  0.1 168000 12000 ?        Ss   Dec20   0:12 /sbin/init\n'+
+ 'jeff      2041 87.5 12.4 2400000 980000 ?      Rl   09:12  42:10 firefox\n'+
+ 'jeff      2210 12.0  3.1 900000 240000 ?        Sl   09:15   5:02 code\n'+
+ 'www-data  3100  4.2  1.8 400000 140000 ?        S    08:00   2:44 nginx: worker\n'+
+ 'jeff      3301  0.0  0.0      0     0 ?        Z    10:01   0:00 [python3] <defunct>\n'+
+ 'root      3400  0.5  0.4 200000 30000 ?        D    10:05   0:31 rsync /mnt/backup\n'+
+ 'jeff      3500  2.1  0.9 300000 70000 pts/0    Ss+  10:10   0:05 bash\n';};
+$('psgo').onclick=function(){
+ var procs=parsePs($('psin').value);
+ if(!procs.length){$('psout').textContent=
+  'No processes parsed — paste ps aux or top -b output.';return;}
+ var cores=parseInt($('pscores').value)||4;
+ var r=analysePs(procs,cores);
+ function fmt(p){return '  '+String(p.pid).padStart(6)+'  '+
+  p.cpu.toFixed(1).padStart(5)+'% cpu  '+p.mem.toFixed(1).padStart(5)+
+  '% mem  '+p.stat.padEnd(5)+' '+p.user+'  '+p.cmd.slice(0,60);}
+ var lines=[r.count+' processes. Total %CPU '+r.totalCpu.toFixed(1)+
+  ' (≈'+r.cpuPerCore.toFixed(1)+'% of one core each across '+cores+
+  ' cores; ps %CPU is per-core, so >100 is possible for threaded apps).',
+  'Total %MEM '+r.totalMem.toFixed(1)+'.',
+  'By user: '+Object.keys(r.users).map(function(u){
+   return u+'='+r.users[u];}).join('  '),'',
+  'Top CPU:'].concat(r.byCpu.slice(0,8).map(fmt))
+  .concat(['','Top memory:'])
+  .concat(r.byMem.slice(0,8).map(fmt));
+ if(r.zombies.length)lines.push('',
+  '⚠ '+r.zombies.length+' zombie(s): '+r.zombies.map(function(p){
+   return p.pid+' '+p.cmd;}).join(', ')+
+  ' — parent is not reaping children; find the parent with ps -o ppid= -p '+
+  r.zombies[0].pid);
+ if(r.dstate.length)lines.push('',
+  '⚠ '+r.dstate.length+' in D state (uninterruptible sleep, usually I/O): '+
+  r.dstate.map(function(p){return p.pid+' '+p.cmd;}).join(', ')+
+  ' — these inflate load average and cannot be killed until I/O completes.');
+ lines.push('','This page cannot kill anything. On the machine: '+
+  'kill -TERM <pid> first, kill -9 only if it ignores you.');
+ $('psout').textContent=lines.join('\n');};
+$('loadgo').onclick=function(){
+ var r=interpretLoad(parseFloat($('load1').value)||0,
+  parseFloat($('load5').value)||0,parseFloat($('load15').value)||0,
+  parseInt($('loadcores').value)||1);
+ $('loadout').textContent='1-minute load is '+r.ratio.toFixed(2)+
+  '× core count, trend '+r.trend+'.\n'+r.verdict+
+  '\nRemember: load counts runnable + uninterruptible (D-state) tasks, '+
+  'so disk stalls look like CPU load.';};
+$('loadgo').onclick();
+
+/* benchmarks */
+function benchCpu(){
+ var t0=performance.now(),primes=0;
+ for(var n=2;n<60000;n++){var isP=true;
+  var lim=Math.sqrt(n);
+  for(var d=2;d<=lim;d++)if(n%d===0){isP=false;break;}
+  if(isP)primes++;}
+ return {ms:performance.now()-t0,detail:primes+' primes under 60000'};}
+function benchSort(){
+ var arr=new Float64Array(300000);
+ var seed=1234567;
+ for(var i=0;i<arr.length;i++){seed=(seed*1103515245+12345)%2147483648;
+  arr[i]=seed/2147483648;}
+ var t0=performance.now();
+ var copy=Array.prototype.slice.call(arr);
+ copy.sort(function(a,b){return a-b;});
+ return {ms:performance.now()-t0,detail:'300k floats sorted'};}
+function benchMemory(){
+ var size=16*1024*1024;
+ var a=new Uint8Array(size),b=new Uint8Array(size);
+ for(var i=0;i<size;i+=4096)a[i]=i&255;
+ var t0=performance.now(),rounds=8;
+ for(var r=0;r<rounds;r++)b.set(a);
+ var ms=performance.now()-t0;
+ var mbps=size*rounds/1048576/(ms/1000);
+ return {ms:ms,detail:mbps.toFixed(0)+' MB/s copy (16MB × '+rounds+')'};}
+function benchJson(){
+ var obj={items:[]};
+ for(var i=0;i<5000;i++)obj.items.push({id:i,name:'item-'+i,
+  values:[i,i*2,i*3],ok:i%2===0});
+ var t0=performance.now(),s='';
+ for(var r=0;r<20;r++){s=JSON.stringify(obj);JSON.parse(s);}
+ return {ms:performance.now()-t0,
+  detail:'20× stringify+parse of '+(s.length/1024).toFixed(0)+'KB'};}
+function benchCanvas(done){
+ var cv=$('benchcv'),ctx=cv.getContext('2d');
+ var frames=0,t0=performance.now();
+ function frame(){
+  ctx.fillStyle='#0d1116';ctx.fillRect(0,0,cv.width,cv.height);
+  for(var i=0;i<400;i++){
+   ctx.fillStyle='hsl('+((i*7+frames*3)%360)+',60%,55%)';
+   ctx.beginPath();
+   ctx.arc((i*53+frames*4)%cv.width,(i*37+frames*2)%cv.height,
+    6+(i%12),0,Math.PI*2);
+   ctx.fill();}
+  frames++;
+  if(performance.now()-t0<1500)requestAnimationFrame(frame);
+  else{var secs=(performance.now()-t0)/1000;
+   done({ms:performance.now()-t0,
+    detail:(frames/secs).toFixed(0)+' fps, 400 circles/frame'});}}
+ requestAnimationFrame(frame);}
+function renderBenchHist(){
+ var hist=store('bench')||[];
+ $('benchhist').textContent=hist.length?
+  'History (newest last):\n'+hist.map(function(h){
+   return h.when+'  cpu '+h.cpu+'ms  sort '+h.sort+'ms  mem '+
+    h.mem+'  canvas '+h.canvas;}).join('\n'):
+  'No benchmark history yet.';}
+renderBenchHist();
+$('benchclear').onclick=function(){store('bench',[]);renderBenchHist();};
+$('benchgo').onclick=function(){
+ $('benchout').textContent='Running… (canvas test takes ~1.5s)';
+ setTimeout(function(){
+  var cpu=benchCpu(),sort=benchSort(),mem=benchMemory(),json=benchJson();
+  benchCanvas(function(canvas){
+   var lines=[
+    'CPU primes:      '+cpu.ms.toFixed(0)+' ms  ('+cpu.detail+')',
+    'Sort:            '+sort.ms.toFixed(0)+' ms  ('+sort.detail+')',
+    'Memory copy:     '+mem.ms.toFixed(0)+' ms  ('+mem.detail+')',
+    'JSON:            '+json.ms.toFixed(0)+' ms  ('+json.detail+')',
+    'Canvas:          '+canvas.detail,
+    '',
+    'Compare like with like: same browser, plugged in, nothing else '+
+    'competing. These numbers say nothing about disk or network.'];
+   $('benchout').textContent=lines.join('\n');
+   var hist=store('bench')||[];
+   hist.push({when:new Date().toLocaleString(),
+    cpu:Math.round(cpu.ms),sort:Math.round(sort.ms),
+    mem:mem.detail,canvas:canvas.detail});
+   store('bench',hist.slice(-12));renderBenchHist();});
+ },30);};
+$('netgo').onclick=function(){
+ var text=$('netin').value,ping=parsePing(text),iperf=parseIperf(text);
+ var lines=[];
+ if(ping){lines.push('ping: '+ping.sent+' sent, '+ping.received+
+   ' received, '+ping.lossPct+'% loss'+
+   (ping.lossPct>0?' — loss on a LAN is a real problem; over Wi-Fi check signal first':''));
+  if(ping.avg!==null)lines.push('rtt min/avg/max '+ping.min+'/'+
+   ping.avg+'/'+ping.max+' ms, jitter (mdev) '+ping.jitter+' ms'+
+   (ping.jitter>ping.avg/2?' — very variable; congestion or Wi-Fi contention':''));
+ }
+ if(iperf){
+  if(iperf.sender)lines.push('iperf3 sender: '+iperf.sender);
+  if(iperf.receiver)lines.push('iperf3 receiver: '+iperf.receiver+
+   ' (receiver is the honest figure)');
+  if(iperf.intervals.length)lines.push(iperf.intervals.length+
+   ' interval(s), last: '+iperf.intervals[iperf.intervals.length-1].rate+
+   ' '+iperf.intervals[iperf.intervals.length-1].rateUnit);}
+ if(!lines.length)lines.push('Nothing recognised — paste full ping '+
+  'summary or iperf3 output. This page cannot run ping/iperf itself.');
+ $('netout').textContent=lines.join('\n');};
+
+/* SLA & alerts */
+$('slago').onclick=function(){
+ var pct=parseFloat($('slapct').value)||99.9;
+ var d=allowedDowntime(pct);
+ $('slaout').textContent=pct+'% uptime allows:\n'+
+  '  per day:   '+d.perDayMin.toFixed(1)+' minutes\n'+
+  '  per week:  '+d.perWeekMin.toFixed(1)+' minutes\n'+
+  '  per month: '+d.perMonthMin.toFixed(1)+' minutes\n'+
+  '  per year:  '+d.perYearHours.toFixed(1)+' hours\n'+
+  [99,99.5,99.9,99.95,99.99].map(function(p){
+   return p+'% = '+allowedDowntime(p).perMonthMin.toFixed(0)+' min/month';
+  }).join('   ');};
+$('slago').onclick();
+$('ebgo').onclick=function(){
+ var pct=parseFloat($('slapct').value)||99.9;
+ var r=errorBudget(pct,parseFloat($('ebdays').value)||30,
+  parseFloat($('ebdown').value)||0);
+ $('ebout').textContent='Budget for '+$('ebdays').value+' days at '+
+  pct+'%: '+r.allowedMin.toFixed(1)+' minutes. Used '+
+  r.usedPct.toFixed(0)+'%, '+
+  (r.exhausted?('OVER by '+Math.abs(r.remainingMin).toFixed(1)+
+   ' minutes — freeze risky changes until the window rolls.'):
+   r.remainingMin.toFixed(1)+' minutes remaining.');};
+function alertOpts(){return {metric:$('alertmetric').value||'metric',
+ op:$('alertop').value,threshold:parseFloat($('alertthr').value)||0,
+ forMin:parseInt($('alertfor').value)||1,severity:$('alertsev').value};}
+$('alertgo').onclick=function(){
+ $('alertout').value=alertRules(alertOpts())+
+  '\n# Generated here only — install into Prometheus/Nagios/monit '+
+  'yourself; this page sends no alerts.';};
+$('alertgo').onclick();
+$('sergo').onclick=function(){
+ var values=$('serin').value.split(/[,\s]+/).map(Number)
+  .filter(function(v){return !isNaN(v);});
+ var o=alertOpts();
+ var r=evaluateRule(values,o.op,o.threshold,o.forMin);
+ $('serout').textContent=values.length+' samples, '+r.breaches+
+  ' breaching '+o.op+' '+o.threshold+'.\n'+
+  (r.fired?'Alert FIRES at sample '+(r.firedAtIndex+1)+
+   ' (value '+values[r.firedAtIndex]+'), after '+o.forMin+
+   ' consecutive breaching minutes.':
+   'Alert does not fire: never '+o.forMin+
+   ' consecutive breaching minutes.');};
+
+/* hardware */
+$('hwgo').onclick=function(){
+ var lines=[];
+ lines.push('CPU cores (logical): '+(navigator.hardwareConcurrency||'not exposed'));
+ lines.push('Device memory: '+(navigator.deviceMemory?
+  '≈'+navigator.deviceMemory+' GB (coarse, capped for privacy)':'not exposed'));
+ lines.push('Screen: '+screen.width+'×'+screen.height+
+  ' @'+(window.devicePixelRatio||1)+'x, colour depth '+screen.colorDepth);
+ lines.push('Platform: '+(navigator.userAgentData?
+  navigator.userAgentData.platform:navigator.platform||'unknown'));
+ lines.push('Language: '+navigator.language+
+  ', timezone: '+Intl.DateTimeFormat().resolvedOptions().timeZone);
+ lines.push('Online: '+navigator.onLine);
+ if(navigator.connection)
+  lines.push('Connection: '+(navigator.connection.effectiveType||'?')+
+   ', downlink ≈'+(navigator.connection.downlink||'?')+' Mb/s, RTT ≈'+
+   (navigator.connection.rtt||'?')+' ms (browser estimates)');
+ try{
+  var cv=document.createElement('canvas');
+  var gl=cv.getContext('webgl');
+  if(gl){var ext=gl.getExtension('WEBGL_debug_renderer_info');
+   lines.push('GPU: '+(ext?gl.getParameter(ext.UNMASKED_RENDERER_WEBGL):
+    gl.getParameter(gl.RENDERER)));}
+ }catch(e){}
+ if(navigator.storage&&navigator.storage.estimate){
+  navigator.storage.estimate().then(function(est){
+   lines.push('Storage quota for this origin: ≈'+
+    (est.quota/1048576).toFixed(0)+' MB, used ≈'+
+    (est.usage/1048576).toFixed(1)+' MB');
+   $('hwout').textContent=lines.join('\n');});}
+ if(navigator.getBattery){
+  navigator.getBattery().then(function(b){
+   lines.push('Battery: '+Math.round(b.level*100)+'%'+
+    (b.charging?', charging':', discharging'));
+   $('hwout').textContent=lines.join('\n');}).catch(function(){});}
+ $('hwout').textContent=lines.join('\n')+
+  '\n\nReal sensors (temperatures, fans, voltages) are not available '+
+  'to web pages — on Debian: sensors, inxi -F, smartctl.';};
+$('smartsample').onclick=function(){
+ $('smartin').value=
+ 'smartctl 7.3 2022-02-28 r5338 [x86_64-linux] (local build)\n'+
+ 'Device Model:     WDC WD40EZRZ-00GXCB0\n'+
+ 'Serial Number:    WD-WCC7K1234567\n'+
+ 'SMART overall-health self-assessment test result: PASSED\n\n'+
+ 'ID# ATTRIBUTE_NAME          FLAG     VALUE WORST THRESH TYPE      UPDATED  WHEN_FAILED RAW_VALUE\n'+
+ '  5 Reallocated_Sector_Ct   0x0033   200   200   140    Pre-fail  Always       -       0\n'+
+ '  9 Power_On_Hours          0x0032   098   098   000    Old_age   Always       -       18234\n'+
+ '194 Temperature_Celsius     0x0022   113   099   000    Old_age   Always       -       37\n'+
+ '197 Current_Pending_Sector  0x0012   200   200   000    Old_age   Always       -       3\n'+
+ '198 Offline_Uncorrectable   0x0010   200   200   000    Old_age   Offline      -       0\n'+
+ '199 UDMA_CRC_Error_Count    0x0032   200   200   000    Old_age   Always       -       12\n';};
+$('smartgo').onclick=function(){
+ var r=parseSmart($('smartin').value);
+ if(!r.attributes.length&&!r.overall&&r.percentUsed===undefined){
+  $('smartout').textContent='No SMART data recognised — paste smartctl -a output.';
+  return;}
+ var lines=[];
+ if(r.model)lines.push('Model: '+r.model);
+ if(r.serial)lines.push('Serial: '+r.serial);
+ if(r.powerOnHours!==null)lines.push('Power-on hours: '+
+  r.powerOnHours+' ('+(r.powerOnHours/8766).toFixed(1)+' years)');
+ lines.push('');
+ lines=lines.concat(r.verdicts.map(function(v){return '• '+v;}));
+ if(r.attributes.length){
+  lines.push('','Attributes:');
+  r.attributes.forEach(function(a){
+   lines.push('  '+String(a.id).padStart(3)+' '+a.name.padEnd(28)+
+    ' value '+a.value+' worst '+a.worst+' thresh '+a.thresh+
+    ' raw '+a.raw);});}
+ $('smartout').textContent=lines.join('\n');};
+$('inxigo').onclick=function(){
+ var text=$('inxin').value,lines=[];
+ var patterns=[['CPU',/CPU:.*|Model name:\s*(.+)/],
+  ['Memory',/Memory:.*|Mem:\s*(.+)/],
+  ['Drives',/Drives:.*|Local Storage:.*/],
+  ['Graphics',/Graphics:.*|Device-1:.*/],
+  ['Network',/Network:.*|Device-2:.*/],
+  ['Kernel',/Kernel:.*/],['Distro',/Distro:.*/],
+  ['Uptime',/Uptime:.*/],['Processes',/Processes:.*/]];
+ patterns.forEach(function(pair){
+  var m=pair[1].exec(text);
+  if(m)lines.push(pair[0]+': '+(m[1]||m[0]).trim().slice(0,140));});
+ var temps=text.match(/[^:\n]+:\s*\+[\d.]+°C/g);
+ if(temps){lines.push('Temperatures:');
+  temps.slice(0,12).forEach(function(t){lines.push('  '+t.trim());});}
+ var fans=text.match(/[^:\n]*fan[^:\n]*:\s*\d+\s*RPM/gi);
+ if(fans)fans.forEach(function(f){lines.push('Fan: '+f.trim());});
+ $('inxiout').textContent=lines.length?lines.join('\n'):
+  'Nothing recognised — paste inxi -F or sensors output.';};
+
+if('serviceWorker' in navigator){
+ navigator.serviceWorker.register('monitor-sw.js').catch(function(){});}
+}
+if(typeof module!=='undefined'&&module.exports){
+ module.exports={parseCsv:parseCsv,seriesStats:seriesStats,
+  parseMetricsCsv:parseMetricsCsv,parsePs:parsePs,analysePs:analysePs,
+  interpretLoad:interpretLoad,allowedDowntime:allowedDowntime,
+  errorBudget:errorBudget,alertRules:alertRules,evaluateRule:evaluateRule,
+  parsePing:parsePing,parseIperf:parseIperf,parseSmart:parseSmart,
+  logSummary:logSummary};}
+</script>
+</body></html>
