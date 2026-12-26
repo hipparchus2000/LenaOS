@@ -112,6 +112,11 @@ mod smp;
 // Drive mirror (off by default), WireGuard, podcasts, touch/OSK.
 #[path = "common/bundle2/mod.rs"]
 mod bundle2;
+// Industrial flavour (PLC/HMI): Rust scan engine + protocol codecs,
+// selected by --flavour industrial. Default build unchanged.
+#[cfg(feature = "industrial")]
+#[path = "common/industrial/mod.rs"]
+mod industrial;
 
 use arch::cpu;
 use arch::interrupts;
@@ -2094,6 +2099,9 @@ fn kernel_main() -> ! {
     // screen on an installed system (state=pending); legacy images
     // without SETUP.TXT skip it and boot as before.
     ota::mark_boot_good();
+    // Industrial flavour boots straight to the PLC/HMI runtime:
+    // no first-boot setup wizard, no login screen.
+    #[cfg(not(feature = "industrial"))]
     setup::maybe_run_first_boot();
     // 1 KiB so `browser eval <js>` / `browser type <text>`
     // test hooks are usable (was 256).
@@ -2124,8 +2132,16 @@ fn kernel_main() -> ! {
                 core::hint::spin_loop();
             }
             println!("[boot] Wait complete");
-            println!("[boot] Calling login_screen::show()...");
-            login_screen::show();
+            #[cfg(feature = "industrial")]
+            {
+                println!("[boot] Industrial flavour: PLC/HMI runtime");
+                industrial::hmi::run();
+            }
+            #[cfg(not(feature = "industrial"))]
+            {
+                println!("[boot] Calling login_screen::show()...");
+                login_screen::show();
+            }
             println!("[boot] login_screen::show() returned");
         }
         

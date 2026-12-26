@@ -8,7 +8,14 @@ Enables kernel feature `industrial`. Default build unchanged.
 Unknown flavour rejected.
 
 ## Contents
-- `protocols.py` — nine industrial protocols, both roles each:
+- **Rust in-kernel** (`kernel/src/common/industrial/`, GUID
+  9ee0ecca-441b-43f2-9ccf-e3be6c27aeb5): `plc.rs` scan engine +
+  Structured Text/ladder/function blocks, `protocols.rs` nine
+  protocol frame codecs both roles, `hmi.rs` HMI runtime booting
+  instead of the login screen in this flavour. Host tests 14/14.
+  UNPROVED until Rattle port. Transport binding (kernel net / raw
+  Ethernet / serial) is the next slice; codecs are pure frames.
+- `protocols.py` (reference behaviour, never ships on LenaOS) — nine industrial protocols, both roles each:
   Modbus/TCP, EtherNet/IP, PROFINET (frame sim), OPC UA (subset),
   CAN/CANopen (sim bus), MQTT/Sparkplug B, HART (sim serial),
   PTP+TSN, EtherCAT (frame sim; real slaves need ESC hardware).
@@ -23,7 +30,7 @@ Live demos: https://hipparchus2000.github.io/industrial/ and
 https://hipparchus2000.github.io/plc/
 
 ## Honest scope
-Prototype. Not certified, not safety-rated, no IEC 61131-3 claim.
+Not certified, not safety-rated, no IEC 61131-3 claim.
 Frame-simulated where stated. LLM suggests, never drives plant.
-Rust kernel port with GUID + Rattle proof is the roadmap; this
-Python prototype is the reference behaviour.
+Rust port done; Rattle proof + GUID-INDEX entry owed. Python is
+reference behaviour only — there is no Python on LenaOS.
