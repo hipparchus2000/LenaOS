@@ -2,6 +2,8 @@
 
 **[LenaOS Team showcase — everything playable in the browser](https://hipparchus2000.github.io/)**
 
+**▶ [Boot LenaOS 1.1 on F64 in your browser](https://hipparchus2000.github.io/f64-lenaos/)** — work in progress: LenaOS on our own 64-bit F64 CPU emulator (WebAssembly). Boots to the first-boot setup wizard on the serial console in ~30 s (measured ~35 s / ~570M instructions, ~17 MIPS); the graphical screen may stay black / may not draw. Serial setup works. Single hart, interpreter (no JIT). Also: [▶ Boot DOS — F00 DOS on F64](https://hipparchus2000.github.io/f00-dos/).
+
 **Support LenaOS Team:** [Ko-fi — one-off £1](https://ko-fi.com/lenaosteam) · [Patreon — £5, £15 or £100 a month](https://www.patreon.com/c/LenaOSTeam)
 
 **⬇ [Download LenaOS](https://github.com/hipparchus2000/LenaOS/releases)** — latest: [v1.01-beta](https://github.com/hipparchus2000/LenaOS/releases/tag/v1.01-beta) (x86_64 and Pi 3/4/5 images, QEMU bundles, SHA256SUMS)
