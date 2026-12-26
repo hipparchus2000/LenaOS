@@ -53,6 +53,11 @@ board-pi5 = []
 # kernel/build.rs makes `--release --features test-ca` a compile
 # error, so it cannot ship in a release build even if requested.
 test-ca = []
+# Industrial flavour (PLC/HMI): soft-PLC scan engine, tag DB,
+# ST/ladder runtime, industrial protocols, HMI. Selected via
+# ./build.sh --flavour industrial. Off by default; default
+# LenaOS build unchanged. Prototype, not certified.
+industrial = []
 # 1.1 SMP slice 1: x86 AP bring-up (INIT/SIPI + trampoline).
 # OFF by default; even when compiled in it never runs at boot,
 # only via the manual `smp bringup` shell command, and APs park

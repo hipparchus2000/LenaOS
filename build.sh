@@ -1,7 +1,7 @@
 #!/bin/bash
 # build.sh — one build script for all LenaOS targets (Stage 51).
 #
-#   ./build.sh --target x86_64 | pi3 | pi4 | pi5 [--bringup] [--test-ca]
+#   ./build.sh --target x86_64 | pi3 | pi4 | pi5 [--bringup] [--test-ca] [--flavour industrial]
 #
 # --test-ca: compile in the TEST-ONLY TLS trust anchor for local
 # TLS test servers (kernel feature test-ca). Off by default and
@@ -42,19 +42,22 @@ LLVM_BIN="$HOME/.rustup/toolchains/nightly-2025-01-15-x86_64-unknown-linux-gnu/l
 export PATH="$LLVM_BIN:$PATH"
 
 usage() {
-    echo "Usage: $0 --target x86_64 | pi3 | pi4 | pi5 [--bringup] [--test-ca]" >&2
+    echo "Usage: $0 --target x86_64 | pi3 | pi4 | pi5 [--bringup] [--test-ca] [--flavour industrial]" >&2
     exit 1
 }
 
 TARGET=""
 BRINGUP=0
 TEST_CA=0
+FLAVOUR=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --target) TARGET="${2:-}"; shift 2 ;;
         --target=*) TARGET="${1#--target=}"; shift ;;
         --bringup) BRINGUP=1; shift ;;
         --test-ca) TEST_CA=1; shift ;;
+        --flavour) FLAVOUR="${2:-}"; shift 2 ;;
+        --flavour=*) FLAVOUR="${1#--flavour=}"; shift ;;
         -h|--help) usage ;;
         *) echo "Unknown argument: $1" >&2; usage ;;
     esac
@@ -68,12 +71,20 @@ esac
 CARGO="cargo +nightly-2025-01-15"
 
 KERNEL_FEATURES=""
+# Industrial flavour (PLC/HMI): part of the main build, selected by
+# flag. Enables kernel feature `industrial` (soft-PLC scan engine,
+# tag DB, protocol suite, HMI runtime). Default build unchanged.
+case "$FLAVOUR" in
+    "") ;;
+    industrial) KERNEL_FEATURES="industrial"; echo "Flavour: industrial (PLC/HMI)" ;;
+    *) echo "Unknown flavour: $FLAVOUR (want industrial)" >&2; usage ;;
+esac
 if [ "$TEST_CA" = "1" ]; then
     if [ "$BRINGUP" = "1" ]; then
         echo "ERROR: --test-ca applies to the full kernel, not --bringup" >&2
         exit 1
     fi
-    KERNEL_FEATURES="test-ca"
+    KERNEL_FEATURES="$KERNEL_FEATURES test-ca"
     echo "WARNING: --test-ca build: TEST-ONLY TLS anchor compiled in; do not ship"
 fi
 
