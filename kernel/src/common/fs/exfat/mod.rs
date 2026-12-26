@@ -78,9 +78,15 @@
 //! flag; rename subtree refusal is case-insensitive;
 //! oversized SecondaryCount refuses instead of writing
 //! an invisible file; path/name/alloc caps upfront.
-//! Spec-validity findings remain: AllocationPossible
-//! clear, NameHash over raw units, directory DataLength
-//! not maintained, boot sector never written.
+//! Spec-validity fixed 26 Dec 2026 (mirrored in Rattle
+//! exfat-write): NameHash over up-cased units,
+//! AllocationPossible set iff FirstCluster allocated,
+//! directory lengths created and re-synced to the chain,
+//! mount reconciles the bitmap against live chains,
+//! shared-chain delete/overwrite keeps the other set's
+//! data, delete marks before freeing, rename rolls back
+//! on delete failure. Boot sector still never written
+//! (PercentInUse hint not maintained).
 
 use alloc::string::String;
 use alloc::vec;
@@ -122,6 +128,7 @@ const ATTR_ARCHIVE: u16 = 0x0020;
 
 /// Stream extension flags (offset 1): bit 1 = NoFatChain — the
 /// file's clusters are contiguous and the FAT is not used.
+const STREAM_FLAG_ALLOCATION_POSSIBLE: u8 = 0x01;
 const STREAM_FLAG_NO_FAT_CHAIN: u8 = 0x02;
 
 /// Whole-FAT cache cap, same as FAT32 (32,768 sectors = 16 MiB).
@@ -566,6 +573,11 @@ impl ExFatFs {
         }
         fs.upcase = upcase;
 
+        // Never trust a clear bitmap bit for a live
+        // cluster (26 Dec 2026): mark every referenced
+        // chain, write back if changed.
+        fs.reconcile_bitmap()?;
+
         let free = fs.bitmap.lock().iter().map(|b| b.count_zeros()).sum::<u32>();
         println!("[exfat] Mounted exFAT: {} clusters, {} free, label '{}'",
                  cluster_count, free, fs.volume_label);
@@ -959,6 +971,253 @@ impl ExFatFs {
         }
     }
 
+    /// Mark one cluster allocated in the cached bitmap;
+    /// returns true if the bit changed.
+    fn mark_bitmap(&self, cluster: u32) -> bool {
+        if !self.valid_cluster(cluster) {
+            return false;
+        }
+        let mut bitmap = self.bitmap.lock();
+        match bitmap.get_mut(((cluster - 2) as usize) / 8) {
+            Some(b) => {
+                let bit = 1u8 << ((cluster - 2) % 8);
+                let changed = *b & bit == 0;
+                *b |= bit;
+                changed
+            }
+            None => false,
+        }
+    }
+
+    /// Mark a whole allocation (FAT chain, or contiguous
+    /// span for NoFatChain) in the bitmap. Cycle-bounded;
+    /// returns true if any bit changed.
+    fn mark_chain(&self, first: u32, data_len: u64, no_fat_chain: bool) -> bool {
+        let mut changed = false;
+        if first == 0 || !self.valid_cluster(first) {
+            return false;
+        }
+        if no_fat_chain {
+            if self.bytes_per_cluster == 0 {
+                return false;
+            }
+            let n = data_len.div_ceil(self.bytes_per_cluster as u64).max(1);
+            let n = n.min(self.cluster_count as u64);
+            for mc_i in 0..n as usize {
+                let cluster = first.saturating_add(mc_i as u32);
+                if !self.valid_cluster(cluster) {
+                    break;
+                }
+                if self.mark_bitmap(cluster) {
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+        let mut cluster = first;
+        let cc = self.cluster_count as usize;
+        for _mc_step in 0..cc.saturating_add(1) {
+            if !self.valid_cluster(cluster) {
+                break;
+            }
+            if self.mark_bitmap(cluster) {
+                changed = true;
+            }
+            match self.next_cluster(cluster) {
+                Some(next) => cluster = next,
+                None => break,
+            }
+        }
+        changed
+    }
+
+    /// Walk the whole directory tree once (visited-set
+    /// bounded, so cyclic/shared directory chains cannot
+    /// loop), calling `visit(parent_cluster, entry)` for
+    /// every live set. Scan errors on a subdirectory are
+    /// skipped: a corrupt subtree must not make the rest
+    /// of the volume unmountable, and its clusters stay
+    /// whatever the bitmap already says.
+    fn walk_entries<F: FnMut(u32, &ExFatEntry)>(&self, visit: &mut F) {
+        let mut stack: Vec<u32> = Vec::new();
+        let mut visited: Vec<u32> = Vec::new();
+        stack.push(self.root_cluster);
+        let cc = self.cluster_count as usize;
+        for _walk_step in 0..cc {
+            let dir = match stack.pop() {
+                Some(d) => d,
+                None => break,
+            };
+            if visited.contains(&dir) || !self.valid_cluster(dir) {
+                continue;
+            }
+            visited.push(dir);
+            let entries = match self.scan_dir(dir) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for walk_i in 0..entries.len() {
+                let entry = &entries[walk_i];
+                visit(dir, entry);
+                if entry.is_dir && self.valid_cluster(entry.first_cluster)
+                    && !visited.contains(&entry.first_cluster)
+                {
+                    stack.push(entry.first_cluster);
+                }
+            }
+        }
+    }
+
+    /// Mount-time bitmap reconciliation: every live
+    /// chain (root, bitmap, upcase, and every file/dir
+    /// set in the tree) is marked allocated, so alloc
+    /// can never hand out a cluster a live entry points
+    /// at just because its bitmap bit was clear. Bits
+    /// are only ever set, never cleared (a set bit for a
+    /// dead cluster is a leak, the safe direction).
+    fn reconcile_bitmap(&self) -> FsResult<()> {
+        let mut changed = false;
+        if self.mark_chain(self.root_cluster, 0, false) {
+            changed = true;
+        }
+        if self.mark_chain(self.bitmap_first, self.bitmap_len, false) {
+            changed = true;
+        }
+        if self.mark_chain(self.upcase_first, 0, false) {
+            changed = true;
+        }
+        let mut live: Vec<(u32, u64, bool)> = Vec::new();
+        self.walk_entries(&mut |_parent, entry| {
+            live.push((entry.first_cluster, entry.data_len, entry.no_fat_chain));
+        });
+        for rec_i in 0..live.len() {
+            let (first, data_len, no_fat_chain) = live[rec_i];
+            if self.mark_chain(first, data_len, no_fat_chain) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.flush_bitmap()?;
+        }
+        Ok(())
+    }
+
+    /// Is `first_cluster` referenced by any live set
+    /// other than the one at (exclude_parent,
+    /// exclude_offset)? Duplicate/shared-chain sets must
+    /// not free each other's data.
+    fn chain_referenced_elsewhere(&self, first_cluster: u32, exclude_parent: u32, exclude_offset: usize) -> bool {
+        if first_cluster == 0 {
+            return false;
+        }
+        let mut found = false;
+        self.walk_entries(&mut |parent, entry| {
+            if entry.first_cluster == first_cluster
+                && !(parent == exclude_parent && entry.set_byte_offset == exclude_offset)
+            {
+                found = true;
+            }
+        });
+        found
+    }
+
+    /// Refuse, before any mutation, an entry whose chain
+    /// could not be freed (system cluster, out of range,
+    /// contiguous span covering a system cluster).
+    fn check_freeable(&self, entry: &ExFatEntry) -> FsResult<()> {
+        if entry.first_cluster == 0 {
+            return Ok(());
+        }
+        if !self.valid_cluster(entry.first_cluster)
+            || self.is_system_cluster(entry.first_cluster)
+        {
+            return Err(FsError::InvalidFilesystem);
+        }
+        if entry.no_fat_chain {
+            if self.bytes_per_cluster == 0 {
+                return Err(FsError::InvalidFilesystem);
+            }
+            let n = entry.data_len
+                .div_ceil(self.bytes_per_cluster as u64)
+                .max(1);
+            if n > self.cluster_count as u64 {
+                return Err(FsError::InvalidFilesystem);
+            }
+            let last = (entry.first_cluster as u64).saturating_add(n.saturating_sub(1));
+            if last > self.cluster_count.saturating_add(1) as u64 {
+                return Err(FsError::InvalidFilesystem);
+            }
+            let systems = [self.root_cluster, self.bitmap_first, self.upcase_first];
+            for cf_sys in 0..3usize {
+                let sys = systems[cf_sys] as u64;
+                if sys >= entry.first_cluster as u64 && sys <= last {
+                    return Err(FsError::InvalidFilesystem);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Free an entry's chain unless another live set
+    /// still references it (shared-chain duplicate).
+    fn free_entry_chain_unshared(&self, parent_cluster: u32, entry: &ExFatEntry) -> FsResult<()> {
+        if entry.first_cluster != 0
+            && self.chain_referenced_elsewhere(
+                entry.first_cluster, parent_cluster, entry.set_byte_offset)
+        {
+            return Ok(());
+        }
+        self.free_entry_chain(entry)
+    }
+
+    /// Byte length of a FAT chain (cycle = corrupt).
+    fn chain_bytes(&self, first: u32) -> FsResult<u64> {
+        if !self.valid_cluster(first) || self.bytes_per_cluster == 0 {
+            return Err(FsError::InvalidFilesystem);
+        }
+        let mut cluster = first;
+        let mut n = 0u64;
+        let cc = self.cluster_count as usize;
+        for _cb_step in 0..cc.saturating_add(1) {
+            if !self.valid_cluster(cluster) {
+                return Err(FsError::InvalidFilesystem);
+            }
+            n = n.saturating_add(1);
+            if n > self.cluster_count as u64 {
+                return Err(FsError::InvalidFilesystem);
+            }
+            match self.next_cluster(cluster) {
+                Some(next) => cluster = next,
+                None => break,
+            }
+        }
+        Ok(n.saturating_mul(self.bytes_per_cluster as u64))
+    }
+
+    /// Re-sync a directory's DataLength/ValidDataLength
+    /// to its chain length in every set that references
+    /// it (root has no set; nothing to do). Repairs the
+    /// legacy 0 lengths and keeps extension honest.
+    fn sync_dir_length(&self, dir_cluster: u32) -> FsResult<()> {
+        if dir_cluster == self.root_cluster || !self.valid_cluster(dir_cluster) {
+            return Ok(());
+        }
+        let want = self.chain_bytes(dir_cluster)?;
+        let mut targets: Vec<(u32, usize, usize)> = Vec::new();
+        self.walk_entries(&mut |parent, entry| {
+            if entry.is_dir && entry.first_cluster == dir_cluster
+                && (entry.data_len != want || entry.valid_len != want)
+            {
+                targets.push((parent, entry.set_byte_offset, entry.set_entries));
+            }
+        });
+        for sd_i in 0..targets.len() {
+            let (parent, offset, entries) = targets[sd_i];
+            self.update_set_sizes(parent, offset, entries, want, want)?;
+        }
+        Ok(())
+    }
+
     /// Write `data` through a FAT chain starting at `first` (the
     /// bitmap, directory streams, file data). Partial last cluster
     /// is read-modify-written; the chain must already be long enough
@@ -1036,6 +1295,9 @@ impl ExFatFs {
                 return Err(e);
             }
             prev = c;
+        }
+        if extra > 0 {
+            self.sync_dir_length(dir_cluster)?;
         }
         Ok(())
     }
@@ -1159,6 +1421,12 @@ impl ExFatFs {
         }
         stream[s + 8..s + 16].copy_from_slice(&valid_len.to_le_bytes());
         stream[s + 24..s + 32].copy_from_slice(&data_len.to_le_bytes());
+        // AllocationPossible must match FirstCluster.
+        if le_u32(&stream, s + 20) != 0 {
+            stream[s + 1] |= STREAM_FLAG_ALLOCATION_POSSIBLE;
+        } else {
+            stream[s + 1] &= !(STREAM_FLAG_ALLOCATION_POSSIBLE | STREAM_FLAG_NO_FAT_CHAIN);
+        }
         let c = set_checksum(&stream[set_byte_offset..end]);
         stream[set_byte_offset + 2..set_byte_offset + 4].copy_from_slice(&c.to_le_bytes());
         self.write_chain_bytes(dir_cluster, &stream)
@@ -1176,6 +1444,12 @@ impl ExFatFs {
         if units.is_empty() || units.len() > 255 {
             return Err(FsError::InvalidArgument);
         }
+        if first_cluster == 0 && (data_len != 0 || valid_len != 0 || no_fat_chain) {
+            return Err(FsError::InvalidArgument);
+        }
+        if first_cluster != 0 && !self.valid_cluster(first_cluster) {
+            return Err(FsError::InvalidArgument);
+        }
         let name_entries = units.len().div_ceil(15);
         let set_len = 2 + name_entries;
         let mut set = vec![0u8; set_len * 32];
@@ -1191,13 +1465,19 @@ impl ExFatFs {
         // Stream extension (0xC0).
         let s = 32;
         set[s] = ENTRY_TYPE_STREAM;
-        // Round 34: preserve NoFatChain on rename (was
-        // stripped, renamed contiguous file unreadable).
-        // AllocationPossible remains clear: pinned
-        // spec-validity finding, Jeff's call.
-        set[s + 1] = if no_fat_chain { STREAM_FLAG_NO_FAT_CHAIN } else { 0 };
+        // AllocationPossible iff FirstCluster allocated;
+        // NoFatChain preserved on rename (round 34).
+        let mut flags = 0u8;
+        if first_cluster != 0 {
+            flags |= STREAM_FLAG_ALLOCATION_POSSIBLE;
+        }
+        if no_fat_chain {
+            flags |= STREAM_FLAG_NO_FAT_CHAIN;
+        }
+        set[s + 1] = flags;
         set[s + 3] = units.len() as u8; // NameLength, UTF-16 units
-        let hash = name_hash(units);
+        // Spec NameHash: over the up-cased units.
+        let hash = name_hash(&self.upcase_units(units));
         set[s + 4..s + 6].copy_from_slice(&hash.to_le_bytes());
         set[s + 8..s + 16].copy_from_slice(&valid_len.to_le_bytes());
         set[s + 20..s + 24].copy_from_slice(&first_cluster.to_le_bytes());
@@ -1223,6 +1503,7 @@ impl ExFatFs {
             return Err(FsError::IoError);
         }
         let set = self.build_entry_set(units, is_dir, first_cluster, data_len, valid_len, no_fat_chain)?;
+        self.sync_dir_length(dir_cluster)?;
         let set_len = set.len() / 32;
         let offset = self.find_free_set_slot(dir_cluster, set_len)?;
         self.patch_dir_stream(dir_cluster, offset, &set)?;
@@ -1303,7 +1584,8 @@ impl ExFatFs {
             let _ = self.free_chain(start);
             return Err(e);
         }
-        if let Err(e) = self.create_entry_in(parent_cluster, units, true, start, 0, 0, false) {
+        let dir_len = self.bytes_per_cluster as u64;
+        if let Err(e) = self.create_entry_in(parent_cluster, units, true, start, dir_len, dir_len, false) {
             let _ = self.free_chain(start);
             return Err(e);
         }
@@ -1585,6 +1867,12 @@ impl ExFatFs {
                     }
                     return Err(FsError::InvalidArgument);
                 }
+                if let Err(e) = self.check_freeable(&old) {
+                    if start_cluster != 0 {
+                        let _ = self.free_chain(start_cluster);
+                    }
+                    return Err(e);
+                }
                 if let Err(e) = self.patch_dir_stream(parent_cluster, old.set_byte_offset, &set) {
                     if start_cluster != 0 {
                         let _ = self.free_chain(start_cluster);
@@ -1592,7 +1880,7 @@ impl ExFatFs {
                     return Err(e);
                 }
                 if old_start != 0 && old_start != start_cluster {
-                    self.free_entry_chain(&old)?;
+                    self.free_entry_chain_unshared(parent_cluster, &old)?;
                 }
             }
             None => {
@@ -1802,8 +2090,11 @@ impl ExFatFs {
         if entry.is_dir {
             return Err(FsError::IsDirectory);
         }
-        self.free_entry_chain(&entry)?;
+        self.check_freeable(&entry)?;
+        // Mark deleted first: failure then leaks, rather
+        // than leaving a live set on freed clusters.
         self.mark_set_deleted(parent_cluster, entry.set_byte_offset, entry.set_entries)?;
+        self.free_entry_chain_unshared(parent_cluster, &entry)?;
         let _ = self.device.flush();
         Ok(())
     }
@@ -1849,10 +2140,24 @@ impl ExFatFs {
         if self.find_in_dir(dst_parent, &dst_units)?.is_some() {
             return Err(FsError::AlreadyExists);
         }
+        // Directory lengths must describe the chain
+        // (legacy sets wrote 0); files keep theirs.
+        let (data_len, valid_len) = if entry.is_dir && !entry.no_fat_chain
+            && self.valid_cluster(entry.first_cluster)
+        {
+            let want = self.chain_bytes(entry.first_cluster)?;
+            (want, want)
+        } else {
+            (entry.data_len, entry.valid_len)
+        };
         // The old set is still live while the new one is created, so
         // its slots cannot be reused for the new set.
-        self.create_entry_in(dst_parent, &dst_units, entry.is_dir, entry.first_cluster, entry.data_len, entry.valid_len, entry.no_fat_chain)?;
-        self.mark_set_deleted(src_parent, entry.set_byte_offset, entry.set_entries)?;
+        let new_offset = self.create_entry_in(dst_parent, &dst_units, entry.is_dir, entry.first_cluster, data_len, valid_len, entry.no_fat_chain)?;
+        if let Err(e) = self.mark_set_deleted(src_parent, entry.set_byte_offset, entry.set_entries) {
+            let set_entries = 2 + dst_units.len().div_ceil(15);
+            let _ = self.mark_set_deleted(dst_parent, new_offset, set_entries);
+            return Err(e);
+        }
         let _ = self.device.flush();
         Ok(())
     }
@@ -2160,8 +2465,9 @@ impl FileSystem for ExFatFs {
         if entry.is_dir {
             return Err(FsError::IsDirectory);
         }
-        self.free_entry_chain(&entry)?;
+        self.check_freeable(&entry)?;
         self.mark_set_deleted(parent_cluster, entry.set_byte_offset, entry.set_entries)?;
+        self.free_entry_chain_unshared(parent_cluster, &entry)?;
         let _ = self.device.flush();
         Ok(())
     }
@@ -2355,10 +2661,11 @@ impl ExFatStreamWriter {
                     if set.len() != old.set_entries.saturating_mul(32) {
                         return Err(FsError::InvalidArgument);
                     }
+                    self.fs.check_freeable(&old)?;
                     self.fs.patch_dir_stream(self.parent_cluster, old.set_byte_offset, &set)?;
                     let _ = self.fs.device.flush();
                     if old_start != 0 && old_start != start_cluster {
-                        self.fs.free_entry_chain(&old)?;
+                        self.fs.free_entry_chain_unshared(self.parent_cluster, &old)?;
                     }
                 }
                 None => {

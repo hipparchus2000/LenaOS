@@ -293,7 +293,21 @@ pub struct MountPoint {
 lazy_static! {
     /// Global filesystem table
     static ref MOUNTS: Mutex<Vec<MountPoint>> = Mutex::new(Vec::new());
-    static ref NEXT_FD: Mutex<u32> = Mutex::new(3); // Start after stdin/stdout/stderr
+    /// Open-file table: slot i is fd i + 3 (0/1/2 reserved).
+    /// Bounded, so fds cannot wrap or alias a live file.
+    static ref OPEN_FILES: Mutex<Vec<Option<OpenFile>>> = Mutex::new(Vec::new());
+}
+
+/// Maximum simultaneously open files (fds 3..3 + this).
+pub const MAX_OPEN_FILES: usize = 1024;
+
+/// One open file: the filesystem and inode it resolved to,
+/// its byte offset and the flags it was opened with.
+pub struct OpenFile {
+    fs: Arc<dyn FileSystem>,
+    inode: INode,
+    offset: u64,
+    flags: OpenFlags,
 }
 
 /// File type
@@ -317,10 +331,36 @@ pub fn init() {
     println!("[vfs] VFS initialized");
 }
 
+/// Normalise a mount path: absolute, no trailing slash
+/// (root stays "/"), "." components dropped, ".." and
+/// relative paths refused. "/data/" and "/data" are the
+/// same mount point.
+fn normalize_mount_path(path: &str) -> FsResult<String> {
+    if path.len() > 4096 || !path.starts_with('/') {
+        return Err(FsError::InvalidArgument);
+    }
+    let mut out = String::new();
+    for comp in path.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            return Err(FsError::InvalidArgument);
+        }
+        out.push('/');
+        out.push_str(comp);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    Ok(out)
+}
+
 /// Mount a filesystem
 pub fn mount(path: &str, fs: Arc<dyn FileSystem>) -> FsResult<()> {
+    let path = normalize_mount_path(path)?;
     let mut mounts = MOUNTS.lock();
-    
+
     // Check if path is already mounted
     for mount in mounts.iter() {
         if mount.path == path {
@@ -330,7 +370,7 @@ pub fn mount(path: &str, fs: Arc<dyn FileSystem>) -> FsResult<()> {
 
     let fs_name = fs.name().to_string();
     mounts.push(MountPoint {
-        path: path.to_string(),
+        path: path.clone(),
         fs,
     });
 
@@ -338,39 +378,255 @@ pub fn mount(path: &str, fs: Arc<dyn FileSystem>) -> FsResult<()> {
     Ok(())
 }
 
-/// Unmount a filesystem
+/// Unmount a filesystem. Refused while files from it are
+/// open (the open-file table holds the filesystem, so an
+/// unmount must not strand live fds).
 pub fn unmount(path: &str) -> FsResult<()> {
+    let path = normalize_mount_path(path)?;
     let mut mounts = MOUNTS.lock();
-    
+
     let pos = mounts.iter()
         .position(|m| m.path == path)
         .ok_or(FsError::NotFound)?;
+
+    {
+        let open_files = OPEN_FILES.lock();
+        for slot in open_files.iter() {
+            if let Some(open) = slot {
+                if Arc::ptr_eq(&open.fs, &mounts[pos].fs) {
+                    return Err(FsError::InvalidArgument);
+                }
+            }
+        }
+    }
 
     mounts.remove(pos);
     println!("[vfs] Unmounted {}", path);
     Ok(())
 }
 
-/// Open a file
-pub fn open(path: &str, _flags: OpenFlags) -> FsResult<FileHandle> {
-    let mounts = MOUNTS.lock();
-    
-    // Find the filesystem that owns this path
-    for mount in mounts.iter() {
-        if let Some(rel_path) = path.strip_prefix(&mount.path) {
-            // TODO: Resolve path and open file
-            println!("[vfs] Opening {} on {}", rel_path, mount.fs.name());
-            
-            // Allocate file descriptor
-            let mut next_fd = NEXT_FD.lock();
-            let fd = *next_fd;
-            *next_fd = next_fd.wrapping_add(1);
-            
-            return Ok(FileHandle { fd });
+/// Open a file. The path must be absolute; the longest
+/// mount prefix matching on a path boundary wins ("/data"
+/// owns "/data/x" but not "/database"), then each
+/// component is resolved through the filesystem's lookup,
+/// so a nonexistent path is NotFound, never a fake handle.
+/// With `create`, a missing final component (only) is
+/// created as a regular file. `truncate` is refused
+/// NotImplemented for an existing file: the FileSystem
+/// trait has no truncate, and faking it would lose data
+/// silently. The fd comes from the bounded open-file
+/// table: lowest free slot, never reused while open,
+/// TooManyOpenFiles at MAX_OPEN_FILES.
+pub fn open(path: &str, flags: OpenFlags) -> FsResult<FileHandle> {
+    if path.len() > 4096 || !path.starts_with('/') {
+        return Err(FsError::NotFound);
+    }
+    if !flags.read && !flags.write {
+        return Err(FsError::InvalidArgument);
+    }
+    if flags.append && !flags.write {
+        return Err(FsError::InvalidArgument);
+    }
+
+    // Longest boundary-matching mount wins, regardless of
+    // mount order ("/" mounted early must not shadow
+    // "/data"). Clone the Arc and resolve without holding
+    // the mount lock across driver calls.
+    let (mount_path, fs) = {
+        let mounts = MOUNTS.lock();
+        let mut best: Option<&MountPoint> = None;
+        for mount in mounts.iter() {
+            let owns = if mount.path == "/" {
+                true
+            } else if path == mount.path {
+                true
+            } else if let Some(rest) = path.strip_prefix(&mount.path) {
+                rest.starts_with('/')
+            } else {
+                false
+            };
+            if owns {
+                let longer = match best {
+                    None => true,
+                    Some(b) => mount.path.len() > b.path.len(),
+                };
+                if longer {
+                    best = Some(mount);
+                }
+            }
+        }
+        match best {
+            Some(m) => (m.path.clone(), m.fs.clone()),
+            None => return Err(FsError::NotFound),
+        }
+    };
+
+    let rel = if mount_path == "/" {
+        path
+    } else {
+        &path[mount_path.len()..]
+    };
+    let mut comps: Vec<&str> = Vec::new();
+    for comp in rel.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            return Err(FsError::InvalidArgument);
+        }
+        if comps.len() >= 128 {
+            return Err(FsError::InvalidArgument);
+        }
+        comps.push(comp);
+    }
+
+    // Walk the components. Existence is the lookup chain;
+    // intermediate type is not second-guessed from
+    // read_metadata because cluster-inode drivers (exFAT,
+    // FAT32) report every non-root inode as Regular.
+    let mut inode = fs.root();
+    let mut created = false;
+    for (idx, comp) in comps.iter().enumerate() {
+        let last = idx + 1 == comps.len();
+        match fs.lookup(inode, comp) {
+            Ok(next) => inode = next,
+            Err(FsError::NotFound) if last && flags.create => {
+                inode = fs.create(inode, comp, FileType::Regular)?;
+                created = true;
+            }
+            Err(e) => return Err(e),
         }
     }
 
-    Err(FsError::NotFound)
+    let metadata = fs.read_metadata(inode)?;
+    if metadata.file_type == FileType::Directory && (flags.write || flags.truncate) {
+        return Err(FsError::IsDirectory);
+    }
+    if flags.truncate && !created {
+        return Err(FsError::NotImplemented);
+    }
+    let offset = if flags.append { metadata.size } else { 0 };
+
+    // Insert into the open-file table, rechecking the
+    // mount is still the one we resolved against (an
+    // unmount racing the walk must not strand the fd).
+    let mounts = MOUNTS.lock();
+    let still_mounted = mounts.iter()
+        .any(|m| m.path == mount_path && Arc::ptr_eq(&m.fs, &fs));
+    if !still_mounted {
+        return Err(FsError::NotFound);
+    }
+    let mut open_files = OPEN_FILES.lock();
+    let mut slot: Option<usize> = None;
+    for (i, entry) in open_files.iter().enumerate() {
+        if entry.is_none() {
+            slot = Some(i);
+            break;
+        }
+    }
+    let idx = match slot {
+        Some(i) => i,
+        None => {
+            if open_files.len() >= MAX_OPEN_FILES {
+                return Err(FsError::TooManyOpenFiles);
+            }
+            open_files.push(None);
+            open_files.len() - 1
+        }
+    };
+    open_files[idx] = Some(OpenFile { fs, inode, offset, flags });
+    // idx < MAX_OPEN_FILES, so fd is in 3..3+MAX and the
+    // cast cannot wrap.
+    Ok(FileHandle { fd: (idx + 3) as u32 })
+}
+
+/// Look up a live open-file slot by fd.
+fn slot_index(fd: u32) -> FsResult<usize> {
+    if fd < 3 || fd as usize >= 3 + MAX_OPEN_FILES {
+        return Err(FsError::InvalidArgument);
+    }
+    Ok(fd as usize - 3)
+}
+
+/// Close an open file, freeing its fd for reuse. Closing
+/// an fd that is not open is InvalidArgument.
+pub fn close(fd: u32) -> FsResult<()> {
+    let idx = slot_index(fd)?;
+    let mut open_files = OPEN_FILES.lock();
+    match open_files.get_mut(idx) {
+        Some(slot) if slot.is_some() => {
+            *slot = None;
+            Ok(())
+        }
+        _ => Err(FsError::InvalidArgument),
+    }
+}
+
+/// Read from an open file at its offset, advancing the
+/// offset by the bytes read. The table lock is held
+/// across the driver call so a concurrent close/reopen
+/// cannot retarget the offset update; drivers must not
+/// call back into the VFS.
+pub fn read(fd: u32, buf: &mut [u8]) -> FsResult<usize> {
+    let idx = slot_index(fd)?;
+    let mut open_files = OPEN_FILES.lock();
+    let open = match open_files.get_mut(idx) {
+        Some(Some(open)) => open,
+        _ => return Err(FsError::InvalidArgument),
+    };
+    if !open.flags.read {
+        return Err(FsError::PermissionDenied);
+    }
+    let n = open.fs.read(open.inode, open.offset, buf)?;
+    if n > buf.len() {
+        return Err(FsError::IoError);
+    }
+    open.offset = open.offset.saturating_add(n as u64);
+    Ok(n)
+}
+
+/// Write to an open file at its offset (at end-of-file
+/// for append opens), advancing the offset.
+pub fn write(fd: u32, buf: &[u8]) -> FsResult<usize> {
+    let idx = slot_index(fd)?;
+    let mut open_files = OPEN_FILES.lock();
+    let open = match open_files.get_mut(idx) {
+        Some(Some(open)) => open,
+        _ => return Err(FsError::InvalidArgument),
+    };
+    if !open.flags.write {
+        return Err(FsError::PermissionDenied);
+    }
+    if open.flags.append {
+        open.offset = open.fs.read_metadata(open.inode)?.size;
+    }
+    let n = open.fs.write(open.inode, open.offset, buf)?;
+    if n > buf.len() {
+        return Err(FsError::IoError);
+    }
+    open.offset = open.offset.saturating_add(n as u64);
+    Ok(n)
+}
+
+/// Seek an open file; returns the new offset. Seeking
+/// before the start is InvalidArgument.
+pub fn seek(fd: u32, pos: SeekFrom) -> FsResult<u64> {
+    let idx = slot_index(fd)?;
+    let mut open_files = OPEN_FILES.lock();
+    let open = match open_files.get_mut(idx) {
+        Some(Some(open)) => open,
+        _ => return Err(FsError::InvalidArgument),
+    };
+    let base: i128 = match pos {
+        SeekFrom::Start(n) => n as i128,
+        SeekFrom::Current(n) => open.offset as i128 + n as i128,
+        SeekFrom::End(n) => open.fs.read_metadata(open.inode)?.size as i128 + n as i128,
+    };
+    if base < 0 || base > u64::MAX as i128 {
+        return Err(FsError::InvalidArgument);
+    }
+    open.offset = base as u64;
+    Ok(open.offset)
 }
 
 /// File handle

@@ -550,7 +550,10 @@ pub fn dispatch_with_consent<F: FnMut(&str, &str) -> bool>(
                 }
             }
         }
-        _ => unreachable!(),
+        // A TOOLS entry with no dispatch arm (registry/
+        // dispatch drift) errors like an unknown tool
+        // instead of panicking the dispatch path.
+        _ => alloc::format!("error: unknown tool \"{}\"", call.name),
     })
 }
 

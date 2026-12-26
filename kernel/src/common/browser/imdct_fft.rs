@@ -104,6 +104,12 @@ pub struct FftPlan {
 
 impl FftPlan {
     pub fn new(m: usize) -> FftPlan {
+        // 1 <= m <= 65536 asserted in release too: m = 0
+        // built an empty plan whose twiddle() then panicked
+        // on modulo 4*m = 0, and m > 65536 risks 4*m /
+        // index-product overflow. Callers are bounded well
+        // inside this (CELT 240..=1920, Vorbis <= 8192).
+        assert!((1..=65536).contains(&m), "FftPlan size out of range");
         debug_assert!(fft_smooth(m));
         let mut tw = Vec::with_capacity(4 * m);
         for j in 0..4 * m {
@@ -118,8 +124,14 @@ impl FftPlan {
     }
 
     /// exp(i pi idx / (2m)); idx wraps modulo 4m.
+    /// Total: m = 0 (unconstructible via new, which
+    /// asserts 1 <= m) yields (0, 0) instead of panicking
+    /// on modulo 4*m = 0.
     #[inline]
     pub fn twiddle(&self, idx: usize) -> C32 {
+        if self.m == 0 {
+            return (0.0, 0.0);
+        }
         self.tw[idx % (4 * self.m)]
     }
 }

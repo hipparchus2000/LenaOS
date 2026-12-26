@@ -29,10 +29,10 @@
 //!     the set, Ok but invisible to the scan.
 //!   Path/name length caps (split_parent/rename/
 //!     validate_name/fs_remove allocated unbounded).
-//! Spec-validity findings stay pinned in the Rattle
-//! differential (AllocationPossible clear, NameHash
-//! over raw units, directory DataLength 0, boot sector
-//! untouched) -- Jeff's call, not this slice.
+//! Spec-validity fixed 26 Dec 2026 both sides
+//! (AllocationPossible, up-cased NameHash, directory
+//! lengths, bitmap reconciliation, shared-chain free);
+//! checks below. Boot sector still untouched.
 //! Real kernel module included with host stubs.
 //!   rustc -O -C overflow-checks=on --edition 2021 \
 //!     tests/rattle_round34_exfat_write_host_test.rs \
@@ -320,6 +320,47 @@ fn root_flags(img: &[u8], name: &str) -> Option<u8> {
     None
 }
 
+fn root_fields(img: &[u8], name: &str) -> Option<(u8, u16, u64, u64)> {
+    let mut stream = Vec::new();
+    for c in [2u32, 16, 17] { stream.extend_from_slice(&img[coff(c)..coff(c) + 512]); }
+    let mut i = 0usize;
+    while i + 32 <= stream.len() && stream[i] != 0 {
+        if stream[i] == 0x85 {
+            let entries = 1 + stream[i + 1] as usize;
+            let st = i + 32;
+            let name_len = stream[st + 3] as usize;
+            let mut got = Vec::new();
+            for k in 2..entries {
+                let e = i + k * 32;
+                if e + 32 > stream.len() || stream[e] != 0xC1 { break; }
+                for j in 0..15 {
+                    if got.len() < name_len {
+                        got.push(u16::from_le_bytes([stream[e + 2 + j * 2], stream[e + 3 + j * 2]]));
+                    }
+                }
+            }
+            if got == units(name) {
+                let rd64 = |o: usize| u64::from_le_bytes(stream[o..o + 8].try_into().unwrap());
+                return Some((stream[st + 1],
+                    u16::from_le_bytes([stream[st + 4], stream[st + 5]]),
+                    rd64(st + 24), rd64(st + 8)));
+            }
+            i += entries * 32;
+            continue;
+        }
+        if stream[i] == 0x05 { i += (1 + stream[i + 1] as usize) * 32; continue; }
+        i += 32;
+    }
+    None
+}
+fn spec_hash(name: &str) -> u16 {
+    // Up-cased (a-z table) NameHash, independent.
+    units(name).iter().fold(0u16, |h, &u| {
+        let up = if (0x61..=0x7A).contains(&u) { u - 32 } else { u };
+        (((h & 1) << 15) | (h >> 1)).wrapping_add(up)
+    })
+}
+
 fn main() {
     let mut pass = 0;
     let mut check = |name: &str, ok: bool| {
@@ -545,6 +586,40 @@ fn main() {
         && fs.write(INode::new(10), 512 * 5, &vec![9u8; 600]) == Err(FsError::InvalidFilesystem)
         && fs.write(INode::new(10), 512 * 100000, b"x") == Err(FsError::NoSpace)
         && snap(&shared) == before);
+
+    // 26 Dec 2026 metadata: AllocationPossible, up-cased
+    // NameHash, directory lengths track the chain.
+    let (fs, shared) = mount(base_image());
+    fs.write_file("/new.txt", b"abc").unwrap();
+    fs.write_file("/zero.txt", b"").unwrap();
+    fs.create_dir("/d").unwrap();
+    for i in 1..=6 {
+        fs.write_file(&format!("/d/f{i}.txt"), b"x").unwrap();
+    }
+    let img = snap(&shared);
+    check("spec-metadata-flags-hash-dirlen",
+        root_fields(&img, "new.txt") == Some((1, spec_hash("new.txt"), 3, 3))
+        && root_fields(&img, "zero.txt") == Some((0, spec_hash("zero.txt"), 0, 0))
+        && root_fields(&img, "d") == Some((1, spec_hash("d"), 1024, 1024)));
+    // Shared chain: deleting one set keeps the other's data.
+    let mut img0 = base_image();
+    append_root(&mut img0, &file_set(&units("alias.txt"), 0x20, 1, 5, 17, 17));
+    let (fs, shared) = mount(img0);
+    fs.delete_file("/hello.txt").unwrap();
+    let kept = bitmap_bit(&snap(&shared), 5)
+        && fs.read_file("/alias.txt").unwrap() == b"hello exfat world";
+    fs.delete_file("/alias.txt").unwrap();
+    check("delete-shared-chain-keeps-data",
+        kept && !bitmap_bit(&snap(&shared), 5));
+    // Clear bitmap reconciled at mount: live files intact.
+    let mut img0 = base_image();
+    for b in &mut img0[coff(3)..coff(3) + 16] { *b = 0; }
+    let (fs, _s) = mount(img0);
+    fs.write_file("/x.txt", b"destroy").unwrap();
+    check("bitmap-reconciled-live-intact",
+        fs.read_file("/hello.txt").unwrap() == b"hello exfat world"
+        && fs.read_file("/contig.bin").unwrap().len() == 700
+        && fs.read_file("/x.txt").unwrap() == b"destroy");
 
     // Seeded-random op sequence against a model, with
     // boundary sizes mixed in (Jeff method).

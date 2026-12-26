@@ -227,7 +227,11 @@ impl AesGcm {
     }
 
     /// J0 per SP 800-38D §7.1: 96-bit nonce || 0x00000001, otherwise
-    /// GHASH_H(nonce || padding || [len(nonce)]_64).
+    /// GHASH_H(nonce || padding || 0^64 || [len(nonce)]_64). That is
+    /// ghash with the nonce in the ciphertext position (empty AAD),
+    /// which puts 0^64 first and the nonce bit length second; passing
+    /// it as AAD swapped the halves and gave non-standard ciphertext
+    /// for every non-96-bit nonce (12-byte nonces unaffected).
     fn j0(&self, h: &[u8; 16], nonce: &[u8]) -> [u8; 16] {
         if nonce.len() == 12 {
             let mut j0 = [0u8; 16];
@@ -235,7 +239,7 @@ impl AesGcm {
             j0[15] = 1;
             j0
         } else {
-            Self::ghash(h, nonce, &[])
+            Self::ghash(h, &[], nonce)
         }
     }
 
